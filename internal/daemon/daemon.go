@@ -878,10 +878,13 @@ func (d *Daemon) Run() error {
 			time.Local = loc
 		} else if m := tzOffsetRE.FindStringSubmatch(tz); m != nil {
 			h, _ := strconv.Atoi(m[3])
-			if m[2] == "-" {
+			// POSIX sign convention: "MSK-3" is UTC+3 (offset subtracts),
+			// "MSK+3" would be UTC-3. FixedZone takes the east-positive
+			// offset, so the sign flips here.
+			if m[2] == "+" {
 				h = -h
 			}
-			time.Local = time.FixedZone(m[1], h*3600) // POSIX "MSK-3" = UTC+3
+			time.Local = time.FixedZone(m[1], h*3600)
 		}
 	}
 	fmt.Println("kgate daemon: старт, тик", d.cfg.Daemon.Interval)
