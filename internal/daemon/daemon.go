@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -298,6 +299,10 @@ func (m *procManager) ensure() []string {
 }
 
 // ---- iptables DNS-DNAT (the former rc-redirect v5, now inside the daemon) ----
+
+// tzOffsetRE — POSIX-форма "MSK-3"/"UTC+2" (IANA-имена идут через
+// time.LoadLocation, но на Keenetic zoneinfo-базы нет).
+var tzOffsetRE = regexp.MustCompile(`^([A-Za-z]{2,5})([+-])([0-9]{1,2})(:[0-9]{2})?$`)
 
 // wanDNS — легаси-цель SBREDIRECT, оставлена как фолбэк: ТСПУ-провайдеры
 // блокируют внешние UDP:53 (поле 2026-12-05: 77.88.8.8 неотвечаем с роутера),
@@ -868,6 +873,17 @@ func (d *Daemon) setClashMode(mode string) error {
 // ---- main loop ----
 
 func (d *Daemon) Run() error {
+	if tz := d.cfg.Daemon.LogTZ; tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			time.Local = loc
+		} else if m := tzOffsetRE.FindStringSubmatch(tz); m != nil {
+			h, _ := strconv.Atoi(m[3])
+			if m[2] == "-" {
+				h = -h
+			}
+			time.Local = time.FixedZone(m[1], h*3600) // POSIX "MSK-3" = UTC+3
+		}
+	}
 	fmt.Println("kgate daemon: старт, тик", d.cfg.Daemon.Interval)
 	// FD limit on the daemon itself: children inherit it. Two steps: hard first, then soft.
 	lim := unix.Rlimit{Cur: d.cfg.Daemon.RlimitNofile * 2, Max: d.cfg.Daemon.RlimitNofile * 2}

@@ -97,10 +97,17 @@ func installPubKey(cfg *model.Config, signer ssh.Signer, password string) error 
 	}
 	defer sess.Close()
 	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
-	script := fmt.Sprintf(`mkdir -p /opt/etc/ssh && touch /opt/etc/ssh/authorized_keys
+	// Two authorized_keys locations: the session shell's $HOME/.ssh
+	// (Entware dropbear on :222 — the default ssh_port target) and
+	// /opt/etc/ssh (openssh-server layouts). Field 2026-12-05: writing only
+	// /opt/etc/ssh left dropbear refusing pubkey ("no supported methods").
+	script := fmt.Sprintf(`mkdir -p "$HOME/.ssh" && touch "$HOME/.ssh/authorized_keys"
+grep -qF %q "$HOME/.ssh/authorized_keys" || echo %q >> "$HOME/.ssh/authorized_keys"
+chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"
+mkdir -p /opt/etc/ssh && touch /opt/etc/ssh/authorized_keys
 grep -qF %q /opt/etc/ssh/authorized_keys || echo %q >> /opt/etc/ssh/authorized_keys
 chmod 600 /opt/etc/ssh/authorized_keys
-echo key-installed`, pub, pub)
+echo key-installed`, pub, pub, pub, pub)
 	out, err := sess.CombinedOutput(script)
 	if err != nil || !strings.Contains(string(out), "key-installed") {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
