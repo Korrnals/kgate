@@ -49,6 +49,7 @@
     "final": "system"
   },
   "route": {
+    "auto_detect_interface": false,
     "rules": [
       {
         "action": "sniff"

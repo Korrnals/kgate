@@ -265,15 +265,15 @@ func (r *Runner) NDM() {
 	serverIP := r.serverIPOrFatal()
 	fmt.Println("→ deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
 	r.step("ndm-commands.sh идемпотентным прогоном", `{ test -f /opt/etc/ndm-commands.sh || { echo "ndm-commands.sh missing — run kgate files first"; exit 1; }; KGATE_SERVER_IP="`+serverIP+`" sh /opt/etc/ndm-commands.sh 2>&1; }`)
-	// belt and suspenders (policy-v2, поле-наблюдение 09.11): веб «Приоритеты
-	// доступов» при каждом save возвращает застоявшийся статический
-	// `ip route 0.0.0.0/0 Proxy0` — а дефолтная политика с ним смотрит не
-	// только на ISP. Явный un-route ПОСЛЕ ndm-commands.sh (там он тоже есть)
-	// — IaC-гарантия честного дефолта = ISP.
-	// set -e (wave-2 F2); grep -c при нуле совпадений выходит 1 — || true в
-	// $(…) не даёт set -e убить шаг
-	r.step("un-route stale 0.0.0.0/0 Proxy0 (честный дефолт = ISP)", `set -e
-ndmc -c "no ip route 0.0.0.0/0 Proxy0"; n=$(ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" || true); [ "$n" = "0" ] && echo "default policy: ISP only (ok)" || echo "WARNING: 0.0.0.0/0 Proxy0 всё ещё в таблице ($n) — проверь веб «Приоритеты доступов»"`)
+	// standby-default verify (field 2026-12-05, инвертировано): маршрут
+	// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
+	// standby (глобальный дефолт = ISP), а без него таблица политики VPN
+	// остаётся без дефолта и привязанные устройства уходят в чёрную дыру
+	// (live-воспроизведение на KN-1810: привязал ПК — связь пропала).
+	// set -e (wave-2 F2)
+	r.step("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
+ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
+echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`)
 	// Proxy0 verify (field 2026-12-05: компонент «Клиент прокси» может не
 	// скачаться — EAEU-облако компонентов за DNS/ТСПУ-подменой провайдера).
 	// Шаг информационный: отсутствие Proxy0 = fallback-режим демона, деплой

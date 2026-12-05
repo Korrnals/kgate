@@ -42,14 +42,21 @@ ndmc -c "interface Proxy0 proxy upstream 127.0.0.1 1090"
 ndmc -c "interface Proxy0 proxy connect via ISP"
 
 # --- route-pins (без них трафик sing-box ловится политикой -> петля) ---
+# ВАЖНО (поле 2026-12-05, NAT-аплинк за верхним роутером — EAEU-норма):
+# форма `ip route <ip> ISP` создаёт ON-LINK маршрут (без шлюза) — трафик к
+# цели ARP'ится в WAN-интерфейс и цель становится недостижима
+# (EHOSTUNREACH), включая собственный диал sing-box. Пиновать ЧЕРЕЗ ШЛЮЗ
+# дефолтного маршрута.
 SERVER_IP="${KGATE_SERVER_IP:?KGATE_SERVER_IP is not set}"
-ndmc -c "no ip route $SERVER_IP ISP"
-ndmc -c "no ip route 77.88.8.8 ISP"
-ndmc -c "ip route $SERVER_IP ISP"
-ndmc -c "ip route 77.88.8.8 ISP"
+GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{print $3}' | head -1)
+[ -n "$GW" ] || GW="ISP"
+ndmc -c "no ip route $SERVER_IP $GW" 2>/dev/null
+ndmc -c "ip route $SERVER_IP $GW"
 
-# --- DNS: Яндекс напрямую (обход DNS-подавления ТСПУ) ---
-ndmc -c "ip name-server 77.88.8.8"
+# (Пин 77.88.8.8 и `ip name-server 77.88.8.8` убраны: ТСПУ-провайдеры
+# блокируют внешний UDP:53 — цель недостижима, а ndm всё равно помечает
+# name-server как «disregarded while public is active». DNS клиента ходит
+# через системный резолвер роутера, sing-box DNS — на системный путь.)
 
 # --- снос застоявшегося статического дефолта через Proxy0 ---
 # Приоритетный флип (1200) не трогает СТАТИКУ: в конфиге может лежать старый
@@ -59,6 +66,21 @@ ndmc -c "ip name-server 77.88.8.8"
 # Явный un-route (безвреден, если маршрута нет) — IaC-гарантия того, что
 # дефолтная политика смотрит ТОЛЬКО на базовое подключение (ISP).
 ndmc -c "no ip route 0.0.0.0/0 Proxy0"
+
+# --- поднять Proxy0 ДО политик (поле 2026-12-05) ---
+# Policy-таблицы ndm строит из permitted-интерфейсов В МОМЕНТ permit'а:
+# если Proxy0 down, таблица политики VPN остаётся БЕЗ default через
+# Proxy0, и привязанное устройство попадает в чёрную дыру (проверено
+# живьём: связка «привязал ПК — связь пропала»).
+ndmc -c "interface Proxy0 up"
+
+# --- standby-дефолт через Proxy0 (поле 2026-12-05) ---
+# Таблице политики VPN нужна строка 0/0 via Proxy0. Глобальным дефолтом
+# она НЕ становится: у Proxy0 приоритет 1200 против ISP 700, активный
+# дефолт дома = провайдер (проверено: show ip route остаётся
+# `0.0.0.0/0 via <шлюз> ISP`). Fail-safe прямого дефолта сохранён
+# ПОРЯДКОМ приоритетов, а не отсутствием маршрута.
+ndmc -c "ip route 0.0.0.0/0 Proxy0"
 
 # --- политики policy-v2 (ровно две; привязки — через kgate policy) ---
 # VPN    (туннель):  permit Proxy0 + запрет ISP — таблица политики несёт
@@ -148,14 +170,17 @@ migrate_legacy_policies
 #   kgate policy set device <MAC> VPN             — точечно
 #   kgate policy set segment Bridge2 SMART NO-VPN — точечно по сегменту
 
-# --- поднять туннель (тумблер ON) ---
-ndmc -c "interface Proxy0 up"
-
-# --- финальный assert: статического /0 через Proxy0 не существует ---
-# Это и есть честный дефолт: дефолтная политика = только ISP. Если assert
-# сработал — смотри веб «Приоритеты доступов» (он возвращает галку при save).
-stale=$(ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0")
-if [ "$stale" != "0" ]; then
-	echo "ВНИМАНИЕ: в таблице маршрутов остался 0.0.0.0/0 Proxy0 (дефолт может уйти в туннель) —"
-	echo "прогони ещё раз: ndmc -c 'no ip route 0.0.0.0/0 Proxy0' и проверь веб «Приоритеты доступов»"
+# --- финальный assert (поле 2026-12-05, инвертирован): standby-дефолт
+# 0/0 via Proxy0 ОБЯЗАН существовать (без него таблица политики VPN без
+# дефолта -> привязанные устройства в чёрной дыре), а АКТИВНЫЙ дефолт
+# = ISP (Proxy0 приоритетом 1200 ниже). Веб «Приоритеты доступов» при
+# каждом save может переворачивать состояние — проверяем ОБА инварианта.
+standby=$(ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0")
+active=$(ndmc -c "show ip route" | grep -cE "^0\.0\.0\.0/0 .*ISP")
+if [ "$standby" = "0" ]; then
+	echo "ВНИМАНИЕ: нет standby-маршрута 0/0 Proxy0 — таблица политики VPN без дефолта;"
+	echo "перепримени: ndmc -c 'ip route 0.0.0.0/0 Proxy0' и проверь «Приоритеты доступов»"
+fi
+if [ "$active" = "0" ]; then
+	echo "ВНИМАНИЕ: активный дефолт не через ISP — проверь «Приоритеты доступов» (Proxy0=1200 ниже ISP=700)"
 fi
