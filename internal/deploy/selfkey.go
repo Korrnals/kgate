@@ -39,8 +39,11 @@ func ensureKeyPair(path string) (ssh.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	// OpenSSH-format private key (openssh-key-v1), like ssh-keygen produces
-	pemBlock, err := ssh.MarshalPrivateKey(signer, "kgate")
+	// OpenSSH-format private key (openssh-key-v1), like ssh-keygen produces.
+	// NOTE: MarshalPrivateKey takes the RAW crypto.PrivateKey — passing the
+	// ssh.Signer here type-switches into "unsupported key type
+	// *ssh.wrappedSigner" and killed every fresh selfkey bootstrap.
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "kgate")
 	if err != nil {
 		return nil, err
 	}
