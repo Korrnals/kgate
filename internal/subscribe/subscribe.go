@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	urlpkg "net/url"
 	"sort"
 	"strconv"
@@ -494,6 +495,12 @@ func fetchClient() *http.Client {
 
 // Fetch downloads a subscription payload (provider endpoint).
 func Fetch(url string) ([]byte, error) {
+	// local file path: an operator-downloaded feed (WAF-protected panels
+	// block Go's TLS fingerprint; field 2026-12-05). The https-only policy
+	// does not apply — the operator vouches for the file contents.
+	if !strings.Contains(url, "://") {
+		return os.ReadFile(url)
+	}
 	return fetch(url, fetchClient())
 }
 
@@ -507,7 +514,10 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "kgate/1.4")
+	// UA-aware panels (Remnawave-style, field 2026-12-05: sub.srwx.app)
+	// route the response FORMAT by User-Agent: the /singbox path returns
+	// the sing-box JSON for UA "sing-box/..." and 404s a generic UA.
+	req.Header.Set("User-Agent", "sing-box/1.14.4 (kgate)")
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
