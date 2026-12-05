@@ -499,6 +499,16 @@ Read-only диагностика: показывает, что реально в
 		if err != nil {
 			return fmt.Errorf("разбор подписки: %w", err)
 		}
+		if len(c.Subscription.DropProtocols) > 0 {
+			var dropped int
+			nodes, dropped = subscribe.FilterNodes(nodes, c.Subscription.DropProtocols)
+			if dropped > 0 {
+				fmt.Printf("подписка: отброшено нод (%v): %d — неподдерживаемые протоколы на этой архитектуре\n", c.Subscription.DropProtocols, dropped)
+			}
+			if len(nodes) == 0 {
+				return fmt.Errorf("подписка: после фильтра %v не осталось ни одной ноды — туннель собирать не из чего", c.Subscription.DropProtocols)
+			}
+		}
 		merged, err := subscribe.Merge(subscribeSkeleton, nodes)
 		if err != nil {
 			return err

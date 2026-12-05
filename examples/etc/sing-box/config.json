@@ -35,7 +35,6 @@
     },
     {
       "type": "direct",
-      "bind_interface": "eth3",
       "tag": "direct"
     }
   ],
@@ -43,12 +42,11 @@
     "servers": [
       {
         "type": "udp",
-        "tag": "yandex",
-        "server": "77.88.8.8",
-        "detour": "direct"
+        "tag": "system",
+        "server": "192.168.1.1"
       }
     ],
-    "final": "yandex"
+    "final": "system"
   },
   "route": {
     "rules": [
@@ -108,15 +106,12 @@
     ],
     "final": "hy2-out",
     "default_domain_resolver": {
-      "server": "yandex"
+      "server": "system"
     }
   },
   "experimental": {
     "clash_api": {
-      "external_controller": "192.168.1.1:9090",
-      "external_ui": "/opt/etc/sing-box/ui",
-      "external_ui_download_url": "https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed.zip",
-      "external_ui_download_detour": "direct",
+      "external_controller": "127.0.0.1:9090",
       "default_mode": "Rule"
     },
     "cache_file": {

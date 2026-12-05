@@ -26,6 +26,8 @@ daemon:                  # секция для `kgate serve` (на роутер�
   api_listen: ":9443"            # mTLS API (клиентские серты обязательны)
   web_root: /opt/etc/kgate       # ca.crt/server.crt/server.key демона
   log: /opt/var/log/kgate.log
+  # таймзона логов демона (без неё Keenetic пишет UTC — /etc/localtime нет):
+  # log_tz: MSK-3
 
 # --- policies: декларативные hotspot-привязки (1.8.0) -----------------------
 # kgate apply применяет их идемпотентно после ndm-стадии (только недостающие
@@ -62,3 +64,11 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   password: CHANGE_ME     # ОБЯЗАТЕЛЬНО поменяй — иначе панель не включится
 #   port: 8443              # Entware-порты из LAN доступны без firewall-правил (как :9443)
 #   return_url: http://192.168.1.1/   # кнопка «← Приложения» (домашняя Keenetic)
+
+# --- подписка (kgate subscribe add <url>) -----------------------------------
+# DropProtocols: вырезание неподдерживаемых протоколов ДО применения.
+# mipsle-сборки (KN-1810 и прочий 32-bit MIPS) ship sing-box без QUIC —
+# нода hysteria2/tuic валит движок на старте. Для них:
+#   subscription:
+#     url: https://provider.example/sub/key
+#     drop_protocols: ["hysteria2", "tuic"]

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	urlpkg "net/url"
 	"sort"
 	"strconv"
@@ -373,6 +374,28 @@ func parseSS(uri string) (Node, error) {
 
 // ---- merge ----
 
+// FilterNodes removes nodes whose Type is listed in drop (case-insensitive)
+// and returns the filtered slice plus the removed count. mipsle builds ship
+// sing-box without QUIC: hysteria2/tuic nodes must be dropped BEFORE Merge
+// or the engine FATALs at start (field 2026-12-05: a hysteria2-only feed on
+// a KN-1810).
+func FilterNodes(nodes []Node, drop []string) ([]Node, int) {
+	dropSet := map[string]bool{}
+	for _, d := range drop {
+		dropSet[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	kept := nodes[:0]
+	dropped := 0
+	for _, n := range nodes {
+		if dropSet[strings.ToLower(n.Type)] {
+			dropped++
+			continue
+		}
+		kept = append(kept, n)
+	}
+	return kept, dropped
+}
+
 // Merge injects node outbounds into the kgate sing-box skeleton: drops the
 // static tunnel outbound (hy2-out), adds nodes + a selector, and rewrites
 // route references so RU-split rules keep working unchanged.
@@ -472,6 +495,12 @@ func fetchClient() *http.Client {
 
 // Fetch downloads a subscription payload (provider endpoint).
 func Fetch(url string) ([]byte, error) {
+	// local file path: an operator-downloaded feed (WAF-protected panels
+	// block Go's TLS fingerprint; field 2026-12-05). The https-only policy
+	// does not apply — the operator vouches for the file contents.
+	if !strings.Contains(url, "://") {
+		return os.ReadFile(url)
+	}
 	return fetch(url, fetchClient())
 }
 
@@ -485,7 +514,10 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "kgate/1.4")
+	// UA-aware panels (Remnawave-style, field 2026-12-05: sub.srwx.app)
+	// route the response FORMAT by User-Agent: the /singbox path returns
+	// the sing-box JSON for UA "sing-box/..." and 404s a generic UA.
+	req.Header.Set("User-Agent", "sing-box/1.14.4 (kgate)")
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {

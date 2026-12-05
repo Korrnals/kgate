@@ -404,6 +404,11 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 				summary = fmt.Sprintf("unbound=%v skipped=%v total=%v", u, out["skipped"], out["total"])
 			}
 			logger("policy: " + r.URL.Path + " " + summary)
+			// fallback-режим: ndm-привязка не маршрутизирует (Proxy0 мёртв) —
+			// синхронизируем iptables-правила под живую таблицу hotspot
+			if d.proxyUnavailable() {
+				d.fallbackApply(logger)
+			}
 			json.NewEncoder(w).Encode(out)
 		}
 	}

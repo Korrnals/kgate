@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"golang.org/x/sys/unix"
 	"kgate/internal/build"
 	"kgate/internal/model"
+	"kgate/internal/policy"
 )
 
 type Daemon struct {
@@ -55,6 +57,7 @@ type Daemon struct {
 }
 
 func New(cfg *model.Config) *Daemon {
+	daemonTZ = cfg.Daemon.LogTZ
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}}
 	d.ndmcFn = d.ndmc                  // тесты подменяют ndmcFn/resolveFn фейками
 	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
@@ -107,6 +110,11 @@ func sh(script string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// daemonTZ — таймзона логов демона (yaml daemon.log_tz). Пусто = системная;
+// на Keenetic /etc/localtime обычно отсутствует → Go пишет UTC, что путает
+// сверку с ndm-логами (поле 2026-12-01: «замёрзший лог» оказался UTC/MSK-конфузом).
+var daemonTZ string
+
 // daemonEnv returns a deterministic environment: rc.unslung may hand a
 // stripped env at boot, making ndmc/grep inside status scripts behave
 // differently compared to a restart from an ssh session.
@@ -115,6 +123,9 @@ func daemonEnv() []string {
 		"PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/opt/usr/sbin:/sbin:/usr/sbin:/bin:/usr/bin",
 		"HOME=/",
 		"TERM=linux",
+	}
+	if daemonTZ != "" {
+		env = append(env, "TZ="+daemonTZ)
 	}
 	// CA fallback: firmware normally ships /etc/ssl/certs (sing-box TLS to the
 	// hy2 server works out of the box). The ipk-shipped bundle covers firmware
@@ -152,13 +163,15 @@ func (d *Daemon) ndmc(cmd string) string {
 // ---- process manager ----
 
 type proc struct {
-	name    string
-	bin     string
-	args    []string
-	logfile string
-	pidfile string
-	cmd     *exec.Cmd
-	backoff time.Duration
+	name      string
+	bin       string
+	args      []string
+	logfile   string
+	pidfile   string
+	cmd       *exec.Cmd
+	backoff   time.Duration
+	lastStart time.Time // момент последнего успешного спавна (crash-loop детект)
+	fastDeaths int      // подряд умерших в течение тика после старта
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -219,6 +232,7 @@ func (m *procManager) start(p *proc) error {
 	go cmd.Wait()
 	p.cmd = cmd
 	p.backoff = 0
+	p.lastStart = time.Now()
 	return os.WriteFile(p.pidfile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
 }
 
@@ -245,7 +259,26 @@ func (m *procManager) ensure() []string {
 				report = append(report, p.name+": running (восстановлен)")
 				p.backoff = 0
 			}
+			if !p.lastStart.IsZero() && time.Since(p.lastStart) > 5*time.Minute {
+				p.fastDeaths = 0 // живёт дольше 5 минут — crash-loop счётчик в ноль
+			}
 			continue
+		}
+		// fast-death detection (field 2026-12-05): процесс, который успешно
+		// стартовал и умер в пределах тика, — crash-loop; каждый спавн на
+		// 32-битном роутере течёт (~2.6МБ → 528МБ RSS за 52 мин, поле).
+		// Вместо спавна каждый тик — нарастающая задержка.
+		if !p.lastStart.IsZero() && time.Since(p.lastStart) < 90*time.Second {
+			p.fastDeaths++
+			delay := time.Duration(p.fastDeaths) * 30 * time.Second
+			if delay > 5*time.Minute {
+				delay = 5 * time.Minute
+			}
+			p.backoff = delay
+			report = append(report, fmt.Sprintf("%s: умер через %dс после старта (crash-loop #%d) — следующий спавн через %s",
+				p.name, int(time.Since(p.lastStart).Seconds()), p.fastDeaths, delay))
+		} else {
+			p.fastDeaths = 0
 		}
 		if p.backoff > 0 {
 			time.Sleep(p.backoff)
@@ -267,7 +300,44 @@ func (m *procManager) ensure() []string {
 
 // ---- iptables DNS-DNAT (the former rc-redirect v5, now inside the daemon) ----
 
+// tzOffsetRE — POSIX-форма "MSK-3"/"UTC+2" (IANA-имена идут через
+// time.LoadLocation, но на Keenetic zoneinfo-базы нет).
+var tzOffsetRE = regexp.MustCompile(`^([A-Za-z]{2,5})([+-])([0-9]{1,2})(:[0-9]{2})?$`)
+
+// routePinTarget — цель для статических /32 route-pin'ов. НАТ-дома
+// (EAEU-норма: DHCP-аплинк за верхним роутером) ломают on-link форму
+// `ip route <ip> ISP` — трафик к цели ARP'ится в интерфейс вместо шлюза и
+//.destination становится недостижим (поле 2026-12-05: запиненная нода
+// перестала отвечать из-за собственного же пина). Рабочая форма —
+// `ip route <ip> <gateway>`; шлюз берётся из дефолтного маршрута.
+func (d *Daemon) routePinTarget() string {
+	out := d.ndm("show ip route")
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(l))
+		if len(f) >= 4 && f[0] == "0.0.0.0/0" {
+			if net.ParseIP(f[1]) != nil {
+				return f[1] // gateway next-hop дефолтного маршрута
+			}
+		}
+	}
+	return "ISP" // фолбэк: старое поведение (on-link)
+}
+
+// wanDNS — легаси-цель SBREDIRECT, оставлена как фолбэк: ТСПУ-провайдеры
+// блокируют внешние UDP:53 (поле 2026-12-05: 77.88.8.8 неотвечаем с роутера),
+// поэтому рабочая цель — dnsRedirectIP() (собственный DNS-прокси роутера).
 const wanDNS = "77.88.8.8"
+
+// dnsRedirectIP — куда DNAT'ить клиентский DNS в цепочке SBREDIRECT.
+// Предпочтение — собственный DNS-прокси роутера (cfg.Host): резолвит через
+// рабочий апстрим и не зависит от блокировок внешнего UDP:53. Фолбэк —
+// старый константный 77.88.8.8 (если cfg.Host не IP).
+func (d *Daemon) dnsRedirectIP() string {
+	if ip := net.ParseIP(d.cfg.Host); ip != nil && !ip.IsLoopback() {
+		return ip.String()
+	}
+	return wanDNS
+}
 
 func (d *Daemon) iptablesOK() bool {
 	out := sh("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
@@ -277,8 +347,8 @@ func (d *Daemon) iptablesOK() bool {
 func (d *Daemon) iptablesApply() string {
 	return sh(`/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
 /opt/sbin/iptables -t nat -F SBREDIRECT
-/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + wanDNS + `
-/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + wanDNS + `
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + `
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + `
 /opt/sbin/iptables -t nat -C PREROUTING -j SBREDIRECT 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
 /opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
 /opt/sbin/ip6tables -t filter -F SBREDIR6
@@ -444,7 +514,7 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 		if _, ok := d.pins[ip]; ok {
 			continue
 		}
-		out := d.ndm("ip route " + ip + " ISP")
+		out := d.ndm("ip route " + ip + " " + d.routePinTarget())
 		if ndmcFailed(out) {
 			logger("route-pin: НЕ удалось запинить " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			pendingAdds++
@@ -480,7 +550,7 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 			removedDeferred = true
 			continue
 		}
-		out := d.ndm("no ip route " + ip + " ISP")
+		out := d.ndm("no ip route " + ip + " " + d.routePinTarget())
 		if ndmcFailed(out) {
 			logger("route-pin: НЕ удалось снять устаревший пин " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			continue
@@ -579,8 +649,12 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 			return
 		}
 		// sing-box мёртв — это крэш движка, не действие оператора: flap self-heal
-		d.toggle("up")
+		out := d.toggle("up")
 		d.markSelfToggle()
+		if ndmcFailed(out) {
+			logger("supervisor: подъём Proxy0 отклонён ndm: " + strings.TrimSpace(out) + " — вероятен fallback-режим")
+			return
+		}
 		logger("supervisor: Proxy0 упал при intent=up (движок мёртв) — поднимаю (flap self-heal)")
 		return
 	}
@@ -683,6 +757,45 @@ func (d *Daemon) proxyState() string {
 	return "state: unknown"
 }
 
+// proxyUnavailable сообщает, что usable Proxy0 в ndm нет: интерфейс не создан,
+// потому что ndm-компонент «Клиент прокси» не скачался/не установлен (поле
+// 2026-12-05: "unsupported interface type Proxy" / "argument parse error" на
+// компонент-лесс KN-1810). В этом состоянии стек живёт в FALLBACK-режиме:
+// tcp выбранных устройств идёт через iptables REDIRECT :1081.
+func (d *Daemon) proxyUnavailable() bool {
+	return d.proxyState() == "state: unknown"
+}
+
+// fallbackApply синхронизирует iptables REDIRECT-правила для устройств,
+// привязанных к политике VPN (источник истины — живой `show ip hotspot`,
+// та же таблица, что у policy API). Полная пересборка цепочки KGATE_FB на
+// каждый вызов; идемпотентно и безопасно на каждом тике.
+func (d *Daemon) fallbackApply(logger func(string)) {
+	tbl, err := d.hotspotTable()
+	if err != nil {
+		logger("fallback: таблица hotspot недоступна: " + err.Error())
+		return
+	}
+	ips := []string{}
+	for _, h := range tbl.Hosts {
+		if h.Policy == policy.PolicyVPN && h.IP != "" {
+			ips = append(ips, h.IP)
+		}
+	}
+	script := "/opt/sbin/iptables -t nat -N KGATE_FB 2>/dev/null\n" +
+		"/opt/sbin/iptables -t nat -F KGATE_FB\n"
+	for _, ip := range ips {
+		script += "/opt/sbin/iptables -t nat -A KGATE_FB -s " + ip + " -p tcp -j REDIRECT --to-ports 1081\n"
+	}
+	script += "/opt/sbin/iptables -t nat -C PREROUTING -j KGATE_FB 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j KGATE_FB\necho applied"
+	out := sh(script)
+	if strings.HasPrefix(out, "ERR(") {
+		logger("fallback: iptables ошибка: " + out)
+		return
+	}
+	logger(fmt.Sprintf("fallback: в туннель перенаправлено устройств: %d (tcp → REDIRECT :1081)", len(ips)))
+}
+
 // waitPort blocks until the sing-box port accepts connections (avoids the boot race)
 func (d *Daemon) waitPort(addr string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
@@ -705,6 +818,7 @@ type Status struct {
 	Relay    string `json:"relay"`
 	FDLimit  string `json:"fd_limit"`
 	Proxy0   string `json:"proxy0"`
+	Stack    string `json:"stack"` // proxy0 | fallback (fallback = ndm Proxy0 недоступен)
 	Pins     string `json:"pins"`
 	DNSRules string `json:"dns_rules"`
 	Mode     string `json:"mode"`
@@ -714,7 +828,7 @@ type Status struct {
 
 func (d *Daemon) status() Status {
 	pin := sh(`echo "pins: $(/bin/ndmc -c "show ip route" | grep -cE "/32 .*ISP")"`)
-	dns := sh(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n | grep -c "77.88.8.8")"`)
+	dns := sh(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -ci "dnat")"`)
 	fd := sh(`grep "open files" /proc/$(pidof sing-box)/limits`)
 	up := sh(`cat /proc/uptime`)
 	debugRaw := sh(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
@@ -724,6 +838,7 @@ func (d *Daemon) status() Status {
 		Relay:    boolStr(d.relayAlive()),
 		FDLimit:  strings.TrimSpace(fd),
 		Proxy0:   d.proxyState(),
+		Stack:    map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
 		Pins:     strings.TrimSpace(pin),
 		DNSRules: strings.TrimSpace(dns),
 		Mode:     d.clashMode(),
@@ -777,6 +892,20 @@ func (d *Daemon) setClashMode(mode string) error {
 // ---- main loop ----
 
 func (d *Daemon) Run() error {
+	if tz := d.cfg.Daemon.LogTZ; tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			time.Local = loc
+		} else if m := tzOffsetRE.FindStringSubmatch(tz); m != nil {
+			h, _ := strconv.Atoi(m[3])
+			// POSIX sign convention: "MSK-3" is UTC+3 (offset subtracts),
+			// "MSK+3" would be UTC-3. FixedZone takes the east-positive
+			// offset, so the sign flips here.
+			if m[2] == "+" {
+				h = -h
+			}
+			time.Local = time.FixedZone(m[1], h*3600)
+		}
+	}
 	fmt.Println("kgate daemon: старт, тик", d.cfg.Daemon.Interval)
 	// FD limit on the daemon itself: children inherit it. Two steps: hard first, then soft.
 	lim := unix.Rlimit{Cur: d.cfg.Daemon.RlimitNofile * 2, Max: d.cfg.Daemon.RlimitNofile * 2}
@@ -808,6 +937,11 @@ func (d *Daemon) Run() error {
 		logger("relay: слушаю " + d.cfg.Daemon.RelayListen + " -> " + d.cfg.Daemon.RelayUpstream + " (толерантный socks: замена xray)")
 	}
 	logger("supervisor: dns-rules применены")
+
+	if d.proxyUnavailable() {
+		logger("stack: Proxy0 недоступен (ndm-компонент «Клиент прокси» не установлен?) — режим FALLBACK: tcp выбранных устройств → REDIRECT :1081 (kgate policy set device … VPN)")
+		d.fallbackApply(logger)
+	}
 
 	// Веб-панель: тот же процесс, только TLS-листенер (никаких дочерних
 	// процессов/pty). Включена ТОЛЬКО при заданном panel.password — fail-safe.
@@ -841,8 +975,13 @@ func (d *Daemon) Run() error {
 			// и чек принимал прогрев за операторский OFF, глуша подъём навсегда
 			// (field 2026-11-11: туннель застревал вниз после холодного деплоя).
 			// OFF-клик в deploy-окне (~60-90с) — известная потеря, документирована.
-			d.toggle("up")
+			out := d.toggle("up")
 			d.markSelfToggle()
+			if ndmcFailed(out) {
+				logger("autoup: ndmc отклонил подъём Proxy0: " + strings.TrimSpace(out) +
+					" — вероятная причина: ndm-компонент «Клиент прокси» не установлен (см. kgate status → stack)")
+				return
+			}
 			logger("autoup: Proxy0 up (tunnel engine готов)")
 		} else {
 			logger("autoup: sing-box не поднялся за 60с — Proxy0 не трогаю")
@@ -859,6 +998,9 @@ func (d *Daemon) Run() error {
 			}
 			d.flapSelfHeal(logger)
 			d.syncServerPin(logger)
+			if d.proxyUnavailable() {
+				d.fallbackApply(logger) // DHCP-смены IP устройств — пересборка цепочки
+			}
 			if !d.iptablesOK() {
 				logger("supervisor: dns-rules снесены — восстанавливаю")
 				d.iptablesApply()

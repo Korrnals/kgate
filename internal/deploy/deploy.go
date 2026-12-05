@@ -152,7 +152,7 @@ func (r *Runner) serverIPOrFatal() string {
 
 func (r *Runner) Preflight() {
 	fmt.Println("→ preflight")
-	r.step("Entware на месте, uptime", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"`)
+	r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
 }
 
 func (r *Runner) Files() {
@@ -222,8 +222,16 @@ echo "legacy disabled"`)
 
 func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	fmt.Println("→ deploy: config + mTLS certs")
-	yml, _ := yamlMarshal(cfg)
-	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер")
+	// router-variant yaml: api paths point into /opt/etc/kgate (the daemon
+	// web_root) so the router-side CLI (kgate status) finds the certs. The
+	// operator's ~/.kgate paths don't exist on the router: /root is a
+	// read-only squashfs (field 2026-12-05).
+	rc := *cfg
+	rc.API.CA = "/opt/etc/kgate/ca.crt"
+	rc.API.Cert = "/opt/etc/kgate/client.crt"
+	rc.API.Key = "/opt/etc/kgate/client.key"
+	yml, _ := yamlMarshal(&rc)
+	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
 	if r.dry {
 		fmt.Printf("  %s mTLS-сертификаты (dry-run: генерация и чтение пропущены)\n", r.mark(true))
 		return
@@ -239,6 +247,8 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	home := certDir
 	for _, pair := range [][2]string{
 		{home + "/ca.crt", "/opt/etc/kgate/ca.crt"},
+		{home + "/client.crt", "/opt/etc/kgate/client.crt"},
+		{home + "/client.key", "/opt/etc/kgate/client.key"},
 		{home + "/server.crt", "/opt/etc/kgate/server.crt"},
 		{home + "/server.key", "/opt/etc/kgate/server.key"},
 	} {
@@ -248,7 +258,7 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 		}
 		r.upload(b, `cat > `+pair[1], "загрузка "+pair[1])
 	}
-	r.step("chmod 600 server.key", `chmod 600 /opt/etc/kgate/server.key`)
+	r.step("chmod 600 ключей (server+client)", `chmod 600 /opt/etc/kgate/server.key /opt/etc/kgate/client.key`)
 }
 
 func (r *Runner) NDM() {
@@ -264,6 +274,16 @@ func (r *Runner) NDM() {
 	// $(…) не даёт set -e убить шаг
 	r.step("un-route stale 0.0.0.0/0 Proxy0 (честный дефолт = ISP)", `set -e
 ndmc -c "no ip route 0.0.0.0/0 Proxy0"; n=$(ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" || true); [ "$n" = "0" ] && echo "default policy: ISP only (ok)" || echo "WARNING: 0.0.0.0/0 Proxy0 всё ещё в таблице ($n) — проверь веб «Приоритеты доступов»"`)
+	// Proxy0 verify (field 2026-12-05: компонент «Клиент прокси» может не
+	// скачаться — EAEU-облако компонентов за DNS/ТСПУ-подменой провайдера).
+	// Шаг информационный: отсутствие Proxy0 = fallback-режим демона, деплой
+	// не фейлится.
+	r.step("верификация Proxy0", `if ndmc -c "show interface Proxy0" 2>&1 | grep -qE "unable to find Proxy0|unsupported interface type"; then echo "PROXY0-MISSING: компонент ndm «Клиент прокси» не установлен — демон перейдёт в fallback (iptables :1081)"; else echo "Proxy0 present"; fi`)
+	// best-effort доставка компонента: manifest refresh + queue + commit.
+	// Докачка идёт фоном и применяется при следующем ребуте роутера; на
+	// ТСПУ-провайдерах канал может быть закрыт — шаг не фейлится.
+	r.step("ndm-компонент «Клиент прокси» (best-effort)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`)
+
 	// system configuration save ПОСЛЕ подъёма Proxy0: веб-переключатель читает
 	// конфиг-вью (show.sc.interface up), и для объекта, хоть раз тронутого
 	// вебом/RCI, up-узел в нём материализуется ТОЛЬКО явным save — без него
