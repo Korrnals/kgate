@@ -304,6 +304,25 @@ func (m *procManager) ensure() []string {
 // time.LoadLocation, но на Keenetic zoneinfo-базы нет).
 var tzOffsetRE = regexp.MustCompile(`^([A-Za-z]{2,5})([+-])([0-9]{1,2})(:[0-9]{2})?$`)
 
+// routePinTarget — цель для статических /32 route-pin'ов. НАТ-дома
+// (EAEU-норма: DHCP-аплинк за верхним роутером) ломают on-link форму
+// `ip route <ip> ISP` — трафик к цели ARP'ится в интерфейс вместо шлюза и
+//.destination становится недостижим (поле 2026-12-05: запиненная нода
+// перестала отвечать из-за собственного же пина). Рабочая форма —
+// `ip route <ip> <gateway>`; шлюз берётся из дефолтного маршрута.
+func (d *Daemon) routePinTarget() string {
+	out := d.ndm("show ip route")
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(l))
+		if len(f) >= 4 && f[0] == "0.0.0.0/0" {
+			if net.ParseIP(f[1]) != nil {
+				return f[1] // gateway next-hop дефолтного маршрута
+			}
+		}
+	}
+	return "ISP" // фолбэк: старое поведение (on-link)
+}
+
 // wanDNS — легаси-цель SBREDIRECT, оставлена как фолбэк: ТСПУ-провайдеры
 // блокируют внешние UDP:53 (поле 2026-12-05: 77.88.8.8 неотвечаем с роутера),
 // поэтому рабочая цель — dnsRedirectIP() (собственный DNS-прокси роутера).
@@ -495,7 +514,7 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 		if _, ok := d.pins[ip]; ok {
 			continue
 		}
-		out := d.ndm("ip route " + ip + " ISP")
+		out := d.ndm("ip route " + ip + " " + d.routePinTarget())
 		if ndmcFailed(out) {
 			logger("route-pin: НЕ удалось запинить " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			pendingAdds++
@@ -531,7 +550,7 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 			removedDeferred = true
 			continue
 		}
-		out := d.ndm("no ip route " + ip + " ISP")
+		out := d.ndm("no ip route " + ip + " " + d.routePinTarget())
 		if ndmcFailed(out) {
 			logger("route-pin: НЕ удалось снять устаревший пин " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			continue
