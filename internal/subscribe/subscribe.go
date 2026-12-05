@@ -373,6 +373,28 @@ func parseSS(uri string) (Node, error) {
 
 // ---- merge ----
 
+// FilterNodes removes nodes whose Type is listed in drop (case-insensitive)
+// and returns the filtered slice plus the removed count. mipsle builds ship
+// sing-box without QUIC: hysteria2/tuic nodes must be dropped BEFORE Merge
+// or the engine FATALs at start (field 2026-12-05: a hysteria2-only feed on
+// a KN-1810).
+func FilterNodes(nodes []Node, drop []string) ([]Node, int) {
+	dropSet := map[string]bool{}
+	for _, d := range drop {
+		dropSet[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	kept := nodes[:0]
+	dropped := 0
+	for _, n := range nodes {
+		if dropSet[strings.ToLower(n.Type)] {
+			dropped++
+			continue
+		}
+		kept = append(kept, n)
+	}
+	return kept, dropped
+}
+
 // Merge injects node outbounds into the kgate sing-box skeleton: drops the
 // static tunnel outbound (hy2-out), adds nodes + a selector, and rewrites
 // route references so RU-split rules keep working unchanged.

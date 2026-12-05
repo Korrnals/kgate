@@ -26,6 +26,10 @@ type Config struct {
 
 	Subscription struct {
 		URL string `yaml:"url"` // провайдер подписки (см. kgate subscribe)
+		// DropProtocols — протоколы, вырезаемые из подписки до применения.
+		// mipsle-сборки ship sing-box без QUIC: нода hysteria2/tuic валит
+		// движок на старте (field 2026-12-05: hysteria2-only фид на KN-1810).
+		DropProtocols []string `yaml:"drop_protocols"`
 	} `yaml:"subscription"`
 
 	// Policies — декларативные hotspot-привязки (1.8.0): применяются стадией
