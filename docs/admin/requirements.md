@@ -77,3 +77,17 @@ df -h /opt                                # ≥ 120MB (Keenetic) / df -h / (Open
 - [install.md](install.md) — установка
 - [configuration.md](configuration.md) — плейсхолдеры и критичные поля sing-box
 - [glossary.md](../glossary.md) — hy2, tun2socks, RU-сплит
+
+## 🦕 mipsel legacy (KN-1810 и др. MT7621-поколение) — field-verified 2026-12
+
+Официально платформа не поддерживается (см. таблицу выше), но собранный
+под mipsle стек живёт на KN-1810 (EAEU, KeeneticOS 5.01.C, Archive-канал).
+Жёсткие условия поля:
+
+| Условие | Детали |
+|---|---|
+| Тулчейн kgate **go1.23.4** | go1.25+ замерзает в serve на ядре 4.9-ndm-5 (futex_wait, весь стек встаёт за минуту); go1.27 — SIGSEGV на runtime init. `make build-mipsel` пинует GOTOOLCHAIN |
+| sing-box **без QUIC** | quic-go не работает на 32-bit mips → hysteria2/tuic недоступны; только vless/trojan/ss (TCP). Подписке задай `subscription.drop_protocols: ["hysteria2","tuic"]` |
+| ndm-компонент «Клиент прокси» | нужен для Proxy0 (политики VPN/NO-VPN). На EAEU-провайдерах с DNS-подменой (ТСПУ) докачка компонента может быть закрыта — деплой честно верифицирует Proxy0 и включает fallback-режим (iptables REDIRECT :1081, `kgate status → stack: fallback`) |
+| DNS роутера | sing-box DNS → системный путь (шаблон 192.168.1.1); внешний 77.88.8.8 блокируется провайдером — detour-схема из старого шаблона валила движок (FATAL «detour to an empty direct outbound») |
+| Логи UTC | /etc/localtime на Keenetic нет → задай `daemon.log_tz: MSK-3` в yaml |
