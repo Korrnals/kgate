@@ -69,6 +69,7 @@ type Config struct {
 		APIListen     string `yaml:"api_listen"` // ":9443"
 		WebRoot       string `yaml:"web_root"`   // server CA/certs on the router
 		Log           string `yaml:"log"`
+		LogTZ         string `yaml:"log_tz"` // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
 }
 
