@@ -36,6 +36,8 @@ type Config struct {
 
 	// DNS — декларативные статические host-записи (1.10.0): применяются стадией
 	// deploy DNSHosts (после policies, идемпотентно), снимаются destroy'ом.
+	// AAAA (1.11.0): "deny" — фильтр AAAA-ответов для LAN (REDIRECT 53 на
+	// локальный листенер демона); ""/"allow" — легаси DNAT на upstream.
 	DNS DNS `yaml:"dns"`
 
 	API struct {
@@ -54,21 +56,22 @@ type Config struct {
 	} `yaml:"panel"`
 
 	Daemon struct {
-		SingBoxBin    string `yaml:"singbox_bin"`
-		SingBoxConfig string `yaml:"singbox_config"`
-		SingBoxLog    string `yaml:"singbox_log"`
-		XrayBin       string `yaml:"xray_bin"`
-		XrayConfig    string `yaml:"xray_config"`
-		XrayLog       string `yaml:"xray_log"`
-		RelayListen   string `yaml:"relay_listen"`
-		RelayUpstream string `yaml:"relay_upstream"`
-		RlimitNofile  uint64 `yaml:"rlimit_nofile"`
-		Interval      string `yaml:"supervisor_interval"` // supervisor tick
-		BootAutoup    bool   `yaml:"boot_autoup"`         // raise Proxy0 after startup
-		AutoupDelay   string `yaml:"autoup_delay"`
-		APIListen     string `yaml:"api_listen"` // ":9443"
-		WebRoot       string `yaml:"web_root"`   // server CA/certs on the router
-		Log           string `yaml:"log"`
+		SingBoxBin      string `yaml:"singbox_bin"`
+		SingBoxConfig   string `yaml:"singbox_config"`
+		SingBoxLog      string `yaml:"singbox_log"`
+		XrayBin         string `yaml:"xray_bin"`
+		XrayConfig      string `yaml:"xray_config"`
+		XrayLog         string `yaml:"xray_log"`
+		RelayListen     string `yaml:"relay_listen"`
+		RelayUpstream   string `yaml:"relay_upstream"`
+		DNSFilterListen string `yaml:"dns_filter_listen"` // dns.aaaa: deny (1.11.0): адрес фильтра AAAA, по умолчанию ":5399"
+		RlimitNofile    uint64 `yaml:"rlimit_nofile"`
+		Interval        string `yaml:"supervisor_interval"` // supervisor tick
+		BootAutoup      bool   `yaml:"boot_autoup"`         // raise Proxy0 after startup
+		AutoupDelay     string `yaml:"autoup_delay"`
+		APIListen       string `yaml:"api_listen"` // ":9443"
+		WebRoot         string `yaml:"web_root"`   // server CA/certs on the router
+		Log             string `yaml:"log"`
 	} `yaml:"daemon"`
 }
 
@@ -113,8 +116,17 @@ func (p *Policies) Validate() error {
 // DNS — секция dns в kgate.yaml: декларативные статические host-записи
 // (fqdn → IPv4). Truth table 12.11 (живой роутер): bind — `ip host <fqdn> <ip>`
 // (появляется в running-config top-level строкой), unbind — `no ip host <fqdn>`.
+// AAAA (1.11.0) — политика фильтра AAAA-ответов для LAN-DNS:
+//
+//	"" / "allow" — фильтра нет, SBREDIRECT DNAT'ит 53 на upstream (легаси);
+//	"deny"       — SBREDIRECT REDIRECT'ит 53 на локальный листенер демона
+//	               (dns_filter_listen), AAAA-запросы получают пустой NOERROR.
+//
+// Мотивация и полевой кейс — docs/admin/dns.md (роутер без глобального
+// IPv6-маршрута: клиенты, выбирающие AAAA первыми, виснут до таймаута).
 type DNS struct {
 	Hosts map[string]string `yaml:"hosts"` // fqdn → IPv4
+	AAAA  string            `yaml:"aaaa"`  // ""|allow|deny (1.11.0)
 }
 
 // dnsFqdnRE — ndm-безопасная форма fqdn: только [a-z0-9.-], метки без
@@ -124,8 +136,14 @@ type DNS struct {
 var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 
 // Validate проверяет декларацию dns.hosts: ndm-безопасный fqdn и строгая
-// IPv4-форма адреса. Каждое сообщение называет оскорбивший элемент конфига.
+// IPv4-форма адреса, плюс политику aaaa (1.11.0: enum ""|allow|deny).
+// Каждое сообщение называет оскорбивший элемент конфига.
 func (d *DNS) Validate() error {
+	switch d.AAAA {
+	case "", "allow", "deny":
+	default:
+		return fmt.Errorf("dns.aaaa: %q — разрешены allow|deny (deny = фильтр AAAA-ответов для LAN)", d.AAAA)
+	}
 	for fqdn, ip := range d.Hosts {
 		if !dnsFqdnRE.MatchString(fqdn) {
 			return fmt.Errorf("dns.hosts[%q]: fqdn пустой, не в нижнем регистре, без точки или содержит недопустимые для ndm символы", fqdn)
@@ -195,6 +213,9 @@ func (c *Config) fillDefaults() {
 	}
 	if d.RelayUpstream == "" {
 		d.RelayUpstream = "127.0.0.1:1080"
+	}
+	if d.DNSFilterListen == "" {
+		d.DNSFilterListen = ":5399"
 	}
 	if d.RlimitNofile == 0 {
 		d.RlimitNofile = 8192
@@ -300,6 +321,8 @@ func applyEnv(c *Config) {
 	envStr("KGATE_DAEMON_SINGBOX_LOG", &c.Daemon.SingBoxLog)
 	envStr("KGATE_DAEMON_RELAY_LISTEN", &c.Daemon.RelayListen)
 	envStr("KGATE_DAEMON_RELAY_UPSTREAM", &c.Daemon.RelayUpstream)
+	envStr("KGATE_DAEMON_DNSFILTER_LISTEN", &c.Daemon.DNSFilterListen)
+	envStr("KGATE_DNS_AAAA", &c.DNS.AAAA)
 	envStr("KGATE_DAEMON_API_LISTEN", &c.Daemon.APIListen)
 	envStr("KGATE_DAEMON_WEB_ROOT", &c.Daemon.WebRoot)
 	envStr("KGATE_DAEMON_LOG", &c.Daemon.Log)

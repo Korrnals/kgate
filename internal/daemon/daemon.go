@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,6 +53,8 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
+	dnsF       *dnsFilter                     // dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен
+	dnsFWarned bool                           // log-once: ошибка bind фильтра молчит после первой
 }
 
 func New(cfg *model.Config) *Daemon {
@@ -274,11 +277,44 @@ func (d *Daemon) iptablesOK() bool {
 	return strings.HasPrefix(out, "1")
 }
 
-func (d *Daemon) iptablesApply() string {
+// dnsRedirectRule — одна nat-строка SBREDIRECT для lan-ports 53. Режим
+// dns.aaaa: deny (1.11.0) REDIRECT'ит на локальный фильтр демона (порт из
+// daemon.dns_filter_listen), иначе — легаси DNAT на чистый upstream (wanDNS).
+func (d *Daemon) dnsRedirectRule(proto string) string {
+	if d.cfg.DNS.AAAA == "deny" {
+		return `/opt/sbin/iptables -t nat -A SBREDIRECT -p ` + proto + ` --dport 53 -j REDIRECT --to-ports ` + portOfListen(d.cfg.Daemon.DNSFilterListen)
+	}
+	return `/opt/sbin/iptables -t nat -A SBREDIRECT -p ` + proto + ` --dport 53 -j DNAT --to-destination ` + wanDNS
+}
+
+// iptablesApplyDirect — легаси-форма цепочки: DNAT на wanDNS мимо фильтра.
+// Restore-путь: SIGTERM-обработчик демона и S99kgate stop возвращают LAN DNS
+// в состояние «работает без демона».
+func (d *Daemon) iptablesApplyDirect() string {
 	return sh(`/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
 /opt/sbin/iptables -t nat -F SBREDIRECT
 /opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + wanDNS + `
 /opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + wanDNS + `
+/opt/sbin/iptables -t nat -C PREROUTING -j SBREDIRECT 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
+/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
+/opt/sbin/ip6tables -t filter -F SBREDIR6
+/opt/sbin/ip6tables -t filter -A SBREDIR6 -i Bridge0 -p udp --dport 53 -j DROP
+/opt/sbin/ip6tables -t filter -A SBREDIR6 -p tcp --dport 53 -j DROP
+/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6
+echo dns-rules-applied`)
+}
+
+// iptablesApply — текущая форма цепочки по конфигу (фильтр или legacy).
+func (d *Daemon) iptablesApply() string {
+	if d.cfg.DNS.AAAA == "deny" && d.dnsF == nil {
+		// фильтр не поднялся (bind-ошибка) — REDIRECT в пустоту зачёрнил бы
+		// весь LAN DNS: применяем direct-форму (fail-open, loud log при старте)
+		return d.iptablesApplyDirect()
+	}
+	return sh(`/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
+/opt/sbin/iptables -t nat -F SBREDIRECT
+` + d.dnsRedirectRule("udp") + `
+` + d.dnsRedirectRule("tcp") + `
 /opt/sbin/iptables -t nat -C PREROUTING -j SBREDIRECT 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
 /opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
 /opt/sbin/ip6tables -t filter -F SBREDIR6
@@ -707,6 +743,7 @@ type Status struct {
 	Proxy0   string `json:"proxy0"`
 	Pins     string `json:"pins"`
 	DNSRules string `json:"dns_rules"`
+	AAAA     string `json:"aaaa"` // dns.aaaa-режим: allow | deny (filter running|DEAD) — 1.11.0
 	Mode     string `json:"mode"`
 	Uptime   string `json:"uptime"`
 	Debug    string `json:"debug"`
@@ -714,10 +751,16 @@ type Status struct {
 
 func (d *Daemon) status() Status {
 	pin := sh(`echo "pins: $(/bin/ndmc -c "show ip route" | grep -cE "/32 .*ISP")"`)
-	dns := sh(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n | grep -c "77.88.8.8")"`)
+	// счётчик dpt:53, а не «77.88.8.8»: в режиме dns.aaaa: deny правила
+	// REDIRECT'ят на локальный фильтр — grep по upstream-IP давал бы 0
+	dns := sh(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n | grep -c "dpt:53")"`)
 	fd := sh(`grep "open files" /proc/$(pidof sing-box)/limits`)
 	up := sh(`cat /proc/uptime`)
 	debugRaw := sh(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
+	aaaaMode := "allow"
+	if d.cfg.DNS.AAAA == "deny" {
+		aaaaMode = "deny (filter " + boolStr(d.dnsF.alive()) + ")"
+	}
 	return Status{
 		Version:  build.Version,
 		SingBox:  boolStr(d.mgr.alive(d.mgr.procs[0])),
@@ -726,6 +769,7 @@ func (d *Daemon) status() Status {
 		Proxy0:   d.proxyState(),
 		Pins:     strings.TrimSpace(pin),
 		DNSRules: strings.TrimSpace(dns),
+		AAAA:     aaaaMode,
 		Mode:     d.clashMode(),
 		Uptime:   strings.Fields(up)[0] + "s",
 		Debug:    "raw=" + strconv.Quote(debugRaw),
@@ -801,6 +845,21 @@ func (d *Daemon) Run() error {
 	d.warnPlaceholders(logger)
 	logger("supervisor: принял стек (sing-box)")
 	d.mgr.ensure()
+	// dns.aaaa: deny (1.11.0): фильтр стартует ДО iptablesApply — REDIRECT-цель
+	// обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN
+	if d.cfg.DNS.AAAA == "deny" {
+		if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, wanDNS+":53"); err != nil {
+			d.dnsF = nil
+			if !d.dnsFWarned {
+				logger("dnsfilter: ОШИБКА bind " + d.cfg.Daemon.DNSFilterListen + ": " + err.Error() + " — REDIRECT не включаю, LAN DNS идёт напрямую на " + wanDNS)
+				d.dnsFWarned = true
+			}
+		} else {
+			d.dnsF = f
+			d.dnsFWarned = false
+			logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + wanDNS + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR)")
+		}
+	}
 	d.iptablesApply()
 	if err := d.relayListen(d.cfg.Daemon.RelayListen, d.cfg.Daemon.RelayUpstream); err != nil {
 		logger("relay: ОШИБКА " + err.Error())
@@ -808,6 +867,22 @@ func (d *Daemon) Run() error {
 		logger("relay: слушаю " + d.cfg.Daemon.RelayListen + " -> " + d.cfg.Daemon.RelayUpstream + " (толерантный socks: замена xray)")
 	}
 	logger("supervisor: dns-rules применены")
+
+	// graceful shutdown (1.11.0): SIGTERM/SIGINT (S99kgate stop, deploy) —
+	// вернуть SBREDIRECT к direct-DNAT ДО выхода, чтобы LAN DNS не умер вместе
+	// с демоном (второй рубеж — shell-фолбэк в S99kgate на kill -9). Proxy0
+	// глушит сам S99kgate до kill — здесь не дублируем.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		s := <-sigCh
+		logger("supervisor: сигнал " + s.String() + " — восстанавливаю direct-DNAT и выхожу")
+		if d.dnsF != nil {
+			d.dnsF.stop()
+		}
+		d.iptablesApplyDirect()
+		os.Exit(0)
+	}()
 
 	// Веб-панель: тот же процесс, только TLS-листенер (никаких дочерних
 	// процессов/pty). Включена ТОЛЬКО при заданном panel.password — fail-safe.
@@ -862,6 +937,22 @@ func (d *Daemon) Run() error {
 			if !d.iptablesOK() {
 				logger("supervisor: dns-rules снесены — восстанавливаю")
 				d.iptablesApply()
+			}
+			// dns.aaaa: deny (1.11.0): фильтр умер (accept/bind fatal) — поднять
+			// заново и переприменить цепочку. Тихий лог между сменами состояния.
+			if d.cfg.DNS.AAAA == "deny" && !d.dnsF.alive() {
+				if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, wanDNS+":53"); err == nil {
+					d.dnsF = f
+					if d.dnsFWarned {
+						logger("dnsfilter: восстановлен на " + d.cfg.Daemon.DNSFilterListen)
+						d.dnsFWarned = false
+					}
+					d.iptablesApply()
+				} else if !d.dnsFWarned {
+					logger("dnsfilter: перезапуск не удался: " + err.Error() + " — chain в direct-DNAT")
+					d.dnsFWarned = true
+					d.iptablesApplyDirect()
+				}
 			}
 		}
 	}()

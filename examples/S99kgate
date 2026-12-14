@@ -20,6 +20,16 @@ case "$1" in
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1
     [ -f $PIDFILE ] && kill $(cat $PIDFILE) 2>/dev/null; rm -f $PIDFILE
     killall kgate 2>/dev/null
+    # aaaa-filter safety net (1.11.0): the daemon's SIGTERM handler restores
+    # the direct DNAT itself, but a kill -9 / crash leaves SBREDIRECT pointing
+    # at the dead local filter port — LAN DNS would blackhole. Restore the
+    # direct DNAT form unconditionally after any stop. (wanDNS duplicated
+    # here by necessity — the shell cannot import the Go const; keep in sync.)
+    if /opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -q "REDIRECT"; then
+      /opt/sbin/iptables -t nat -F SBREDIRECT 2>/dev/null
+      /opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination 77.88.8.8
+      /opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination 77.88.8.8
+    fi
     echo "kgate stopped" ;;
   status)
     [ -f $PIDFILE ] && [ -d /proc/$(cat $PIDFILE) ] && echo running || echo stopped ;;

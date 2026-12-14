@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +132,72 @@ func TestLoadPanelSection(t *testing.T) {
 	}
 	if c3.Panel.Port != 9000 || c3.Panel.Password != "env-pw" {
 		t.Fatalf("panel env = %+v", c3.Panel)
+	}
+}
+
+// dns.aaaa (1.11.0): yaml-политика читается, валидатор держит enum.
+func TestLoadDNSAAAASection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kgate.yaml")
+	body := `
+dns:
+  aaaa: deny
+  hosts:
+    router.abyss.lab: 192.168.1.1
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DNS.AAAA != "deny" {
+		t.Fatalf("dns.aaaa = %q, want deny", c.DNS.AAAA)
+	}
+	if err := c.DNS.Validate(); err != nil {
+		t.Fatalf("валидная декларация отклонена: %v", err)
+	}
+	// дефолт без секции = легаси-поведение (allow)
+	c2, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.DNS.AAAA != "" {
+		t.Fatalf("dns.aaaa по умолчанию = %q, want пусто (allow)", c2.DNS.AAAA)
+	}
+}
+
+func TestDNSValidateAAAAEnum(t *testing.T) {
+	for _, ok := range []string{"", "allow", "deny"} {
+		d := DNS{AAAA: ok}
+		if err := d.Validate(); err != nil {
+			t.Fatalf("aaaa=%q должен проходить, got %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"block", "DENY", "yes", "1"} {
+		d := DNS{AAAA: bad}
+		if err := d.Validate(); err == nil {
+			t.Fatalf("aaaa=%q должен отклоняться", bad)
+		} else if !strings.Contains(err.Error(), "dns.aaaa") {
+			t.Fatalf("ошибка %v не называет элемент конфига dns.aaaa", err)
+		}
+	}
+}
+
+// env-оверрайд KGATE_DNS_AAAA поверх yaml (та же дисциплина приоритетов, что у остальных полей).
+func TestDNSAAAAEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kgate.yaml")
+	if err := os.WriteFile(path, []byte("dns:\n  aaaa: allow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KGATE_DNS_AAAA", "deny")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DNS.AAAA != "deny" {
+		t.Fatalf("env KGATE_DNS_AAAA не применился: aaaa = %q", c.DNS.AAAA)
 	}
 }

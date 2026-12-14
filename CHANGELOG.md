@@ -6,6 +6,30 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
+
+Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,
+выбирающие v6 первыми, виснут до таймаута. Полевой кейс 14.12.2026:
+transmissiond перестал анонситься на зеркала kinozal (`curl -4` — 0.15s,
+`curl -6` — таймаут на тот же хост), закачки стояли в нуле неделями.
+
+- демон получил локальный DNS-форвардер (UDP+TCP, `daemon.dns_filter_listen`,
+  по умолчанию `:5399`): запросы только за AAAA получают пустой NOERROR,
+  остальные ретранслируются на upstream (wanDNS) без изменений;
+- в режиме `dns.aaaa: deny` SBREDIRECT REDIRECT'ит port 53 на этот листенер
+  вместо легаси-DNAT на wanDNS; `""`/`allow` — прежнее поведение байт-в-байт;
+- стойкость LAN DNS: fail-open при bind-ошибке (цепочка остаётся в DNAT),
+  рестарт умершего фильтра супервизор-тиком, восстановление direct-DNAT в
+  SIGTERM-обработчике демона и shell-предохранитель в S99kgate stop
+  (kill -9 / crash);
+- `status` отдаёт новое поле `aaaa` (allow | deny (filter running|DEAD));
+  счётчик `dns rules` считает правила `dpt:53` (grep по IP upstream давал бы
+  0 в REDIRECT-режиме);
+- env-оверрайды: `KGATE_DNS_AAAA`, `KGATE_DAEMON_DNSFILTER_LISTEN`;
+- тесты: парсер вопросов (включая враждебный qname), синтез пустого NOERROR,
+  живой фильтр UDP/TCP против фейкового upstream, билдер правила iptables,
+  целостность shell-предохранителя S99; docs/admin/dns.md — раздел фильтра.
+
 ## [1.6.0] - 2026-11-10
 
 kgate v1.6.0: the tunnel off-switch actually works now, the deploy path

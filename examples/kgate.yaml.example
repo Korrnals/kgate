@@ -51,6 +51,15 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   hosts:
 #     nas.abyss.lab: 192.168.1.10
 #     vpn.abyss.lab: 203.0.113.10
+#   aaaa: deny # 1.11.0: фильтр AAAA-ответов для LAN (роутер без глобального v6:
+#              # клиенты на AAAA виснут). Пустой NOERROR на AAAA, остальное —
+#              # ретрансляция на upstream. Стойкость: fail-open при bind-ошибке,
+#              # рестарт супервизором, restore direct-DNAT при SIGTERM и в S99 stop.
+#
+# --- daemon.dns_filter_listen (1.11.0) ---------------------------------------
+# Слушающий адрес DNS-фильтра AAAA (только при dns.aaaa: deny).
+# daemon:
+#   dns_filter_listen: ":5399"
 
 # --- panel: встроенная веб-панель (HTTPS :8443) -----------------------------
 # Панель включена ТОЛЬКО если задан password (пусто/нет секции = выключена).
