@@ -281,8 +281,11 @@ func (d *Daemon) iptablesOK() bool {
 	// иначе ndm (_NDM_HOTSPOT_DNSREDIR) уводит DNS «на сам роутер» в свой
 	// резолвер мимо фильтра (поле 15.12: счётчики SBREDIRECT в нуле при живых
 	// запросах). Плюс OUTPUT-петле-правило для loopback-DNS локальных процессов.
+	// ВАЖНО: правила в -L выводе начинаются со строки 3 (1 = Chain-заголовок,
+	// 2 = шапка колонок); sed -n 2p хватал шапку и делал проверку вечно false
+	// (поле 15.12: 131 реставрация, счётчики сбрасывались каждые 15с).
 	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
-	out := sh(`/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | sed -n 2p | grep -c SBREDIRECT; /opt/sbin/iptables -t nat -L OUTPUT -n 2>/dev/null | grep -c "redir ports ` + lp + `"`)
+	out := sh(`/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | sed -n 3p | grep -c SBREDIRECT; /opt/sbin/iptables -t nat -L OUTPUT -n 2>/dev/null | grep -c "redir ports ` + lp + `"`)
 	lines := strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), "\n", " "))
 	return len(lines) == 2 && lines[0] == "1" && lines[1] == "1"
 }
