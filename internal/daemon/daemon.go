@@ -273,55 +273,82 @@ func (m *procManager) ensure() []string {
 const wanDNS = "77.88.8.8"
 
 func (d *Daemon) iptablesOK() bool {
-	out := sh("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
-	return strings.HasPrefix(out, "1")
-}
-
-// dnsRedirectRule — одна nat-строка SBREDIRECT для lan-ports 53. Режим
-// dns.aaaa: deny (1.11.0) REDIRECT'ит на локальный фильтр демона (порт из
-// daemon.dns_filter_listen), иначе — легаси DNAT на чистый upstream (wanDNS).
-func (d *Daemon) dnsRedirectRule(proto string) string {
-	if d.cfg.DNS.AAAA == "deny" {
-		return `/opt/sbin/iptables -t nat -A SBREDIRECT -p ` + proto + ` --dport 53 -j REDIRECT --to-ports ` + portOfListen(d.cfg.Daemon.DNSFilterListen)
+	if d.cfg.DNS.AAAA != "deny" {
+		out := sh("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
+		return strings.HasPrefix(out, "1")
 	}
-	return `/opt/sbin/iptables -t nat -A SBREDIRECT -p ` + proto + ` --dport 53 -j DNAT --to-destination ` + wanDNS
+	// deny (1.11.0): SBREDIRECT обязан стоять ПЕРВОЙ правилом PREROUTING —
+	// иначе ndm (_NDM_HOTSPOT_DNSREDIR) уводит DNS «на сам роутер» в свой
+	// резолвер мимо фильтра (поле 15.12: счётчики SBREDIRECT в нуле при живых
+	// запросах). Плюс OUTPUT-петле-правило для loopback-DNS локальных процессов.
+	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
+	out := sh(`/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | sed -n 2p | grep -c SBREDIRECT; /opt/sbin/iptables -t nat -L OUTPUT -n 2>/dev/null | grep -c "redir ports ` + lp + `"`)
+	lines := strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), "\n", " "))
+	return len(lines) == 2 && lines[0] == "1" && lines[1] == "1"
 }
 
-// iptablesApplyDirect — легаси-форма цепочки: DNAT на wanDNS мимо фильтра.
-// Restore-путь: SIGTERM-обработчик демона и S99kgate stop возвращают LAN DNS
-// в состояние «работает без демона».
-func (d *Daemon) iptablesApplyDirect() string {
-	return sh(`/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -F SBREDIRECT
-/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + wanDNS + `
-/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + wanDNS + `
-/opt/sbin/iptables -t nat -C PREROUTING -j SBREDIRECT 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
-/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
+// sbredir6Block — анти-утечка DNS по IPv6-транспорту (общая для обеих форм).
+const sbredir6Block = `/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
 /opt/sbin/ip6tables -t filter -F SBREDIR6
 /opt/sbin/ip6tables -t filter -A SBREDIR6 -i Bridge0 -p udp --dport 53 -j DROP
 /opt/sbin/ip6tables -t filter -A SBREDIR6 -p tcp --dport 53 -j DROP
-/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6
-echo dns-rules-applied`)
+/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6`
+
+// dnsFilterIptablesScript — deny-форма (1.11.0): REDIRECT port 53 на локальный
+// фильтр. SBREDIRECT вставляется ПЕРВОЙ правилом PREROUTING (-D + -I 1 —
+// детерминированная позиция при каждом apply): ndm-цепочки (_NDM_HOTSPOT_DNSREDIR
+// и др.) стоят раньше appended-правил и уводят DNS «на сам роутер» в свой
+// резолвер мимо фильтра. OUTPUT-правило ловит loopback-DNS локальных процессов
+// (resolv.conf = 127.0.0.1 → transmissiond и соседи), исключая собственный
+// upstream фильтра по source-port (анти-петля; порт = dnsUpstreamPort).
+func dnsFilterIptablesScript(listenPort, upstreamPort string) string {
+	return `/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
+/opt/sbin/iptables -t nat -F SBREDIRECT
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j REDIRECT --to-ports ` + listenPort + `
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j REDIRECT --to-ports ` + listenPort + `
+/opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
+/opt/sbin/iptables -t nat -I PREROUTING 1 -j SBREDIRECT
+/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + ` 2>/dev/null
+/opt/sbin/iptables -t nat -A OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + `
+` + sbredir6Block + `
+echo dns-rules-applied`
 }
 
-// iptablesApply — текущая форма цепочки по конфигу (фильтр или legacy).
+// dnsDirectIptablesScript — легаси-форма (allow / restore-путь): DNAT на
+// wanDNS, jump возвращается в хвост PREROUTING, deny-артефакты (OUTPUT-правило,
+// позиция 1) снимаются — прямое восстановление до-1.11 поведения.
+func dnsDirectIptablesScript(upstreamPort string) string {
+	return `/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
+/opt/sbin/iptables -t nat -F SBREDIRECT
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + wanDNS + `
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + wanDNS + `
+/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + portOfListenDefault + ` 2>/dev/null
+/opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
+/opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
+` + sbredir6Block + `
+echo dns-rules-applied`
+}
+
+// portOfListenDefault — дефолт listen-порта для снятия OUTPUT-правила, когда
+// конфиг недоступен restore-пути (совпадает с model.fillDefaults).
+const portOfListenDefault = "5399"
+
+// iptablesApplyDirect — restore-путь (SIGTERM, фолбэк bind-ошибки).
+func (d *Daemon) iptablesApplyDirect() string {
+	return sh(dnsDirectIptablesScript(dnsUpstreamPort))
+}
+
+// iptablesApply — текущая форма цепочек по конфигу (фильтр или legacy).
 func (d *Daemon) iptablesApply() string {
 	if d.cfg.DNS.AAAA == "deny" && d.dnsF == nil {
 		// фильтр не поднялся (bind-ошибка) — REDIRECT в пустоту зачёрнил бы
 		// весь LAN DNS: применяем direct-форму (fail-open, loud log при старте)
 		return d.iptablesApplyDirect()
 	}
-	return sh(`/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -F SBREDIRECT
-` + d.dnsRedirectRule("udp") + `
-` + d.dnsRedirectRule("tcp") + `
-/opt/sbin/iptables -t nat -C PREROUTING -j SBREDIRECT 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
-/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
-/opt/sbin/ip6tables -t filter -F SBREDIR6
-/opt/sbin/ip6tables -t filter -A SBREDIR6 -i Bridge0 -p udp --dport 53 -j DROP
-/opt/sbin/ip6tables -t filter -A SBREDIR6 -p tcp --dport 53 -j DROP
-/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6
-echo dns-rules-applied`)
+	if d.cfg.DNS.AAAA == "deny" {
+		return sh(dnsFilterIptablesScript(portOfListen(d.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
+	}
+	return sh(dnsDirectIptablesScript(dnsUpstreamPort))
 }
 
 // ---- hy2 server route-pin (dynamic) ----
@@ -848,7 +875,7 @@ func (d *Daemon) Run() error {
 	// dns.aaaa: deny (1.11.0): фильтр стартует ДО iptablesApply — REDIRECT-цель
 	// обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN
 	if d.cfg.DNS.AAAA == "deny" {
-		if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, wanDNS+":53"); err != nil {
+		if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err != nil {
 			d.dnsF = nil
 			if !d.dnsFWarned {
 				logger("dnsfilter: ОШИБКА bind " + d.cfg.Daemon.DNSFilterListen + ": " + err.Error() + " — REDIRECT не включаю, LAN DNS идёт напрямую на " + wanDNS)
@@ -857,7 +884,7 @@ func (d *Daemon) Run() error {
 		} else {
 			d.dnsF = f
 			d.dnsFWarned = false
-			logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + wanDNS + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR)")
+			logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + dnsUpstreamAddr + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR, LAN+loopback)")
 		}
 	}
 	d.iptablesApply()
@@ -941,7 +968,7 @@ func (d *Daemon) Run() error {
 			// dns.aaaa: deny (1.11.0): фильтр умер (accept/bind fatal) — поднять
 			// заново и переприменить цепочку. Тихий лог между сменами состояния.
 			if d.cfg.DNS.AAAA == "deny" && !d.dnsF.alive() {
-				if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, wanDNS+":53"); err == nil {
+				if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err == nil {
 					d.dnsF = f
 					if d.dnsFWarned {
 						logger("dnsfilter: восстановлен на " + d.cfg.Daemon.DNSFilterListen)

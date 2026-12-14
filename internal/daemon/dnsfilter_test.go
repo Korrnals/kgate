@@ -2,15 +2,18 @@ package daemon
 
 // Тесты локального DNS-фильтра (1.11.0, dns.aaaa: deny). Проверяются три
 // слоя: парсер вопросов (без I/O), синтез пустого NOERROR и живой фильтр
-// (UDP/TCP против фейкового upstream на локальных эфемерных портах), плюс
-// целостность shell-предохранителя S99kgate.
+// (UDP/TCP против echo-фейка на локальных эфемерных портах, включая
+// конкурентные обмены через общий анти-петлевой upstream-сокет), билдеры
+// iptables-скриптов обеих форм и целостность shell-предохранителя S99kgate.
 
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,7 +61,7 @@ func TestDNSAAAAOnly(t *testing.T) {
 	}
 	// враждебный length-октет QNAME, ведущий за пределы пакета
 	hostile := dnsTestQuery(t, 1, dnsTypeAAAA)
-	hostile[12] = 0x7F
+	hostile[dnsHeaderLen] = 0x7F
 	if _, ok := dnsAAAAOnly(hostile); ok {
 		t.Fatal("hostile qname: пакет должен быть признан некорректным, а не прочтён")
 	}
@@ -94,9 +97,10 @@ func TestEmptyNOERROR(t *testing.T) {
 }
 
 // fakeUpstream — фейковый DNS-upstream: UDP и TCP на ОДНОМ порту (как у
-// реального резолвера — фильтр dial'ит оба транспорта на один адрес),
-// отвечает cannedResponse на всё.
-func fakeUpstream(t *testing.T, cannedResponse []byte) string {
+// реального резолвера — фильтр dial'ит оба транспорта на один адрес).
+// Режим echo: ответ строится ИЗ запроса (ID тот же, QR выставлен) — это
+// доказывает demux по transaction-id в общем анти-петлевом сокете.
+func fakeUpstream(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -104,6 +108,14 @@ func fakeUpstream(t *testing.T, cannedResponse []byte) string {
 	}
 	addr := ln.Addr().String()
 	t.Cleanup(func() { ln.Close() })
+	echo := func(pkt []byte) []byte {
+		out := make([]byte, len(pkt))
+		copy(out, pkt)
+		if len(out) >= 4 {
+			out[2] |= 0x80 // QR=1
+		}
+		return out
+	}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -116,8 +128,7 @@ func fakeUpstream(t *testing.T, cannedResponse []byte) string {
 					c.Close()
 					return
 				}
-				_ = msg
-				writeTCPMessage(c, cannedResponse)
+				writeTCPMessage(c, echo(msg))
 				c.Close()
 			}(c)
 		}
@@ -135,8 +146,9 @@ func fakeUpstream(t *testing.T, cannedResponse []byte) string {
 			if err != nil {
 				return
 			}
-			pc.WriteTo(cannedResponse, caddr)
-			_ = n
+			pkt := make([]byte, n)
+			copy(pkt, buf[:n])
+			pc.WriteTo(echo(pkt), caddr)
 		}
 	}()
 	return addr
@@ -181,22 +193,60 @@ func TestFilterUDP_AAAAAnsweredLocally(t *testing.T) {
 }
 
 func TestFilterUDP_AForwarded(t *testing.T) {
-	canned := dnsTestQuery(t, 0x7777, 1) // любой валидный байт-стрим как «ответ»
-	up := fakeUpstream(t, canned)
+	up := fakeUpstream(t)
 	f, err := startDNSFilter("127.0.0.1:0", up)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.stop()
-	resp := udpQuery(t, f.udp.LocalAddr().String(), dnsTestQuery(t, 0x0041, 1))
-	if !bytes.Equal(resp, canned) {
-		t.Fatalf("A-запрос не ретранслирован: got %v want %v", resp, canned)
+	query := dnsTestQuery(t, 0x0041, 1)
+	resp := udpQuery(t, f.udp.LocalAddr().String(), query)
+	// echo-upstream возвращает наш ID — клиент получил СВОЙ ответ
+	if len(resp) < 2 || resp[0] != 0x00 || resp[1] != 0x41 {
+		t.Fatalf("A-ретрансляция потеряла клиентский ID: %v", resp)
+	}
+	if resp[2]&0x80 == 0 {
+		t.Fatal("ответ без QR — не ответ")
+	}
+}
+
+// конкурентные обмены через ОДИН анти-петлевой upstream-сокет: tid-demux
+// обязан вернуть каждому запросу его собственный ответ.
+func TestFilterUDP_ConcurrentExchanges(t *testing.T) {
+	up := fakeUpstream(t)
+	f, err := startDNSFilter("127.0.0.1:0", up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop()
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := uint16(0x1000 + i)
+			query := dnsTestQuery(t, id, 1)
+			resp := udpQuery(t, f.udp.LocalAddr().String(), query)
+			if len(resp) < 2 || resp[0] != byte(id>>8) || resp[1] != byte(id) {
+				errs <- fmt.Errorf("запрос id=%#x: ответ %v", id, resp)
+				return
+			}
+			errs <- nil
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
 func TestFilterTCP_AAAAAndForward(t *testing.T) {
-	canned := dnsTestQuery(t, 0x3131, 1)
-	up := fakeUpstream(t, canned)
+	up := fakeUpstream(t)
 	f, err := startDNSFilter("127.0.0.1:0", up)
 	if err != nil {
 		t.Fatal(err)
@@ -233,8 +283,8 @@ func TestFilterTCP_AAAAAndForward(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tcp A: %v", err)
 	}
-	if !bytes.Equal(resp2, canned) {
-		t.Fatalf("tcp A: ретрансляция не совпала")
+	if len(resp2) < 2 || resp2[0] != 0x00 || resp2[1] != 0x41 {
+		t.Fatalf("tcp A: клиентский ID потерян: %v", resp2)
 	}
 }
 
@@ -253,32 +303,52 @@ func TestPortOfListen(t *testing.T) {
 	}
 }
 
-func TestDNSRedirectRule(t *testing.T) {
-	d := &Daemon{cfg: &model.Config{}}
-	d.cfg.Daemon.DNSFilterListen = ":5399"
-
-	d.cfg.DNS.AAAA = "allow"
-	if got := d.dnsRedirectRule("udp"); !strings.Contains(got, "DNAT --to-destination 77.88.8.8") {
-		t.Fatalf("allow: ожидался легаси-DNAT, got %q", got)
+func TestDNSIptablesScripts(t *testing.T) {
+	filter := dnsFilterIptablesScript("5399", "5398")
+	for _, must := range []string{
+		"REDIRECT --to-ports 5399",
+		"-I PREROUTING 1 -j SBREDIRECT", // позиция 1: раньше ndm-цепочек
+		"-D PREROUTING -j SBREDIRECT",   // детерминированная перепостановка
+		"! --sport 5398",                // анти-петля: свой upstream исключён
+		"-A OUTPUT -p udp -d 127.0.0.1 --dport 53",
+	} {
+		if !strings.Contains(filter, must) {
+			t.Fatalf("deny-скрипт потерял %q", must)
+		}
 	}
-	d.cfg.DNS.AAAA = "deny"
-	if got := d.dnsRedirectRule("tcp"); !strings.Contains(got, "REDIRECT --to-ports 5399") {
-		t.Fatalf("deny: ожидался REDIRECT на 5399, got %q", got)
+	direct := dnsDirectIptablesScript("5398")
+	for _, must := range []string{
+		"DNAT --to-destination 77.88.8.8",
+		"-D OUTPUT -p udp -d 127.0.0.1 --dport 53", // deny-артефакт снимается
+		"-A PREROUTING -j SBREDIRECT",              // легаси-позиция (хвост)
+	} {
+		if !strings.Contains(direct, must) {
+			t.Fatalf("direct-скрипт потерял %q", must)
+		}
 	}
 }
 
-// TestS99SafetyHook — payload-целостность: shell-предохранитель (восстановле-
-// ние direct-DNAT после stop при REDIRECT-форме) обязан сидеть в
-// examples/S99kgate — именно он копируется Makefile в payload.
+// TestS99SafetyHook — payload-целостность: shell-предохранитель обязан
+// снимать ВСЕ deny-артефакты (REDIRECT-форму цепочки, OUTPUT-петле-правило,
+// позицию 1 в PREROUTING) — именно этот файл копируется Makefile в payload.
 func TestS99SafetyHook(t *testing.T) {
 	b, err := os.ReadFile("../../examples/S99kgate")
 	if err != nil {
 		t.Fatalf("examples/S99kgate не читается: %v", err)
 	}
 	s := string(b)
-	for _, must := range []string{"grep -q \"REDIRECT\"", "DNAT --to-destination 77.88.8.8"} {
+	for _, must := range []string{
+		`grep -q "REDIRECT"`,
+		"DNAT --to-destination 77.88.8.8",
+		"-D OUTPUT -p udp -d 127.0.0.1 --dport 53", // снятие петле-правила
+		"! --sport 5398",                           // тот же анти-петлевой порт
+		"-A PREROUTING -j SBREDIRECT",              // возврат в легаси-позицию
+	} {
 		if !strings.Contains(s, must) {
 			t.Fatalf("S99kgate потерял предохранитель dns.aaaa: нет %q", must)
 		}
 	}
 }
+
+// компилятор-страж: модель остаётся в контракте фильтра (конфиг-поле не уезжает)
+var _ = model.Config{}

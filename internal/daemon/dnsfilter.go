@@ -8,11 +8,25 @@
 // kinozal mirrors stalled on AAAA, downloads at zero; curl -4 answered in
 // 0.15s while curl -6 hung the full timeout on the SAME tracker).
 //
-// The filter is a minimal UDP/TCP DNS forwarder in the daemon: queries that
-// ask ONLY for AAAA records are answered locally with an empty NOERROR
-// (authoritative "no IPv6 here"), everything else is relayed to the upstream
-// resolver unchanged. DNAT is replaced by REDIRECT --to-ports, so the chain
-// points at this process instead of wanDNS.
+// TWO interception paths are required on KeeneticOS (found live, 15.12):
+//  1. LAN clients → PREROUTING. ndm installs its own _NDM_HOTSPOT_DNSREDIR
+//     BEFORE our chain and REDIRECTs "DNS addressed to the router itself"
+//     into its internal resolver ingress (:41101) — an appended SBREDIRECT
+//     never sees that traffic. The deny mode therefore inserts SBREDIRECT at
+//     POSITION 1 of PREROUTING, catching both router-destined and
+//     external-destined LAN DNS.
+//  2. Router-local processes → OUTPUT. /etc/resolv.conf points at 127.0.0.1,
+//     so transmissiond (and every local process) talks to the ndm resolver
+//     over loopback — PREROUTING never applies. A nat OUTPUT rule redirects
+//     LOOPBACK DNS to the filter as well.
+//
+// LOOP PREVENTION: the filter's own upstream is the ndm resolver itself
+// (127.0.0.1:53 — static "ip host" zone, cache and the operator's upstream
+// config all stay in force). Its upstream socket binds a FIXED source port
+// (dnsUpstreamPort) which the OUTPUT rule excludes (`! --sport`), so the
+// filter's exchanges are never re-intercepted by its own rule. ndm's
+// external upstream queries and sing-box's dns module (dst ≠ 127.0.0.1) are
+// not matched by the OUTPUT rule — no other loop is possible.
 //
 // Degradation discipline (the LAN DNS must survive the daemon):
 //   - bind failure at boot  → filter stays off, chain keeps the legacy DNAT
@@ -23,7 +37,11 @@
 //     (examples/S99kgate, the second line of defence).
 //
 // Scope honesty: the filter strips AAAA ANSWERS, it does not disable IPv6 on
-// the LAN. Clients that hardcode an IPv6 address still bypass DNS; that is
+// the LAN. Clients that hardcode an IPv6 address still bypass DNS; Keenetic
+// per-segment DNS-filter profiles are bypassed too (one filter for everyone).
+// TCP DNS from router-local processes is NOT redirected (the OUTPUT rule is
+// UDP-only to keep the loop-proof source-port contract simple) — musl/glibc
+// resolvers speak UDP first; TCP loopback DNS stays unfiltered and is
 // documented in docs/admin/dns.md.
 package daemon
 
@@ -33,6 +51,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -48,23 +67,61 @@ const dnsHeaderLen = 12
 // goroutine.
 const dnsUDPTimeout = 4 * time.Second
 
-// dnsFilter — the listening filter. udp/tcp are the listeners, dead is the
-// supervisor health seam (set on any accept/fatal error inside the loops).
+// dnsUpstreamPort — the FIXED source port of the filter's upstream exchanges
+// (the filter dials the ndm resolver at 127.0.0.1:53 from this port). The
+// nat OUTPUT rule excludes this port (`! --sport`), which is what keeps the
+// interception from feeding on itself. Keep in sync with the iptables
+// builders (dnsFilterIptablesScript / dnsDirectIptablesScript) and S99kgate.
+const dnsUpstreamPort = "5398"
+
+// dnsUpstreamAddr — the filter's upstream: the NDM resolver on loopback
+// (static "ip host" zone, cache and the operator's upstream config all stay
+// in force). External upstreams (ISP/DoH) are queried by ndm itself — the
+// OUTPUT loopback rule does not match them (dst ≠ 127.0.0.1), no loop.
+const dnsUpstreamAddr = "127.0.0.1:53"
+
+// dnsFilter — the listening filter. udp/tcp are the client listeners, upUDP
+// is the SHARED loopback upstream socket (fixed source port, transaction-ID
+// demux), dead is the supervisor health seam.
 type dnsFilter struct {
-	listen   string
-	upstream string
-	udp      net.PacketConn
-	tcp      net.Listener
-	dead     atomic.Bool
+	listen       string
+	upstreamAddr *net.UDPAddr
+	upTCPAddr    *net.TCPAddr
+	upUDP        *net.UDPConn
+	udp          net.PacketConn
+	tcp          net.Listener
+	dead         atomic.Bool
+
+	pendMu  sync.Mutex
+	pending map[uint16]chan []byte
+	tidMu   sync.Mutex
+	lastTID uint16
+	tcpUpMu sync.Mutex // serializes the loopback TCP upstream conn (fixed local port)
 }
 
 func (f *dnsFilter) alive() bool {
 	return f != nil && !f.dead.Load()
 }
 
-// startDNSFilter binds UDP+TCP on listen and serves both loops. Both binds
-// succeed or an error is returned and NOTHING runs (caller keeps the legacy
-// DNAT path — fail-open).
+// nextTID — a transaction id not currently in flight.
+func (f *dnsFilter) nextTID() uint16 {
+	for {
+		f.tidMu.Lock()
+		f.lastTID++
+		tid := f.lastTID
+		f.tidMu.Unlock()
+		f.pendMu.Lock()
+		_, busy := f.pending[tid]
+		f.pendMu.Unlock()
+		if !busy {
+			return tid
+		}
+	}
+}
+
+// startDNSFilter binds UDP+TCP on listen plus the shared loopback upstream
+// socket, and serves all three loops. Everything binds or an error is
+// returned and NOTHING runs (caller keeps the legacy DNAT path — fail-open).
 func startDNSFilter(listen, upstream string) (*dnsFilter, error) {
 	udp, err := net.ListenPacket("udp", listen)
 	if err != nil {
@@ -75,10 +132,46 @@ func startDNSFilter(listen, upstream string) (*dnsFilter, error) {
 		udp.Close()
 		return nil, fmt.Errorf("tcp bind %s: %w", listen, err)
 	}
-	f := &dnsFilter{listen: listen, upstream: upstream, udp: udp, tcp: tcp}
+	uaddr, err := net.ResolveUDPAddr("udp", upstream)
+	if err != nil {
+		udp.Close()
+		tcp.Close()
+		return nil, fmt.Errorf("upstream addr %s: %w", upstream, err)
+	}
+	taddr, err := net.ResolveTCPAddr("tcp", upstream)
+	if err != nil {
+		udp.Close()
+		tcp.Close()
+		return nil, fmt.Errorf("upstream tcp addr %s: %w", upstream, err)
+	}
+	// анти-петля: фиксированный source-port upstream (см. dnsUpstreamPort)
+	up, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: mustPort(dnsUpstreamPort)})
+	if err != nil {
+		udp.Close()
+		tcp.Close()
+		return nil, fmt.Errorf("upstream bind 127.0.0.1:%s: %w (анти-петлевой порт занят)", dnsUpstreamPort, err)
+	}
+	f := &dnsFilter{
+		listen:       listen,
+		upstreamAddr: uaddr,
+		upTCPAddr:    taddr,
+		upUDP:        up,
+		udp:          udp,
+		tcp:          tcp,
+		pending:      map[uint16]chan []byte{},
+	}
+	go f.upstreamLoop()
 	go f.udpLoop()
 	go f.tcpLoop()
 	return f, nil
+}
+
+func mustPort(p string) int {
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return 5398
+	}
+	return n
 }
 
 func (f *dnsFilter) stop() {
@@ -91,6 +184,96 @@ func (f *dnsFilter) stop() {
 	if f.tcp != nil {
 		f.tcp.Close()
 	}
+	if f.upUDP != nil {
+		f.upUDP.Close()
+	}
+}
+
+// upstreamLoop — the shared upstream socket reader: dispatches responses to
+// waiting exchanges by transaction id (kernel demuxes by tuple, but ALL
+// exchanges share one tuple here, so the id is the only discriminator).
+func (f *dnsFilter) upstreamLoop() {
+	buf := make([]byte, 4096)
+	for {
+		n, _, err := f.upUDP.ReadFromUDP(buf)
+		if err != nil {
+			f.dead.Store(true) // closed by stop() or a fatal local error
+			return
+		}
+		if n < 2 {
+			continue
+		}
+		tid := binary.BigEndian.Uint16(buf[0:2])
+		f.pendMu.Lock()
+		ch, ok := f.pending[tid]
+		f.pendMu.Unlock()
+		if !ok {
+			continue // stale/unsolicited — drop
+		}
+		resp := make([]byte, n)
+		copy(resp, buf[:n])
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
+}
+
+// exchangeUDP — one upstream round trip over the shared loopback socket.
+// The query id is rewritten to an in-flight-safe tid and the response carries
+// it back; the caller rewrites the CLIENT's id onto the reply (see answerUDP).
+// Single retry: packet loss on a loopback hop is essentially impossible, the
+// retry covers ndm briefly dropping into a reload.
+func (f *dnsFilter) exchangeUDP(query []byte) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		tid := f.nextTID()
+		f.pendMu.Lock()
+		ch := make(chan []byte, 1)
+		f.pending[tid] = ch
+		f.pendMu.Unlock()
+
+		_, werr := f.upUDP.WriteTo(cloneWithID(query, tid), f.upstreamAddr)
+		if werr != nil {
+			f.pendMu.Lock()
+			delete(f.pending, tid)
+			f.pendMu.Unlock()
+			return nil, werr
+		}
+		select {
+		case resp := <-ch:
+			f.pendMu.Lock()
+			delete(f.pending, tid)
+			f.pendMu.Unlock()
+			return resp, nil
+		case <-time.After(dnsUDPTimeout):
+			f.pendMu.Lock()
+			delete(f.pending, tid)
+			f.pendMu.Unlock()
+			lastErr = fmt.Errorf("upstream timeout (tid %d)", tid)
+		}
+	}
+	return nil, lastErr
+}
+
+// exchangeTCP — serialized (fixed loopback local port, one conn at a time;
+// TCP DNS is the rare path). SetLinger(0): the upstream closes first after
+// answering, and a lingering TIME_WAIT would EADDRINUSE the next serialized
+// dial of the same 4-tuple — abort-close (RST) keeps the port reusable.
+func (f *dnsFilter) exchangeTCP(query []byte) ([]byte, error) {
+	f.tcpUpMu.Lock()
+	defer f.tcpUpMu.Unlock()
+	c, err := net.DialTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: mustPort(dnsUpstreamPort)}, f.upTCPAddr)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.SetLinger(0)
+	if err := writeTCPMessage(c, query); err != nil {
+		return nil, err
+	}
+	return readTCPMessage(c)
 }
 
 // udpLoop — one goroutine per query: home-LAN DNS volume is trivial and the
@@ -118,8 +301,9 @@ func (f *dnsFilter) answerUDP(pkt []byte, addr net.Addr) {
 		f.udp.WriteTo(emptyNOERROR(pkt), addr)
 		return
 	}
-	if resp, err := exchangeUDP(f.upstream, pkt); err == nil {
-		f.udp.WriteTo(resp, addr)
+	if resp, err := f.exchangeUDP(pkt); err == nil {
+		// ответ несёт НАШ tid — клиент ждёт свой ID
+		f.udp.WriteTo(withID(resp, pkt[0:2]), addr)
 	}
 }
 
@@ -150,7 +334,7 @@ func (f *dnsFilter) serveTCP(conn net.Conn) {
 	if onlyAAAA {
 		resp = emptyNOERROR(pkt)
 	} else {
-		resp, err = exchangeTCP(f.upstream, pkt)
+		resp, err = f.exchangeTCP(pkt)
 		if err != nil {
 			return
 		}
@@ -219,30 +403,21 @@ func emptyNOERROR(query []byte) []byte {
 	return resp
 }
 
-// exchangeUDP — one upstream UDP round trip with a single retry (the second
-// attempt rides the same socket: packet loss on the WAN hop is the realistic
-// failure, port/state churn is not).
-func exchangeUDP(upstream string, query []byte) ([]byte, error) {
-	c, err := net.DialTimeout("udp", upstream, 2*time.Second)
-	if err != nil {
-		return nil, err
+// cloneWithID / withID — transaction-id surgery for the shared upstream
+// socket (query goes out with our tid, reply comes back to the client with
+// the client's original id).
+func cloneWithID(query []byte, tid uint16) []byte {
+	out := make([]byte, len(query))
+	copy(out, query)
+	binary.BigEndian.PutUint16(out[0:2], tid)
+	return out
+}
+
+func withID(msg, id []byte) []byte {
+	if len(msg) >= 2 && len(id) >= 2 {
+		msg[0], msg[1] = id[0], id[1]
 	}
-	defer c.Close()
-	for attempt := 0; attempt < 2; attempt++ {
-		c.SetDeadline(time.Now().Add(dnsUDPTimeout))
-		if _, err = c.Write(query); err != nil {
-			return nil, err
-		}
-		buf := make([]byte, 4096)
-		n, rerr := c.Read(buf)
-		if rerr == nil {
-			out := make([]byte, n)
-			copy(out, buf[:n])
-			return out, nil
-		}
-		err = rerr
-	}
-	return nil, err
+	return msg
 }
 
 // readTCPMessage / writeTCPMessage — RFC 1035 §4.2.2 length-prefixed framing.
@@ -273,19 +448,6 @@ func writeTCPMessage(c net.Conn, msg []byte) error {
 	}
 	_, err := c.Write(msg)
 	return err
-}
-
-func exchangeTCP(upstream string, query []byte) ([]byte, error) {
-	c, err := net.DialTimeout("tcp", upstream, 3*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := writeTCPMessage(c, query); err != nil {
-		return nil, err
-	}
-	return readTCPMessage(c)
 }
 
 // portOfListen extracts the numeric port from a listen addr (":5399" →
