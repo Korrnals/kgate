@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -804,7 +805,10 @@ func TestProcStart_PidfileFailure_KillsProcess(t *testing.T) {
 	dir := t.TempDir()
 	m := &procManager{procs: []*proc{{
 		// /bin/sh — жёсткая зависимость самого демона (sh(), killAll-фильтр),
-		// гарантирована в любом образе, где демон вообще работает
+		// гарантирована в любом образе, где демон вообще работает; sh -c с
+		// одиночной командой exec-оптимизируется (dash/bash/ash) — pid = сам
+		// sleep, но доказательство ниже от wrapper-семантики не зависит
+		// (exitCh закрывается на выход СПАВНЕНОГО процесса, кем бы он ни был).
 		name: "sleeper", bin: "/bin/sh", args: []string{"-c", "sleep 30"},
 		logfile: filepath.Join(dir, "l.log"),
 		pidfile: filepath.Join(dir, "no-such-dir", "x.pid"), // запись не удастся
@@ -814,22 +818,56 @@ func TestProcStart_PidfileFailure_KillsProcess(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "pidfile") {
 		t.Fatalf("хочу ошибку pidfile: %v", err)
 	}
-	// процесс снят: после reaper'а pid исчезает (kill(pid,0) → ESRCH);
-	// чтение ProcessState напрямую — гонка с reaper-горутиной
+	// Детерминизм в любом окружении (k3s-под, cpu-quota): три независимых
+	// доказательства снятия вместо OS-полла kill(pid,0), который на зомби
+	// возвращает УСПЕХ до репа и потому меряет планирование reaper-горутины,
+	// а не смерть процесса.
+	if !p.killed {
+		t.Fatal("pidfile-фейл не выставил seam killed — менеджер не запросил снятие")
+	}
+	if !strings.Contains(err.Error(), "процесс снят") {
+		t.Fatalf("доставка kill не подтверждена менеджером: %v", err)
+	}
 	pid := p.cmd.Process.Pid
-	// 10s-бюджет: под cgroup cpu-quota (k3s-под) reaper-горутина cmd.Wait()
-	// получает планирование заметно позже 2с — релиз-конвейер 2/2 красный
-	// в поде при зелёном локе. Семантика не ослаблена: процесс обязан
-	// умереть, растёт только бюджет ожидания.
 	start := time.Now()
-	deadline := start.Add(10 * time.Second)
+	// 1) Прямое доказательство смерти+репа: reaper закрыл exitCh ⇔ cmd.Wait()
+	// вернулся. Не зависит от зомби-семантики kill(pid,0) и планирования
+	// полла. 10s-бюджет сохранён (throttle пода замедляет всё, семантика
+	// «процесс обязан умереть» не ослаблена).
+	select {
+	case <-p.exitCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("процесс не снят за %v после провала записи pidfile (State: %s; сирота на каждом тике)",
+			time.Since(start), procState(pid))
+		return
+	}
+	// 2) Пост-реп OS-кросс-чек: отрепанный ребёнок обязан дать kill(pid,0)→ESRCH
+	// (ядро, тот же PID-ns) — это проверка пост-фактум, не ожидание, потому
+	// бюджет короткий. Единственный теоретический промах — pid-reuse.
+	deadline := start.Add(12 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, syscall.Signal(0)); err == syscall.ESRCH {
+		if syscall.Kill(pid, syscall.Signal(0)) == syscall.ESRCH {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("процесс не снят за %v после провала записи pidfile (сирота на каждом тике)", time.Since(start))
+	t.Fatalf("exitCh закрыт, но pid %d всё ещё виден ядру (State: %s) — pid-reuse или PID-ns аномалия",
+		pid, procState(pid))
+}
+
+// procState — диагностическая выжимка /proc/<pid>/status State для фейлов:
+// отличает зомби (не отрепан) от живого (сигнал не доставлен) без второго прогона.
+func procState(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return "n/a (" + err.Error() + ")"
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "State:") {
+			return strings.TrimSpace(l)
+		}
+	}
+	return "no State line"
 }
 
 // ---- P3-22: shQuote — sh-безопасные одинарные кавычки ----
