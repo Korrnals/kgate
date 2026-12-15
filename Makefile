@@ -9,10 +9,12 @@ SINGBOX_VER := 1.14.4
 SB_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SINGBOX_VER)/sing-box-$(SINGBOX_VER)-linux-arm64-musl.tar.gz
 VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0-dev)
 # Пин тулчейна: runner release-pipeline несёт go1.25.12 c GOTOOLCHAIN=local,
-# а stdlib 1.27.3- содержит уязвимости (GO-2026-6611..6617, GO-2026-6809, GO-2026-6859).
+# а stdlib содержит called-уязвимости: волна 1.27.4 (GO-2026-6611..6617,
+# GO-2026-6809, GO-2026-6859) и волна 1.27.5 (net/http+http2, mime/multipart,
+# encoding/json — 6 called на 1.27.4, security-гейт 2026-12-15).
 # GOTOOLCHAIN тут перекрывает runner'овский local — все сборки/гейты идут на
 # одном тулчейне с чистым stdlib (голос: runner качает тулчейн при первом запуске).
-export GOTOOLCHAIN := go1.27.4
+export GOTOOLCHAIN := go1.27.5
 # -s -w: strip debug tables — ~14.3MB → ~10-11MB (мало места на встроенных дисках роутеров)
 LDFLAGS := -s -w -X kgate/internal/build.Version=$(VERSION)
 # каталог релизных артефактов (goreleaser-хук разводит свои ipk в отдельный
@@ -105,10 +107,16 @@ clean:
 
 # --- mipsel legacy (KN-1810 / MT7621 / EAEU) --------------------------------
 # Жёсткие пины поля: go1.25+ рантайм замерзает в serve на ядре 4.9-ndm-5
-# (futex_wait, поле 2026-11-30), go1.27 — SIGSEGV на init; рабочий тулчейн
-# для mipsle-бинарей — go1.23.4. sing-box для mipsle готовых musl-бинарей
-# не существует: сборка из исходников (SB_SRC) или локальный файл
-# build/sing-box-mipsle.local (например, снятый с живого роутера).
+# (futex_wait, поле 2026-11-30), go1.27 — SIGSEGV на init; mipsle-пин поднят
+# go1.23.4 -> go1.24.13 (последний патч 1.24-линии: go.mod 1.24.0 требует
+# минимум 1.24). FIELD-TEST REQUIRED at KN-1810 (M1): go1.24 на ядре
+# 4.9-ndm-5 в поле НЕ тестирован — до прогона mipsle-артефакты в поле не
+# выпускать; fallback при замерзании — documented known-limitation (LAN-only
+# posture), решение на M1. go.mod держать на 1.24: фиксы x/crypto (v0.52.0+
+# закрыли 7 CVE, v0.56.0 ещё 2) требуют go 1.25.0+/1.26.0 — недостижимо здесь.
+# sing-box для mipsle готовых musl-бинарей не существует: сборка из исходников
+# (SB_SRC) или локальный файл build/sing-box-mipsle.local (например, снятый
+# с живого роутера).
 # Член payload'а называется kgate-arm64 (deploy Files() ждёт это имя) —
 # mipsle-бинарь кладётся в payload под ним.
 MIPSLE_ENV := CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat
@@ -116,7 +124,7 @@ SB_SRC ?= /root/sing-box-src
 
 build/kgate-mipsle: ensure-empty
 	@mkdir -p build
-	GOTOOLCHAIN=go1.23.4 $(MIPSLE_ENV) go build -ldflags "$(LDFLAGS)" -o build/kgate-mipsle .
+	GOTOOLCHAIN=go1.24.13 $(MIPSLE_ENV) go build -ldflags "$(LDFLAGS)" -o build/kgate-mipsle .
 
 build/sing-box-mipsle:
 	@mkdir -p build
@@ -144,9 +152,10 @@ payload-mipsel-common:
 	@ls -la internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
 # деплойер для ноутбука (amd64) с ВШИТЫМ mipsle-payload: пушится в ветку,
-# запускается в WSL против роутера
+# запускается в WSL против роутера. Хостовый бинарь — ядро 4.9-ndm-5 не
+# касается его рантайма: глобальный GOTOOLCHAIN (go1.27.5), НЕ mipsle-пин.
 build-mipsel: payload-mipsel
-	GOTOOLCHAIN=go1.23.4 CGO_ENABLED=0 go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o kgate-deployer .
+	CGO_ENABLED=0 go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o kgate-deployer .
 
 ipk-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@mkdir -p $(DIST_DIR)
