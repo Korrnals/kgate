@@ -52,13 +52,64 @@ func (d *Daemon) tunTick(logger func(string)) {
 		d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
 	}
 	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
-	// каждый тик; -D+-I дисциплина делает apply детерминированным)
-	if out := sh(killswitchScript4(segs)); strings.HasPrefix(out, "ERR(") {
+	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход
+	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
+	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
+	kill := d.killInput(logger, sh)
+	if out := sh(killswitchScript4(segs, kill)); strings.HasPrefix(out, "ERR(") {
 		logger("tun: " + ksChain4 + " не применилась: " + out)
 	}
-	if out := sh(killswitchScript6(segs)); strings.HasPrefix(out, "ERR(") {
+	if out := sh(killswitchScript6(segs, kill)); strings.HasPrefix(out, "ERR(") {
 		logger("tun: " + ksChain6 + " не применилась: " + out)
 	}
+}
+
+// killInput — discovery kill-слоя (b) на тик (kgate-014, ADR-0002 п.6b):
+// WAN-интерфейс из main default route + ndm-fwmark из ip rule prio 100–105
+// (оба семейства; routes.go discover*). Контракт fail-closed: пустой/неопознанный
+// результат НЕ компенсируется догадкой — исключение остаётся пустым (REJECT
+// без mark-матча накроет и per-device NO-VPN), REJECT при неопознанном WAN
+// не ставится вовсе; каждый вырожденный случай громко логируется один раз
+// на состояние (log-once, паттерн pinWarned), восстановление молчит.
+// run — seam: прод — sh, тесты — фейк.
+func (d *Daemon) killInput(logger func(string), run func(string) string) ksKill {
+	k := ksKill{
+		Wan:   discoverWanIface(run, ipBinFor()),
+		Marks: discoverNdmMarks(run, ipBinFor()),
+	}
+	if k.wanOK() {
+		d.ksClearWarn("wan")
+	} else {
+		reason := "не опознан (main default route пуст или не читается)"
+		if k.Wan == tunIfaceName {
+			reason = "discovery вернул " + tunIfaceName + " — REJECT на tun недопустим"
+		}
+		d.ksWarnOnce(logger, "wan", "tun: kill-слой(b): WAN-интерфейс "+reason+" — REJECT-вербы слоя (b) не ставлю, повтор на следующем тике")
+	}
+	if len(k.Marks) == 0 {
+		d.ksWarnOnce(logger, "marks", "tun: kill-слой(b): ndm-fwmark не обнаружены (ip rule prio 100–105) — исключение пустое: сегментный REJECT накроет и per-device NO-VPN (fail-closed до вердикта пробы M1)")
+	} else {
+		d.ksClearWarn("marks")
+	}
+	return k
+}
+
+// ksWarnOnce / ksClearWarn — log-once per состояние (паттерн pinWarned /
+// routeEngine.warnOnce): аномалия discovery kill-слоя шумит один раз,
+// восстановление молчит.
+func (d *Daemon) ksWarnOnce(logger func(string), key, msg string) {
+	if d.ksKillWarned == nil {
+		d.ksKillWarned = map[string]bool{}
+	}
+	if d.ksKillWarned[key] {
+		return
+	}
+	d.ksKillWarned[key] = true
+	logger(msg)
+}
+
+func (d *Daemon) ksClearWarn(key string) {
+	delete(d.ksKillWarned, key)
 }
 
 // applyGeneratedConfig — валидация и атомарная подмена конфига + рестарт

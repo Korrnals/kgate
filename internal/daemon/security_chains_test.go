@@ -3,6 +3,8 @@ package daemon
 // security_chains_test — контент-ассерты скриптов KILLSWITCH4/6 (kgate-009,
 // ADR-0002 п.6b/8/3): наличие лимитов, REJECT-with, позиция FORWARD,
 // идемпотентность apply×2 и дисциплина 2>/dev/null (глушатся только пробы).
+// kgate-014: kill-направление слоя (b) — ACCEPT -o utkg + REJECT -o WAN
+// с исключением ndm-fwmark (discovery в routes_discovery_test.go).
 
 import (
 	"strings"
@@ -18,6 +20,12 @@ func ksSegs() []tunSegmentInput {
 		{Name: "Guest", Iface: "Bridge2", CIDR4: "192.168.2.0/24",
 			IPv6: model.IPv6Block, Protocols: "all", Split: "geo", RU: "direct"},
 	}
+}
+
+// ksKillInput — канонический kill-вход тестов: WAN опознан (eth3), одна
+// ndm-марка из discovery.
+func ksKillInput() ksKill {
+	return ksKill{Wan: "eth3", Marks: []string{"0x7000000"}}
 }
 
 // assertProbeOnlySilencing — ADR-0002 п.8: в скрипте могут быть приглушены
@@ -43,7 +51,7 @@ func assertProbeOnlySilencing(t *testing.T, script, label string, allowFlushProb
 }
 
 func TestKillswitchScript4_Content(t *testing.T) {
-	script := killswitchScript4(ksSegs())
+	script := killswitchScript4(ksSegs(), ksKillInput())
 	assertProbeOnlySilencing(t, script, "KILLSWITCH4", false)
 
 	for _, frag := range []string{
@@ -64,15 +72,37 @@ func TestKillswitchScript4_Content(t *testing.T) {
 		// оба сегмента
 		"-s 192.168.1.0/24",
 		"-s 192.168.2.0/24",
+		// kill-слой (b) (kgate-014): ACCEPT живого туннеля и REJECT WAN-egress
+		// для той же подсети (kgate-014: ADR-0002 п.6b слой b)
+		"-s 192.168.1.0/24 -o utkg -j ACCEPT",
+		"-s 192.168.1.0/24 -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp-host-prohibited",
+		"-s 192.168.2.0/24 -o utkg -j ACCEPT",
+		"-s 192.168.2.0/24 -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp-host-prohibited",
 	} {
 		if !strings.Contains(script, frag) {
 			t.Errorf("KILLSWITCH4: нет фрагмента %q", frag)
 		}
 	}
+	// kill-пара per сегмент: ACCEPT-ветка строго раньше REJECT-ветки
+	for _, seg := range []string{"192.168.1.0/24", "192.168.2.0/24"} {
+		accept := strings.Index(script, "-s "+seg+" -o utkg -j ACCEPT")
+		reject := strings.Index(script, "-s "+seg+" -o eth3 -m mark")
+		if accept < 0 || reject < 0 || accept > reject {
+			t.Errorf("KILLSWITCH4 %s: kill-REJECT (idx %d) обязан стоять после ACCEPT-ветки (idx %d)", seg, reject, accept)
+		}
+	}
+	// clamp-mss стоит раньше терминального ACCEPT (иначе SYN минует clamp — MTU-чёрная дыра)
+	if clamp := strings.Index(script, "-j TCPMSS"); clamp < 0 || clamp > strings.Index(script, "-o utkg -j ACCEPT") {
+		t.Error("KILLSWITCH4: clamp-mss обязан стоять раньше kill-ACCEPT")
+	}
+	// честный статус kill-слоя в echo
+	if !strings.Contains(script, `killswitch4-applied kill-wan=eth3 ndm-marks=1`) {
+		t.Error("KILLSWITCH4: echo не отражает kill-слой (b)")
+	}
 }
 
 func TestKillswitchScript6_FailFastBlock(t *testing.T) {
-	script := killswitchScript6(ksSegs())
+	script := killswitchScript6(ksSegs(), ksKillInput())
 	assertProbeOnlySilencing(t, script, "KILLSWITCH6", false)
 
 	for _, frag := range []string{
@@ -84,6 +114,9 @@ func TestKillswitchScript6_FailFastBlock(t *testing.T) {
 		"--hashlimit-name kgate_ks6_tcp",
 		"-s fd72:1a2b::/64",
 		"nf_conntrack.max=not-applied",
+		// kill-слой (b) только для tunnel-сегмента с префиксом
+		"-s fd72:1a2b::/64 -o utkg -j ACCEPT",
+		"-s fd72:1a2b::/64 -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp6-adm-prohibited",
 	} {
 		if !strings.Contains(script, frag) {
 			t.Errorf("KILLSWITCH6: нет фрагмента %q", frag)
@@ -99,21 +132,105 @@ func TestKillswitchScript6_FailFastBlock(t *testing.T) {
 	if blockIdx < 0 || limitIdx < 0 || blockIdx > limitIdx {
 		t.Errorf("fail-fast блок (idx %d) обязан стоять раньше лимитов (idx %d)", blockIdx, limitIdx)
 	}
+	// block-сегмент (Guest, без префикса) v6-kill-вербов не получает
+	if strings.Contains(script, "192.168.2.0/24 -o utkg") || strings.Contains(script, "192.168.2.0/24 -o eth3") {
+		t.Error("KILLSWITCH6: block-сегмент получил kill-вербы слоя (b) — он уже убит -i REJECT")
+	}
+}
+
+// TestKillswitchKill_FwmarkExclusion — исключение ndm-fwmark (kgate-014):
+// каждая марка discovery — свой negated -m mark в REJECT-вербе; пустой
+// discovery → вербы без mark-матча (fail-closed: исключение пустое).
+func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
+	segs := ksSegs()
+	kill := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}}
+	script := killswitchScript4(segs, kill)
+	for _, mark := range []string{"0x7000000", "0x7100000"} {
+		if !strings.Contains(script, "-m mark ! --mark "+mark) {
+			t.Errorf("марка %s не попала в kill-REJECT", mark)
+		}
+	}
+	// полное исключение прилетает в верб целиком (обе марки одним фрагментом)
+	if !strings.Contains(script, "-s 192.168.1.0/24 -o eth3"+markExclusion(kill.Marks)+
+		" -j REJECT --reject-with icmp-host-prohibited") {
+		t.Error("kill-REJECT не содержит полное fwmark-исключение")
+	}
+	// марки отсортированы — детерминизм скрипта независимо от порядка discovery
+	if strings.Index(script, "! --mark 0x7000000") > strings.Index(script, "! --mark 0x7100000") {
+		t.Error("марки не отсортированы — скрипт недетерминирован по порядку discovery")
+	}
+
+	// пустой discovery: REJECT-вербы БЕЗ mark-матча (перекроют и NO-VPN —
+	// это и есть fail-closed контракт; WARN у вызывающего, killInput-тест)
+	empty := killswitchScript4(segs, ksKill{Wan: "eth3"})
+	if strings.Contains(empty, "-m mark") {
+		t.Error("пустой discovery дал mark-матч — выдуманное значение недопустимо")
+	}
+	if !strings.Contains(empty, "-s 192.168.1.0/24 -o eth3 -j REJECT --reject-with icmp-host-prohibited") {
+		t.Error("пустой discovery потерял kill-REJECT")
+	}
+}
+
+// TestKillswitchKill_WanDegraded — WAN не опознан/равен tun/не-токен:
+// kill-REJECT не генерится (aim-верб строить нельзя), ACCEPT-ветка живого
+// туннеля остаётся, echo честно говорит none; лимиты (DoS-гард) целы.
+func TestKillswitchKill_WanDegraded(t *testing.T) {
+	segs := ksSegs()
+	for _, kill := range []ksKill{{Wan: ""}, {Wan: tunIfaceName}, {Wan: "eth 3"}} {
+		script := killswitchScript4(segs, kill)
+		if strings.Contains(script, "--reject-with "+ksRejectHost4) {
+			t.Errorf("Wan=%q: kill-REJECT построен при деградированном aim", kill.Wan)
+		}
+		if !strings.Contains(script, "-s 192.168.1.0/24 -o utkg -j ACCEPT") {
+			t.Errorf("Wan=%q: ACCEPT-ветка живого туннеля потеряна", kill.Wan)
+		}
+		if !strings.Contains(script, "killswitch4-applied kill-wan=none") {
+			t.Errorf("Wan=%q: echo не показал деградацию (kill-wan=none)", kill.Wan)
+		}
+	}
+	// деградация kill-слоя не задевает лимитные REJECT (DoS-гард цел)
+	script := killswitchScript4(segs, ksKill{})
+	if strings.Contains(script, " -o eth3 -j REJECT") {
+		t.Error("деградированный Wan дал REJECT на WAN")
+	}
+	if !strings.Contains(script, "--hashlimit-name kgate_ks4_tcp -j REJECT") {
+		t.Error("деградация kill-слоя сломала лимиты (DoS-гард)")
+	}
+}
+
+// TestKillswitchKill_EmptySegments — деградация входа: без сегментов
+// kill-секция пуста (легаси zero-op дисциплина: tunTick не вызывает
+// генераторы вовсе, генератор не выдумывает сегментов).
+func TestKillswitchKill_EmptySegments(t *testing.T) {
+	for _, script := range []string{
+		killswitchScript4(nil, ksKillInput()),
+		killswitchScript6(nil, ksKillInput()),
+	} {
+		if strings.Contains(script, "-o utkg -j ACCEPT") || strings.Contains(script, " -o eth3 -m mark") {
+			t.Error("пустой вход дал kill-вербы")
+		}
+	}
 }
 
 func TestKillswitchApplyIdempotent(t *testing.T) {
 	// apply×2: одинаковый вход = байт-в-байт одинаковый скрипт; форма -N/-D
 	// проб делает повторный shell-apply no-op'ом по созданию/позиции.
 	segs := ksSegs()
-	if s1, s2 := killswitchScript4(segs), killswitchScript4(segs); s1 != s2 {
+	kill := ksKillInput()
+	if s1, s2 := killswitchScript4(segs, kill), killswitchScript4(segs, kill); s1 != s2 {
 		t.Error("KILLSWITCH4: apply×2 дал разные скрипты")
 	}
-	if s1, s2 := killswitchScript6(segs), killswitchScript6(segs); s1 != s2 {
+	if s1, s2 := killswitchScript6(segs, kill), killswitchScript6(segs, kill); s1 != s2 {
 		t.Error("KILLSWITCH6: apply×2 дал разные скрипты")
 	}
 	// перегенерация на изменённом порядке сегментов — детерминизм по имени
-	if s1, s2 := killswitchScript4([]tunSegmentInput{segs[1], segs[0]}), killswitchScript4(segs); s1 != s2 {
+	if s1, s2 := killswitchScript4([]tunSegmentInput{segs[1], segs[0]}, kill), killswitchScript4(segs, kill); s1 != s2 {
 		t.Error("порядок сегментов во входе не должен менять скрипт (sortSegments)")
+	}
+	// порядок марок во входе не должен менять скрипт (markExclusion сортирует)
+	rev := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}}
+	if s1, s2 := killswitchScript4(segs, rev), killswitchScript4(segs, ksKill{Wan: "eth3", Marks: []string{"0x7000000", "0x7100000"}}); s1 != s2 {
+		t.Error("порядок марок во входе не должен менять скрипт")
 	}
 	rm := killswitchRemoveScript()
 	for _, frag := range []string{"-D FORWARD -j KILLSWITCH4", "-X KILLSWITCH4", "-D FORWARD -j KILLSWITCH6", "-X KILLSWITCH6"} {
