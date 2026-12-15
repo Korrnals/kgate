@@ -28,7 +28,7 @@ builds:
     env:
       - CGO_ENABLED=0
       # см. Makefile: единый тулчейн с чистым stdlib (runner держит 1.25.12)
-      - GOTOOLCHAIN=go1.27.3
+      - GOTOOLCHAIN=go1.27.5
     # встраиваем санитизированный payload: релизный бинарь умеет деплоить стек
     tags:
       - kgate_real_payload
