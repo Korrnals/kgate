@@ -986,12 +986,15 @@ func (e *routeEngine) rollbackScript() (string, error) {
 	// поднимет и держит фильтр); мёртв (rollback после kill -9) —
 	// direct-DNAT S99-стиля: host/dns_filter_listen парсит САМ СКРИПТ
 	// (исполняется на роутере, yaml там есть).
-	// Волна 3 P2: проба `pgrep -f "kgate serve"` — голое `pgrep -x kgate` /
-	// `pidof kgate` матчило и САМ CLI-процесс, исполняющий rollback
-	// (cmdline «kgate routes rollback», то же имя бинарника) → мёртвый демон
-	// классифицировался живым → deny-REDIRECT в пустоту. -f матчит полный
-	// cmdline: демон («kgate serve -c …») — да, CLI — нет.
-	b.WriteString("if pgrep -f \"kgate serve\" >/dev/null 2>&1; then\n")
+	// Волна 3 P2: проба `pgrep -f` — голое `pgrep -x kgate` / `pidof kgate`
+	// матчило и САМ CLI-процесс, исполняющий rollback (cmdline «kgate routes
+	// rollback», то же имя бинарника) → мёртвый демон классифицировался
+	// живым → deny-REDIRECT в пустоту. -f матчит полный cmdline; волна 4 P3:
+	// якорь ^ + канонический путь демона — незаякоренный substring «kgate
+	// serve» матчит и ЧУЖИЕ cmdline (эмпирически подтверждённая ложная
+	// «живость»). Путь каноничен: deploy ставит бинарник в /opt/sbin/kgate
+	// (S99kgate:3 DAEMON).
+	b.WriteString("if pgrep -f \"^/opt/sbin/kgate serve\" >/dev/null 2>&1; then\n")
 	b.WriteString(dnsFilterIptablesScript(portOfListen(e.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
 	b.WriteString("\nelse\n")
 	b.WriteString(rollbackDirectDNSScript())

@@ -162,11 +162,13 @@ func TestRollbackScript_TailByDaemonLiveness(t *testing.T) {
 	s := rollbackTestScript(t)
 
 	// (a) развилка по живости демона: обе формы в скрипте, выбор на роутере.
-	// Волна 3 P2: проба — pgrep -f "kgate serve"; голое pgrep -x kgate /
-	// pidof kgate матчило САМ CLI-процесс, исполняющий rollback (cmdline
-	// «kgate routes rollback») → мёртвый демон классифицировался живым.
-	if !strings.Contains(s, `pgrep -f "kgate serve" >/dev/null 2>&1`) {
-		t.Error(`rollback: нет пробы pgrep -f "kgate serve" — CLI-процесс сам матчится голым pgrep -x kgate`)
+	// Волна 3 P2: проба — pgrep -f; голое pgrep -x kgate / pidof kgate
+	// матчило САМ CLI-процесс, исполняющий rollback (cmdline «kgate routes
+	// rollback») → мёртвый демон классифицировался живым. Волна 4 P3: якорь
+	// ^ + канонический путь — незаякоренный substring «kgate serve» матчит
+	// чужие cmdline (ложная «живость»); путь каноничен (S99kgate:3 DAEMON).
+	if !strings.Contains(s, `pgrep -f "^/opt/sbin/kgate serve" >/dev/null 2>&1`) {
+		t.Error(`rollback: нет якорной пробы pgrep -f "^/opt/sbin/kgate serve" — substring-матч чужих cmdline даёт ложную живость`)
 	}
 	if strings.Contains(s, "pgrep -x kgate") || strings.Contains(s, "pidof kgate") {
 		t.Error("rollback: осталась голая проба pgrep -x/pidof kgate — матчит сам CLI-процесс rollback")
