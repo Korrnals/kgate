@@ -16,6 +16,7 @@ import (
 
 	"kgate/internal/certs"
 	"kgate/internal/model"
+	"kgate/internal/policy"
 )
 
 // Payload объявлен в deploy_stub.go (по умолчанию: 45B заглушка) и
@@ -26,11 +27,21 @@ import (
 // stack would be left broken — refuse loudly instead.
 func payloadIsPlaceholder() bool { return len(Payload) < 1<<20 }
 
+// transport — ssh-поверхность Runner: seam для тестов стадий (каскад-2).
+// Мок подменяет ТОЛЬКО транспорт; консольная механика step/upload и счётчик
+// failures остаются продовыми — тесты проверяют честность самой механики.
+// Прод — *sshRunner.
+type transport interface {
+	run(script string) (string, error)
+	ptyRun(script string) (string, error)
+	upload(data []byte, remoteCmd string) error
+}
+
 type Runner struct {
 	c        *model.Config
 	dry      bool
 	color    bool
-	ssh      *sshRunner
+	ssh      transport
 	failures int
 }
 
@@ -265,20 +276,31 @@ func (r *Runner) NDM() {
 	serverIP := r.serverIPOrFatal()
 	fmt.Println("→ deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
 	r.step("ndm-commands.sh идемпотентным прогоном", `{ test -f /opt/etc/ndm-commands.sh || { echo "ndm-commands.sh missing — run kgate files first"; exit 1; }; KGATE_SERVER_IP="`+serverIP+`" sh /opt/etc/ndm-commands.sh 2>&1; }`)
-	// standby-default verify (field 2026-12-05, инвертировано): маршрут
-	// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
-	// standby (глобальный дефолт = ISP), а без него таблица политики VPN
-	// остаётся без дефолта и привязанные устройства уходят в чёрную дыру
-	// (live-воспроизведение на KN-1810: привязал ПК — связь пропала).
-	// set -e (wave-2 F2)
-	r.step("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
+	// Presence-гейт ПЕРВЫМ (каскад-2, P1 — двойное подтверждение Code+Design):
+	// поле «компонент Клиент прокси не докачался» (EAEU-облако компонентов за
+	// DNS/ТСПУ-подменой провайдера). Прежний безусловный verify standby ронял
+	// ВЕСЬ деплой ДО best-effort установки компонента: без Proxy0 верб
+	// `ip route 0.0.0.0/0 Proxy0` маршрут не создаёт. Fallback-режим демона
+	// (iptables :1081) легитимен и задокументирован — отсутствие Proxy0 =
+	// громкий WARN + skip verify, а не провал деплоя.
+	probe := r.step("проба интерфейса Proxy0 (presence-гейт)", `ndmc -c "show interface Proxy0"`)
+	if proxy0Missing(probe) {
+		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.mark(true))
+		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
+	} else {
+		// standby-default verify (field 2026-12-05, инвертировано): маршрут
+		// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
+		// standby (глобальный дефолт = ISP), а без него таблица политики VPN
+		// остаётся без дефолта и привязанные устройства уходят в чёрную дыру
+		// (live-воспроизведение на KN-1810: привязал ПК — связь пропала).
+		// Verify только при существующем Proxy0; неубедительная проба
+		// (пустой вывод/мусор транспорта) НЕ считается отсутствием —
+		// verify остаётся (fail-closed как прежде).
+		// set -e (wave-2 F2)
+		r.step("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
 ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
 echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`)
-	// Proxy0 verify (field 2026-12-05: компонент «Клиент прокси» может не
-	// скачаться — EAEU-облако компонентов за DNS/ТСПУ-подменой провайдера).
-	// Шаг информационный: отсутствие Proxy0 = fallback-режим демона, деплой
-	// не фейлится.
-	r.step("верификация Proxy0", `if ndmc -c "show interface Proxy0" 2>&1 | grep -qE "unable to find Proxy0|unsupported interface type"; then echo "PROXY0-MISSING: компонент ndm «Клиент прокси» не установлен — демон перейдёт в fallback (iptables :1081)"; else echo "Proxy0 present"; fi`)
+	}
 	// best-effort доставка компонента: manifest refresh + queue + commit.
 	// Докачка идёт фоном и применяется при следующем ребуте роутера; на
 	// ТСПУ-провайдерах канал может быть закрыт — шаг не фейлится.
@@ -408,6 +430,17 @@ func platformDetectKnown(out string) bool {
 		return true
 	}
 	return false
+}
+
+// proxy0Missing — вердикт presence-пробы интерфейса Proxy0 (каскад-2, P1).
+// Echo ndmc "unable to find Proxy0" / "unsupported interface type" = компонент
+// «Клиент прокси» не установлен: fallback-режим демона легитимен (P1).
+// Всё остальное — неубедительная проба (пустой вывод, мусор, ANSI/обрыв
+// транспорта) — НЕ считается отсутствием: verify остаётся (fail-closed).
+func proxy0Missing(out string) bool {
+	o := strings.ToLower(policy.StripANSI(out))
+	return strings.Contains(o, "unable to find proxy0") ||
+		strings.Contains(o, "unsupported interface type")
 }
 
 func (r *Runner) Destroy() {
