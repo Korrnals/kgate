@@ -1082,8 +1082,10 @@ func TestRouteEngineSweepTailCharsetBarrier(t *testing.T) {
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
 	e.rebuild(logs.add)
-	if f.rulePresent(famV4, prefTun, "from 10.9.9.0/24") {
-		t.Error("не-токен хвост обязан пропускаться (skip+WARN), del-верб с ним не строится")
+	// skip = правило ОСТАЁТСЯ в ядре (del-верб с не-токеном не строится),
+	// WARN — каждый тик до ручной уборки
+	if !f.rulePresent(famV4, prefTun, "from 10.9.9.0/24") {
+		t.Error("не-токен правило не должно сниматься — хвост не проходит charset-барьер")
 	}
 	if !f.rulePresent(famV4, prefTun, "from 192.168.1.0/24 lookup "+tblTunV4) {
 		t.Error("свои правила не применились из-за пропуска чужого не-токена")
