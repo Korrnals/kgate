@@ -1071,3 +1071,24 @@ func TestDNSDirectIptablesScript_CustomListenPort(t *testing.T) {
 		t.Errorf("restore потерял дефолтный порт 5399: %s", s)
 	}
 }
+
+// ---- P2-21: sweep не воспроизводит не-токен хвост живого правила в del-верб ----
+
+func TestRouteEngineSweepTailCharsetBarrier(t *testing.T) {
+	f := newFakeIP()
+	f.addrs["Bridge0"] = testAddrs
+	// чужое правило НАШЕМ приоритете с внешне-неконсервативным хвостом
+	f.rules = append(f.rules, ruleRow{famV4, prefTun, "from 10.9.9.0/24 lookup 5401; rm -rf"})
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
+	e.rebuild(logs.add)
+	if f.rulePresent(famV4, prefTun, "from 10.9.9.0/24") {
+		t.Error("не-токен хвост обязан пропускаться (skip+WARN), del-верб с ним не строится")
+	}
+	if !f.rulePresent(famV4, prefTun, "from 192.168.1.0/24 lookup "+tblTunV4) {
+		t.Error("свои правила не применились из-за пропуска чужого не-токена")
+	}
+	if !logs.has("не похож на ip-токен") {
+		t.Errorf("нет WARN о пропущенном правиле: %v", logs.lines)
+	}
+}
