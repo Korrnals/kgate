@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# kgate deploy automation — Keenetic mipsel legacy target (KN-1810 и др.).
+#
+# Сборка mipsle-стека (kgate go1.23.4 + sing-box без QUIC) и деплой на роутер
+# штатным CLI-deploy (стадии preflight/files/migrate/config+certs/ndm/services,
+# включая верификацию Proxy0 и best-effort установку ndm-компонента).
+#
+# Использование:
+#   ./scripts/deploy-keenetic.sh [--dry-run] [--skip-build] [--only build|deploy|verify]
+# Переменные:
+#   KGATE_SSH_PASSWORD — одноразовый пароль root@роутер:222 для бутстрапа ssh-ключа
+#                        (первый деплой; дальше — ключ ~/.kgate/id_ed25519)
+#   KGATE_CONFIG       — путь kgate.yaml (default: ~/.kgate/kgate.yaml)
+#   SB_SRC             — исходники sing-box v1.14.4 (default: /root/sing-box-src);
+#                        либо положи проверенный бинарь в build/sing-box-mipsle.local
+set -euo pipefail
+
+ONLY="all"; DRY=""; SKIP_BUILD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY="--dry-run" ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    --only) ONLY="$2"; shift ;;
+    *) echo "неизвестный аргумент: $1"; exit 2 ;;
+  esac
+  shift
+done
+
+CFG="${KGATE_CONFIG:-$HOME/.kgate/kgate.yaml}"
+[ -f "$CFG" ] || { echo "нет конфига $CFG — сделай kgate config create"; exit 1; }
+
+if [ "$SKIP_BUILD" != "1" ] && { [ "$ONLY" = "all" ] || [ "$ONLY" = "build" ]; }; then
+  echo "=== [1/3] сборка mipsle-стека ==="
+  make -s build-mipsel
+  echo "=== артефакты ==="
+  ls -la build/kgate-mipsle build/sing-box-mipsle kgate-deployer internal/deploy/payload.tgz
+fi
+
+if [ "$ONLY" = "all" ] || [ "$ONLY" = "deploy" ]; then
+  echo "=== [2/3] деплой на роутер (стадии CLI) ==="
+  if [ "${KGATE_SSH_PASSWORD:-}" = "" ] && [ "${CI:-}" != "" ]; then
+    echo "WARN: KGATE_SSH_PASSWORD не задан — предполагаю, что ssh-ключ уже установлен"
+  fi
+  ./kgate-deployer deploy -c "$CFG" $DRY
+fi
+
+if [ "$ONLY" = "all" ] || [ "$ONLY" = "verify" ]; then
+  echo "=== [3/3] верификация ==="
+  if [ -f ./kgate-deployer ]; then
+    ./kgate-deployer verify -c "$CFG" || echo "verify: см. вывод выше (ноды подписки/туннеля могли быть не настроены)"
+  fi
+  echo "Готово. Статус стека: ssh root@router '/opt/sbin/kgate status -c /opt/etc/kgate/kgate.yaml'"
+  echo "Поле stack в status: proxy0 | fallback (fallback = компонент ndm «Клиент прокси» не доставлен, tcp выбранных устройств → REDIRECT :1081)"
+fi

@@ -25,3 +25,4 @@ dist/
 
 # лаба OpenWrt (podman): артефакты прогонов
 lab/work/
+kgate-deployer

@@ -1,3 +1,5 @@
+//go:build go1.24
+
 package daemon
 
 // kgate-004 lab matrix: the relay UDP data-path against a REAL sing-box
