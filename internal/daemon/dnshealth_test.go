@@ -15,6 +15,10 @@ import (
 	"kgate/internal/model"
 )
 
+// testSPKIPin — валидная spki-форма (43 base64 + '=') для фикстур remediation:
+// каскад-2 требует пин на dot/doh-плечах remediation.
+func testSPKIPin() string { return "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
+
 // healthNDM — фейковый ndm: running-config как набор строк + журнал вербов с
 // реальным применением (add/no-формы мутируют текст). reject — ручной
 // отказо-предикат (syntax-класс/транзиент).
@@ -273,10 +277,11 @@ func TestDNSRemediation_ReplaceBeforeRemove(t *testing.T) {
 
 // Инвариант через ВСЕ протоколы: udp-запись снимается, пока живо DoT-плечо;
 // при мёртвом DoT (в rc) и живом udp (не в rc) всё симметрично.
+// (каскад-2: DoT-плечо несёт spki — remediation-плечи dot/doh требуют пина.)
 func TestDNSRemediation_CrossProtoLastHealthy(t *testing.T) {
 	ups := []model.DNSUpstream{
-		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},   // DoT-плечо живо
-		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2}, // udp нездоров
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1, SPKI: testSPKIPin()}, // DoT-плечо живо
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2},                    // udp нездоров
 	}
 	ndm := newHealthNDM("ip name-server 77.88.8.8\nip route 0.0.0.0/0 ISP\n")
 	m := newTestMonitor(t, ups, ndm, func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
@@ -291,7 +296,7 @@ func TestDNSRemediation_CrossProtoLastHealthy(t *testing.T) {
 	for _, v := range ndm.verbs {
 		found[v] = true
 	}
-	if !found["dns-proxy tls upstream 1.1.1.1 853"] || !found["no ip name-server 77.88.8.8"] {
+	if !found["dns-proxy tls upstream 1.1.1.1 853 spki "+testSPKIPin()] || !found["no ip name-server 77.88.8.8"] {
 		t.Fatalf("cross-proto remediation не состоялась: verbs=%v", ndm.verbs)
 	}
 	got := ndm.show()
@@ -359,9 +364,10 @@ func TestDNSRemediation_Idempotent(t *testing.T) {
 // Fail-loud на syntax-класс: ndm отклонил DoT-верб формой (parse error —
 // класс error[7405602]) → громкий лог + manage unsupported в статусе;
 // udp-семейство продолжает управляться.
+// (каскад-2: DoT-плечо несёт spki — remediation-плечи dot/doh требуют пина.)
 func TestDNSRemediation_SyntaxErrorFailLoud(t *testing.T) {
 	ups := []model.DNSUpstream{
-		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1, SPKI: testSPKIPin()},
 		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2},
 	}
 	ndm := newHealthNDM("ip route 0.0.0.0/0 ISP\n")

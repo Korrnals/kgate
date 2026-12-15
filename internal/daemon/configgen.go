@@ -260,10 +260,24 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
 			final = tag
 		}
 	}
-	cfg["dns"] = map[string]any{"servers": servers, "final": final}
+	// merge-семантика (каскад-2): kgate владеет ТОЛЬКО servers+final — прочие
+	// ключи секции dns скелета/подписки (cache, independent_cache, …)
+	// сохраняются. Прежняя форма стирала секцию целиком под два ключа.
+	dns, _ := cfg["dns"].(map[string]any)
+	if dns == nil {
+		dns = map[string]any{}
+	}
+	dns["servers"] = servers
+	dns["final"] = final
+	cfg["dns"] = dns
 	if route, ok := cfg["route"].(map[string]any); ok {
-		if ddr, ok := route["default_domain_resolver"].(map[string]any); ok {
+		switch ddr := route["default_domain_resolver"].(type) {
+		case map[string]any:
 			ddr["server"] = final
+		case string:
+			// строковая форма (тег старого сервера) — приводим к map-форме:
+			// dangling-тег заменённого dns-секции недопустим (check отверг бы)
+			route["default_domain_resolver"] = map[string]any{"server": final}
 		}
 	}
 }
