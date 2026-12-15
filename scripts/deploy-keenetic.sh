@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kgate deploy automation — Keenetic mipsel legacy target (KN-1810 и др.).
 #
-# Сборка mipsle-стека (kgate go1.23.4 + sing-box без QUIC) и деплой на роутер
+# Сборка mipsle-стека (kgate go1.24.13 + sing-box без QUIC) и деплой на роутер
 # штатным CLI-deploy (стадии preflight/files/migrate/config+certs/ndm/services,
 # включая верификацию Proxy0 и best-effort установку ndm-компонента).
 #

@@ -179,15 +179,15 @@ KGATE_SERVER_IP=203.0.113.10 sh /opt/etc/ndm-commands.sh
 - **opkg-фид для mipsel**: `ARCH_FILTER=mipsel-3.4 scripts/build-feed.sh dist feed-mipsel`
   — индекс и пакеты публикуются рядом с aarch64-фидом (каталогом);
 - **деплойер**: `scripts/deploy-keenetic.sh` — собирает mipsle-стек
-  (kgate на go1.23.4 + движок) и прогоняет штатный CLI-deploy (полный путь,
+  (kgate на go1.24.13 + движок) и прогоняет штатный CLI-deploy (полный путь,
   включая mTLS-серты и ndm-стадию с верификацией Proxy0);
 - **свой движок**: положи проверенный бинарь в `build/sing-box-mipsle.local`
   (приоритет над скачиванием) — способ для устройства с уже живым стеком.
 
 Отличия от aarch64-пути: sing-box — официальный mipsle-softfloat-бинарь
 (статический, полный набор тегов; QUIC-протоколы не считать рабочими —
-`subscription.drop_protocols`), kgate — сборка go1.23.4 (go1.25+ замерзает
-на ndm-ядре), ARCH-токен пакета `mipsel-3.4`. Пакет ставит те же пути
+`subscription.drop_protocols`), kgate — сборка go1.24.13 (go1.25+ замерзает
+на ndm-ядре; 1.24 в поле не тестирована — field-test M1), ARCH-токен пакета `mipsel-3.4`. Пакет ставит те же пути
 (`/opt/sbin`, `/opt/etc`), тот же `S99kgate` и тот же ndm-скрипт —
 поле-уроки KN-1810 (route-pins через шлюз, Proxy0 до политик,
 standby-дефолт) входят в общий ndm-commands.sh.
