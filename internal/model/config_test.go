@@ -1,10 +1,14 @@
 package model
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"kgate/internal/policy"
 )
 
 func TestExpandHomesTildePaths(t *testing.T) {
@@ -199,5 +203,477 @@ func TestDNSAAAAEnvOverride(t *testing.T) {
 	}
 	if c.DNS.AAAA != "deny" {
 		t.Fatalf("env KGATE_DNS_AAAA не применился: aaaa = %q", c.DNS.AAAA)
+	}
+}
+
+// --- ADR-0002 п. 1–4, 14: dual-stack routing-матрица (kgate-007) -----------
+
+// repoRoot — корень репо относительно этого файла (internal/model → вверх
+// две ступени), для легаси-фикстур.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller не сработал — не найти легаси-фикстуры")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+}
+
+// (1) Легаси-конфиги владельца валидны БАЙТ-В-БАЙТ: точные байты файлов
+// парсятся и валидируются без единой правки схемы. examples/kgate.yaml.example
+// трекается (policies/dns секции в нём закомментированы — пустая декларация);
+// владельческий kgate.yaml в корне НЕ трекается (gitignore) — на машинах без
+// него тест честно пропускается. Содержимое владельческого файла (адреса,
+// mac, пути) наружу не выводится — только шейп-ассерты.
+func TestLoadLegacyFixturesByteForByte(t *testing.T) {
+	root := repoRoot(t)
+	example := filepath.Join(root, "examples", "kgate.yaml.example")
+	c, err := Load(example)
+	if err != nil {
+		t.Fatalf("легаси-пример %s не парсится: %v", example, err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("легаси-пример отклонён валидатором: %v", err)
+	}
+	if len(c.Policies.Segments) != 0 || len(c.Policies.Devices) != 0 {
+		t.Fatalf("легаси-пример без секций policies не должен давать привязок: %+v", c.Policies)
+	}
+	if c.DNS.AAAA != "" || c.Tun.KillSwitch != KillSwitchStrict || c.Policies.IPv6.Mode != IPv6Block {
+		t.Fatalf("дефолты сломаны на легаси-примере: aaaa=%q kill_switch=%q mode=%q",
+			c.DNS.AAAA, c.Tun.KillSwitch, c.Policies.IPv6.Mode)
+	}
+
+	owner := filepath.Join(root, "kgate.yaml")
+	if _, statErr := os.Stat(owner); statErr != nil {
+		t.Skipf("владельческий kgate.yaml отсутствует (не трекается git'ом) — пропускаю")
+	}
+	c2, err := Load(owner)
+	if err != nil {
+		t.Fatalf("владельческий kgate.yaml не парсится байт-в-байт: %v", err)
+	}
+	if err := c2.Validate(); err != nil {
+		t.Fatalf("владельческий kgate.yaml отклонён валидатором: %v", err)
+	}
+	for seg, pol := range c2.Policies.Segments {
+		bind, ok := c2.Policies.SegmentBindings[seg]
+		if !ok || bind.Policy != pol {
+			t.Fatalf("вьюхи сегмента %q разошлись: легаси=%q, union=%+v", seg, pol, bind)
+		}
+		if bind.IPv6 != IPv6Inherit {
+			t.Fatalf("легаси-строковая форма %q должна дать ipv6=inherit, получено %q", seg, bind.IPv6)
+		}
+		if bind.Protocols != "" || bind.Split != "" || bind.RU != "" {
+			t.Fatalf("легаси-строковая форма %q задала routing-оси: %+v", seg, bind)
+		}
+	}
+	for i, d := range c2.Policies.Devices {
+		if !policy.ValidMAC(d.MAC) {
+			t.Fatalf("device[%d] легаси-конфига потерял mac: %q", i, d.MAC)
+		}
+		if d.Protocols != "" || d.Split != "" || d.RU != "" {
+			t.Fatalf("легаси-устройство[%d] задало оверрайды: %+v", i, d)
+		}
+	}
+}
+
+// (2) Строковая форма сегмента = легаси {policy, ipv6: inherit}: обе вьюхи
+// согласованы, оси пусты до Effective*.
+func TestSegmentStringFormUnion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "policies:\n  segments:\n    Home: VPN\n  devices:\n    - mac: \"54:AE:BC:9C:DE:BF\"\n      policy: NO-VPN\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Policies.Segments["Home"] != "VPN" {
+		t.Fatalf("легаси-вьюха = %v", c.Policies.Segments)
+	}
+	bind := c.Policies.SegmentBindings["Home"]
+	if bind.Policy != "VPN" || bind.IPv6 != IPv6Inherit {
+		t.Fatalf("строковая форма = %+v, want {VPN, inherit}", bind)
+	}
+	if c.Policies.Devices[0].Protocols != "" || c.Policies.Devices[0].Split != "" || c.Policies.Devices[0].RU != "" {
+		t.Fatalf("легаси-устройство получило оверрайды: %+v", c.Policies.Devices[0])
+	}
+	// наследование: inherit на сегменте → глобальный mode (дефолт block)
+	if got := c.Policies.EffectiveIPv6("Home"); got != IPv6Block {
+		t.Fatalf("EffectiveIPv6(Home) = %q, want block (дефолт)", got)
+	}
+	// дефолты осей применяются в Effective*, сырые поля пусты
+	if got := c.Policies.EffectiveProtocols("", "Home"); got != ProtocolsAll {
+		t.Fatalf("EffectiveProtocols = %q, want all", got)
+	}
+	if got := c.Policies.EffectiveSplit("", "Home"); got != SplitGeo {
+		t.Fatalf("EffectiveSplit = %q, want geo", got)
+	}
+	if got := c.Policies.EffectiveRU("", "Home"); got != RUDirect {
+		t.Fatalf("EffectiveRU = %q, want direct", got)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("строковая форма отклонена: %v", err)
+	}
+}
+
+// (3) Объектная форма сегмента: полная матрица комбинаций осей — валидные
+// проходят с точным round-trip, конфликтные (ru × split: off) отвергаются
+// разбором. Политика VPN (не-исключение) — конфликты NO-VPN отдельно.
+func TestSegmentObjectFormAxisMatrix(t *testing.T) {
+	for _, ipv6 := range []string{"inherit", "tunnel", "block"} {
+		for _, proto := range []string{"all", "tcp", "udp"} {
+			for _, split := range []string{"geo", "off"} {
+				for _, ru := range []string{"", "direct", "tunnel"} {
+					conflict := split == SplitOff && ru != ""
+					name := fmt.Sprintf("ipv6=%s/protocols=%s/split=%s/ru=%s", ipv6, proto, split, ru)
+					t.Run(name, func(t *testing.T) {
+						path := filepath.Join(t.TempDir(), "kgate.yaml")
+						body := fmt.Sprintf("policies:\n  segments:\n    Home:\n      policy: VPN\n      ipv6: %s\n      protocols: %s\n      split: %s\n", ipv6, proto, split)
+						if ru != "" {
+							body += fmt.Sprintf("      ru: %s\n", ru)
+						}
+						if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						c, err := Load(path)
+						if conflict {
+							if err == nil {
+								t.Fatalf("ru=%q при split: off должен отвергаться разбором", ru)
+							}
+							if !strings.Contains(err.Error(), "split: off") {
+								t.Fatalf("ошибка %v не называет конфликт ru×split: off", err)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("валидная комбинация отвергнута: %v", err)
+						}
+						sp := c.Policies.SegmentBindings["Home"]
+						if sp.IPv6 != ipv6 || sp.Protocols != proto || sp.Split != split || sp.RU != ru {
+							t.Fatalf("round-trip сломан: %+v", sp)
+						}
+						if c.Policies.Segments["Home"] != "VPN" {
+							t.Fatalf("легаси-вьюха не получила политику: %v", c.Policies.Segments)
+						}
+						if err := c.Validate(); err != nil {
+							t.Fatalf("валидная комбинация отклонена валидатором: %v", err)
+						}
+						// Effective* отражают заданные оси; ipv6 inherit/"" резолвится
+						// в глобальный mode (дефолт block, глобального mode тут нет)
+						wantIPv6 := ipv6
+						if wantIPv6 == IPv6Inherit {
+							wantIPv6 = IPv6Block
+						}
+						if got := c.Policies.EffectiveIPv6("Home"); got != wantIPv6 {
+							t.Fatalf("EffectiveIPv6 = %q, want %q", got, wantIPv6)
+						}
+						if got := c.Policies.EffectiveProtocols("", "Home"); got != proto {
+							t.Fatalf("EffectiveProtocols = %q, want %q", got, proto)
+						}
+						if got := c.Policies.EffectiveSplit("", "Home"); got != split {
+							t.Fatalf("EffectiveSplit = %q, want %q", got, split)
+						}
+						wantRU := ru
+						if wantRU == "" {
+							wantRU = RUDirect
+						}
+						if got := c.Policies.EffectiveRU("", "Home"); got != wantRU {
+							t.Fatalf("EffectiveRU = %q, want %q", got, wantRU)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// (4) Наследование и оверрайды: явное значение сильнее наследования;
+// устройство переопределяет ось сегмента только если поле задано;
+// v6-ось — сегмент → глобальный mode (устройств в v6 нет, anti-scope п. 11).
+func TestInheritanceAndOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := `
+policies:
+  ipv6:
+    mode: tunnel
+  segments:
+    Home:
+      policy: VPN
+      ipv6: block
+      protocols: udp
+    Guests:
+      policy: NO-VPN
+    Office: VPN
+  devices:
+    - mac: "54:AE:BC:9C:DE:BF"
+      policy: VPN
+      protocols: tcp
+      ru: tunnel
+    - mac: "34:F3:9A:B5:13:19"
+      policy: VPN
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// v6: явная ось сегмента сильнее глобального mode
+	if got := c.Policies.EffectiveIPv6("Home"); got != IPv6Block {
+		t.Fatalf("явный block сегмента перекрыт глобальным tunnel: %q", got)
+	}
+	if got := c.Policies.EffectiveIPv6("Office"); got != IPv6Tunnel {
+		t.Fatalf("inherit сегмента должен уйти в глобальный tunnel: %q", got)
+	}
+	// NO-VPN-сегмент без routing-осей (исключение без матрицы) валиден
+	if err := c.Validate(); err != nil {
+		t.Fatalf("NO-VPN без routing-осей отклонён: %v", err)
+	}
+	// protocols: устройство tcp перекрывает сегментную udp...
+	if got := c.Policies.EffectiveProtocols("54:ae:bc:9c:de:bf", "Home"); got != ProtocolsTCP {
+		t.Fatalf("оверрайд устройства потерян: %q", got)
+	}
+	// ...и сегментную ось all на Office (устройство без своей оси = inherit)
+	if got := c.Policies.EffectiveProtocols("34:f3:9a:b5:13:19", "Home"); got != ProtocolsUDP {
+		t.Fatalf("inherit устройства должен взять ось сегмента: %q", got)
+	}
+	if got := c.Policies.EffectiveProtocols("34:f3:9a:b5:13:19", "Office"); got != ProtocolsAll {
+		t.Fatalf("пустые оси устройства и сегмента = дефолт all: %q", got)
+	}
+	// ru: устройство tunnel; сегмент не задан → дефолт direct у другого узла
+	if got := c.Policies.EffectiveRU("54:ae:bc:9c:de:bf", "Office"); got != RUTunnel {
+		t.Fatalf("оверрайд ru устройства потерян: %q", got)
+	}
+	if got := c.Policies.EffectiveRU("34:f3:9a:b5:13:19", "Office"); got != RUDirect {
+		t.Fatalf("дефолт ru = direct: %q", got)
+	}
+	// split: устройства не задают → сегмент/дефолт
+	if got := c.Policies.EffectiveSplit("54:ae:bc:9c:de:bf", "Home"); got != SplitGeo {
+		t.Fatalf("дефолт split = geo: %q", got)
+	}
+	// устройство вне декларации → сегмент → дефолт
+	if got := c.Policies.EffectiveProtocols("aa:bb:cc:dd:ee:ff", "Home"); got != ProtocolsUDP {
+		t.Fatalf("нет устройства — должна работать ось сегмента: %q", got)
+	}
+}
+
+// (5) Строгие ошибки схемы: неизвестные подполя и структурные конфликты —
+// на разборе (Load), перечисления значений — на валидации (Config.Validate).
+func TestStrictSchemaErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		stage   string // "load" — ошибка разбора, "validate" — ошибка валидации
+		wantErr string
+	}{
+		{"unknown segment subfield", "policies:\n  segments:\n    Home:\n      policy: VPN\n      ipvs: tunnel\n", "load", "неизвестное поле"},
+		{"unknown device subfield", "policies:\n  devices:\n    - mac: \"54:AE:BC:9C:DE:BF\"\n      policy: VPN\n      mode6: x\n", "load", "неизвестное поле"},
+		{"ipv6 on device forbidden", "policies:\n  segments:\n    Home: VPN\n  devices:\n    - mac: \"54:AE:BC:9C:DE:BF\"\n      policy: VPN\n      ipv6: tunnel\n", "load", "ipv6 на устройстве запрещено"},
+		{"NO-VPN segment with routing axis", "policies:\n  segments:\n    Guests:\n      policy: NO-VPN\n      split: off\n", "load", "исключает сегмент из туннеля целиком"},
+		{"none segment with routing axis", "policies:\n  segments:\n    Guests:\n      policy: none\n      protocols: tcp\n", "load", "исключает сегмент из туннеля целиком"},
+		{"NO-VPN device with routing axis", "policies:\n  devices:\n    - mac: \"54:AE:BC:9C:DE:BF\"\n      policy: NO-VPN\n      ru: tunnel\n", "load", "исключает устройство из туннеля целиком"},
+		{"segment ru x split off", "policies:\n  segments:\n    Home:\n      policy: VPN\n      split: off\n      ru: direct\n", "load", "split: off"},
+		{"device ru x split off", "policies:\n  devices:\n    - mac: \"54:AE:BC:9C:DE:BF\"\n      policy: VPN\n      split: off\n      ru: tunnel\n", "load", "split: off"},
+		{"bad ipv6 enum", "policies:\n  segments:\n    Home:\n      policy: VPN\n      ipv6: tunel\n", "validate", "разрешены inherit|tunnel|block"},
+		{"bad protocols enum", "policies:\n  segments:\n    Home:\n      policy: VPN\n      protocols: icmp\n", "validate", "разрешены all|tcp|udp"},
+		{"bad split enum", "policies:\n  segments:\n    Home:\n      policy: VPN\n      split: geoip\n", "validate", "разрешены geo|off"},
+		{"bad ru enum", "policies:\n  segments:\n    Home:\n      policy: VPN\n      ru: home\n", "validate", "разрешены direct|tunnel"},
+		{"bad global mode", "policies:\n  ipv6:\n    mode: tunel\n", "validate", "policies.ipv6.mode"},
+		{"bad kill_switch", "tun:\n  kill_switch: off\n", "validate", "tun.kill_switch"},
+		{"dup tun segment", "tun:\n  segments:\n    - Home\n    - Home\n", "validate", "дважды"},
+		{"unsafe tun name", "tun:\n  segments:\n    - \"Home; reboot\"\n", "validate", "tun.segments"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "kgate.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load(path)
+			if tc.stage == "load" {
+				if err == nil {
+					t.Fatalf("ожидается ошибка разбора, конфиг принят")
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ошибка %v не содержит %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("на разборе не должно быть ошибки: %v", err)
+			}
+			err = c.Validate()
+			if err == nil {
+				t.Fatalf("ожидается ошибка валидации")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ошибка %v не содержит %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Строковая форма устройства парсится (union), но mac негде взять —
+// валидатор даёт направляющее сообщение.
+func TestDeviceStringFormNeedsMAC(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte("policies:\n  devices:\n    - NO-VPN\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("строковая форма устройства должна разбираться (union): %v", err)
+	}
+	if c.Policies.Devices[0].Policy != "NO-VPN" {
+		t.Fatalf("политика строковой формы потеряна: %+v", c.Policies.Devices[0])
+	}
+	err = c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "строковая форма задаёт только политику") {
+		t.Fatalf("ожидается направляющая ошибка про mac, получено: %v", err)
+	}
+}
+
+// Перечень политик не расширяется: VPN|NO-VPN|none; канонический сэнтинел
+// unbind — нижнерегистровый "none" из policy.ValidPolicies().
+func TestPolicyEnumNotExtended(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte("policies:\n  segments:\n    Home:\n      policy: none\n    Office: VPN\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("политика none (unbind) должна проходить: %v", err)
+	}
+	if c.Policies.Segments["Home"] != policy.PolicyNone {
+		t.Fatalf("легаси-вьюха потеряла none: %v", c.Policies.Segments)
+	}
+	for _, pol := range []string{"DIRECT", "NONE", "vpn"} {
+		p := &Policies{Segments: map[string]string{"Home": pol}}
+		err := p.Validate()
+		if err == nil || !strings.Contains(err.Error(), "разрешены VPN|NO-VPN") {
+			t.Fatalf("политика %q должна отвергаться с перечнем VPN|NO-VPN|none, получено: %v", pol, err)
+		}
+	}
+}
+
+// (6) dns.aaaa: auto проходит валидацию (спящая семантика ADR-0002 п. 4),
+// всё кроме ""|allow|deny|auto отвергается как раньше.
+func TestDNSAAAAAutoSleeping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte("dns:\n  aaaa: auto\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("aaaa: auto не разобрался: %v", err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("aaaa: auto отклонён валидатором: %v", err)
+	}
+	for _, bad := range []string{"manual", "block", "tunnel"} {
+		d := DNS{AAAA: bad}
+		if err := d.Validate(); err == nil || !strings.Contains(err.Error(), "dns.aaaa") {
+			t.Fatalf("aaaa=%q должен отвергаться с именем dns.aaaa, получено: %v", bad, err)
+		}
+	}
+	// env-оверрайд в auto тоже валиден
+	t.Setenv("KGATE_DNS_AAAA", "auto")
+	c2, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.Validate(); err != nil {
+		t.Fatalf("env aaaa=auto отклонён: %v", err)
+	}
+}
+
+// (7) Дефолты fillDefaults (ADR-0002 п. 1/6/14): mode=block, ipv6=inherit
+// на сегментах, kill_switch=strict; явные значения сохраняются; оси
+// protocols/split/ru остаются сырыми (дефолты — в Effective*).
+func TestFillDefaultsDualStack(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Policies.IPv6.Mode != IPv6Block {
+		t.Fatalf("дефолт mode = %q, want block", c.Policies.IPv6.Mode)
+	}
+	if c.Tun.KillSwitch != KillSwitchStrict {
+		t.Fatalf("дефолт kill_switch = %q, want strict", c.Tun.KillSwitch)
+	}
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := `
+policies:
+  ipv6:
+    mode: tunnel
+  segments:
+    Home:
+      policy: VPN
+      ipv6: block
+      protocols: tcp
+      split: geo
+      ru: tunnel
+    Guests: VPN
+tun:
+  segments:
+    - Home
+  kill_switch: backup
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Policies.IPv6.Mode != IPv6Tunnel || c2.Tun.KillSwitch != KillSwitchBackup {
+		t.Fatalf("явные значения затёрты дефолтами: mode=%q kill_switch=%q", c2.Policies.IPv6.Mode, c2.Tun.KillSwitch)
+	}
+	home := c2.Policies.SegmentBindings["Home"]
+	if home.IPv6 != IPv6Block || home.Protocols != "tcp" || home.Split != "geo" || home.RU != "tunnel" {
+		t.Fatalf("явные оси Home затёрты: %+v", home)
+	}
+	guests := c2.Policies.SegmentBindings["Guests"]
+	if guests.IPv6 != IPv6Inherit {
+		t.Fatalf("дефолт ipv6 сегмента = %q, want inherit", guests.IPv6)
+	}
+	if guests.Protocols != "" || guests.Split != "" || guests.RU != "" {
+		t.Fatalf("осы Guests должны остаться сырыми (дефолт в Effective*): %+v", guests)
+	}
+	if got := c2.Policies.EffectiveProtocols("", "Guests"); got != ProtocolsAll {
+		t.Fatalf("EffectiveProtocols Guests = %q, want all", got)
+	}
+}
+
+// (8) Секция tun — спящая семантика: парсится, валидируется, на поведение
+// не влияет (tun data-path — kgate-008/009).
+func TestTunSectionSleeping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "tun:\n  segments:\n    - Home\n    - Bridge2\n  kill_switch: backup\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Tun.Segments) != 2 || c.Tun.Segments[0] != "Home" || c.Tun.KillSwitch != KillSwitchBackup {
+		t.Fatalf("tun = %+v", c.Tun)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("валидная секция tun отклонена: %v", err)
+	}
+	// пустая/отсутствующая секция валидна (дефолт strict)
+	c2, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.Tun.Validate(); err != nil {
+		t.Fatalf("пустая секция tun отклонена: %v", err)
 	}
 }
