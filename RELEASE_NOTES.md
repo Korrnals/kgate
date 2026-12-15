@@ -58,6 +58,12 @@ IPv6-preferring resolvers when the router has no global IPv6 route.
 
 ## Fixed
 
+- The daemon's orphan-process kill on the pidfile-failure path no longer
+  swallows kill-delivery errors: the reap is confirmed via the exitCh seam
+  before the killed status is claimed, and the reap test assertions are
+  deterministic in pod-cgroup environments (where the standard reap path
+  silently failed, the environment detector now reports an honest SIGKILL
+  delivery failure instead of silence).
 - The supervisor's `iptablesOK` check matched the header line of
   `iptables -L` output instead of a chain rule, so a dead SBREDIRECT chain
   looked alive and rules were re-installed on every tick (131 restorations
