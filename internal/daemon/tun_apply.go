@@ -8,7 +8,9 @@ package daemon
 //
 // Fail-closed: любая ошибка резолва/генерации/check — громкий лог, живой
 // конфиг и существующие цепочки не тронуты (частичное применение хуже
-// честного отказа).
+// честного отказа). Исключение — kill-цепочки: они перезакладываются КАЖДЫЙ
+// тик (гейт G2) и при отказе apply (маркеры KGATE_FAIL, каскад P1) не
+// оставляют конфиг «частично применённым» — цепочки независимы от конфига.
 
 import (
 	"bytes"
@@ -17,13 +19,15 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"kgate/internal/model"
 )
 
 // tunTick — один проход reconciler'а tun-режима. Вызывается на старте демона
 // (до ensure — конфиг готов ДО спавна движка) и каждый супервизорный тик.
 func (d *Daemon) tunTick(logger func(string)) {
 	if len(d.cfg.Tun.Segments) == 0 {
-		return // легаси: tun data-path выключен декларацией
+		return // легаси: tun data-path выключен декларацией (downgrade — route-engine)
 	}
 	tbl, err := d.hotspotTable()
 	if err != nil {
@@ -49,19 +53,69 @@ func (d *Daemon) tunTick(logger func(string)) {
 		return
 	}
 	if !bytes.Equal(gen, cur) {
+		// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
+		// перезакладка цепочек (гейт G2) обязательна каждый тик
 		d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
 	}
 	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
 	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход
 	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
 	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
-	kill := d.killInput(logger, sh)
-	if out := sh(killswitchScript4(segs, kill)); strings.HasPrefix(out, "ERR(") {
-		logger("tun: " + ksChain4 + " не применилась: " + out)
+	kill := d.killInput(logger, d.shRun)
+	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill))
+	d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
+	// сигнатурная сверка на тик (каскад P1, аналог iptablesOK для DNS-цепочек):
+	// живые цепочки обязаны содержать гарды на tun-интерфейсе и — при strict с
+	// опознанным WAN — kill-REJECT. Расхождение (ndm снёс цепочки, модуль
+	// отсутствует) → громкий лог + пере-apply; если не помогло — повтор на
+	// следующем тике (состояние не доверяется до зелёной сигнатуры).
+	if !d.killChainsOK(kill) {
+		d.ksWarnOnce(logger, "sig", "tun: сигнатура KILLSWITCH-цепочек не совпала (снесены/неполны) — пере-apply")
+		d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill))
+		d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
+		if !d.killChainsOK(kill) {
+			d.ksWarnOnce(logger, "sig2", "tun: сигнатура KILLSWITCH-цепочек НЕ сошлась после пере-apply — повтор на следующем тике (iptables-модули/цепочки проверит проба M1)")
+		} else {
+			d.ksClearWarn("sig2")
+		}
+	} else {
+		d.ksClearWarn("sig")
 	}
-	if out := sh(killswitchScript6(segs, kill)); strings.HasPrefix(out, "ERR(") {
-		logger("tun: " + ksChain6 + " не применилась: " + out)
+}
+
+// applyKillChain — прогон kill-скрипта: ERR-префикс sh ИЛИ маркер KGATE_FAIL
+// мутирующего верба (каскад P1) — громкий log-once (скрипт доезжает до конца,
+// применившееся — применено); восстановление — следующий тик перезакладывает
+// цепочки безусловно.
+func (d *Daemon) applyKillChain(logger func(string), chain, script string) {
+	out := d.shRun(script)
+	if iptablesApplyFailed(out) {
+		d.ksWarnOnce(logger, "apply:"+chain, "tun: "+chain+" применилась С ОТКАЗАМИ (маркеры/ERR) — "+firstLine(out)+" — повтор на следующем тике")
+		return
 	}
+	d.ksClearWarn("apply:" + chain)
+}
+
+// killChainsOK — сигнатурная сверка kill-цепочек на тик (каскад P1): живой
+// листинг `-S KILLSWITCH4/6` обязан показать гарды на tun-интерфейсе; при
+// strict с опознанным WAN — kill-REJECT на WAN-egress тоже (при backup слой
+// (b) выключен — REJECT-сигнатура не требуется).
+func (d *Daemon) killChainsOK(kill ksKill) bool {
+	return killChainSignatureOK(d.shRun("/opt/sbin/iptables -t filter -S "+ksChain4+" 2>/dev/null"), kill) &&
+		killChainSignatureOK(d.shRun("/opt/sbin/ip6tables -t filter -S "+ksChain6+" 2>/dev/null"), kill)
+}
+
+// killChainSignatureOK — сигнатура одной цепочки (каскад P1): не-пустой
+// листинг с гардалми на utkg; strict+опознанный WAN добавляет требование
+// kill-REJECT на WAN.
+func killChainSignatureOK(out string, kill ksKill) bool {
+	if execFailed(out) || !strings.Contains(out, "-o "+tunIfaceName) {
+		return false
+	}
+	if kill.Strict && kill.wanOK() && !strings.Contains(out, "-o "+kill.Wan) {
+		return false
+	}
+	return true
 }
 
 // killInput — discovery kill-слоя (b) на тик (kgate-014, ADR-0002 п.6b):
@@ -71,11 +125,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 // без mark-матча накроет и per-device NO-VPN), REJECT при неопознанном WAN
 // не ставится вовсе; каждый вырожденный случай громко логируется один раз
 // на состояние (log-once, паттерн pinWarned), восстановление молчит.
-// run — seam: прод — sh, тесты — фейк.
+// run — seam: прод — d.shRun, тесты — фейк.
 func (d *Daemon) killInput(logger func(string), run func(string) string) ksKill {
 	k := ksKill{
 		Wan:   discoverWanIface(run, ipBinFor()),
 		Marks: discoverNdmMarks(run, ipBinFor()),
+		// каскад P1: kill-направление слоя (b) действует только при strict —
+		// backup это осознанный ISP-fallback (ADR-0002 п.6)
+		Strict: d.cfg.Tun.KillSwitch != model.KillSwitchBackup,
 	}
 	if k.wanOK() {
 		d.ksClearWarn("wan")
@@ -84,7 +141,9 @@ func (d *Daemon) killInput(logger func(string), run func(string) string) ksKill 
 		if k.Wan == tunIfaceName {
 			reason = "discovery вернул " + tunIfaceName + " — REJECT на tun недопустим"
 		}
-		d.ksWarnOnce(logger, "wan", "tun: kill-слой(b): WAN-интерфейс "+reason+" — REJECT-вербы слоя (b) не ставлю, повтор на следующем тике")
+		if k.Strict {
+			d.ksWarnOnce(logger, "wan", "tun: kill-слой(b): WAN-интерфейс "+reason+" — REJECT-вербы слоя (b) не ставлю, повтор на следующем тике")
+		}
 	}
 	if len(k.Marks) == 0 {
 		d.ksWarnOnce(logger, "marks", "tun: kill-слой(b): ndm-fwmark не обнаружены (ip rule prio 100–105) — исключение пустое: сегментный REJECT накроет и per-device NO-VPN (fail-closed до вердикта пробы M1)")
@@ -114,14 +173,18 @@ func (d *Daemon) ksClearWarn(key string) {
 
 // applyGeneratedConfig — валидация и атомарная подмена конфига + рестарт
 // движка (паттерн deploy.PushConfig, адаптированный под демон: check по
-// .new до подмены, живой конфиг не обрезается in place).
+// .new до подмены, живой конфиг не обрезается in place). Мутации:
+//   - режим 0600 (каскад P3: конфиг содержит пароли аплинков/подписок —
+//     world-readable файл на многопользовательском Entware — утечка);
+//   - пути в sh-верб — sh-одинарные кавычки shQuote (каскад P3: strconv.Quote
+//     — Go-литерал, а не shell; "$(…)" и backticks в нём исполняются).
 func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
-	if err := os.WriteFile(tmp, gen, 0644); err != nil {
+	if err := os.WriteFile(tmp, gen, 0600); err != nil {
 		logger("tun: запись " + tmp + " не удалась: " + err.Error())
 		return
 	}
-	check := sh(strconv.Quote(d.cfg.Daemon.SingBoxBin) + " check -c " + strconv.Quote(tmp))
+	check := d.shRun(shQuote(d.cfg.Daemon.SingBoxBin) + " check -c " + shQuote(tmp))
 	if strings.HasPrefix(check, "ERR(") {
 		os.Remove(tmp)
 		logger("tun: sing-box check отверг пересобранный конфиг: " + check + " — живой конфиг не тронут")

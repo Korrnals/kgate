@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"syscall"
 	"time"
@@ -55,19 +56,72 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
-	dnsF       *dnsFilter                     // dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен
-	dnsFWarned bool                           // log-once: ошибка bind фильтра молчит после первой
 	// сеамы проб status() (kgate-010; nil = прод-реализация, паттерн ndm()):
 	// тестам нужен детерминированный Status без shell/dial/clash-опроса.
 	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
 	clashModeFn func() string       // опрос clash /configs (на хосте без :9090 вернул бы unknown)
 	ifaceFn     func(string) string // состояние интерфейса: "up" | "down" | "" (нет такого)
+	// shRunFn — seam мутирующих shell-путей (iptables/tun-скрипты): тестам
+	// нужен прогон тиков/restore БЕЗ реального sh. nil = прод sh().
+	shRunFn func(string) string
+	// subnetRunFn — seam чтения подсетей интерфейса (readIfaceSubnets):
+	// тестам нужен детерминированный `ip addr show`. nil = прод sh().
+	subnetRunFn func(string) string
+	// dnsF — dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен.
+	// atomic (каскад P2, Code-F2): писатель — тик рестарта фильтра, читатели —
+	// status()/сигнальный обработчик; -race чисто через Load/Store.
+	dnsF atomic.Pointer[dnsFilter]
+	// dnsFWarned — log-once: ошибка bind фильтра молчит после первой.
+	dnsFWarned bool
+	// stopping — SIGTERM/SIGINT получен (каскад P2, Code-F3): тик после флага
+	// НЕ мутирует iptables; gracefulRestore дожидается текущего тика под
+	// tickMu и возвращает direct-форму.
+	stopping atomic.Bool
+	// tickMu — сериализация тела тика с gracefulRestore (restore после
+	// ОСТАНОВА тика, не посреди него).
+	tickMu sync.Mutex
 	// relayAssertWarned — log-once для тик-ассерта loopback-бинда релея
 	// (ADR-0002 п.8; bind-time ассерт отказывает до поднятия, тик — контроль).
 	relayAssertWarned bool
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
+}
+
+// dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
+func (d *Daemon) dnsFilterLoad() *dnsFilter { return d.dnsF.Load() }
+
+func (d *Daemon) dnsFilterStore(f *dnsFilter) { d.dnsF.Store(f) }
+
+// shRun — shell для МУТИРУЮЩИХ путей (iptables/tun-скрипты, restore). nil
+// seam = прод sh(). Отличие от shp: shp — read-only пробы status().
+func (d *Daemon) shRun(script string) string {
+	if d.shRunFn != nil {
+		return d.shRunFn(script)
+	}
+	return sh(script)
+}
+
+// shQuote — sh-одинарные кавычки (каскад P3): внутри '...' /bin/sh не
+// интерпретирует НИЧЕГО кроме закрывающей кавычки — путь с пробелами,
+// "$", backticks безопасен. (strconv.Quote — Go-литерал, НЕ shell: "$(x)"
+// и `cat` внутри него исполняются.)
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// firstLine — первая строка многострочного sh-вывода (компактный лог).
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// iptablesApplyFailed — поверхность отказа iptables-apply: ERR-префикс sh()
+// ИЛИ маркер отказа верба (каскад P1: мутирующие вербы носят KGATE_FAIL:<i>).
+func iptablesApplyFailed(out string) bool {
+	return strings.HasPrefix(out, "ERR(") || strings.Contains(out, "KGATE_FAIL:")
 }
 
 func New(cfg *model.Config) *Daemon {
@@ -205,15 +259,16 @@ func (d *Daemon) ndmc(cmd string) string {
 // ---- process manager ----
 
 type proc struct {
-	name       string
-	bin        string
-	args       []string
-	logfile    string
-	pidfile    string
-	cmd        *exec.Cmd
-	backoff    time.Duration
-	lastStart  time.Time // момент последнего успешного спавна (crash-loop детект)
-	fastDeaths int       // подряд умерших в течение тика после старта
+	name        string
+	bin         string
+	args        []string
+	logfile     string
+	pidfile     string
+	cmd         *exec.Cmd
+	backoff     time.Duration // растущий интервал задержки спавна (crash-loop)
+	nextRetryAt time.Time     // МЕНЬШЕ которого спавн отложен (каскад P3: вместо Sleep, блокировавшего весь тик до 5 минут)
+	lastStart   time.Time     // момент последнего успешного спавна (crash-loop детект)
+	fastDeaths  int           // подряд умерших в течение тика после старта
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -274,8 +329,16 @@ func (m *procManager) start(p *proc) error {
 	go cmd.Wait()
 	p.cmd = cmd
 	p.backoff = 0
+	p.nextRetryAt = time.Time{}
 	p.lastStart = time.Now()
-	return os.WriteFile(p.pidfile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
+	// pidfile — контракт alive(): запись не удалась → процесс немедленно снят
+	// (каскад P3: иначе живой процесс БЕЗ pidfile переживал бы следующий тик
+	// как «мёртвый» и на каждом тике спавнился заново — стая сирот).
+	if err := os.WriteFile(p.pidfile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
+		cmd.Process.Kill()
+		return fmt.Errorf("pidfile %s: %w (процесс снят)", p.pidfile, err)
+	}
+	return nil
 }
 
 func (m *procManager) killAll() {
@@ -295,21 +358,33 @@ func (m *procManager) killAll() {
 func (m *procManager) ensure() []string {
 	var report []string
 	for _, p := range m.procs {
-		wasAlive := m.alive(p)
-		if wasAlive {
+		if m.alive(p) {
 			if p.backoff != 0 { // log only the Dead->Alive transition
 				report = append(report, p.name+": running (восстановлен)")
 				p.backoff = 0
+				p.nextRetryAt = time.Time{}
 			}
 			if !p.lastStart.IsZero() && time.Since(p.lastStart) > 5*time.Minute {
 				p.fastDeaths = 0 // живёт дольше 5 минут — crash-loop счётчик в ноль
 			}
 			continue
 		}
+		// backoff-гейт (каскад P3): спавн отложен до nextRetryAt — ЗАМЕНА
+		// прежнего time.Sleep прямо в тике, который блокировал ВЕСЬ супервизор
+		// (dns-rules/pins/tun) до 5 минут на каждый crash-loop тик.
+		if !p.nextRetryAt.IsZero() {
+			if now := time.Now(); now.Before(p.nextRetryAt) {
+				report = append(report, fmt.Sprintf("%s: мёртв — спавн отложен до %s (crash-loop backoff)",
+					p.name, p.nextRetryAt.Format("15:04:05")))
+				continue
+			}
+			p.nextRetryAt = time.Time{}
+		}
 		// fast-death detection (field 2026-12-05): процесс, который успешно
 		// стартовал и умер в пределах тика, — crash-loop; каждый спавн на
 		// 32-битном роутере течёт (~2.6МБ → 528МБ RSS за 52 мин, поле).
-		// Вместо спавна каждый тик — нарастающая задержка.
+		// Вместо спавна каждый тик — нарастающая задержка (спавн на СЛЕДУЮЩЕМ
+		// тике после nextRetryAt, тик не спит).
 		if !p.lastStart.IsZero() && time.Since(p.lastStart) < 90*time.Second {
 			p.fastDeaths++
 			delay := time.Duration(p.fastDeaths) * 30 * time.Second
@@ -317,14 +392,12 @@ func (m *procManager) ensure() []string {
 				delay = 5 * time.Minute
 			}
 			p.backoff = delay
+			p.nextRetryAt = time.Now().Add(delay)
 			report = append(report, fmt.Sprintf("%s: умер через %dс после старта (crash-loop #%d) — следующий спавн через %s",
 				p.name, int(time.Since(p.lastStart).Seconds()), p.fastDeaths, delay))
-		} else {
-			p.fastDeaths = 0
+			continue
 		}
-		if p.backoff > 0 {
-			time.Sleep(p.backoff)
-		}
+		p.fastDeaths = 0
 		if err := m.start(p); err != nil {
 			report = append(report, p.name+": START ERR "+err.Error())
 			if p.backoff < 30*time.Second {
@@ -333,7 +406,10 @@ func (m *procManager) ensure() []string {
 			if p.backoff == 0 {
 				p.backoff = 5 * time.Second
 			}
+			p.nextRetryAt = time.Now().Add(p.backoff)
 		} else {
+			p.backoff = 0
+			p.nextRetryAt = time.Time{}
 			report = append(report, p.name+": started (был мёртв)")
 		}
 	}
@@ -383,7 +459,7 @@ func (d *Daemon) dnsRedirectIP() string {
 
 func (d *Daemon) iptablesOK() bool {
 	if !d.aaaaDenyForm() { // deny-форма и для auto (спящий режим, kgate-009)
-		out := sh("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
+		out := d.shp("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
 		return strings.HasPrefix(out, "1")
 	}
 	// deny (1.11.0): SBREDIRECT обязан стоять ПЕРВОЙ правилом PREROUTING —
@@ -394,7 +470,7 @@ func (d *Daemon) iptablesOK() bool {
 	// 2 = шапка колонок); sed -n 2p хватал шапку и делал проверку вечно false
 	// (поле 15.12: 131 реставрация, счётчики сбрасывались каждые 15с).
 	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
-	out := sh(`/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | sed -n 3p | grep -c SBREDIRECT; /opt/sbin/iptables -t nat -L OUTPUT -n 2>/dev/null | grep -c "redir ports ` + lp + `"`)
+	out := d.shp(`/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | sed -n 3p | grep -c SBREDIRECT; /opt/sbin/iptables -t nat -L OUTPUT -n 2>/dev/null | grep -c "redir ports ` + lp + `"`)
 	lines := strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), "\n", " "))
 	return len(lines) == 2 && lines[0] == "1" && lines[1] == "1"
 }
@@ -406,11 +482,13 @@ func (d *Daemon) iptablesOK() bool {
 // поднимается iptablesApply/вызывающими в лог).
 
 // sbredir6Block — анти-утечка DNS по IPv6-транспорту (общая для обеих форм).
+// Мутирующие вербы несут маркеры KGATE_FAIL (каскад P1); -C — идемпотентная
+// проба, fallback -A — мутирующий верб со своим маркером.
 const sbredir6Block = `/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
-/opt/sbin/ip6tables -t filter -F SBREDIR6
-/opt/sbin/ip6tables -t filter -A SBREDIR6 -i Bridge0 -p udp --dport 53 -j DROP
-/opt/sbin/ip6tables -t filter -A SBREDIR6 -p tcp --dport 53 -j DROP
-/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6`
+/opt/sbin/ip6tables -t filter -F SBREDIR6 || echo "KGATE_FAIL:6"
+/opt/sbin/ip6tables -t filter -A SBREDIR6 -i Bridge0 -p udp --dport 53 -j DROP || echo "KGATE_FAIL:7"
+/opt/sbin/ip6tables -t filter -A SBREDIR6 -p tcp --dport 53 -j DROP || echo "KGATE_FAIL:8"
+/opt/sbin/ip6tables -t filter -C FORWARD -j SBREDIR6 2>/dev/null || { /opt/sbin/ip6tables -t filter -A FORWARD -j SBREDIR6 || echo "KGATE_FAIL:9"; }`
 
 // dnsFilterIptablesScript — deny-форма (1.11.0): REDIRECT port 53 на локальный
 // фильтр. SBREDIRECT вставляется ПЕРВОЙ правилом PREROUTING (-D + -I 1 —
@@ -419,15 +497,17 @@ const sbredir6Block = `/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
 // резолвер мимо фильтра. OUTPUT-правило ловит loopback-DNS локальных процессов
 // (resolv.conf = 127.0.0.1 → transmissiond и соседи), исключая собственный
 // upstream фильтра по source-port (анти-петля; порт = dnsUpstreamPort).
+// Дисциплина маркеров (каскад P1): мутирующий верб — `|| echo KGATE_FAIL:<i>`,
+// идемпотентные пробы (-N/-D с 2>/dev/null) — без маркера.
 func dnsFilterIptablesScript(listenPort, upstreamPort string) string {
 	return `/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -F SBREDIRECT
-/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j REDIRECT --to-ports ` + listenPort + `
-/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j REDIRECT --to-ports ` + listenPort + `
+/opt/sbin/iptables -t nat -F SBREDIRECT || echo "KGATE_FAIL:0"
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j REDIRECT --to-ports ` + listenPort + ` || echo "KGATE_FAIL:1"
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j REDIRECT --to-ports ` + listenPort + ` || echo "KGATE_FAIL:2"
 /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -I PREROUTING 1 -j SBREDIRECT
+/opt/sbin/iptables -t nat -I PREROUTING 1 -j SBREDIRECT || echo "KGATE_FAIL:3"
 /opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + ` 2>/dev/null
-/opt/sbin/iptables -t nat -A OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + `
+/opt/sbin/iptables -t nat -A OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + ` || echo "KGATE_FAIL:4"
 ` + sbredir6Block + `
 echo dns-rules-applied`
 }
@@ -436,26 +516,25 @@ echo dns-rules-applied`
 // динамический dnsRedirectIP() (WAN-шлюз на NAT'd-аплинках; фолбэк wanDNS —
 // фикс 6a7f37e), jump возвращается в хвост PREROUTING, deny-артефакты
 // (OUTPUT-правило, позиция 1) снимаются — прямое восстановление до-1.11
-// поведения.
+// поведения. Снятие OUTPUT-правила — по РЕАЛЬНОМУ listen-порту конфига
+// (каскад P2, Code-F4: прежний portOfListenDefault снимал правило с чужим
+// портом при кастомном dns_filter_listen — deny-артефакт переживал restore).
 func (d *Daemon) dnsDirectIptablesScript(upstreamPort string) string {
+	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
 	return `/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -F SBREDIRECT
-/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + `
-/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + `
-/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + portOfListenDefault + ` 2>/dev/null
+/opt/sbin/iptables -t nat -F SBREDIRECT || echo "KGATE_FAIL:0"
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + ` || echo "KGATE_FAIL:1"
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + ` || echo "KGATE_FAIL:2"
+/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + lp + ` 2>/dev/null
 /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
-/opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT
+/opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT || echo "KGATE_FAIL:3"
 ` + sbredir6Block + `
 echo dns-rules-applied`
 }
 
-// portOfListenDefault — дефолт listen-порта для снятия OUTPUT-правила, когда
-// конфиг недоступен restore-пути (совпадает с model.fillDefaults).
-const portOfListenDefault = "5399"
-
 // iptablesApplyDirect — restore-путь (SIGTERM, фолбэк bind-ошибки).
 func (d *Daemon) iptablesApplyDirect() string {
-	return sh(d.dnsDirectIptablesScript(dnsUpstreamPort))
+	return d.shRun(d.dnsDirectIptablesScript(dnsUpstreamPort))
 }
 
 // aaaaDenyForm — действует ли deny-форма dns.aaaa (1.11.0 + ADR-0002 п.4).
@@ -469,15 +548,15 @@ func (d *Daemon) aaaaDenyForm() bool {
 
 // iptablesApply — текущая форма цепочек по конфигу (фильтр или legacy).
 func (d *Daemon) iptablesApply() string {
-	if d.aaaaDenyForm() && d.dnsF == nil {
+	if d.aaaaDenyForm() && d.dnsFilterLoad() == nil {
 		// фильтр не поднялся (bind-ошибка) — REDIRECT в пустоту зачёрнил бы
 		// весь LAN DNS: применяем direct-форму (fail-open, loud log при старте)
 		return d.iptablesApplyDirect()
 	}
 	if d.aaaaDenyForm() {
-		return sh(dnsFilterIptablesScript(portOfListen(d.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
+		return d.shRun(dnsFilterIptablesScript(portOfListen(d.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
 	}
-	return sh(d.dnsDirectIptablesScript(dnsUpstreamPort))
+	return d.iptablesApplyDirect()
 }
 
 // ---- hy2 server route-pin (dynamic) ----
@@ -892,17 +971,36 @@ func (d *Daemon) proxyUnavailable() bool {
 // привязанных к политике VPN (источник истины — живой `show ip hotspot`,
 // та же таблица, что у policy API). Полная пересборка цепочки KGATE_FB на
 // каждый вызов; идемпотентно и безопасно на каждом тике.
+// Гейты (каскад P2):
+//   - tun-режим активен (tun.segments) — НЕ применяется: маршрутизацию ведёт
+//     route-engine, redirect-in :1081 в tun-конфиге не существует (configgen
+//     его снимает) — REDIRECT отправил бы трафик в никуда;
+//   - некорректный IP устройства (мусор ndm-рендера) — skip + WARN, в верб
+//     идёт нормализованный ParseIP-рендер (не сырой текст).
 func (d *Daemon) fallbackApply(logger func(string)) {
+	if len(d.cfg.Tun.Segments) > 0 {
+		logger("fallback: tun data-path активен — KGATE_FB не применяю (маршрутизацию ведёт route-engine; redirect-in :1081 в tun-режиме отсутствует)")
+		return
+	}
 	tbl, err := d.hotspotTable()
 	if err != nil {
 		logger("fallback: таблица hotspot недоступна: " + err.Error())
 		return
 	}
+	for _, w := range tbl.Warnings {
+		logger("fallback: ndm-рендер: " + w)
+	}
 	ips := []string{}
 	for _, h := range tbl.Hosts {
-		if h.Policy == policy.PolicyVPN && h.IP != "" {
-			ips = append(ips, h.IP)
+		if h.Policy != policy.PolicyVPN || h.IP == "" {
+			continue
 		}
+		ip := net.ParseIP(h.IP)
+		if ip == nil {
+			logger("fallback: устройство " + h.Hostname + " (" + h.MAC + ") с некорректным IP " + strconv.Quote(h.IP) + " — пропущено (мусор ndm-рендера, в iptables-верб не проходит)")
+			continue
+		}
+		ips = append(ips, ip.String())
 	}
 	script := "/opt/sbin/iptables -t nat -N KGATE_FB 2>/dev/null\n" +
 		"/opt/sbin/iptables -t nat -F KGATE_FB\n"
@@ -910,8 +1008,8 @@ func (d *Daemon) fallbackApply(logger func(string)) {
 		script += "/opt/sbin/iptables -t nat -A KGATE_FB -s " + ip + " -p tcp -j REDIRECT --to-ports 1081\n"
 	}
 	script += "/opt/sbin/iptables -t nat -C PREROUTING -j KGATE_FB 2>/dev/null || /opt/sbin/iptables -t nat -A PREROUTING -j KGATE_FB\necho applied"
-	out := sh(script)
-	if strings.HasPrefix(out, "ERR(") {
+	out := d.shRun(script)
+	if iptablesApplyFailed(out) {
 		logger("fallback: iptables ошибка: " + out)
 		return
 	}
@@ -968,13 +1066,14 @@ func (d *Daemon) status() Status {
 	debugRaw := d.shp(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
-		aaaaMode = "deny (filter " + boolStr(d.dnsF.alive()) + ")"
+		aaaaMode = "deny (filter " + boolStr(d.dnsFilterLoad().alive()) + ")"
 	} else if d.cfg.DNS.AAAA == "auto" {
 		// ADR-0002 п. 4: auto = allow только при зелёном v6-пробнике сквозь
 		// туннель (резолв + TCP-connect ≥3 тика) с авто-откатом в deny.
-		// Пробник — деливерабл kgate-009/011; до него честный placeholder,
-		// fail-closed: auto ведёт себя как deny (окна с живым AAAA нет).
-		aaaaMode = "auto (probe down → deny)"
+		// Пробник — деливерабл kgate-009/011; до него честный placeholder
+		// по СЛОВАРЮ СТАТУСОВ ADR-0002 п. 4 (каскад P2), fail-closed: auto
+		// ведёт себя как deny (окна с живым AAAA нет).
+		aaaaMode = "deny (auto: probe down)"
 	}
 	// Tun (ADR-0002 п. 5): секция пуста = utkg не заводится вовсе (спящая
 	// семантика kgate-007) — absent. Секция есть, интерфейса нет = data-path
@@ -1112,37 +1211,27 @@ func (d *Daemon) Run() error {
 	// dns.aaaa: deny (1.11.0): фильтр стартует ДО iptablesApply — REDIRECT-цель
 	// обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN.
 	// auto держит deny-форму спящим режимом (aaaaDenyForm — ADR-0002 п.4).
-	if d.aaaaDenyForm() {
-		if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err != nil {
-			d.dnsF = nil
-			if !d.dnsFWarned {
-				logger("dnsfilter: ОШИБКА bind " + d.cfg.Daemon.DNSFilterListen + ": " + err.Error() + " — REDIRECT не включаю, LAN DNS идёт напрямую на " + wanDNS)
-				d.dnsFWarned = true
-			}
-		} else {
-			d.dnsF = f
-			d.dnsFWarned = false
-			logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + dnsUpstreamAddr + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR, LAN+loopback)")
-		}
-	}
+	d.dnsFilterStart(logger)
 	dnsOut := d.iptablesApply()
-	if strings.HasPrefix(dnsOut, "ERR(") {
-		// ADR-0002 п.8: отказ iptables-вербов громкий, не глушится
-		logger("supervisor: dns-rules ОШИБКА применения: " + dnsOut)
+	if iptablesApplyFailed(dnsOut) {
+		// ADR-0002 п.8 + каскад P1: отказ iptables-вербов громкий, не глушится
+		// (ERR-префикс sh ИЛИ маркер KGATE_FAIL мутирующего верба)
+		logger("supervisor: dns-rules ОШИБКА применения: " + firstLine(dnsOut))
 	}
 	if err := d.relayListen(d.cfg.Daemon.RelayListen, d.cfg.Daemon.RelayUpstream); err != nil {
 		logger("relay: ОШИБКА " + err.Error())
 	} else {
 		logger("relay: слушаю " + d.cfg.Daemon.RelayListen + " -> " + d.cfg.Daemon.RelayUpstream + " (толерантный socks: замена xray)")
 	}
-	if strings.HasPrefix(dnsOut, "ERR(") {
+	if iptablesApplyFailed(dnsOut) {
 		logger("supervisor: dns-rules НЕ применены (см. ОШИБКУ выше)")
 	} else {
 		logger("supervisor: dns-rules применены")
 	}
 
 	// ADR-0002 п.5-6 (kgate-008): route-engine tun data-path — apply при
-	// старте + пересборка (тик + netlink NEWADDR); tun.segments пуст = zero-op.
+	// старте + пересборка (тик + netlink NEWADDR); tun.segments пуст =
+	// downgrade-режим (снятие артефактов, каскад P1).
 	d.routesStart(logger, model.Dur(d.cfg.Daemon.Interval, 15*time.Second))
 
 	if d.proxyUnavailable() {
@@ -1150,26 +1239,18 @@ func (d *Daemon) Run() error {
 		d.fallbackApply(logger)
 	}
 
-	// graceful shutdown (1.11.0): SIGTERM/SIGINT (S99kgate stop, deploy) —
-	// вернуть SBREDIRECT к direct-DNAT ДО выхода, чтобы LAN DNS не умер вместе
-	// с демоном (второй рубеж — shell-фолбэк в S99kgate на kill -9). Proxy0
-	// глушит сам S99kgate до kill — здесь не дублируем.
+	// graceful shutdown (1.11.0 + каскад P2, Code-F3): SIGTERM/SIGINT
+	// (S99kgate stop, deploy) — вернуть SBREDIRECT к direct-DNAT ДО выхода,
+	// чтобы LAN DNS не умер вместе с демоном (второй рубеж — shell-фолбэк в
+	// S99kgate на kill -9). Proxy0 глушит сам S99kgate до kill — здесь не
+	// дублируем. stopping+tickMu: тик не мутирует iptables после сигнала —
+	// restore идёт ПОСЛЕ останова тика.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		s := <-sigCh
 		logger("supervisor: сигнал " + s.String() + " — восстанавливаю direct-DNAT и выхожу")
-		if d.dnsF != nil {
-			d.dnsF.stop()
-		}
-		// tun-эпоха: снять KILLSWITCH-цепочки вместе с остальным хозяйством
-		// (цепочки переживают смерть демона в iptables — явная уборка обязательна)
-		if len(d.cfg.Tun.Segments) > 0 {
-			if out := sh(killswitchRemoveScript()); strings.HasPrefix(out, "ERR(") {
-				logger("tun: снятие KILLSWITCH-цепочек не удалось: " + out)
-			}
-		}
-		d.iptablesApplyDirect()
+		d.gracefulRestore(logger)
 		os.Exit(0)
 	}()
 
@@ -1223,45 +1304,114 @@ func (d *Daemon) Run() error {
 	go func() {
 		d.syncServerPin(logger) // pin мог устареть за время простоя
 		for range tick.C {
-			for _, l := range d.mgr.ensure() {
-				logger("supervisor: " + l)
-			}
-			d.flapSelfHeal(logger)
-			d.syncServerPin(logger)
-			if d.proxyUnavailable() {
-				d.fallbackApply(logger) // DHCP-смены IP устройств — пересборка цепочки
-			}
-			if !d.iptablesOK() {
-				logger("supervisor: dns-rules снесены — восстанавливаю")
-				if out := d.iptablesApply(); strings.HasPrefix(out, "ERR(") {
-					logger("supervisor: dns-rules ОШИБКА восстановления: " + out)
-				}
-			}
-			d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
-			d.tunTick(logger)         // reconciler tun data-path (легаси — no-op)
-			// dns.aaaa: deny (1.11.0): фильтр умер (accept/bind fatal) — поднять
-			// заново и переприменить цепочку. Тихий лог между сменами состояния.
-			// auto держит deny-форму спящим режимом (aaaaDenyForm).
-			if d.aaaaDenyForm() && !d.dnsF.alive() {
-				if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err == nil {
-					d.dnsF = f
-					if d.dnsFWarned {
-						logger("dnsfilter: восстановлен на " + d.cfg.Daemon.DNSFilterListen)
-						d.dnsFWarned = false
-					}
-					d.iptablesApply()
-				} else if !d.dnsFWarned {
-					logger("dnsfilter: перезапуск не удался: " + err.Error() + " — chain в direct-DNAT")
-					d.dnsFWarned = true
-					d.iptablesApplyDirect()
-				}
-			}
+			d.supervisorTick(logger)
 		}
 	}()
 
 	err := d.serveAPI(logger)
 	tick.Stop()
 	return err
+}
+
+// dnsFilterStart — старт DNS-фильтра при старте демона (до iptablesApply —
+// REDIRECT-цель обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN).
+// auto держит deny-форму спящим режимом (aaaaDenyForm — ADR-0002 п.4).
+func (d *Daemon) dnsFilterStart(logger func(string)) {
+	if !d.aaaaDenyForm() {
+		return
+	}
+	f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr)
+	if err != nil {
+		d.dnsFilterStore(nil)
+		if !d.dnsFWarned {
+			logger("dnsfilter: ОШИБКА bind " + d.cfg.Daemon.DNSFilterListen + ": " + err.Error() + " — REDIRECT не включаю, LAN DNS идёт напрямую (direct-DNAT, fail-open)")
+			d.dnsFWarned = true
+		}
+		return
+	}
+	d.dnsFilterStore(f)
+	d.dnsFWarned = false
+	logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + dnsUpstreamAddr + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR, LAN+loopback)")
+}
+
+// dnsFilterTick — тик-ветка dns.aaaa: deny (1.11.0): фильтр умер
+// (accept/bind fatal) — поднять заново и переприменить цепочку. Тихий лог
+// между сменами состояния. Отказ apply — громкий (каскад P3: ERR-лог ветки
+// восстановления; раньше вывод apply игнорировался молча).
+func (d *Daemon) dnsFilterTick(logger func(string)) {
+	if !d.aaaaDenyForm() {
+		return
+	}
+	if f := d.dnsFilterLoad(); f.alive() {
+		return
+	}
+	if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err == nil {
+		d.dnsFilterStore(f)
+		if d.dnsFWarned {
+			logger("dnsfilter: восстановлен на " + d.cfg.Daemon.DNSFilterListen)
+			d.dnsFWarned = false
+		}
+		if out := d.iptablesApply(); iptablesApplyFailed(out) {
+			logger("dnsfilter: apply цепочки после восстановления ОШИБКА: " + firstLine(out))
+		}
+	} else if !d.dnsFWarned {
+		logger("dnsfilter: перезапуск не удался: " + err.Error() + " — chain в direct-DNAT")
+		d.dnsFWarned = true
+		if out := d.iptablesApplyDirect(); iptablesApplyFailed(out) {
+			logger("dnsfilter: direct-форма цепочки ОШИБКА: " + firstLine(out))
+		}
+	}
+}
+
+// supervisorTick — тело супервизорного тика (извлечено из горутины Run,
+// каскад P2 Code-F3): под tickMu и только при stopping=false — сигнал
+// завершения гарантирует, что ПОСЛЕ gracefulRestore тик мутаций не делает.
+func (d *Daemon) supervisorTick(logger func(string)) {
+	d.tickMu.Lock()
+	defer d.tickMu.Unlock()
+	if d.stopping.Load() {
+		return // сигнал завершения получен: тик мутаций больше не делает
+	}
+	for _, l := range d.mgr.ensure() {
+		logger("supervisor: " + l)
+	}
+	d.flapSelfHeal(logger)
+	d.syncServerPin(logger)
+	if d.proxyUnavailable() {
+		d.fallbackApply(logger) // DHCP-смены IP устройств — пересборка цепочки
+	}
+	if !d.iptablesOK() {
+		logger("supervisor: dns-rules снесены — восстанавливаю")
+		if out := d.iptablesApply(); iptablesApplyFailed(out) {
+			logger("supervisor: dns-rules ОШИБКА восстановления: " + firstLine(out))
+		}
+	}
+	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
+	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
+	d.dnsFilterTick(logger)
+}
+
+// gracefulRestore — единый путь SIGTERM/SIGINT (1.11.0 + каскад P2 Code-F3):
+// stopping останавливает МУТАЦИИ тика (текущий тик дожидается под tickMu),
+// затем восстановление direct-формы — финальное состояние iptables после
+// сигнала = direct-DNAT, независимо от того, где застал сигнал тик.
+func (d *Daemon) gracefulRestore(logger func(string)) {
+	d.stopping.Store(true)
+	d.tickMu.Lock() // дождаться завершения текущего тика; новые тики выходят по stopping
+	d.tickMu.Unlock()
+	if f := d.dnsFilterLoad(); f != nil {
+		f.stop()
+	}
+	// tun-эпоха: снять KILLSWITCH-цепочки вместе с остальным хозяйством
+	// (цепочки переживают смерть демона в iptables — явная уборка обязательна)
+	if len(d.cfg.Tun.Segments) > 0 {
+		if out := d.shRun(killswitchRemoveScript()); iptablesApplyFailed(out) {
+			logger("tun: снятие KILLSWITCH-цепочек не удалось: " + firstLine(out))
+		}
+	}
+	if out := d.iptablesApplyDirect(); iptablesApplyFailed(out) {
+		logger("supervisor: restore direct-DNAT ОШИБКА: " + firstLine(out))
+	}
 }
 
 // toggleHandler is the /api/v1/toggle endpoint (extracted for tests, wave-1 A3).

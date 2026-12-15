@@ -388,15 +388,8 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl func(string), upstream st
 	}
 	up.SetDeadline(time.Time{}) // control conn lives as long as the session
 
-	// client-facing UDP socket on the same host as the TCP listener
-	bindHost := "127.0.0.1"
-	if h, _, perr := net.SplitHostPort(d.cfg.Daemon.RelayListen); perr == nil && h != "" {
-		bindHost = h
-	}
-	bindIP := net.ParseIP(bindHost)
-	if bindIP == nil {
-		bindIP = net.IPv4zero
-	}
+	// client-facing UDP socket on the same host as the TCP listener (каскад P2)
+	bindIP := relayUDPBindIP(conn, d.cfg.Daemon.RelayListen)
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP})
 	if err != nil {
 		logl("udp: listen err: " + err.Error())
@@ -474,6 +467,24 @@ const (
 	peerUDP  // RFC 1928 §7: datagrams to the BND socket
 	peerNDM  // ndm UDP-over-TCP: frames inside the control conn
 )
+
+// relayUDPBindIP — IP клиентского UDP-сокета ассоциации (каскад P2): bind на
+// IP TCP-ЛИСТЕНЕРА (адрес, к которому клиент подключился — conn.LocalAddr),
+// НЕ wildcard. Прежний код фолбэкал в IPv4zero для "localhost"/IPv6-форм
+// listen-адреса — wildcard UDP BND в LAN противоречит loopback-ассерту релея
+// (ADR-0002 п.8). Fallback — резолв конфиг-хоста ("localhost" → loopback);
+// последний фолбэк — 127.0.0.1 (никогда не wildcard).
+func relayUDPBindIP(conn net.Conn, listen string) net.IP {
+	if ta, ok := conn.LocalAddr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsUnspecified() {
+		return ta.IP
+	}
+	if h, _, perr := net.SplitHostPort(listen); perr == nil && h != "" {
+		if ips, lerr := net.LookupIP(h); lerr == nil && len(ips) > 0 {
+			return ips[0]
+		}
+	}
+	return net.IPv4(127, 0, 0, 1)
+}
 
 // udpSession — клиентская нога одной UDP-ассоциации (kgate-004): контрольный
 // TCP-конн (транспорт ndm-фреймов + сигнал закрытия), UDP-сокет BND и пир,

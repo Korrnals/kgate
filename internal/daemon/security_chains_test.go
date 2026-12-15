@@ -15,17 +15,17 @@ import (
 
 func ksSegs() []tunSegmentInput {
 	return []tunSegmentInput{
-		{Name: "Home", Iface: "Bridge0", CIDR4: "192.168.1.0/24", CIDR6: "fd72:1a2b::/64",
+		{Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"}, CIDR6s: []string{"fd72:1a2b::/64"},
 			IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct"},
-		{Name: "Guest", Iface: "Bridge2", CIDR4: "192.168.2.0/24",
+		{Name: "Guest", Iface: "Bridge2", CIDR4s: []string{"192.168.2.0/24"},
 			IPv6: model.IPv6Block, Protocols: "all", Split: "geo", RU: "direct"},
 	}
 }
 
 // ksKillInput — канонический kill-вход тестов: WAN опознан (eth3), одна
-// ndm-марка из discovery.
+// ndm-марка из discovery, kill_switch=strict (слоя (b) REJECT активен).
 func ksKillInput() ksKill {
-	return ksKill{Wan: "eth3", Marks: []string{"0x7000000"}}
+	return ksKill{Wan: "eth3", Marks: []string{"0x7000000"}, Strict: true}
 }
 
 // assertProbeOnlySilencing — ADR-0002 п.8: в скрипте могут быть приглушены
@@ -55,11 +55,12 @@ func TestKillswitchScript4_Content(t *testing.T) {
 	assertProbeOnlySilencing(t, script, "KILLSWITCH4", false)
 
 	for _, frag := range []string{
-		// probe + детерминированная позиция: ПЕРЕД ndm-цепочками, каждый тик
+		// probe + детерминированная позиция: ПЕРЕД ndm-цепочками, каждый тик;
+		// мутирующий -F несёт маркер отказа (каскад P1)
 		"-N KILLSWITCH4 2>/dev/null",
-		"-F KILLSWITCH4\n",
+		`-F KILLSWITCH4 || echo "KGATE_FAIL:`,
 		"-D FORWARD -j KILLSWITCH4 2>/dev/null",
-		"-I FORWARD 1 -j KILLSWITCH4",
+		`-I FORWARD 1 -j KILLSWITCH4 || echo "KGATE_FAIL:`,
 		// лимиты ADR-0002 п.8: hashlimit per-srcip (new conns), connlimit mask 32, icmp limit
 		"--icmp-type echo-request -m hashlimit --hashlimit-above 30/second",
 		"--hashlimit-srcip-mask 32",
@@ -143,7 +144,7 @@ func TestKillswitchScript6_FailFastBlock(t *testing.T) {
 // discovery → вербы без mark-матча (fail-closed: исключение пустое).
 func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 	segs := ksSegs()
-	kill := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}}
+	kill := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}, Strict: true}
 	script := killswitchScript4(segs, kill)
 	for _, mark := range []string{"0x7000000", "0x7100000"} {
 		if !strings.Contains(script, "-m mark ! --mark "+mark) {
@@ -162,7 +163,7 @@ func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 
 	// пустой discovery: REJECT-вербы БЕЗ mark-матча (перекроют и NO-VPN —
 	// это и есть fail-closed контракт; WARN у вызывающего, killInput-тест)
-	empty := killswitchScript4(segs, ksKill{Wan: "eth3"})
+	empty := killswitchScript4(segs, ksKill{Wan: "eth3", Strict: true})
 	if strings.Contains(empty, "-m mark") {
 		t.Error("пустой discovery дал mark-матч — выдуманное значение недопустимо")
 	}
@@ -176,7 +177,7 @@ func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 // туннеля остаётся, echo честно говорит none; лимиты (DoS-гард) целы.
 func TestKillswitchKill_WanDegraded(t *testing.T) {
 	segs := ksSegs()
-	for _, kill := range []ksKill{{Wan: ""}, {Wan: tunIfaceName}, {Wan: "eth 3"}} {
+	for _, kill := range []ksKill{{Wan: "", Strict: true}, {Wan: tunIfaceName, Strict: true}, {Wan: "eth 3", Strict: true}} {
 		script := killswitchScript4(segs, kill)
 		if strings.Contains(script, "--reject-with "+ksRejectHost4) {
 			t.Errorf("Wan=%q: kill-REJECT построен при деградированном aim", kill.Wan)
@@ -189,7 +190,7 @@ func TestKillswitchKill_WanDegraded(t *testing.T) {
 		}
 	}
 	// деградация kill-слоя не задевает лимитные REJECT (DoS-гард цел)
-	script := killswitchScript4(segs, ksKill{})
+	script := killswitchScript4(segs, ksKill{Strict: true})
 	if strings.Contains(script, " -o eth3 -j REJECT") {
 		t.Error("деградированный Wan дал REJECT на WAN")
 	}
@@ -228,8 +229,8 @@ func TestKillswitchApplyIdempotent(t *testing.T) {
 		t.Error("порядок сегментов во входе не должен менять скрипт (sortSegments)")
 	}
 	// порядок марок во входе не должен менять скрипт (markExclusion сортирует)
-	rev := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}}
-	if s1, s2 := killswitchScript4(segs, rev), killswitchScript4(segs, ksKill{Wan: "eth3", Marks: []string{"0x7000000", "0x7100000"}}); s1 != s2 {
+	rev := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}, Strict: true}
+	if s1, s2 := killswitchScript4(segs, rev), killswitchScript4(segs, ksKill{Wan: "eth3", Marks: []string{"0x7000000", "0x7100000"}, Strict: true}); s1 != s2 {
 		t.Error("порядок марок во входе не должен менять скрипт")
 	}
 	rm := killswitchRemoveScript()

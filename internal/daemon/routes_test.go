@@ -9,6 +9,8 @@ package daemon
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -178,6 +180,12 @@ func (f *fakeIP) execRoute(fam routeFamily, a []string) (string, bool) {
 	switch {
 	case len(a) >= 3 && a[0] == "show" && a[1] == "table":
 		return f.tables[key+a[2]], true
+	case len(a) >= 3 && a[0] == "flush" && a[1] == "table":
+		// flush РАНЬШЕ replace-кейса (фикс-волна: `|| containsFrom(a, "table")`
+		// в replace-кейсе глотал flush — downgrade-тест вскрывал латентный баг)
+		delete(f.tables, key+a[2])
+		f.verbs = append(f.verbs, "route flush table "+a[2])
+		return "", true
 	case len(a) >= 4 && a[0] == "replace" && a[1] == "table" || containsFrom(a, "table"):
 		tbl, ok := tableArg(a)
 		if !ok {
@@ -405,8 +413,16 @@ func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
 	if !f.rulePresent(famV4, prefBlock, "from 192.168.1.0/24 lookup 16387") {
 		t.Error("backup: нет v4 8000 → ndm-таблица 16387 ISP")
 	}
-	if !f.rulePresent(famV6, prefBlock, "lookup 16387") {
-		t.Error("backup: нет v6 8000 → 16387")
+	// v6-нога backup: 16387 ТОЛЬКО при подтверждённой discovery живой v6-маршрут
+	// в таблице (каскад P2, коммент M1); таблица пуста → fail-closed 5404.
+	if f.rulePresent(famV6, prefBlock, "lookup 16387") {
+		t.Error("backup: v6 8000 → 16387 при НЕподтверждённой таблице (должен быть 5404 unreachable)")
+	}
+	if !f.rulePresent(famV6, prefBlock, "lookup 5404") {
+		t.Error("backup: v6 8000 не смотрит в fail-closed 5404 при пустой таблице 16387")
+	}
+	if !logs.has("16387 не подтверждён") {
+		t.Errorf("нет честного лога о неподтверждённой v6-таблице ISP: %v", logs.lines)
 	}
 	if f.rulePresent(famV4, prefBlock, "lookup 5402") {
 		t.Error("backup: v4 8000 смотрит в unreachable-таблицу 5402")
@@ -414,6 +430,17 @@ func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
 	if f.table("|"+tblBlockV4) != "" {
 		t.Error("backup: unreachable-таблица 5402 установлена (должна быть вычищена)")
 	}
+
+	// discovery подтверждает v6-маршрут в 16387 → v6-нога пере-ткнута на ISP
+	f.tables[" -6|"+tblISPBackup] = "default dev eth3"
+	e.rebuild(logs.add)
+	if !f.rulePresent(famV6, prefBlock, "lookup 16387") {
+		t.Error("backup: v6 8000 → 16387 при подтверждённой discovery")
+	}
+	if f.rulePresent(famV6, prefBlock, "lookup 5404") {
+		t.Error("backup: v6 8000 остался на 5404 после подтверждения таблицы")
+	}
+	delete(f.tables, " -6|"+tblISPBackup)
 
 	// strict поверх backup: правила пере-ткнуты, backup-таблицы вычищены
 	cfg.Tun.KillSwitch = model.KillSwitchStrict
@@ -627,6 +654,11 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 		"route flush table 5402",
 		"-6 route flush table 5403",
 		"-6 route flush table 5404",
+		// KILLSWITCH-цепочки (каскад P1: переживают смерть демона — явная уборка)
+		"-D FORWARD -j KILLSWITCH4",
+		"-X KILLSWITCH4",
+		"-D FORWARD -j KILLSWITCH6",
+		"-X KILLSWITCH6",
 		`ndmc -c "interface Proxy0 up"`,
 		`ndmc -c "policy Home VPN"`,
 		"/opt/etc/kgate/intent",
@@ -646,6 +678,54 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	}
 	if s != e.rollbackScript() {
 		t.Error("rollback-скрипт недетерминирован")
+	}
+
+	// легаси sing-box конфиг (каскад P1): конфиг нечитаем → громкий echo, шаг
+	// честно пропущен
+	if !strings.Contains(s, "не читается") {
+		t.Error("rollback: нечитаемый singbox_config не дал громкого echo")
+	}
+
+	// читаемый tun-конфиг → скрипт встраивает легаси-форму (redirect-in)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	tunCfg, err := buildTunSingBoxConfig(skel, []tunSegmentInput{{
+		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
+		IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct",
+	}})
+	if err != nil {
+		t.Fatalf("tun-конфиг: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, tunCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
+	cfg2.Daemon.SingBoxConfig = cfgPath
+	e2 := testEngine(cfg2, newFakeIP())
+	s2 := e2.rollbackScript()
+	legacy, err := legacySingBoxConfig(tunCfg)
+	if err != nil {
+		t.Fatalf("легаси-конфиг: %v", err)
+	}
+	if !strings.Contains(s2, string(legacy)) {
+		t.Error("rollback не встроил легаси-конфиг (redirect-in) heredoc'ом")
+	}
+	for _, want := range []string{
+		`"type": "redirect"`,  // redirect-in вернулся
+		"KGATE_ROLLBACK_EOF",  // quoted-heredoc
+		"check -c",            // check до подмены
+		"killall -9 sing-box", // перезапуск движка
+	} {
+		if !strings.Contains(s2, want) {
+			t.Errorf("rollback sing-box swap без %q", want)
+		}
+	}
+	if strings.Contains(s2, `"type": "tun"`) {
+		t.Error("легаси-конфиг rollback содержит tun-инбаунд")
 	}
 }
 

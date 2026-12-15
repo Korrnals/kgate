@@ -75,7 +75,7 @@ func unmarshalGen(t *testing.T, out []byte) tunConfigView {
 func baseSeg() tunSegmentInput {
 	return tunSegmentInput{
 		Name: "Home", Iface: "Bridge0",
-		CIDR4: "192.168.1.0/24", CIDR6: "fd72:1a2b::/64",
+		CIDR4s: []string{"192.168.1.0/24"}, CIDR6s: []string{"fd72:1a2b::/64"},
 		IPv6: "tunnel", Protocols: "all", Split: "geo", RU: "direct",
 	}
 }
@@ -178,9 +178,9 @@ func TestBuildTunConfig_TCPSegmentNetworkRules(t *testing.T) {
 		t.Fatalf("генерация: %v", err)
 	}
 	v := unmarshalGen(t, out)
-	gr := rulesWithSource(v, seg.CIDR4)
+	gr := rulesWithSource(v, seg.CIDR4s[0])
 	if len(gr) != 3 {
-		t.Fatalf("tcp-сегмент: %d правил с source %s, хочу 3 (geo tcp ×2 + udp direct):\n%s", len(gr), seg.CIDR4, out)
+		t.Fatalf("tcp-сегмент: %d правил с source %s, хочу 3 (geo tcp ×2 + udp direct):\n%s", len(gr), seg.CIDR4s[0], out)
 	}
 	var sawGeoSite, sawGeoIP, sawUDPDirect bool
 	for _, r := range gr {
@@ -232,9 +232,9 @@ func TestBuildTunConfig_RUTunnelNoGeoRulesForRU(t *testing.T) {
 		t.Fatalf("генерация: %v", err)
 	}
 	v := unmarshalGen(t, out)
-	gr := rulesWithSource(v, seg.CIDR4)
+	gr := rulesWithSource(v, seg.CIDR4s[0])
 	if len(gr) != 1 {
-		t.Fatalf("ru=tunnel сегмент: %d правил с source %s, хочу 1 (catch-all):\n%s", len(gr), seg.CIDR4, out)
+		t.Fatalf("ru=tunnel сегмент: %d правил с source %s, хочу 1 (catch-all):\n%s", len(gr), seg.CIDR4s[0], out)
 	}
 	r := gr[0]
 	if r.Outbound != "hy2-out" {
@@ -259,7 +259,7 @@ func TestBuildTunConfig_SplitOffNoGeoRules(t *testing.T) {
 		t.Fatalf("генерация: %v", err)
 	}
 	v := unmarshalGen(t, out)
-	gr := rulesWithSource(v, seg.CIDR4)
+	gr := rulesWithSource(v, seg.CIDR4s[0])
 	if len(gr) != 2 {
 		t.Fatalf("split=off tcp-сегмент: %d правил, хочу 2 (tcp→tun + udp→direct):\n%s", len(gr), out)
 	}
@@ -295,7 +295,7 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == "192.168.1.50/32"
 	})
 	segIdx := ruleIndex(v, func(r tunRule) bool {
-		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == seg.CIDR4
+		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == seg.CIDR4s[0]
 	})
 	if devIdx < 0 || segIdx < 0 || devIdx > segIdx {
 		t.Fatalf("/32 устройства (idx %d) обязано стоять СТРОЖЕ сегментного (idx %d) — выше по порядку", devIdx, segIdx)
@@ -332,7 +332,7 @@ func TestBuildTunConfig_FailClosed(t *testing.T) {
 		t.Error("скелет без rule_set обязан дать ошибку (geo-правила не собираются)")
 	}
 	seg := baseSeg()
-	seg.CIDR4 = ""
+	seg.CIDR4s = nil
 	b2, _ := json.Marshal(map[string]any{
 		"route": map[string]any{"rule_set": []map[string]string{
 			{"tag": geositeRURuleSet}, {"tag": geoipRURuleSet},
@@ -375,15 +375,16 @@ const hotspotRender = `          interface: Bridge0
                   active: yes
 `
 
-const ifaceRender = `        interface Bridge0
-             type: bridge
-          description: "Home"
-        ip address: 192.168.1.1/24
-      ipv6 address: fd72:1a2b:c3d4::1/64
-      ipv6 address: fe80::1/10 (link-local, auto)
+// subnetRender — живой вывод `ip addr show dev Bridge0` (единый источник
+// подсетей с route-engine, каскад P2): две v6-глобальные, link-local
+// отсеивается, host-форма v4 переводится в сетевую.
+const subnetRender = `2: Bridge0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500
+    inet 192.168.1.1/24 brd 192.168.1.255 scope global Bridge0
+    inet6 fd72:1a2b:c3d4::1/64 scope global
+    inet6 fe80::1/10 scope link
 `
 
-func testTunDaemon(t *testing.T, hotspot, iface string) *Daemon {
+func testTunDaemon(t *testing.T, hotspot, subnets string) *Daemon {
 	t.Helper()
 	cfg := &model.Config{}
 	cfg.Tun.Segments = []string{"Home"}
@@ -395,20 +396,22 @@ func testTunDaemon(t *testing.T, hotspot, iface string) *Daemon {
 	}}
 	d := &Daemon{cfg: cfg}
 	d.ndmcFn = func(cmd string) string {
-		switch cmd {
-		case policy.ShowHotspotCmd:
+		if cmd == policy.ShowHotspotCmd {
 			return hotspot
-		case "show interface Bridge0":
-			return iface
-		default:
-			return ""
 		}
+		return ""
+	}
+	d.subnetRunFn = func(script string) string {
+		if strings.HasPrefix(script, ipBinFor()+" addr show dev ") {
+			return subnets
+		}
+		return "ERR(mock-ip: no such script): " + script
 	}
 	return d
 }
 
 func TestResolveTunSegments_Seams(t *testing.T) {
-	d := testTunDaemon(t, hotspotRender, ifaceRender)
+	d := testTunDaemon(t, hotspotRender, subnetRender)
 	tbl := policy.ParseHotspot(hotspotRender)
 	segs, warns, err := d.resolveTunSegments(tbl)
 	if err != nil {
@@ -424,11 +427,11 @@ func TestResolveTunSegments_Seams(t *testing.T) {
 	if s.Iface != "Bridge0" {
 		t.Errorf("Iface = %q, хочу Bridge0 (ключ v6 fail-fast)", s.Iface)
 	}
-	if s.CIDR4 != "192.168.1.0/24" {
-		t.Errorf("CIDR4 = %q, хочу сетевую форму 192.168.1.0/24", s.CIDR4)
+	if len(s.CIDR4s) != 1 || s.CIDR4s[0] != "192.168.1.0/24" {
+		t.Errorf("CIDR4s = %v, хочу сетевую форму [192.168.1.0/24]", s.CIDR4s)
 	}
-	if s.CIDR6 != "fd72:1a2b:c3d4::/64" {
-		t.Errorf("CIDR6 = %q, хочу fd72:1a2b:c3d4::/64 (link-local fe80::/10 пропускается)", s.CIDR6)
+	if len(s.CIDR6s) != 1 || s.CIDR6s[0] != "fd72:1a2b:c3d4::/64" {
+		t.Errorf("CIDR6s = %v, хочу [fd72:1a2b:c3d4::/64] (link-local fe80::/10 отсеивается)", s.CIDR6s)
 	}
 	if s.Protocols != model.ProtocolsTCP {
 		t.Errorf("Protocols = %q, хочу tcp (сегментная ось)", s.Protocols)
@@ -456,18 +459,18 @@ func TestResolveTunSegments_Seams(t *testing.T) {
 
 func TestResolveTunSegments_FailClosed(t *testing.T) {
 	// не-VPN сегмент в tun.segments
-	d := testTunDaemon(t, hotspotRender, ifaceRender)
+	d := testTunDaemon(t, hotspotRender, subnetRender)
 	d.cfg.Policies.SegmentBindings["Home"] = model.SegmentPolicy{Policy: policy.PolicyNoVPN}
 	if _, _, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender)); err == nil {
 		t.Error("NO-VPN сегмент в tun.segments обязан дать ошибку (ADR-0002 п.14)")
 	}
 	// подсеть не резолвится
-	d = testTunDaemon(t, hotspotRender, "мусор без адресов")
+	d = testTunDaemon(t, hotspotRender, "2: Bridge0: <UP> mtu 1500\n    (адресов нет)")
 	if _, _, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender)); err == nil {
 		t.Error("сегмент без v4-подсети обязан дать ошибку (fail-closed)")
 	}
 	// offline-устройство → предупреждение, сегмент собирается
-	d = testTunDaemon(t, hotspotRender, ifaceRender)
+	d = testTunDaemon(t, hotspotRender, subnetRender)
 	d.cfg.Policies.Devices[0].MAC = "aa:bb:cc:dd:ee:ff"
 	segs, warns, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
 	if err != nil {
@@ -481,15 +484,63 @@ func TestResolveTunSegments_FailClosed(t *testing.T) {
 	}
 }
 
-func TestNDMIfaceSubnets_Parse(t *testing.T) {
-	d := testTunDaemon(t, "", ifaceRender)
-	c4, c6 := d.ndmIfaceSubnets("Bridge0")
-	if c4 != "192.168.1.0/24" || c6 != "fd72:1a2b:c3d4::/64" {
-		t.Errorf("parse: v4=%q v6=%q", c4, c6)
+func TestReadIfaceSubnets_Parse(t *testing.T) {
+	// единый источник подсетей (каскад P2): все v4-CIDR + глобальные v6,
+	// link-local отсеян, host-форма → сетевая
+	run := func(script string) string {
+		if strings.HasPrefix(script, "/opt/sbin/ip addr show dev Bridge0") {
+			return subnetRender
+		}
+		return "ERR(mock-ip): " + script
 	}
-	d.ndmcFn = func(cmd string) string { return "ERR(pty): no such" }
-	if c4, c6 := d.ndmIfaceSubnets("Bridge0"); c4 != "" || c6 != "" {
-		t.Errorf("exec-сбой ndmc обязан дать пустой резолв: %q %q", c4, c6)
+	v4, v6, err := readIfaceSubnets(run, "/opt/sbin/ip", "Bridge0")
+	if err != nil {
+		t.Fatalf("чтение подсетей: %v", err)
+	}
+	if len(v4) != 1 || v4[0] != "192.168.1.0/24" {
+		t.Errorf("v4 = %v, хочу [192.168.1.0/24] (сетевая форма)", v4)
+	}
+	if len(v6) != 1 || v6[0] != "fd72:1a2b:c3d4::/64" {
+		t.Errorf("v6 = %v, хочу [fd72:1a2b:c3d4::/64] (link-local отсеян)", v6)
+	}
+	// exec-сбой ip — честная ошибка (fail-closed у вызывающего)
+	run = func(string) string { return "ERR(mock-ip): no such iface" }
+	if _, _, err := readIfaceSubnets(run, "/opt/sbin/ip", "Bridge0"); err == nil {
+		t.Error("exec-сбой ip обязан дать ошибку чтения подсетей")
+	}
+	// не-токен iface — верб не строится
+	if _, _, err := readIfaceSubnets(run, "/opt/sbin/ip", "Bridge0;reboot"); err == nil {
+		t.Error("не-токен iface обязан дать ошибку (charset-барьер)")
+	}
+}
+
+// TestResolveTunSegments_MultiSubnet — два v4-CIDR на интерфейсе (PD/алиас)
+// обе попадают в матрицу (каскад P2: резолв по слайсам, не первая подсеть).
+func TestResolveTunSegments_MultiSubnet(t *testing.T) {
+	two := `2: Bridge0: <UP> mtu 1500
+    inet 192.168.1.1/24 brd 192.168.1.255 scope global Bridge0
+    inet 192.168.9.1/24 brd 192.168.9.255 scope global Bridge0
+    inet6 fd72:1a2b:c3d4::1/64 scope global
+`
+	d := testTunDaemon(t, hotspotRender, two)
+	segs, _, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("резолв: %v", err)
+	}
+	if len(segs) != 1 || len(segs[0].CIDR4s) != 2 {
+		t.Fatalf("CIDR4s = %v, хочу обе подсети", segs[0].CIDR4s)
+	}
+	out, err := buildTunSingBoxConfig(testSkeleton(t), segs)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	for _, want := range []string{"192.168.1.0/24", "192.168.9.0/24"} {
+		if ruleIndex(v, func(r tunRule) bool {
+			return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == want
+		}) < 0 {
+			t.Errorf("подсеть %s не попала в матрицу", want)
+		}
 	}
 }
 

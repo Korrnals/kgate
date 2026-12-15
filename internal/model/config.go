@@ -437,6 +437,7 @@ func (p *Policies) Validate() error {
 	default:
 		return fmt.Errorf("policies.ipv6.mode: %q — разрешены block|tunnel", p.IPv6.Mode)
 	}
+	seenMAC := map[string]bool{} // каскад P3: дубликат MAC = ошибка (обе записи несут одну привязку и один /32-оверрайд — недекларированная форма)
 	for i, d := range p.Devices {
 		if !validPol(d.Policy) {
 			return fmt.Errorf("policies.devices[%d] (mac %q): политика %q — разрешены VPN|NO-VPN|none", i, d.MAC, d.Policy)
@@ -448,6 +449,11 @@ func (p *Policies) Validate() error {
 		if !policy.ValidMAC(d.MAC) {
 			return fmt.Errorf("policies.devices[%d]: mac %q не похож на MAC (aa:bb:cc:dd:ee:ff)", i, d.MAC)
 		}
+		mac := strings.ToLower(strings.TrimSpace(d.MAC))
+		if seenMAC[mac] {
+			return fmt.Errorf("policies.devices[%d]: mac %q указан дважды — устройству нужна одна запись", i, d.MAC)
+		}
+		seenMAC[mac] = true
 		if err := checkAxes(fmt.Sprintf("policies.devices[%d] (mac %q)", i, d.MAC), "", d.Protocols, d.Split, d.RU); err != nil {
 			return err
 		}
