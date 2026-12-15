@@ -2,9 +2,10 @@ package daemon
 
 // wave3_fix_test — микрофикс-волна 3 каскада (1 P2 + 3 P3):
 //
-//	P2-1 rollback-проба живости: pgrep -f "kgate serve" — голое pgrep -x
-//	     kgate матчило сам CLI-процесс rollback «kgate routes rollback»
-//	     (регресс-ассерт — в wave2_fix_test.go TestRollbackScript_TailByDaemonLiveness);
+//	P2-1 rollback-проба живости: pgrep -f "^/opt/sbin/kgate serve" — голое
+//	     pgrep -x kgate матчило сам CLI-процесс rollback «kgate routes
+//	     rollback» (регресс-ассерт — в wave2_fix_test.go
+//	     TestRollbackScript_TailByDaemonLiveness);
 //	P3-2 registerTID исчерпание: детерминированный фолбэк ограничен полным
 //	     проходом (65536) — на исчерпании НЕзарегистрированный tid (честный
 //	     dnsUDPTimeout exchange), не вечный цикл внутри pendMu;
@@ -66,6 +67,13 @@ func TestRegisterTID_ExhaustionBounded(t *testing.T) {
 // перезапраивается КАЖДУЮ итерацию ПОСЛЕ синхронизации горутин — записи
 // идут в каждом раунде с обеих сторон, -race ловит рассинхрон. До фикса
 // (голый ensure() из HTTP-горутины) этот тест падает под -race.
+//
+// Волна 4 P3, честный статус: структурно тест упасть не может — обе
+// стороны держат один tickMu, раунд сериализуется целиком. Watchdog
+// time.After(5s) вокруг wg.Wait — пинок дедлок-гарда (ensure без tickMu,
+// потерянный wg.Done), паттерн — соседний TestRegisterTID_ExhaustionBounded.
+// Wiring хендлера проверяется самим вызовом verifySupervisor — той же
+// точки входа, что зовёт serveAPI; живой прогон — в deploy-окне M1.
 func TestVerifySupervisor_RaceWithTick(t *testing.T) {
 	p := &proc{name: "race-probe", pidfile: t.TempDir() + "/absent.pid"}
 	mgr := &procManager{procs: []*proc{p}}
@@ -91,6 +99,15 @@ func TestVerifySupervisor_RaceWithTick(t *testing.T) {
 			d.mgr.ensure()
 			d.tickMu.Unlock()
 		}()
-		wg.Wait()
+		wgDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(wgDone)
+		}()
+		select {
+		case <-wgDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("раунд verify×tick не завершился за 5с — дедлок (ensure без tickMu / потерянный wg.Done)")
+		}
 	}
 }
