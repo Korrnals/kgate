@@ -95,8 +95,7 @@ type dnsFilter struct {
 
 	pendMu  sync.Mutex
 	pending map[uint16]chan []byte
-	tidMu   sync.Mutex
-	lastTID uint16
+	lastTID uint16     // deterministic fallback counter (under pendMu only)
 	tcpUpMu sync.Mutex // serializes the loopback TCP upstream conn (fixed local port)
 }
 
@@ -116,34 +115,43 @@ func randTID() (uint16, bool) {
 	return binary.BigEndian.Uint16(b[:]), true
 }
 
-// nextTID — a transaction id not currently in flight. Primary source —
-// crypto/rand; deterministic counter is only a fallback (the not-pending
-// invariant is preserved by both).
-func (f *dnsFilter) nextTID() uint16 {
+// registerTID — a transaction id not currently in flight, REGISTERED for the
+// exchange in the same critical section. Primary source — crypto/rand;
+// deterministic counter is only a fallback. Волна 2 P3 (TID-гонка): прежний
+// nextTID отпускал pendMu после проверки, а exchangeUDP брал её снова для
+// вставки — два конкурентных exchange могли вытянуть ОДИН И ТОТ ЖЕ свободный
+// tid (оба check'а прошли до чьей-либо вставки), вторая вставка молча
+// затирала канал первой и её ответ терялся. Draw+check+insert под ОДИН
+// pendMu hold делает регистрацию атомарной — потерянных обменов нет.
+func (f *dnsFilter) registerTID() (uint16, chan []byte) {
+	f.pendMu.Lock()
+	defer f.pendMu.Unlock()
+	ch := make(chan []byte, 1)
 	for attempt := 0; attempt < 64; attempt++ {
 		tid, ok := randTID()
 		if !ok {
 			break // crypto/rand unavailable — deterministic fallback below
 		}
-		f.pendMu.Lock()
-		_, busy := f.pending[tid]
-		f.pendMu.Unlock()
-		if !busy {
-			return tid
+		if _, busy := f.pending[tid]; !busy {
+			f.pending[tid] = ch
+			return tid, ch
 		}
 	}
 	for {
-		f.tidMu.Lock()
 		f.lastTID++
-		tid := f.lastTID
-		f.tidMu.Unlock()
-		f.pendMu.Lock()
-		_, busy := f.pending[tid]
-		f.pendMu.Unlock()
-		if !busy {
-			return tid
+		if _, busy := f.pending[f.lastTID]; !busy {
+			f.pending[f.lastTID] = ch
+			return f.lastTID, ch
 		}
 	}
+}
+
+// removeTID — снятие регистрации exchange (ответ получен / таймаут / отказ
+// записи). Единственная точка delete под pendMu вне upstreamLoop.
+func (f *dnsFilter) removeTID(tid uint16) {
+	f.pendMu.Lock()
+	delete(f.pending, tid)
+	f.pendMu.Unlock()
 }
 
 // startDNSFilter binds UDP+TCP on listen plus the shared loopback upstream
@@ -268,29 +276,18 @@ func (f *dnsFilter) upstreamLoop() {
 func (f *dnsFilter) exchangeUDP(query []byte) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		tid := f.nextTID()
-		f.pendMu.Lock()
-		ch := make(chan []byte, 1)
-		f.pending[tid] = ch
-		f.pendMu.Unlock()
-
+		tid, ch := f.registerTID() // draw+check+insert атомарно (волна 2 P3)
 		_, werr := f.upUDP.WriteTo(cloneWithID(query, tid), f.upstreamAddr)
 		if werr != nil {
-			f.pendMu.Lock()
-			delete(f.pending, tid)
-			f.pendMu.Unlock()
+			f.removeTID(tid)
 			return nil, werr
 		}
 		select {
 		case resp := <-ch:
-			f.pendMu.Lock()
-			delete(f.pending, tid)
-			f.pendMu.Unlock()
+			f.removeTID(tid)
 			return resp, nil
 		case <-time.After(dnsUDPTimeout):
-			f.pendMu.Lock()
-			delete(f.pending, tid)
-			f.pendMu.Unlock()
+			f.removeTID(tid)
 			lastErr = fmt.Errorf("upstream timeout (tid %d)", tid)
 		}
 	}
