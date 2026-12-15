@@ -48,8 +48,24 @@ ndmc -c "interface Proxy0 proxy connect via ISP"
 # (EHOSTUNREACH), включая собственный диал sing-box. Пиновать ЧЕРЕЗ ШЛЮЗ
 # дефолтного маршрута.
 SERVER_IP="${KGATE_SERVER_IP:?KGATE_SERVER_IP is not set}"
-GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{print $3}' | head -1)
-[ -n "$GW" ] || GW="ISP"
+
+# --- cleanup легаси on-link пинов (каскад-2, Security P2-3) ---
+# Старые версии kgate ставили пин формой `ip route <ip> ISP` (on-link), и пин
+# 77.88.8.8 осел в конфигах до 1.5. On-link пины ПЕРЕЖИВАЮТ апгрейд-деплой
+# (ndm-commands их не трогал) и ломают NAT-дома (EHOSTUNREACH). Идемпотентные
+# no-формы ДО постановки GW-формы: безвредны, если записи нет.
+ndmc -c "no ip route $SERVER_IP ISP" 2>/dev/null
+ndmc -c "no ip route 77.88.8.8 ISP" 2>/dev/null
+
+# шлюз дефолтного маршрута: ПЕРВЫЙ IPv4-токен строки 0/0 (Go-близнец —
+# routePinTarget, internal/daemon). awk-валидация IPv4 (каскад-2, P3):
+# распарсить шлюз НЕ удалось → fail-loud — тихий фолбэк GW="ISP" молча
+# воспроизводил on-link-дефект (EHOSTUNREACH в NAT-домах).
+GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{for(i=2;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' | head -1)
+if [ -z "$GW" ]; then
+	echo "FATAL: шлюз дефолтного маршрута не распознан (show ip route без IPv4 next-hop при активном ISP) — пин $SERVER_IP НЕ ставится; проверь вывод: ndmc -c \"show ip route\"" >&2
+	exit 1
+fi
 ndmc -c "no ip route $SERVER_IP $GW" 2>/dev/null
 ndmc -c "ip route $SERVER_IP $GW"
 

@@ -11,21 +11,24 @@ ARCH_FILTER=${ARCH_FILTER:-aarch64-3.10}
 
 command -v tar >/dev/null || { echo "нужен tar"; exit 1; }
 mkdir -p "$OUT"
-rm -f "$OUT"/Packages "$OUT"/Packages.gz "$OUT"/kgate_*.ipk
+rm -f "$OUT"/Packages "$OUT"/Packages.gz "$OUT"/.Packages.tmp "$OUT"/kgate_*.ipk
 
 count=0
+# битые ipk (каскад-2, QA P2-2): НЕ пропускаем молча при rc=0 — публикация
+# фида без заявленного пакета (битый среди валидных) = тихий дефект релиза.
+# Собираем перечень и падаем ПОСЛЕ разбора всех файлов.
+broken=()
 {
 for ipk in "$SRC"/kgate_*_${ARCH_FILTER}.ipk; do
   [ -f "$ipk" ] || continue
   tmp=$(mktemp -d)
   # Формат kgate-ipk — tar.gz (Debian ar opkg Entware не читает); control
   # читается обратно из артефакта tar-в-tar. ar-вариант оставлен для чужих
-  # ipk; если control не читается вовсе — fail-loud (пустые поля в индексе
-  # = сломанный фид, молча такое не публикуем).
+  # ipk; если control не читается вовсе — БИТЫЙ ipk (fail-loud, не skip).
   tar -xzOf "$ipk" ./control.tar.gz 2>/dev/null | tar -xz -C "$tmp" 2>/dev/null \
     || ar p "$ipk" control.tar.gz 2>/dev/null | tar -xz -C "$tmp" 2>/dev/null \
-    || { echo "build-feed: control не читается из $ipk — пропускаю" >&2; rm -rf "$tmp"; continue; }
-  [ -f "$tmp/control" ] || { echo "build-feed: control пуст из $ipk — пропускаю" >&2; rm -rf "$tmp"; continue; }
+    || { echo "build-feed: control не читается из $ipk" >&2; rm -rf "$tmp"; broken+=("$ipk"); continue; }
+  [ -f "$tmp/control" ] || { echo "build-feed: control пуст из $ipk" >&2; rm -rf "$tmp"; broken+=("$ipk"); continue; }
   pkg=$(grep -E '^Package:'    "$tmp/control" | cut -d' ' -f2-)
   ver=$(grep -E '^Version:'    "$tmp/control" | cut -d' ' -f2-)
   arch=$(grep -E '^Architecture:' "$tmp/control" | cut -d' ' -f2-)
@@ -49,11 +52,21 @@ EOF
   rm -rf "$tmp"
   count=$((count+1))
 done
-} > "$OUT/Packages"
+# индекс пишется во временный файл и переименовывается ТОЛЬКО при полном
+# успехе: частичный Packages на диске при rc=1 = «опубликованный» битый фид
+} > "$OUT/.Packages.tmp"
 
-if [ "$count" -eq 0 ]; then
-  echo "нет .ipk для архитектуры $ARCH_FILTER в $SRC" >&2
+if [ "${#broken[@]}" -gt 0 ]; then
+  echo "build-feed: БИТЫЕ ipk (${#broken[@]}) — фид НЕ публикуется:" >&2
+  printf '  %s\n' "${broken[@]}" >&2
+  rm -f "$OUT/.Packages.tmp"
   exit 1
 fi
+if [ "$count" -eq 0 ]; then
+  echo "нет .ipk для архитектуры $ARCH_FILTER в $SRC" >&2
+  rm -f "$OUT/.Packages.tmp"
+  exit 1
+fi
+mv -f "$OUT/.Packages.tmp" "$OUT/Packages"
 gzip -kf "$OUT/Packages"
 echo "feed: $OUT — Packages, Packages.gz, ipk: $count (arch: $ARCH_FILTER)"
