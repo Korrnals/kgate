@@ -87,6 +87,7 @@ df -h /opt                                # ≥ 120MB (Keenetic) / df -h / (Open
 | Условие | Детали |
 |---|---|
 | Тулчейн kgate **go1.23.4** | go1.25+ замерзает в serve на ядре 4.9-ndm-5 (futex_wait, весь стек встаёт за минуту); go1.27 — SIGSEGV на runtime init. `make build-mipsel` пинует GOTOOLCHAIN |
+| Зависимости, совместимые с **go 1.23** | пин тулчейна ограничивает модули: x/crypto держится на v0.31.0 — даунгрейд с v0.58.0 при mipsel-мерже 1.11.0 (новейшая, совместимая с go 1.23). Принятый surface; фикс-волна 1.12.0 возвращает актуальную версию |
 | sing-box **без QUIC** | quic-go не работает на 32-bit mips → hysteria2/tuic недоступны; только vless/trojan/ss (TCP). Подписке задай `subscription.drop_protocols: ["hysteria2","tuic"]` |
 | ndm-компонент «Клиент прокси» | нужен для Proxy0 (политики VPN/NO-VPN). На EAEU-провайдерах с DNS-подменой (ТСПУ) докачка компонента может быть закрыта — деплой честно верифицирует Proxy0 и включает fallback-режим (iptables REDIRECT :1081, `kgate status → stack: fallback`) |
 | DNS роутера | sing-box DNS → системный путь (шаблон 192.168.1.1); внешний 77.88.8.8 блокируется провайдером — detour-схема из старого шаблона валила движок (FATAL «detour to an empty direct outbound») |

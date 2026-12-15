@@ -7,14 +7,14 @@
 Политики трафика policy-v2: честный дефолт = провайдер, туннель — по явной привязке
 (`kgate policy`), политики VPN/NO-VPN создаёт деплой.
 
-[![release](https://img.shields.io/badge/release-v1.5.0-4fc3f7)](https://github.com/Korrnals/kgate/releases)
+[![release](https://img.shields.io/badge/release-v1.12.0-4fc3f7)](https://github.com/Korrnals/kgate/releases)
 [![platform](https://img.shields.io/badge/platform-Netcraze%20%2F%20Keenetic-7c8cff)](#поддерживаемые-роутеры)
 [![openwrt](https://img.shields.io/badge/OpenWrt-23.05%2B%20beta-orange)](#поддерживаемые-роутеры)
 [![arch](https://img.shields.io/badge/arch-aarch64%20%7C%20amd64-9fc0e8)](#артефакты)
 [![api](https://img.shields.io/badge/API-mTLS%20%3A9443-2e7d32)](docs/api/authentication.md)
 [![docs](https://img.shields.io/badge/docs-полный%20комплект-blue)](#-документация)
 
-`kgate serve` · `kgate deploy` · `kgate config create` · `kgate status` · `kgate destroy` · `kgate ruexit on`
+`kgate serve` · `kgate deploy` · `kgate config create` · `kgate status` · `kgate doctor` · `kgate policy` · `kgate subscribe` · `kgate update` · `kgate destroy` · `kgate ruexit on`
 
 </div>
 
@@ -24,7 +24,7 @@
 
 | Что | Требование |
 |---|---|
-| Роутер | **Netcraze / Keenetic** (production) или **OpenWrt 23.05+/24.10, aarch64** (beta, ndm-shim) — архитектура **aarch64** (MIPS/legacy KN — нет) |
+| Роутер | **Netcraze / Keenetic** (production) или **OpenWrt 23.05+/24.10, aarch64** (beta, ndm-shim) — архитектура **aarch64** (mipsel/legacy KN вне поддержки; экспериментальная mipsle-сборка — [requirements.md, раздел mipsel](docs/admin/requirements.md)) |
 | ОС | KeeneticOS / NetcrazeOS **4.x–5.x** + Entware в `/opt` (проверено: 5.01.C.7.0-4, Netcraze Ultra); OpenWrt — без Entware, shim-слой `platform/openwrt/` |
 | Место | **≥ 120 МБ** свободного под стек (рекомендуется USB; встроенная память Ultra — впритык) |
 | Ноутбук | Linux amd64/arm64 + ssh-ключ до роутера (ssh-бинарник **не нужен** — транспорт на Go) |
@@ -120,7 +120,7 @@ docs/
 | Роль | Команда | Где | Ответственность |
 |---|---|---|---|
 | 🧠 **Демон** | `kgate serve` | роутер (Entware, init-скрипт) | супервизор sing-box, DNS-правила, авто-подъём туннеля, толерантный SOCKS-relay для ndm, mTLS API |
-| 🎛 **Клиент** | `kgate status / verify / toggle / ruexit / logs / reboot` | ноутбук | управление и диагностика через mTLS |
+| 🎛 **Клиент** | `kgate status / verify / doctor / toggle / ruexit / policy / subscribe / update / logs / reboot` | ноутбук | управление и диагностика через mTLS |
 | 🚀 **Деплойер** | `kgate deploy` / `kgate destroy` | ноутбук, по ssh (чистый Go-транспорт, без ssh-бинарника) | установка/снятие стека, идемпотентные стадии; подтверждение на дестрое |
 
 ## Архитектура (кратко)
@@ -133,7 +133,7 @@ flowchart LR
     R -->|"CONNECT"| S["sing-box :1080"]
     S -->|"RU"| DIR["direct (bind eth3)"]
     S -->|"foreign + RU-media"| H["hy2 → RU front → exit"]
-    U -->|"DNS :53"| DNAT["DNAT → защищённый DNS"]
+    U -->|"DNS :53"| SBR["SBREDIRECT: deny → REDIRECT фильтр AAAA :5399 / allow → DNAT wanDNS"]
 ```
 
 Подробные схемы и описания — [docs/architecture/](docs/architecture/overview.md).
@@ -199,5 +199,6 @@ ndm-скриптов — `examples/` (проверяется на этапе с�
 
 ## Roadmap
 
-- [ ] адаптеры платформ: OpenWrt (nftables/uci)
-- [ ] веб-мини-панель демона
+- [ ] ADR-0002: активация tun data-path (фазы M1→M3, гейты G1–G7) — dual-stack v6, весь трафик и пятиосевая матрица в бою
+- [ ] `dns.aaaa: auto` — v6-пробник сквозь туннель (окно обслуживания M1)
+- [ ] OpenWrt Phase 2: LAN-redirect (tproxy) и per-device политики на реальном железе (Phase 1 — beta уже в релизах)

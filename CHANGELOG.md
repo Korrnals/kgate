@@ -6,11 +6,64 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added — ADR-0002: IPv6 dual-stack и полный трафик в tun data-path
+Пусто — волна каскада собрана в [1.12.0].
+
+## [1.12.0]
+
+Волна ADR-0002 + dns.aaaa. Спит до активации (кроме dns.aaaa, doctor и
+status-полей): конфиг-схема разбирается и валидируется уже сейчас,
+трафиковая семантика (tun data-path, route-engine, config-gen, KILLSWITCH,
+v6-оси) включается фазами M1→M3 — до активации поведение стека
+байт-в-байт.
+
+### Added
+
+#### Конфиг-схема dual-stack (kgate-007)
+
+ADR-0002 п. 1–4, 14 — конфиг парсится и валидируется уже сейчас,
+семантика спит до активации tun data-path:
+
+- `policies.ipv6.mode: block|tunnel` — глобальная ось v6; дефолт block =
+  сегодняшнее поведение байт-в-байт. Ось сегмента — `ipv6:
+  inherit|tunnel|block` (наследование сегмент → глобальный); на устройстве
+  оси ipv6 НЕТ — минимальная единица v6-семантики сегмент, ключ
+  отвергается разбором;
+- объектная форма сегмента — пятиосевая матрица: `policy`
+  (VPN|NO-VPN|none) + `ipv6` + `protocols` (all|tcp|udp) + `split`
+  (geo|off) + `ru` (direct|tunnel); строковая форма = `{policy, ipv6:
+  inherit}`;
+- `devices[]` переопределяют оси protocols/ru/split индивидуально;
+  sentinel `none` = снять привязку (lowercase — канон internal/policy);
+- секция `tun`: `segments` (ndm-имена сегментов в data-path),
+  `kill_switch: strict|backup` — дефолт strict (ратифицированный
+  fail-closed);
+- валидация ловит структурные конфликты при загрузке: routing-оси с
+  NO-VPN/none, `ru` при `split: off`, ipv6 на устройстве.
+
+#### Route-engine супервизора (kgate-008)
+
+ADR-0002 п. 5–6 — маршрутизация v4+v6 ведётся супервизором через
+/opt/sbin/ip (`auto_route: false` — встроенная автораздача sing-box
+опирается на механики, недоступные на ядре 4.9-ndm-5, и сделала бы ndm
+вторым писателем в main):
+
+- правила per-семейство per-сегмент: 7850 (LAN↔LAN → main), 7900 (→
+  таблица tun 5401 v4 / 5403 v6), 8000 (fail-closed → unreachable 5402
+  v4 / 5404 v6; `kill_switch: backup` → ndm-таблица 16387 ISP — цена
+  доступности: утечка домашнего IP, документирована); приоритеты ниже
+  ndm-fwmark 100–105 — per-device NO-VPN работает без изменений;
+- подсети LAN читаются динамически (PD-ротация), правила идемпотентны;
+  sweep сносит чужие/устаревшие записи на собственных приоритетах и
+  таблицах;
+- `kgate routes rollback` — ручной откат route-артефактов супервизора
+  (правила 7850/7900/8000, таблицы 5401–5404);
+- до активации движок роутинг не трогает (секция tun пуста).
+
+#### ADR-0002: IPv6 dual-stack и полный трафик в tun data-path
 
 Ратифицирован АрхКомом 2026-12-15 — docs/adr/0002-ipv6-dual-stack-tun-data-path.md.
 Ключевое: IPv6 — отдельная ось политик (`policies.ipv6.mode: block|tunnel`,
-наследование устройство → сегмент → глобальный; дефолт block = сегодняшнее
+наследование сегмент → глобальный, оси ipv6 на устройстве нет; дефолт block = сегодняшнее
 поведение байт-в-байт); v6-блок fail-fast (ip6tables REJECT вместо тихого
 дропа); `dns.aaaa: auto` с v6-пробником и авто-откатом в deny; маршрутизация
 v4+v6 супервизором через /opt/sbin/ip (prio 7850/7900/8000, таблицы 5401–5404);
@@ -19,7 +72,7 @@ v4+v6 супервизором через /opt/sbin/ip (prio 7850/7900/8000, т�
 (RU-фронты vm-cloud-ru и beget без v6 по пробе 15.12) — до решения
 `aaaa=deny`, v6-нога tun не ставится.
 
-### Added — doctor «TC-0 / платформа» + status tun/kill_switch/aaaa-auto (kgate-010)
+#### doctor «TC-0 / платформа» + status tun/kill_switch/aaaa-auto (kgate-010)
 
 ADR-0002 п. 8: без doctor-проверки платформы G4-v6 проверяет пустость
 дампа, а не механизм.
@@ -36,11 +89,13 @@ ADR-0002 п. 8: без doctor-проверки платформы G4-v6 пров
 - status демона (mTLS /api/v1/status и панель) дополнен полями в КОНЦЕ
   JSON (совместимость клиента): `tun` = up|down|absent по интерфейсу utkg
   (absent — tun-секция пуста, спящая семантика kgate-007), `kill_switch` =
-  значение tun.kill_switch («—» если секции нет; fillDefaults ставит
-  ратифицированный strict); aaaa-режим `auto` показывается как
+  значение tun.kill_switch (fillDefaults ставит ратифицированный strict
+  на пустую секцию — поле у живого демона всегда заполнено);
+  aaaa-режим `auto` показывается как
   `auto (probe down → deny)` — v6-пробник придёт с kgate-009/011,
   fail-closed.
-### Added — config-gen sing-box tun-режима + KILLSWITCH-цепочки (kgate-009)
+
+#### config-gen sing-box tun-режима + KILLSWITCH-цепочки (kgate-009)
 
 Генератор sing-box конфига tun-режима (ADR-0002 п.2/5/14): при секции `tun`
 демон каждый тик пересобирает `/opt/etc/sing-box/config.json` — inbound tun
@@ -65,7 +120,7 @@ tcp/udp × geoip/geosite; per-узловые оверрайды /32 пересо
   идемпотентным пробам, отказы вербов поднимаются в лог (п.8);
 - `dns.aaaa: auto` спит как deny (deny-форма цепочек; пробник — kgate-011/M1).
 
-### Added — kill-REJECT WAN-egress с исключением ndm-fwmark (kgate-014)
+#### kill-REJECT WAN-egress с исключением ndm-fwmark (kgate-014)
 
 Kill-направление слоя (b) двуслойного kill-switch (ADR-0002 п.6b): цепочки
 KILLSWITCH4/6 ловят окно route-drift — если дрейф ndm снёс правила
@@ -81,7 +136,7 @@ discovery живого состояния на каждый тик (`ip rule` pr
 ставится (пробы M1: реальные марки на роутере и `-m mark`/conntrack-модули
 в Entware-iptables — вербальный вердикт).
 
-### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
+#### dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS
 
 Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,
 выбирающие v6 первыми, виснут до таймаута. Полевой кейс 14.12.2026:
@@ -118,6 +173,71 @@ transmissiond перестал анонситься на зеркала kinozal 
   живой фильтр UDP/TCP против echo-фейка, конкурентные обмены через общий
   upstream-сокет, билдеры iptables-скриптов обеих форм, целостность
   shell-предохранителя S99; docs/admin/dns.md — раздел фильтра.
+
+### Fixed
+
+- **supervisor: iptablesOK читал строку заголовка, а не правило цепочки.**
+  Проверка «цепочка SBREDIRECT жива» матчилась по шапке вывода
+  `iptables -L`, любое её содержимое считалось живой цепочкой; супервизор
+  считал цепочку умершей и переставлял правила каждый тик (поле 15.12:
+  131 реставрация за сессию, счётчики сбрасывались каждые 15 с). Правила
+  в выводе `-L` начинаются с третьей строки — парсер исправлен.
+- **docs: пять амендментов ADR-0002** по находкам каскада документации —
+  sentinel `none` lowercase (канон internal/policy), enum dns.aaaa =
+  `deny|allow` (без изменений; значения `manual` не было никогда),
+  v6-ось
+  только у сегмента, doctor TC-0 описан как только-чтение (мутационная
+  проба ip6t_REDIRECT — окно M1), line-цитаты кода заменены символами
+  (`relayLoopbackAddr`, `sbredir6Block`).
+
+## [1.11.0] - 2026-12-05
+
+mipsel legacy: стек собирается и живёт на 32-bit MIPS (KN-1810 и прочее
+MT7621-поколение, KeeneticOS 5.01.C, Archive-канал) — field-verified
+2026-12. Платформа остаётся вне официальной поддержки; жёсткие условия
+поля — docs/admin/requirements.md, раздел «mipsel legacy».
+
+### Added
+
+- **Таргеты mipsle** (`make build-mipsel`, GOTOOLCHAIN=go1.23.4): go1.25+
+  замерзает в serve на ядре 4.9-ndm-5 (futex_wait, весь стек встаёт за
+  минуту), go1.27 SIGSEGV на runtime init. Зависимости запинены на
+  версии, совместимые с go 1.23 (x/crypto v0.58.0 → v0.31.0 — новейшая
+  совместимая; принятый surface). sing-box для mipsle собирается из
+  исходников без QUIC (quic-go не работает на 32-bit mips):
+  hysteria2/tuic недоступны — только vless/trojan/ss по TCP.
+- **Deploy-автоматизация** (`scripts/deploy-keenetic.sh`) и router-side
+  рендер `kgate.yaml`: api-пути указывают в /opt/etc/kgate (router-side
+  `kgate status` падал с «CA не найден» — /root на роутере read-only
+  squashfs), клиентский сет сертов заливается на роутер (0600);
+  preflight печатает uname -m с legacy-пометкой для mips.
+- **Fallback-режим демона**: ndm Proxy0 недоступен (компонент ndm
+  «Клиент прокси» не докачался — ТСПУ-провайдеры закрывают докачку) →
+  iptables REDIRECT :1081, `stack: fallback` в статусе. Деплой
+  верифицирует Proxy0, best-effort ставит ndm-компонент и не падает;
+  crash-loop backoff дочерних процессов, честный autoup, отдельный
+  таргет SBREDIRECT.
+- **`subscription.drop_protocols`** — вырезание типов узлов из подписки
+  ДО применения (mipsle-движок без QUIC: hy2-узел валил sing-box на
+  старте); пустой фид после фильтрации = громкая ошибка без записи на
+  роутер.
+- **`daemon.log_tz`** — таймзона логов демона (/etc/localtime на
+  Keenetic нет → UTC; задай `log_tz: MSK-3`).
+- **Локальные файловые фиды подписок**, panel-aware User-Agent;
+  dev-утилита mergemd — парсинг фида панели, фильтр неподдерживаемых
+  протоколов и склейка с kgate-скелетом (та же логика internal/subscribe).
+
+### Fixed
+
+- **selfkey bootstrap падал на каждой свежей установке**; путь
+  authorized_keys dropbear исправлен.
+- **POSIX TZ знак для `daemon.log_tz`**: «MSK-3» = UTC+3 (парсер трактовал
+  знак наоборот).
+- **Route-pins через WAN-шлюз** — NAT'нутые аплинки вставали с неверным
+  next-hop.
+- **Шаблон sing-box для ТСПУ/double-NAT домов**: detour-схема DNS валила
+  движок (FATAL «detour to an empty direct outbound») — DNS роутера идёт
+  системным путём (шаблон 192.168.1.1).
 
 ## [1.6.0] - 2026-11-10
 
@@ -1011,6 +1131,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.11.0...HEAD
+[1.12.0]: https://github.com/Korrnals/kgate/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/Korrnals/kgate/compare/v1.10.3...v1.11.0
 [1.1.0]: https://github.com/Korrnals/kgate/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Korrnals/kgate/releases/tag/v1.0.0
