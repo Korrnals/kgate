@@ -321,34 +321,57 @@ type procManager struct {
 	psFn func() string
 }
 
-func (m *procManager) alive(p *proc) bool {
+// aliveCheck — ЧИСТАЯ проверка живости (pidfile → pid → /proc): proc-поля не
+// трогает. poisonedOk=false ⇒ pidfile отсутствует — состояние эпизода не
+// определено, вызывающий не должен менять p.poisoned.
+func (m *procManager) aliveCheck(p *proc) (running bool, poisoned bool, poisonedOk bool) {
 	b, err := os.ReadFile(p.pidfile)
 	if err != nil {
 		// pidfile есть, но нечитаем (права/диск) — отравлен: владельца не знаем
 		if !os.IsNotExist(err) {
-			p.poisoned = true
+			return false, true, true
 		}
-		return false
+		return false, false, false
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 0 {
 		// мусор в pidfile (обрыв записи, чужая строка) — отравлен (каскад-2)
-		p.poisoned = true
-		return false
+		return false, true, true
 	}
-	p.poisoned = false
-	p.poisonLogged = false // выход из poisoned-состояния (pidfile снова читаем)
 	st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
-		return false
+		return false, false, true
 	}
 	// a zombie sits in /proc but is not running — do not count it as alive
 	for _, l := range strings.Split(string(st), "\n") {
 		if strings.HasPrefix(l, "State:") && strings.Contains(l, "Z") {
-			return false
+			return false, false, true
 		}
 	}
-	return true
+	return true, false, true
+}
+
+// alive — ensure-путь (ТОЛЬКО под tickMu): проверка + обновление
+// poisoned/poisonLogged. Мутации этих флагов — монополия ensure: HTTP-горутина
+// с мутирующей alive = гонка с supervisorTick (волна 4 P3).
+func (m *procManager) alive(p *proc) bool {
+	running, poisoned, ok := m.aliveCheck(p)
+	if ok {
+		p.poisoned = poisoned
+		if !poisoned {
+			p.poisonLogged = false // выход из poisoned-состояния (pidfile снова читаем)
+		}
+	}
+	return running
+}
+
+// aliveRead — status-путь (HTTP-горутины /api/v1/status и /api/v1/verify
+// зовут status() БЕЗ tickMu): та же чистая проверка, НО без мутаций
+// poisoned/poisonLogged — иначе параллельно с supervisorTick потерянные
+// апдейты флагов (волна 4 P3).
+func (m *procManager) aliveRead(p *proc) bool {
+	running, _, _ := m.aliveCheck(p)
+	return running
 }
 
 func (m *procManager) start(p *proc) error {
@@ -1205,7 +1228,7 @@ func (d *Daemon) status() Status {
 	}
 	return Status{
 		Version:    build.Version,
-		SingBox:    boolStr(d.mgr.alive(d.mgr.procs[0])),
+		SingBox:    boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
 		Relay:      boolStr(d.relayAlive()),
 		FDLimit:    strings.TrimSpace(fd),
 		Proxy0:     d.proxyState(),
