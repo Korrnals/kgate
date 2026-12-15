@@ -46,6 +46,7 @@
 package daemon
 
 import (
+	crand "crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -103,8 +104,34 @@ func (f *dnsFilter) alive() bool {
 	return f != nil && !f.dead.Load()
 }
 
-// nextTID — a transaction id not currently in flight.
+// randTID — криптостойкий transaction id (каскад P2, TID-forgery): прежний
+// последовательный счётчик позволял локальному процессу угадать tid и
+// вклинить поддельный ответ upstream через общий 127.0.0.1. false = crypto/rand
+// недоступен (не ожидается) — вызывающий уходит в детерминированный фолбэк.
+func randTID() (uint16, bool) {
+	var b [2]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(b[:]), true
+}
+
+// nextTID — a transaction id not currently in flight. Primary source —
+// crypto/rand; deterministic counter is only a fallback (the not-pending
+// invariant is preserved by both).
 func (f *dnsFilter) nextTID() uint16 {
+	for attempt := 0; attempt < 64; attempt++ {
+		tid, ok := randTID()
+		if !ok {
+			break // crypto/rand unavailable — deterministic fallback below
+		}
+		f.pendMu.Lock()
+		_, busy := f.pending[tid]
+		f.pendMu.Unlock()
+		if !busy {
+			return tid
+		}
+	}
 	for {
 		f.tidMu.Lock()
 		f.lastTID++
@@ -189,16 +216,30 @@ func (f *dnsFilter) stop() {
 	}
 }
 
+// sameUDPAddr — точное совпадение адреса отправителя (IP+порт).
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
 // upstreamLoop — the shared upstream socket reader: dispatches responses to
 // waiting exchanges by transaction id (kernel demuxes by tuple, but ALL
 // exchanges share one tuple here, so the id is the only discriminator).
+// The upstream is FIXED (127.0.0.1:53) and responses are accepted ONLY from
+// that exact address (каскад P2, TID-forgery: датаграмма с угаданным/подсмотренным
+// tid с чужого сокета — подделка ответа; дропается без ответа).
 func (f *dnsFilter) upstreamLoop() {
 	buf := make([]byte, 4096)
 	for {
-		n, _, err := f.upUDP.ReadFromUDP(buf)
+		n, src, err := f.upUDP.ReadFromUDP(buf)
 		if err != nil {
 			f.dead.Store(true) // closed by stop() or a fatal local error
 			return
+		}
+		if !sameUDPAddr(src, f.upstreamAddr) {
+			continue // forged/stale datagram from a foreign socket — drop
 		}
 		if n < 2 {
 			continue

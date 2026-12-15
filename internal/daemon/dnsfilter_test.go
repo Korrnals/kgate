@@ -331,6 +331,9 @@ func TestDNSIptablesScripts(t *testing.T) {
 // TestS99SafetyHook — payload-целостность: shell-предохранитель обязан
 // снимать ВСЕ deny-артефакты (REDIRECT-форму цепочки, OUTPUT-петле-правило,
 // позицию 1 в PREROUTING) — именно этот файл копируется Makefile в payload.
+// Цель restore-DNAT — IP роутера из yaml (dnsRedirectIP-семантика, каскад P2:
+// хардкод 77.88.8.8 был мёртвой целью — ТСПУ блокирует внешний UDP:53);
+// listen-порт фильтра парсится из yaml (dns_filter_listen), не хардкод.
 func TestS99SafetyHook(t *testing.T) {
 	b, err := os.ReadFile("../../examples/S99kgate")
 	if err != nil {
@@ -339,13 +342,23 @@ func TestS99SafetyHook(t *testing.T) {
 	s := string(b)
 	for _, must := range []string{
 		`grep -q "REDIRECT"`,
-		"DNAT --to-destination 77.88.8.8",
+		"host:",                                    // ROUTER_IP парсится из yaml
+		"case \"$ROUTER_IP\"",                      // валидация IP-формы с фолбэком
+		"case \"$LISTEN_PORT\"",                    // валидация порта с фолбэком 5399
+		"DNAT --to-destination ${ROUTER_IP}",       // цель — IP роутера, не хардкод
+		"REDIRECT --to-ports ${LISTEN_PORT}",       // снятие петле-правила по РЕАЛЬНОМУ порту
 		"-D OUTPUT -p udp -d 127.0.0.1 --dport 53", // снятие петле-правила
 		"! --sport 5398",                           // тот же анти-петлевой порт
 		"-A PREROUTING -j SBREDIRECT",              // возврат в легаси-позицию
 	} {
 		if !strings.Contains(s, must) {
 			t.Fatalf("S99kgate потерял предохранитель dns.aaaa: нет %q", must)
+		}
+	}
+	// прежний хардкод внешнего резолвера в DNAT-вербах не возвращается
+	for _, bad := range []string{"DNAT --to-destination 77.88.8.8", "--to-ports 5399 "} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("S99kgate вернул хардкод %q (цель/порт обязаны приходить из yaml)", bad)
 		}
 	}
 }

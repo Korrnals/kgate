@@ -24,14 +24,25 @@ case "$1" in
     # the direct form itself, but a kill -9 / crash leaves the deny-mode
     # artifacts (REDIRECT chain, position 1, OUTPUT loopback rule) pointed at
     # a dead filter — LAN DNS would blackhole. Restore unconditionally after
-    # any stop. (ports duplicated here by necessity — the shell cannot import
-    # the Go consts dnsUpstreamPort=5398 / default listen 5399; keep in sync.)
+    # any stop.
+    # Restore target = the ROUTER's own DNS proxy (daemon dnsRedirectIP
+    # semantics: host: from kgate.yaml when it is an IP, 77.88.8.8 fallback),
+    # NOT a hardcoded external resolver (cascade fix-wave: ТСПУ blocks
+    # external UDP:53 — the hardcoded target was a dead restore). The filter
+    # listen port is parsed from kgate.yaml (dns_filter_listen, fallback 5399)
+    # so a custom port restores cleanly. Ports duplicated here by necessity —
+    # the shell cannot import the Go consts; keep in sync with
+    # dnsUpstreamPort=5398 (5399 = model.fillDefaults).
+    ROUTER_IP=$(sed -n 's/^[[:space:]]*host:[[:space:]]*"\{0,1\}\([0-9][0-9.]*\)"\{0,1\}[[:space:]]*$/\1/p' $CFG 2>/dev/null | head -n 1)
+    case "$ROUTER_IP" in ''|*[!0-9.]*) ROUTER_IP="77.88.8.8" ;; esac
+    LISTEN_PORT=$(sed -n 's/^[[:space:]]*dns_filter_listen:[[:space:]]*"\{0,1\}\([^":]*\):\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\2/p' $CFG 2>/dev/null | head -n 1)
+    case "$LISTEN_PORT" in ''|*[!0-9]*) LISTEN_PORT="5399" ;; esac
     if /opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -q "REDIRECT"; then
       /opt/sbin/iptables -t nat -F SBREDIRECT 2>/dev/null
-      /opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination 77.88.8.8
-      /opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination 77.88.8.8
+      /opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ${ROUTER_IP}
+      /opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ${ROUTER_IP}
     fi
-    /opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport 5398 -j REDIRECT --to-ports 5399 2>/dev/null
+    /opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport 5398 -j REDIRECT --to-ports ${LISTEN_PORT} 2>/dev/null
     /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
     /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT 2>/dev/null
     echo "kgate stopped" ;;
