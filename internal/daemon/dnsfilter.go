@@ -123,6 +123,13 @@ func randTID() (uint16, bool) {
 // tid (оба check'а прошли до чьей-либо вставки), вторая вставка молча
 // затирала канал первой и её ответ терялся. Draw+check+insert под ОДИН
 // pendMu hold делает регистрацию атомарной — потерянных обменов нет.
+// Волна 3 P3 (исчерпание): детерминированный фолбэк ограничен ПОЛНЫМ
+// проходом (65536) — прежний вечный for{} внутри pendMu при всех tid в
+// полёте дедлокил фильтр (каждый exchange ждал pendMu). На исчерпании
+// ch == nil: карту не трогаем — при полном registry ЛЮБОЙ tid чужой, и
+// «вернуть нерегистрированный tid» невозможно без сноса чужой регистрации
+// removeTID или поддельной доставки ответа чужому exchange. exchangeUDP честно
+// отвечает ошибкой — деградация вместо дедлока.
 func (f *dnsFilter) registerTID() (uint16, chan []byte) {
 	f.pendMu.Lock()
 	defer f.pendMu.Unlock()
@@ -137,13 +144,14 @@ func (f *dnsFilter) registerTID() (uint16, chan []byte) {
 			return tid, ch
 		}
 	}
-	for {
+	for i := 0; i < 65536; i++ {
 		f.lastTID++
 		if _, busy := f.pending[f.lastTID]; !busy {
 			f.pending[f.lastTID] = ch
 			return f.lastTID, ch
 		}
 	}
+	return 0, nil // exhausted (65536 in flight): no map mutation — caller fails the attempt honestly
 }
 
 // removeTID — снятие регистрации exchange (ответ получен / таймаут / отказ
@@ -277,6 +285,10 @@ func (f *dnsFilter) exchangeUDP(query []byte) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		tid, ch := f.registerTID() // draw+check+insert атомарно (волна 2 P3)
+		if ch == nil {             // registry исчерпан (волна 3 P3): честная ошибка, не отправка в чужой tid
+			lastErr = fmt.Errorf("tid registry exhausted (65536 in flight)")
+			continue
+		}
 		_, werr := f.upUDP.WriteTo(cloneWithID(query, tid), f.upstreamAddr)
 		if werr != nil {
 			f.removeTID(tid)

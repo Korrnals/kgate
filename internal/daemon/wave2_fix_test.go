@@ -161,9 +161,15 @@ func rollbackTestScript(t *testing.T) string {
 func TestRollbackScript_TailByDaemonLiveness(t *testing.T) {
 	s := rollbackTestScript(t)
 
-	// (a) развилка по живости демона: обе формы в скрипте, выбор на роутере
-	if !strings.Contains(s, "pgrep -x kgate >/dev/null 2>&1 || pidof kgate >/dev/null 2>&1") {
-		t.Error("rollback: нет развилки по живости демона (pgrep/pidof kgate)")
+	// (a) развилка по живости демона: обе формы в скрипте, выбор на роутере.
+	// Волна 3 P2: проба — pgrep -f "kgate serve"; голое pgrep -x kgate /
+	// pidof kgate матчило САМ CLI-процесс, исполняющий rollback (cmdline
+	// «kgate routes rollback») → мёртвый демон классифицировался живым.
+	if !strings.Contains(s, `pgrep -f "kgate serve" >/dev/null 2>&1`) {
+		t.Error(`rollback: нет пробы pgrep -f "kgate serve" — CLI-процесс сам матчится голым pgrep -x kgate`)
+	}
+	if strings.Contains(s, "pgrep -x kgate") || strings.Contains(s, "pidof kgate") {
+		t.Error("rollback: осталась голая проба pgrep -x/pidof kgate — матчит сам CLI-процесс rollback")
 	}
 	for _, want := range []string{
 		"-j REDIRECT --to-ports",        // deny-ветка: живой демон держит фильтр
