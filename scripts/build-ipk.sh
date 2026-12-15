@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# build-ipk.sh <VERSION> <sing-box-arm64-binary>
+# build-ipk.sh <VERSION> <kgate-bin> <sing-box-bin> [ARCH]
 # Собирает Entware .ipk. ФОРМАТ ВАЖЕН: ipk для Entware/opkg — это
 # gzip(tar), внутри tar'а три файла:
 #   ./debian-binary   (текст "2.0\n")
 #   ./control.tar.gz  (control, conffiles, postinst)
 #   ./data.tar.gz     (дерево /opt)
 # Классический Debian ar-формат этим opkg НЕ читается («Malformed package»).
+# ARCH: opkg architecture token (default: aarch64-3.10); mipsel legacy —
+# mipsel-3.4 (Entware mipselsf-k3.4 repo token, сверено с Packages-индексом
+# bin.entware.net 2026-12-15).
 set -euo pipefail
-VER=${1:?usage: build-ipk.sh <version> <kgate-arm64> <sing-box-arm64>}
+VER=${1:?usage: build-ipk.sh <version> <kgate-bin> <sing-box-bin> [ARCH]}
 KGATE_BIN=${2:?}
 SB=${3:?}
+ARCH=${4:-${ARCH:-aarch64-3.10}}
 RULESETS_DIR=${RULESETS_DIR:-}
-ARCH="aarch64-3.10"
 OUT_DIR=${IPK_DIR:-dist}
 PKG="${OUT_DIR}/kgate_${VER}-1_${ARCH}.ipk"
 
@@ -97,4 +100,17 @@ tar --format=ustar --owner=0 --group=0 -czf "$T/data.tar.gz" -C "$T/data" opt
 mkdir -p "$OUT_DIR"
 tar --format=ustar --owner=0 --group=0 -czf "$PKG" -C "$T" ./debian-binary ./control.tar.gz ./data.tar.gz
 
-echo "IPK: $PKG ($(stat -c%s "$PKG") байт)"
+# 6) контроль control-файла — читается ОБРАТНО из готового артефакта тем же
+# способом, каким его читает opkg-фид (build-feed.sh): наш формат — tar.gz,
+# Debian ar на нём не работает («file format not recognized»).
+mkdir -p "$T/verify"
+tar -xzOf "$PKG" ./control.tar.gz | tar -xz -C "$T/verify"
+ctrl="$T/verify/control"
+[ -f "$ctrl" ] || { echo "FATAL: control.tar.gz не читается из $PKG" >&2; exit 1; }
+grep -q "^Package: kgate$"        "$ctrl" || { echo "FATAL: control: Package: kgate отсутствует" >&2; exit 1; }
+grep -q "^Architecture: ${ARCH}$" "$ctrl" || { echo "FATAL: control: Architecture не равен ${ARCH}" >&2; exit 1; }
+grep -q "^Version: ${VER}-1$"     "$ctrl" || { echo "FATAL: control: Version не равен ${VER}-1" >&2; exit 1; }
+grep -q "^Depends: .\+"           "$ctrl" || { echo "FATAL: control: Depends пуст" >&2; exit 1; }
+[ -x "$T/verify/postinst" ] || { echo "FATAL: postinst не исполняемый внутри control.tar.gz" >&2; exit 1; }
+
+echo "IPK: $PKG ($(stat -c%s "$PKG") байт, arch: ${ARCH})"
