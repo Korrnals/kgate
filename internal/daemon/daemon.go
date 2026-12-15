@@ -65,6 +65,9 @@ type Daemon struct {
 	// relayAssertWarned — log-once для тик-ассерта loopback-бинда релея
 	// (ADR-0002 п.8; bind-time ассерт отказывает до поднятия, тик — контроль).
 	relayAssertWarned bool
+	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
+	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
+	ksKillWarned map[string]bool
 }
 
 func New(cfg *model.Config) *Daemon {

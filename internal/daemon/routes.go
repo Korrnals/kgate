@@ -22,6 +22,13 @@
 // пока его нет — правила не ставятся, громкий log-once, статус демона чистый
 // (не crash). Легаси-конфиг (tun.segments пуст) — полный zero-op.
 //
+// Discovery для kill-слоя (b) (kgate-014, ADR-0002 п.6b): discoverNdmMarks
+// (fwmark-правила ndm-политик 100–105, оба семейства) и discoverWanIface
+// (main default route) поставляют на каждый тик данные для kill-REJECT
+// WAN-egress в security_chains.go — правила ndm и ISP-интерфейс статически
+// неизвестны, читается живое состояние (fail-closed: пустой результат →
+// пустое исключение + WARN, не догадка).
+//
 // Выход из tun data-path — rollback-скрипт-генератор (rollbackScript), одна
 // точка отката для M1; на SIGTERM правила НЕ снимаются (рестарт демона не
 // должен рвать маршрутизацию).
@@ -222,13 +229,10 @@ func execFailed(out string) bool {
 func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
 	e := &routeEngine{
 		cfg:     cfg,
-		ipBin:   ipBinDefault,
+		ipBin:   ipBinFor(),
 		run:     sh,
 		warned:  map[string]bool{},
 		watchFn: netlinkWatch,
-	}
-	if v := os.Getenv(envIPBin); v != "" {
-		e.ipBin = v
 	}
 	e.hotspot = func() ([]routeSegment, error) { return hotspotSegments(ndm) }
 	return e
@@ -564,6 +568,140 @@ func (e *routeEngine) showRules(fam routeFamily) []liveRule {
 		rules = append(rules, liveRule{fam, pref, tail})
 	}
 	return rules
+}
+
+// ---- discovery живого состояния для kill-слоя (b) (kgate-014, ADR-0002 п.6b) ----
+//
+// kill-REJECT WAN-egress в security_chains.go строится на живых данных: марки
+// ndm-политик (per-device NO-VPN) и физический WAN-интерфейс статически
+// неизвестны — оба читаются на каждый тик. Контракт fail-closed (kgate-014):
+// пустой/нечитаемый результат НЕ компенсируется догадкой — вызывающий
+// (tun_apply.killInput) логирует WARN и уходит в честную деградацию.
+
+// ipBinFor — активный путь ip: env KGATE_DAEMON_IP_BIN (лаба с mock-ip),
+// дефолт /opt/sbin/ip. Один источник для route-engine и discovery kill-слоя.
+func ipBinFor() string {
+	if v := os.Getenv(envIPBin); v != "" {
+		return v
+	}
+	return ipBinDefault
+}
+
+// Границы приоритетов ndm-политик (ADR-0002 «к п. 5»: fwmark-правила
+// per-device NO-VPN живут в 100–105). Discovery читает ТОЛЬКО этот диапазон:
+// правила вне его — не ndm-политики, их марки в kill-исключение не попадают.
+const (
+	ndmMarkPrefLo = 100
+	ndmMarkPrefHi = 105
+)
+
+// markTokenOK — консервативный charset fwmark-значения из вывода `ip rule`
+// (внешние данные → sh-верб iptables): 0x-hex или decimal, опционально /mask.
+// Всё прочее в верб не проходит — значение пропускается (тот же дух, что
+// ifaceTokenOK).
+func markTokenOK(s string) bool {
+	part := func(t string) bool {
+		if t == "" {
+			return false
+		}
+		hex := false
+		if strings.HasPrefix(t, "0x") || strings.HasPrefix(t, "0X") {
+			hex, t = true, t[2:]
+		}
+		for _, r := range t {
+			switch {
+			case r >= '0' && r <= '9':
+			case hex && (r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'):
+			default:
+				return false
+			}
+		}
+		return t != ""
+	}
+	v, mask, hasMask := strings.Cut(s, "/")
+	if !part(v) {
+		return false
+	}
+	return !hasMask || part(mask)
+}
+
+// parseNdmMarks — fwmark-значения одного листинга `ip rule show`: строки вида
+// "100:\tfrom all fwmark 0x7000000 lookup 1004" в диапазоне приоритетов
+// ndm-политик. Значение несётся ЦЕЛИКОМ, с /mask если есть — negated
+// `-m mark ! --mark value[/mask]` в цепочке зеркалит семантику ip-rule
+// селектора (mark&mask == value). Правила без fwmark-селектора не дают марок.
+func parseNdmMarks(listing string) []string {
+	var marks []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(listing, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, ":")
+		if i <= 0 {
+			continue
+		}
+		pref, err := strconv.Atoi(strings.TrimSpace(line[:i]))
+		if err != nil || pref < ndmMarkPrefLo || pref > ndmMarkPrefHi {
+			continue
+		}
+		f := strings.Fields(line[i+1:])
+		for j := 0; j+1 < len(f); j++ {
+			if f[j] != "fwmark" {
+				continue
+			}
+			val := f[j+1]
+			if !markTokenOK(val) || seen[val] {
+				continue
+			}
+			seen[val] = true
+			marks = append(marks, val)
+		}
+	}
+	return marks
+}
+
+// discoverNdmMarks — set ndm-fwmark для kill-исключения: union по обоим
+// семействам живого `ip rule`, dedupe + сортировка (детерминизм
+// сгенерённого скрипта). Семейство с ERR-поверхностью пропускается — живой
+// листинг хоть одного семейства даёт валидный набор; оба мертвы → пустой
+// набор (fail-closed: исключение пустое + WARN у вызывающего; верификация
+// реальных марок на роутере — проба M1, kgate-011/014).
+func discoverNdmMarks(run func(string) string, ipBin string) []string {
+	var marks []string
+	seen := map[string]bool{}
+	for _, fam := range []routeFamily{famV4, famV6} {
+		for _, m := range parseNdmMarks(run(ipBin + fam.flag() + " rule")) {
+			if !seen[m] {
+				seen[m] = true
+				marks = append(marks, m)
+			}
+		}
+	}
+	sort.Strings(marks)
+	return marks
+}
+
+// discoverWanIface — физический WAN-интерфейс из main default route
+// (`ip route show table main` → "default … dev X"): ndm держит default в
+// main на ISP-интерфейсе (eth3/ppp0/…), tun-правила kgate main не меняют.
+// Первый default с валидным dev-токеном; "" = не опознан — caller
+// fail-closed: REJECT-вербы слоя (b) не генерятся.
+func discoverWanIface(run func(string) string, ipBin string) string {
+	out := run(ipBin + " route show table " + tblMain)
+	if execFailed(out) {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) == 0 || f[0] != "default" {
+			continue
+		}
+		for i := 1; i+1 < len(f); i++ {
+			if f[i] == "dev" && ifaceTokenOK(f[i+1]) {
+				return f[i+1]
+			}
+		}
+	}
+	return ""
 }
 
 // applyPlan — идемпотентная свёрка: таблицы (replace по сигнатуре; unused

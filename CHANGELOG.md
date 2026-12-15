@@ -65,6 +65,22 @@ tcp/udp × geoip/geosite; per-узловые оверрайды /32 пересо
   идемпотентным пробам, отказы вербов поднимаются в лог (п.8);
 - `dns.aaaa: auto` спит как deny (deny-форма цепочек; пробник — kgate-011/M1).
 
+### Added — kill-REJECT WAN-egress с исключением ndm-fwmark (kgate-014)
+
+Kill-направление слоя (b) двуслойного kill-switch (ADR-0002 п.6b): цепочки
+KILLSWITCH4/6 ловят окно route-drift — если дрейф ndm снёс правила
+7850/7900/8000, трафик tun-сегментов падает в main и уходит на физический
+WAN с домашним IP (принятый в ADR-0001 fail-open риск). На сегмент —
+ACCEPT `-o utkg` (живой туннель — легитимный путь) и следом REJECT `-o WAN`
+(v4 `icmp-host-prohibited`, v6 `icmp6-adm-prohibited`) без исключений, кроме
+ndm-fwmark: per-device NO-VPN несёт марку ndm-политики и маршрутизируется
+мимо tun — его REJECT'ить нельзя. Значения марок статически неизвестны —
+discovery живого состояния на каждый тик (`ip rule` prio 100–105, оба
+семейства; WAN-интерфейс — из main default route). Fail-closed контракт:
+пустой discovery → исключение пустое + WARN, REJECT при неопознанном WAN не
+ставится (пробы M1: реальные марки на роутере и `-m mark`/conntrack-модули
+в Entware-iptables — вербальный вердикт).
+
 ### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
 
 Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,
