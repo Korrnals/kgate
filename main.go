@@ -434,8 +434,9 @@ Read-only диагностика: показывает, что реально в
 			}
 			if only("ndm") {
 				r.NDM()
-				r.Policies() // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
-				r.DNSHosts() // декларативные dns-записи (после policies: тот же структурный близнец)
+				r.Policies()     // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
+				r.DNSHosts()     // декларативные dns-записи (после policies: тот же структурный близнец)
+				r.DNSUpstreams() // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
 			}
 			if only("services") {
 				r.Services()
