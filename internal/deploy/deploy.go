@@ -75,6 +75,16 @@ func (r *Runner) mark(ok bool) string {
 	return "\033[31m✗\033[0m"
 }
 
+// warnMark — нейтральный маркер легитимного предупреждения (волна 2 P3):
+// строка presence-гейта (Proxy0 missing → fallback) не является ни успехом
+// ([OK] прежде вводил в заблуждение), ни провалом — failures не растёт.
+func (r *Runner) warnMark() string {
+	if !r.color {
+		return "[WARN]"
+	}
+	return "\033[33m[WARN]\033[0m"
+}
+
 // step runs a named script, printing a colored ✓/✗ line with duration; on
 // failure the script output is indented under the mark and failures counter
 // grows.
@@ -285,7 +295,7 @@ func (r *Runner) NDM() {
 	// громкий WARN + skip verify, а не провал деплоя.
 	probe := r.step("проба интерфейса Proxy0 (presence-гейт)", `ndmc -c "show interface Proxy0"`)
 	if proxy0Missing(probe) {
-		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.mark(true))
+		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.warnMark())
 		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
 	} else {
 		// standby-default verify (field 2026-12-05, инвертировано): маршрут

@@ -6,6 +6,8 @@ package deploy
 // деплой, verify standby исполняется только при существующем Proxy0.
 
 import (
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -142,3 +144,47 @@ func TestNDM_Proxy0Present_RouteMissingFails(t *testing.T) {
 type errTestSSH struct{}
 
 func (errTestSSH) Error() string { return "ssh exit 1" }
+
+// captureStdout — перехват stdout на время fn (ассерты консольного UX).
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		io.Copy(&sb, r) //nolint:errcheck // читаем до закрытия writer
+		done <- sb.String()
+	}()
+	fn()
+	w.Close()
+	os.Stdout = orig
+	return <-done
+}
+
+// Волна 2 P3: строка presence-гейта рисуется нейтральным [WARN], не [OK]
+// (fallback легитимен, но не «успех»); failures по-прежнему не растут.
+func TestNDM_Proxy0Missing_WarnMarker(t *testing.T) {
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, `show interface Proxy0`) {
+			return "unable to find Proxy0\n", nil
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	r.color = false // детерминизм: текстовый маркер вне TTY
+	out := captureStdout(t, func() { r.NDM() })
+	if !strings.Contains(out, "[WARN] PROXY0-MISSING") {
+		t.Fatalf("presence-gate строка без нейтрального [WARN]: %q", out)
+	}
+	if strings.Contains(out, "[OK] PROXY0-MISSING") {
+		t.Fatalf("presence-gate строка рисуется как успех: %q", out)
+	}
+	if r.Failures() != 0 {
+		t.Fatalf("WARN-маркер растит failures (%d) — предупреждение не провал", r.Failures())
+	}
+}

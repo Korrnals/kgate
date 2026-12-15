@@ -386,11 +386,21 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	// не должен попадать в ndm-конфиг роутера автономным решением кгейта.
 	// Плечо остаётся probe-only: пробы и статус живут, ndm-вербов нет
 	// (sing-box-плечо не затронуто — у него своя chain-validation,
-	// insecure=false). desired строится по ПОЛНОМУ healthy: исключённое плечо
-	// не подлежит и снятию — мы им больше не управляем.
+	// insecure=false). excludedIDs собирается по ВСЕЙ декларации (не только
+	// по healthy): probe-only поверхность управляется ни в одну сторону —
+	// нездоровое без-spki плечо, стоящее в running-config (руками/прежде),
+	// тоже НЕ снимается ndm-вербом: remediation такое плечо больше не
+	// ставит, снятие вычистило бы его навсегда без автономного
+	// восстановления (волна 2 P2: снятие только по managed-поверхности).
+	excludedIDs := map[string]bool{}
+	for _, up := range m.ups {
+		if (up.Proto == model.DNSProtoDOT || up.Proto == model.DNSProtoDOH) && up.SPKI == "" {
+			excludedIDs[up.ID()] = true
+		}
+	}
 	var managed []model.DNSUpstream
 	for _, up := range healthy {
-		if (up.Proto == model.DNSProtoDOT || up.Proto == model.DNSProtoDOH) && up.SPKI == "" {
+		if excludedIDs[up.ID()] {
 			m.warnOnce("spki:"+up.ID(), "remediation: "+up.ID()+" (dot/doh без spki) исключён из remediation — probe-only; задекларируй spki-пин, чтобы плечо управлялось ndm")
 			continue
 		}
@@ -419,6 +429,13 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	}
 	var removes []string
 	for _, id := range current {
+		if excludedIDs[id] {
+			// probe-only плечо в running-config — снятие только по
+			// managed-поверхности (волна 2 P2): верб вычистил бы
+			// задекларированное плечо навсегда (remediation его не ставит).
+			m.warnOnce("spki-rm:"+id, "remediation: "+id+" (dot/doh без spki) стоит в running-config, но probe-only — НЕ снимается (убери руками при необходимости; для управления задекларируй spki-пин)")
+			continue
+		}
 		if !desired[id] {
 			removes = append(removes, id)
 		}

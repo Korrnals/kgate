@@ -73,7 +73,7 @@ JSON как есть, остаются совместимы.
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
 | `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
-| `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
+| `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
 
 ### 🚫 Ошибки
 

@@ -104,7 +104,13 @@ upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `
 - **all-dead → fail-current** — все нездоровы: ничего не удаляется
   (fail-current важнее fail-empty), статус `dead (all upstreams)`;
 - **fail-loud** — syntax-отказ верба (argument parse error) = громкий
-  log-once + пометка `manage unsupported` в статусе, не молчаливый пропуск.
+  log-once + пометка `manage unsupported` в статусе, не молчаливый пропуск;
+- **spki-гейт (probe-only)** — dot/doh-плечо без `spki`-пина не управляется
+  ndm-вербами ни в одну сторону: не добавляется в running-config и не
+  снимается из него (пробы и статус живут). Запись без пина, попавшая в
+  running-config вне remediation (руками, прежним состоянием), автономно
+  не вычищается — снятие идёт только по managed-поверхности; управление
+  плечом начинается с задания пина.
 
 ### Remediation: два семейства вербов
 

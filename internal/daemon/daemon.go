@@ -283,6 +283,11 @@ type proc struct {
 	// (волна 2 P3): каждый тик в том же backoff-окне молчит; новое окно
 	// (новое nextRetryAt) шумит один раз.
 	deferLoggedFor time.Time
+	// poisonLogged — «pidfile отравлен, процесс жив по ps» залогирован для
+	// ЭТОГО эпизода (волна 2 P3, паттерн deferLoggedFor): тики в том же
+	// poisoned-состоянии молчат; сброс при выходе из состояния — следующий
+	// эпизод шумит один раз.
+	poisonLogged bool
 	// killed — seam тестов: pidfile-фейл-путь запросил снятие процесса
 	// (выставляется ДО Kill, независимо от исхода доставки — факт запроса,
 	// не подтверждение смерти; смерть подтверждает exitCh).
@@ -332,6 +337,7 @@ func (m *procManager) alive(p *proc) bool {
 		return false
 	}
 	p.poisoned = false
+	p.poisonLogged = false // выход из poisoned-состояния (pidfile снова читаем)
 	st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return false
@@ -445,11 +451,17 @@ func (m *procManager) ensure() []string {
 		// порт); до ps-подтверждения смерти спавн заблокирован.
 		if p.poisoned {
 			if m.processAliveByName(p) {
-				report = append(report, p.name+": pidfile отравлен (нечитаем/мусор), процесс жив по ps — спавн заблокирован до подтверждённой смерти")
+				// log-once per эпизод (волна 2 P3, паттерн deferLoggedFor):
+				// прежде строка append'илась каждый тик супервизора
+				if !p.poisonLogged {
+					p.poisonLogged = true
+					report = append(report, p.name+": pidfile отравлен (нечитаем/мусор), процесс жив по ps — спавн заблокирован до подтверждённой смерти")
+				}
 				continue
 			}
 			os.Remove(p.pidfile) // смерть подтверждена: чистим мусорный pidfile
 			p.poisoned = false
+			p.poisonLogged = false // выход из poisoned-состояния — эпизод закрыт
 			report = append(report, p.name+": pidfile отравлен, процесс мёртв (ps подтверждена) — pidfile очищен, спавню заново")
 		}
 		// backoff-гейт (каскад P3): спавн отложен до nextRetryAt — ЗАМЕНА
