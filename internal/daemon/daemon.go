@@ -1107,6 +1107,10 @@ func (d *Daemon) Run() error {
 	}
 	logger("supervisor: dns-rules применены")
 
+	// ADR-0002 п.5-6 (kgate-008): route-engine tun data-path — apply при
+	// старте + пересборка (тик + netlink NEWADDR); tun.segments пуст = zero-op.
+	d.routesStart(logger, model.Dur(d.cfg.Daemon.Interval, 15*time.Second))
+
 	if d.proxyUnavailable() {
 		logger("stack: Proxy0 недоступен (ndm-компонент «Клиент прокси» не установлен?) — режим FALLBACK: tcp выбранных устройств → REDIRECT :1081 (kgate policy set device … VPN)")
 		d.fallbackApply(logger)
