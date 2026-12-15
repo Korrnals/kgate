@@ -292,6 +292,12 @@ MAC надёжнее hostname: имена могут повторяться. П�
 }
 
 func main() {
+	if err := newRootCmd().Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "kgate",
 		Short: "kgate — одна утилита: демон-супервизор на роутере + mTLS-клиент + деплойер",
@@ -315,9 +321,57 @@ func main() {
 		Use:   "serve",
 		Short: "демон на роутере (супервизор + API)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return daemon.New(load()).Run()
+			c := load()
+			// валидация на СТАРТЕ (каскад P2, Code-F5): неизвестное dns.aaaa
+			// (включая заданное env KGATE_DNS_AAAA — applyEnv отработал в load()),
+			// дубликат MAC, битая ось матрицы — громкий отказ, а не тихое
+			// поведение-по-умолчанию непонятно чего
+			if err := c.Validate(); err != nil {
+				return fmt.Errorf("конфиг %s не прошёл валидацию — старт отклонён: %v", cfgPath, err)
+			}
+			return daemon.New(c).Run()
 		},
 	})
+
+	// routes — route-engine tun data-path (ADR-0002 п.5-6): downgrade/rollback.
+	rollbackPrint := false
+	routesCmd := &cobra.Command{
+		Use:   "routes",
+		Short: "route-engine tun data-path: откат tun-режима (ADR-0002 п.5-6)",
+	}
+	routesRollback := &cobra.Command{
+		Use:   "rollback",
+		Short: "откат tun data-path: снять правила/таблицы/kill-цепочки, вернуть легаси DNS и конфиг sing-box",
+		Long: `Откат tun data-path (одна точка отката M1, ADR-0002 п.5-6).
+
+Один прогон скрипта: снять ip-правила 7850/7900/8000 (v4+v6), flush таблиц
+5401-5404, снять KILLSWITCH-цепочки iptables, вернуть легаси sing-box конфиг
+(tun-инбаунд → redirect-in :1081), поднять Proxy0, re-bind VPN-сегментов,
+вернуть deny-форму DNS-цепочки.
+
+ИСПОЛНЯЕТСЯ НА РОУТЕРЕ (ip/ndmc/iptables/sing-box):
+  на роутере:   kgate routes rollback
+  с ноутбука:   kgate routes rollback --print | ssh router 'sh -s -'`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			script := daemon.RollbackScript(load())
+			fmt.Print(script)
+			if rollbackPrint {
+				return nil
+			}
+			fmt.Println("=== исполнение (/bin/sh на этом хосте) ===")
+			runner := exec.Command("/bin/sh", "-s")
+			runner.Stdin = strings.NewReader(script)
+			runner.Stdout, runner.Stderr = os.Stdout, os.Stderr
+			if err := runner.Run(); err != nil {
+				return fmt.Errorf("rollback-скрипт завершился с ошибкой: %v", err)
+			}
+			return nil
+		},
+	}
+	routesRollback.Flags().BoolVar(&rollbackPrint, "print", false, "только напечатать скрипт (для | ssh router sh)")
+	routesCmd.AddCommand(routesRollback)
+	root.AddCommand(routesCmd)
 
 	root.AddCommand(&cobra.Command{
 		Use:     "ndm <verb>",
@@ -688,7 +742,5 @@ kgate-004. Идёт ровно путём LAN-клиентов: cmd=5 0.0.0.0:0 
 	}}
 	root.AddCommand(ver)
 
-	if err := root.Execute(); err != nil {
-		os.Exit(1)
-	}
+	return root
 }

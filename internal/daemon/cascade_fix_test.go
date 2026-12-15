@@ -1,0 +1,1073 @@
+package daemon
+
+// cascade_fix_test — регрессион-носы фикса-волны каскада (CR-054, wave-1):
+// downgrade-путь route-engine, маркеры отказа iptables + сигнатурная сверка,
+// драйвер tunTick, bind-отказ DNS-фильтра, TID-forgery гейт, UDP-бинд релея,
+// killInput-комбо, SIGTERM×тик, -race dnsF, crash-loop без Sleep, pidfile,
+// shQuote/0600, geo-гейт rule_set, коллизия tun v4, дубли v4-подсети.
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"kgate/internal/model"
+	"kgate/internal/policy"
+)
+
+// ---- R1: resolve fail-closed — сегмент вне SegmentBindings / hotspot без Id ----
+
+func TestResolveTunSegments_MissingBindingAndEmptyId(t *testing.T) {
+	d := testTunDaemon(t, hotspotRender, subnetRender)
+	d.cfg.Policies.SegmentBindings = nil // сегмент вне policies.segments
+	if _, _, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender)); err == nil {
+		t.Error("сегмент вне SegmentBindings обязан дать ошибку (fail-closed)")
+	} else if !strings.Contains(err.Error(), "policies.segments") {
+		t.Errorf("ошибка не называет источник привязок: %v", err)
+	}
+
+	// hotspot-рендер без id (legacy/association-рендер: id: пуст) — мост не
+	// резолвится, fail-closed
+	noID := `              hostname: "pc"
+                   mac: aa:bb:cc:dd:ee:01
+                    ip: 192.168.1.50
+
+          interface:
+               id:
+             name: Home
+        description: "Home"
+`
+	d = testTunDaemon(t, noID, subnetRender)
+	if _, _, err := d.resolveTunSegments(policy.ParseHotspot(noID)); err == nil {
+		t.Error("hotspot с пустым Id обязан дать ошибку (v6 fail-fast не строится)")
+	} else if !strings.Contains(err.Error(), "моста") {
+		t.Errorf("ошибка не называет причину (мост): %v", err)
+	}
+}
+
+// ---- R2: драйвер-тест tunTick — 3 skip-ветки + перезакладка цепочек при check-отказе ----
+
+// tunTickDriver — Daemon с полным набором сеамов: ndm/подсети/файл-конфиг/sh
+// (запись скриптов без реального shell).
+func tunTickDriver(t *testing.T, cfgFile string) (*Daemon, *logcap, *[]string) {
+	t.Helper()
+	cfg := &model.Config{}
+	cfg.Tun.Segments = []string{"Home"}
+	cfg.Policies.SegmentBindings = map[string]model.SegmentPolicy{"Home": {Policy: policy.PolicyVPN}}
+	cfg.Daemon.SingBoxConfig = cfgFile
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg)}
+	d.ndmcFn = func(cmd string) string {
+		if cmd == policy.ShowHotspotCmd {
+			return hotspotRender
+		}
+		return ""
+	}
+	d.subnetRunFn = func(script string) string {
+		if strings.HasPrefix(script, ipBinFor()+" addr show dev Bridge0") {
+			return subnetRender
+		}
+		return "ERR(mock-ip): " + script
+	}
+	logs := &logcap{}
+	scripts := []string{}
+	d.shRunFn = func(script string) string {
+		scripts = append(scripts, script)
+		if strings.Contains(script, "check -c") {
+			return "" // sing-box check: ok
+		}
+		if strings.Contains(script, "-S KILLSWITCH4") {
+			return "-A KILLSWITCH4 -o utkg -j ACCEPT" // живая сигнатура (фейк)
+		}
+		if strings.Contains(script, "-S KILLSWITCH6") {
+			return "-A KILLSWITCH6 -o utkg -j TCPMSS --clamp-mss-to-pmtu"
+		}
+		return "killswitch4-applied\nkillswitch6-applied"
+	}
+	return d, logs, &scripts
+}
+
+func TestTunTick_DriverSkipBranches(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (1) hotspot недоступен: конфиг и цепочки не трогаются
+	d, logs, scripts := tunTickDriver(t, cfgFile)
+	d.ndmcFn = func(string) string { return "ERR(pty): ndmc down" }
+	d.tunTick(logs.add)
+	if len(*scripts) != 0 {
+		t.Errorf("hotspot недоступен, а скрипты пошли: %d", len(*scripts))
+	}
+	if !logs.has("host-таблица недоступна") {
+		t.Errorf("нет громкого лога skip: %v", logs.lines)
+	}
+
+	// (2) сегмент вне SegmentBindings: resolve fail-closed
+	d, logs, scripts = tunTickDriver(t, cfgFile)
+	d.cfg.Policies.SegmentBindings = nil
+	d.tunTick(logs.add)
+	if len(*scripts) != 0 {
+		t.Errorf("resolve fail-closed, а скрипты пошли: %d", len(*scripts))
+	}
+	if !logs.has("policies.segments") {
+		t.Errorf("нет громкого лога fail-closed: %v", logs.lines)
+	}
+
+	// (3) текущий sing-box конфиг нечитается
+	d, logs, scripts = tunTickDriver(t, filepath.Join(dir, "no-such.json"))
+	d.tunTick(logs.add)
+	if len(*scripts) != 0 {
+		t.Errorf("конфиг нечитаем, а скрипты пошли: %d", len(*scripts))
+	}
+	if !logs.has("не читаю текущий sing-box конфиг") {
+		t.Errorf("нет громкого лога skip: %v", logs.lines)
+	}
+
+	// (4) happy-path: check-проба + обе kill-цепочки; конфиг заменён с 0600
+	d, logs, scripts = tunTickDriver(t, cfgFile)
+	d.tunTick(logs.add)
+	checks, ks4, ks6 := 0, 0, 0
+	for _, s := range *scripts {
+		switch {
+		case strings.Contains(s, "check -c"):
+			checks++
+		case strings.Contains(s, "-N KILLSWITCH4"):
+			ks4++
+		case strings.Contains(s, "-N KILLSWITCH6"):
+			ks6++
+		}
+	}
+	if checks != 1 || ks4 != 1 || ks6 != 1 {
+		t.Errorf("happy-path: check=%d ks4=%d ks6=%d, хочу по 1", checks, ks4, ks6)
+	}
+	st, err := os.Stat(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Errorf("сгенерённый конфиг %v, хочу 0600 (каскад P3: пароли аплинков)", st.Mode().Perm())
+	}
+}
+
+func TestTunTick_ChainsRelaidDespiteCheckReject(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, _ := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, logs, scripts := tunTickDriver(t, cfgFile)
+	d.shRunFn = func(script string) string {
+		if strings.Contains(script, "check -c") {
+			return "ERR(exit status 1): check failed" // sing-box check отверг
+		}
+		if strings.Contains(script, "-S KILLSWITCH") {
+			return "-A KILLSWITCH4 -o utkg -j ACCEPT" // сигнатура ок (фейк)
+		}
+		*scripts = append(*scripts, script)
+		return "killswitch4-applied\nkillswitch6-applied"
+	}
+	d.tunTick(logs.add)
+	// конфиг НЕ заменён (check-отказ), но цепочки ПЕРЕЗАЛОЖЕНЫ
+	onDisk, _ := os.ReadFile(cfgFile)
+	if string(onDisk) != string(skel) {
+		t.Error("check-отказ должен оставить живой конфиг байт-в-байт")
+	}
+	ks := 0
+	for _, s := range *scripts {
+		if strings.Contains(s, "-N KILLSWITCH4") || strings.Contains(s, "-N KILLSWITCH6") {
+			ks++
+		}
+	}
+	if ks != 2 {
+		t.Errorf("при check-отказе перезаложено kill-скриптов: %d, хочу 2", ks)
+	}
+}
+
+// ---- R6 + P1-3: маркер KGATE_FAIL пойман → громкий log-once + re-apply ----
+
+// fakeIPTables — минимальная эмуляция iptables/sh для тик-драйвера: цепочки
+// мутируют реальными вербами; вербы с "-m mark" (kill-REJECT) отказываюся при
+// failMark (нет модуля) — как на роутере без xt_mark в Entware-iptables.
+type fakeIPTables struct {
+	mu       sync.Mutex
+	chains4  []string // листинг -S KILLSWITCH4
+	chains6  []string
+	failMark bool
+	scripts  []string
+}
+
+func (f *fakeIPTables) run(script string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scripts = append(f.scripts, script)
+	var out []string
+	for _, line := range strings.Split(script, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		mark := ""
+		if i := strings.Index(line, ` || echo "KGATE_FAIL:`); i >= 0 {
+			mark = "KGATE_FAIL:" + strings.TrimSuffix(line[i+len(` || echo "KGATE_FAIL:`):], `"`)
+			line = strings.TrimSpace(line[:i])
+		}
+		mut := func(rules *[]string) bool {
+			if f.failMark && strings.Contains(line, "-m mark") {
+				out = append(out, mark)
+				return true // верб отказал (нет модуля mark)
+			}
+			*rules = append(*rules, strings.TrimSpace(strings.TrimPrefix(line, "/opt/sbin/iptables -t filter ")))
+			return false
+		}
+		mut6 := func(rules *[]string) bool {
+			if f.failMark && strings.Contains(line, "-m mark") {
+				out = append(out, mark)
+				return true
+			}
+			*rules = append(*rules, strings.TrimSpace(strings.TrimPrefix(line, "/opt/sbin/ip6tables -t filter ")))
+			return false
+		}
+		switch {
+		case strings.Contains(line, " route show table main"):
+			out = append(out, "default via 10.0.0.1 dev eth3")
+		case strings.HasSuffix(line, " rule"):
+			out = append(out, "100:\tfrom all fwmark 0x7000000 lookup 1004")
+		case strings.Contains(line, " addr show dev Bridge0"):
+			out = append(out, subnetRender)
+		case strings.Contains(line, " -S KILLSWITCH4"):
+			out = append(out, f.chains4...)
+		case strings.Contains(line, " -S KILLSWITCH6"):
+			out = append(out, f.chains6...)
+		case strings.Contains(line, " -N KILLSWITCH4"):
+			f.chains4 = nil // проба создания (существующая цепочка — ок)
+		case strings.Contains(line, " -N KILLSWITCH6"):
+			f.chains6 = nil
+		case strings.Contains(line, " -F KILLSWITCH4"):
+			mut(&f.chains4)
+		case strings.Contains(line, " -F KILLSWITCH6"):
+			mut6(&f.chains6)
+		case strings.Contains(line, " -A KILLSWITCH4"):
+			mut(&f.chains4)
+		case strings.Contains(line, " -A KILLSWITCH6"):
+			mut6(&f.chains6)
+		case strings.Contains(line, " -D FORWARD -j KILLSWITCH4"),
+			strings.Contains(line, " -D FORWARD -j KILLSWITCH6"):
+			// идемпотентная проба снятия позиции — молча (2>/dev/null)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func (f *fakeIPTables) scriptCount(substr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, s := range f.scripts {
+		if strings.Contains(s, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func tunTickIPTablesDaemon(t *testing.T, f *fakeIPTables) (*Daemon, *logcap) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &model.Config{}
+	cfg.Tun.Segments = []string{"Home"}
+	cfg.Tun.KillSwitch = model.KillSwitchStrict
+	cfg.Policies.SegmentBindings = map[string]model.SegmentPolicy{"Home": {Policy: policy.PolicyVPN}}
+	cfg.Daemon.SingBoxConfig = cfgFile
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg)}
+	d.ndmcFn = func(cmd string) string {
+		if cmd == policy.ShowHotspotCmd {
+			return hotspotRender
+		}
+		return ""
+	}
+	d.subnetRunFn = func(script string) string {
+		if strings.HasPrefix(script, ipBinFor()+" addr show dev Bridge0") {
+			return subnetRender
+		}
+		return "ERR(mock-ip): " + script
+	}
+	d.shRunFn = f.run
+	logs := &logcap{}
+	return d, logs
+}
+
+func TestTunTick_FailMarkerCaughtAndReapplied(t *testing.T) {
+	f := &fakeIPTables{failMark: true} // «фейк без -m mark»: kill-REJECT вербы отказывают
+	d, logs := tunTickIPTablesDaemon(t, f)
+
+	d.tunTick(logs.add)
+	joined := strings.Join(logs.lines, "\n")
+	if !strings.Contains(joined, "С ОТКАЗАМИ") {
+		t.Errorf("маркер KGATE_FAIL не пойман (нет громкого лога): %v", logs.lines)
+	}
+	if !strings.Contains(joined, "сигнатура KILLSWITCH-цепочек не совпала") {
+		t.Errorf("сигнатурная сверка не дала пере-apply: %v", logs.lines)
+	}
+	// полный набор перезакладки: -N и -I в ОБОИХ прогонах каждой цепочки
+	for _, want := range []string{"-N KILLSWITCH4", "-N KILLSWITCH6"} {
+		if got := f.scriptCount(want); got != 2 {
+			t.Errorf("%s прогонов %d, хочу 2 (первый apply + re-apply по сигнатуре)", want, got)
+		}
+	}
+	// log-once: повторный тик в том же состоянии НЕ шумит
+	n := len(logs.lines)
+	d.tunTick(logs.add)
+	if extra := len(logs.lines) - n; extra != 0 {
+		t.Errorf("log-once нарушен: + %d строк на повторном тике: %v", extra, logs.lines[n:])
+	}
+
+	// модуль появился: тик применяет чисто, сигнатура сходится, warns сняты
+	f.mu.Lock()
+	f.failMark = false
+	f.mu.Unlock()
+	d.tunTick(logs.add)
+	for _, k := range []string{"С ОТКАЗАМИ", "не совпала"} {
+		if c := logs.count(k); c != 1 {
+			t.Errorf("warn %q остался после восстановления (%d) — восстановление должно молчать", k, c)
+		}
+	}
+	f.mu.Lock()
+	chains4 := append([]string(nil), f.chains4...)
+	chains6 := append([]string(nil), f.chains6...)
+	f.mu.Unlock()
+	if len(chains4) == 0 || len(chains6) == 0 {
+		t.Error("цепочки пусты после чистого apply")
+	}
+	// kill-REJECT с маркой теперь жив (strict + wan опознан + mark-модуль есть)
+	found := false
+	for _, r := range chains4 {
+		if strings.Contains(r, "-o eth3") && strings.Contains(r, "--mark 0x7000000") && strings.Contains(r, "-j REJECT") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("kill-REJECT WAN-egress с fwmark-исключением не применился: %v", chains4)
+	}
+}
+
+// ---- P1-2: kill×backup — REJECT-вербы только при strict ----
+
+func TestKillInput_BackupDisablesLayerB(t *testing.T) {
+	f := &fakeIPTables{}
+	d, logs := tunTickIPTablesDaemon(t, f)
+	d.cfg.Tun.KillSwitch = model.KillSwitchBackup
+	d.tunTick(logs.add)
+	f.mu.Lock()
+	chains4 := append([]string(nil), f.chains4...)
+	f.mu.Unlock()
+	for _, r := range chains4 {
+		if strings.Contains(r, "-o eth3") && strings.Contains(r, "-j REJECT") {
+			t.Errorf("backup: kill-REJECT слоя (b) поставлен (ADR п.6: ISP-fallback): %s", r)
+		}
+	}
+	// ACCEPT живого туннеля остаётся (DoS-гард и живой туннель — не слой (b))
+	accept4 := false
+	for _, r := range chains4 {
+		if strings.Contains(r, "-s 192.168.1.0/24") && strings.Contains(r, "-o utkg") && strings.Contains(r, "-j ACCEPT") {
+			accept4 = true
+		}
+	}
+	if !accept4 {
+		t.Errorf("backup: ACCEPT живого туннеля потерян: %v", chains4)
+	}
+	if got := f.scriptCount("-N KILLSWITCH4"); got != 1 {
+		t.Errorf("backup: прогонов apply %d, хочу 1 (сигнатура без REJECT-требования сходится сразу)", got)
+	}
+}
+
+// ---- R5: killInput комбо — марки живы + WAN мёртв → 1 WARN wan ----
+
+func TestKillInput_MarksAlive_WanDead_WarnOnce(t *testing.T) {
+	d := &Daemon{cfg: &model.Config{}}
+	d.cfg.Tun.KillSwitch = model.KillSwitchStrict
+	run := func(script string) string {
+		switch {
+		case strings.HasSuffix(script, " rule"):
+			return "100:\tfrom all fwmark 0x7000000 lookup 1004\n105:\tfrom all fwmark 0x7100000 lookup 1005"
+		case strings.Contains(script, "route show table main"):
+			return "ERR(mock-ip): main пуст"
+		}
+		return ""
+	}
+	logs := &logcap{}
+	d.killInput(logs.add, run)
+	d.killInput(logs.add, run)
+	if c := logs.count("WAN-интерфейс"); c != 1 {
+		t.Errorf("wan-предупреждений %d, хочу 1 (log-once)", c)
+	}
+	if c := logs.count("ndm-fwmark не обнаружены"); c != 0 {
+		t.Errorf("марки живы — предупреждение о них не должно приходить (%d)", c)
+	}
+}
+
+// ---- P1-1: downgrade-путь — тик снимает СВОИ артефакты ----
+
+func TestRouteEngineDowngradeSweep(t *testing.T) {
+	f := newFakeIP()
+	f.addrs["Bridge0"] = testAddrs
+	// ndm-ландшафт — НЕ должен быть тронут downgrade'ом
+	f.rules = append(f.rules, ruleRow{famV4, 100, "from all fwmark 0x7000000 lookup 1004"})
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
+	e.rebuild(logs.add)
+	if len(f.ruleIDs()) == 0 {
+		t.Fatal("tun apply не поставил правила — пре-условие не выполнено")
+	}
+
+	// конфиг становится легаси: тик снимает ВСЁ СВОЁ (правила + таблицы)
+	e.cfg.Tun.Segments = nil
+	logs.lines = nil
+	e.rebuild(logs.add)
+	if ids := f.ruleIDs(); len(ids) != 1 {
+		t.Errorf("downgrade: осталось правил %v, хочу только ndm-fwmark", ids)
+	}
+	if !f.rulePresent(famV4, 100, "fwmark 0x7000000") {
+		t.Error("downgrade тронул ndm-правило чужого приоритета")
+	}
+	for _, tbl := range []string{"|" + tblTunV4, "|" + tblBlockV4, " -6|" + tblTunV6, " -6|" + tblBlockV6} {
+		if f.table(tbl) != "" {
+			t.Errorf("downgrade не flush'нул таблицу %s", tbl)
+		}
+	}
+	if !logs.has("downgrade") {
+		t.Errorf("нет честного лога downgrade: %v", logs.lines)
+	}
+	n := f.verbCount()
+	e.rebuild(logs.add)
+	if f.verbCount() != n {
+		t.Error("downgrade не идемпотентен (второй проход дал вербы)")
+	}
+}
+
+func TestRouteEngineDowngradeOnStart(t *testing.T) {
+	f := newFakeIP()
+	f.addrs["Bridge0"] = testAddrs
+	// артефакты tun-режима от предыдущей жизни конфига
+	f.rules = append(f.rules, ruleRow{famV4, prefTun, "from 10.0.0.0/8 lookup " + tblTunV4})
+	f.tables["|"+tblTunV4] = "default dev " + tunIface
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block), f) // легаси
+	e.Start(logs.add, 30*time.Millisecond)
+	defer e.Stop()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(f.ruleIDs()) == 0 && f.table("|"+tblTunV4) == "" {
+			return // downgrade по тику сработал
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("downgrade на старте не снял артефакты: правила %v, таблица %q", f.ruleIDs(), f.table("|"+tblTunV4))
+}
+
+// ---- R8: netlinkWatch degraded — WARN-once, тикер живёт ----
+
+func TestRouteEngineWatchDegraded(t *testing.T) {
+	f := newFakeIP()
+	f.addrs["Bridge0"] = testAddrs
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
+	e.watchFn = func(chan<- struct{}) (func(), error) {
+		return nil, fmt.Errorf("netlink socket: permission denied")
+	}
+	e.Start(logs.add, 30*time.Millisecond)
+	defer e.Stop()
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if ok() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("не дождались: %s", what)
+	}
+	waitFor("стартовый apply по тику", func() bool {
+		return f.rulePresent(famV4, prefTun, "lookup "+tblTunV4)
+	})
+	if c := logs.count("netlink-watch недоступен"); c != 1 {
+		t.Errorf("warn netlink %d раз, хочу 1 (log-once)", c)
+	}
+	// тикер живёт: WAN-флап восстанавливается БЕЗ netlink-событий
+	f.flapWAN()
+	waitFor("восстановление по тику", func() bool {
+		return f.rulePresent(famV4, prefTun, "lookup "+tblTunV4)
+	})
+}
+
+// ---- P2-15: SIGTERM×тик — финал = direct-форма ----
+
+func TestSupervisorTick_StopsMutatingAfterSignal(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &model.Config{}
+	cfg.DNS.AAAA = "deny"
+	cfg.Daemon.DNSFilterListen = "127.0.0.1:0"
+	cfg.Daemon.RelayListen = "127.0.0.1:1"
+	cfg.Daemon.SingBoxLog = filepath.Join(dir, "s.log")
+	cfg.Daemon.SingBoxConfig = filepath.Join(dir, "config.json")
+	os.WriteFile(cfg.Daemon.SingBoxConfig, []byte(`{"outbounds":[{"type":"hysteria2","tag":"t","server":"1.2.3.4"}]}`), 0600)
+	d := New(cfg)
+	var mu sync.Mutex
+	var scripts []string
+	d.shRunFn = func(script string) string {
+		mu.Lock()
+		scripts = append(scripts, script)
+		mu.Unlock()
+		if strings.Contains(script, "-S KILLSWITCH") {
+			return "" // цепочек нет: сигнатура не сходится (тун-секция пуста — не вызывается)
+		}
+		return "dns-rules-applied"
+	}
+	d.shFn = func(string) string { return "1" }
+	d.ndmcFn = func(string) string { return "state: up" }
+	d.resolveFn = func(string) ([]net.IP, error) { return nil, fmt.Errorf("offline") }
+	d.clashModeFn = func() string { return "unknown" }
+	logs := &logcap{}
+
+	// тик до сигнала: мутирует iptables (restore dns-rules deny-формы)
+	d.supervisorTick(logs.add)
+
+	// сигнал: restore — и финал = direct-форма
+	d.gracefulRestore(logs.add)
+	mu.Lock()
+	joined := strings.Join(scripts, "\n---\n")
+	last := scripts[len(scripts)-1]
+	afterRestore := len(scripts)
+	mu.Unlock()
+	if !strings.Contains(joined, "DNAT --to-destination") {
+		t.Errorf("restore не вернул direct-форму (нет DNAT): %s", joined)
+	}
+	// правило SBREDIRECT в финале — DNAT-форма (REDIRECT в -D-вербе — это
+	// снятие deny-артефакта, часть direct-формы, а не deny-правило)
+	if !strings.Contains(last, "-A SBREDIRECT -p udp --dport 53 -j DNAT") ||
+		strings.Contains(last, "-A SBREDIRECT -p udp --dport 53 -j REDIRECT") {
+		t.Errorf("финал iptables после сигнала — не direct-DNAT: %s", last)
+	}
+
+	// тик после сигнала: НИ ОДНОГО мутационного скрипта (baseline — после
+	// restore: сам restore легитимно добавил direct-скрипт)
+	d.supervisorTick(logs.add)
+	mu.Lock()
+	after := len(scripts)
+	mu.Unlock()
+	if after != afterRestore {
+		t.Errorf("тик после сигнала сделал %d скриптов — мутации после stopping запрещены", after-afterRestore)
+	}
+}
+
+// ---- P2-14: race dnsF — рестарт-тик × параллельный status() ----
+
+func TestDNSFilterTick_RaceWithStatus(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.DNS.AAAA = "deny"
+	cfg.Daemon.DNSFilterListen = "127.0.0.1:0"
+	d := New(cfg)
+	d.shRunFn = func(string) string { return "dns-rules-applied" }
+	d.ndmcFn = func(string) string { return "state: up" }
+	d.clashModeFn = func() string { return "unknown" }
+	logs := &logcap{}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				d.dnsFilterTick(logs.add)
+			}
+		}
+	}()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_ = d.status() // конкурентное чтение d.dnsF (status/сигнальный/тик)
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	<-done
+	if f := d.dnsFilterLoad(); f != nil {
+		f.stop()
+	}
+}
+
+// ---- P2-4: TID-forgery — датаграмма с корректным tid с чужого порта дропается ----
+
+func TestDNSFilterUpstream_SourceGated(t *testing.T) {
+	// upstream с ЗАДЕРЖАННЫМ эхом: окно для forged-датаграммы с тем же tid
+	up, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	held := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, src, err := up.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			select {
+			case held <- pkt:
+			default:
+			}
+			go func(src net.Addr, pkt []byte) {
+				time.Sleep(400 * time.Millisecond) // эхо опаздывает: окно атаки
+				pkt[2] |= 0x80                     // QR
+				_, _ = up.WriteTo(pkt, src)
+			}(src, append([]byte(nil), pkt...))
+		}
+	}()
+
+	f, err := startDNSFilter("127.0.0.1:0", up.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop()
+
+	c, err := net.Dial("udp", f.udp.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	q := dnsTestQuery(t, 0x4141, 1) // A-запрос — форвардится вверх
+	if _, err := c.Write(q); err != nil {
+		t.Fatal(err)
+	}
+	// атакующий: перехватил запрос (знает tid), шлёт «ответ» С ЧУЖОГО порта
+	intercepted := <-held
+	forger, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forger.Close()
+	forger.SetReadDeadline(time.Now().Add(3 * time.Second))
+	forged := append([]byte(nil), intercepted...)
+	forged[2] |= 0x80
+	if _, err := forger.WriteTo(forged, f.upUDP.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+
+	// forged-ответ НЕ доезжает до клиента
+	c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 4096)
+	if n, _ := c.Read(buf); n > 0 {
+		t.Fatalf("forged-датаграмма с корректным tid дошла до клиента: %v", buf[:n])
+	}
+	// реальный ответ upstream (та же фейковая датаграмма С ПРАВИЛЬНОГО адреса)
+	// доходит: клиент получает свой ответ с исходным id
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := c.Read(buf)
+	if err != nil {
+		t.Fatalf("легитимный ответ upstream потерян: %v", err)
+	}
+	if buf[0] != 0x41 || buf[1] != 0x41 || buf[2]&0x80 == 0 {
+		t.Fatalf("легитимный ответ не похож на ответ: %v", buf[:n])
+	}
+}
+
+// ---- P2-5: UDP-бинд релея — IP листенера, не wildcard ----
+
+func TestRelayUDPBindIP(t *testing.T) {
+	loop := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1090}
+	if ip := relayUDPBindIP(dummyConn{addr: loop}, "127.0.0.1:1090"); !ip.IsLoopback() || ip.Equal(net.IPv4zero) {
+		t.Errorf("v4 listener: %v, хочу 127.0.0.1", ip)
+	}
+	v6 := &net.TCPAddr{IP: net.ParseIP("::1"), Port: 1090}
+	if ip := relayUDPBindIP(dummyConn{addr: v6}, "[::1]:1090"); !ip.Equal(net.ParseIP("::1")) {
+		t.Errorf("v6 listener: %v, хочу ::1 (не IPv4zero)", ip)
+	}
+	// localhost резолвится в loopback (fallback при unspecified LocalAddr)
+	if ip := relayUDPBindIP(dummyConn{addr: &net.TCPAddr{IP: net.IPv4zero, Port: 1090}}, "localhost:1090"); !ip.IsLoopback() {
+		t.Errorf("localhost: %v, хочу loopback", ip)
+	}
+	// пустой host (":1090") → 127.0.0.1 (никогда не wildcard)
+	if ip := relayUDPBindIP(dummyConn{addr: &net.TCPAddr{IP: net.IPv4zero, Port: 1090}}, ":1090"); !ip.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Errorf(":1090: %v, хочу 127.0.0.1", ip)
+	}
+}
+
+// dummyConn — заглушка net.Conn для relayUDPBindIP (нужен только LocalAddr).
+type dummyConn struct{ addr *net.TCPAddr }
+
+func (d dummyConn) LocalAddr() net.Addr              { return d.addr }
+func (d dummyConn) RemoteAddr() net.Addr             { return d.addr }
+func (d dummyConn) Read([]byte) (int, error)         { return 0, nil }
+func (d dummyConn) Write([]byte) (int, error)        { return 0, nil }
+func (d dummyConn) Close() error                     { return nil }
+func (d dummyConn) SetDeadline(time.Time) error      { return nil }
+func (d dummyConn) SetReadDeadline(time.Time) error  { return nil }
+func (d dummyConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestRelayUDPAssociate_BNDEchoesListenerIP(t *testing.T) {
+	m := startMockSingbox(t)
+	free, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayAddr := free.Addr().String()
+	free.Close()
+	cfg := &model.Config{}
+	cfg.Daemon.RelayListen = relayAddr
+	cfg.Daemon.RelayUpstream = m.serveAddr
+	cfg.Daemon.Log = filepath.Join(t.TempDir(), "relay.log")
+	d := &Daemon{cfg: cfg}
+	if err := d.relayListen(relayAddr, m.serveAddr); err != nil {
+		t.Fatalf("relay listen localhost: %v", err)
+	}
+	_, rep := socksClient(t, relayAddr, 3, ipv4Hdr(0, 0, 0, 0, 0))
+	if rep[1] != 0 {
+		t.Fatalf("associate rejected: rep=%d", rep[1])
+	}
+	if bnd := net.IP(rep[4:8]); !bnd.IsLoopback() || bnd.Equal(net.IPv4zero) {
+		t.Errorf("BND.ADDR = %v, хочу loopback IP листенера (UDP-бинд не wildcard)", bnd)
+	}
+	// датаграмма ходит по кругу: клиентский UDP-сокет → BND → mock
+	bndPort := binary.BigEndian.Uint16(rep[8:10])
+	uc, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", bndPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	frame := append([]byte{0, 0, 0}, append(ipv4Hdr(1, 2, 3, 4, 53), []byte("ping")...)...)
+	if _, err := uc.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, err := uc.Read(buf)
+	if err != nil {
+		t.Fatalf("нет pong от mock: %v", err)
+	}
+	if string(buf[n-4:n]) != "pong" {
+		t.Errorf("pong потерян: %q", buf[:n])
+	}
+}
+
+// ---- P3-17/19: crash-loop без Sleep; pidfile-отказ снимает процесс ----
+
+func TestEnsure_BackoffGateNoSleep(t *testing.T) {
+	dir := t.TempDir()
+	m := &procManager{procs: []*proc{{
+		name: "sing-box", bin: "/nonexistent/sing-box",
+		logfile: filepath.Join(dir, "l.log"), pidfile: filepath.Join(dir, "l.pid"),
+	}}}
+	start := time.Now()
+	m.ensure() // START ERR → nextRetryAt = now+5s
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("ensure блокировался %v — Sleep в тике вернулся", d)
+	}
+	// повторный тик в backoff: отложенный спавн, тоже без сна
+	start = time.Now()
+	rep := m.ensure()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("backoff-тик блокировался %v", d)
+	}
+	joined := strings.Join(rep, "\n")
+	if !strings.Contains(joined, "отложен") {
+		t.Errorf("нет честного лога отложенного спавна: %v", rep)
+	}
+}
+
+func TestProcStart_PidfileFailure_KillsProcess(t *testing.T) {
+	dir := t.TempDir()
+	m := &procManager{procs: []*proc{{
+		name: "sleeper", bin: "/bin/sleep", args: []string{"30"},
+		logfile: filepath.Join(dir, "l.log"),
+		pidfile: filepath.Join(dir, "no-such-dir", "x.pid"), // запись не удастся
+	}}}
+	p := m.procs[0]
+	err := m.start(p)
+	if err == nil || !strings.Contains(err.Error(), "pidfile") {
+		t.Fatalf("хочу ошибку pidfile: %v", err)
+	}
+	// процесс снят: после reaper'а pid исчезает (kill(pid,0) → ESRCH);
+	// чтение ProcessState напрямую — гонка с reaper-горутиной
+	pid := p.cmd.Process.Pid
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, syscall.Signal(0)); err == syscall.ESRCH {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("процесс не снят после провала записи pidfile (сирота на каждом тике)")
+}
+
+// ---- P3-22: shQuote — sh-безопасные одинарные кавычки ----
+
+func TestShQuote(t *testing.T) {
+	tricky := `a b$(rm -rf /)'x` + "`c`"
+	out := sh("printf %s " + shQuote(tricky))
+	if out != tricky {
+		t.Fatalf("shQuote round-trip: got %q want %q", out, tricky)
+	}
+}
+
+// ---- P2-24a: geo rule_set требуется только при geo-гранулах ----
+
+func TestBuildTunConfig_GeoRuleSetsOnlyForGeoGranules(t *testing.T) {
+	// скелет БЕЗ rule_set объявлений
+	noGeo := []byte(`{
+  "outbounds": [{"type":"hysteria2","tag":"hy2-out","server":"s"}],
+  "route": {"rules": [{"action":"sniff"}], "final": "hy2-out"}
+}`)
+	seg := tunSegmentInput{
+		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
+		IPv6: model.IPv6Tunnel, Protocols: "all",
+		Split: model.SplitOff, RU: model.RUDirect, // split:off — geo-правил нет
+	}
+	out, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg})
+	if err != nil {
+		t.Fatalf("split:off гранула не должна требовать geo rule_set: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	for _, r := range v.Route.Rules {
+		if len(r.RuleSet) > 0 {
+			t.Errorf("split:off гранула дала rule_set-правило: %+v", r)
+		}
+	}
+	// geo-гранула на том же скелете — честный fail-closed
+	seg.Split = model.SplitGeo
+	if _, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg}); err == nil {
+		t.Error("geo-гранула без rule_set обязана дать ошибку (sing-box упал бы на старте)")
+	}
+}
+
+// ---- P2-24b: коллизия tun v4-ноги с подсетью сегмента = fail-closed ----
+
+func TestBuildTunConfig_TunInetAddressCollision(t *testing.T) {
+	seg := tunSegmentInput{
+		Name: "Home", Iface: "Bridge0",
+		CIDR4s: []string{"10.54.1.0/24"}, // пересекает 10.54.1.1/30 (tun v4)
+		IPv6:   model.IPv6Tunnel, Protocols: "all", Split: model.SplitOff, RU: model.RUDirect,
+	}
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	if err == nil {
+		t.Fatalf("коллизия tun v4-ноги с подсетью сегмента обязана быть fail-closed, получили конфиг %d байт", len(out))
+	}
+	if !strings.Contains(err.Error(), "пересекается") {
+		t.Errorf("ошибка не называет причину (коллизия): %v", err)
+	}
+}
+
+// ---- P2-11: два v4-CIDR → лимиты/kill-пары для ОБЕИХ ----
+
+func TestKillswitchScript4_TwoSubnets(t *testing.T) {
+	seg := tunSegmentInput{
+		Name: "Home", Iface: "Bridge0",
+		CIDR4s: []string{"192.168.1.0/24", "192.168.9.0/24"},
+		IPv6:   model.IPv6Tunnel, Protocols: "all", Split: model.SplitGeo, RU: model.RUDirect,
+	}
+	script := killswitchScript4([]tunSegmentInput{seg}, ksKillInput())
+	for _, c := range []string{"192.168.1.0/24", "192.168.9.0/24"} {
+		for _, frag := range []string{
+			"-s " + c + " -p icmp",
+			"-s " + c + " -o utkg -j ACCEPT",
+			"-s " + c + " -o eth3 -m mark",
+		} {
+			if !strings.Contains(script, frag) {
+				t.Errorf("подсеть %s потеряла фрагмент %q (мультиадресность)", c, frag)
+			}
+		}
+	}
+}
+
+// ---- P2-12: v6-маски hashlimit/connlimit = 128 ----
+
+func TestKillswitchScript6_PerSrcIPMask128(t *testing.T) {
+	script := killswitchScript6(ksSegs(), ksKillInput())
+	for _, frag := range []string{"--hashlimit-srcip-mask 128", "--connlimit-mask 128"} {
+		if !strings.Contains(script, frag) {
+			t.Errorf("KILLSWITCH6 без %q (маска 32 на v6 срезала адрес до /32 — весь сегмент один источник)", frag)
+		}
+	}
+	script4 := killswitchScript4(ksSegs(), ksKillInput())
+	if !strings.Contains(script4, "--hashlimit-srcip-mask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
+		t.Error("KILLSWITCH4 потерял v4-маски 32")
+	}
+	if strings.Contains(script4, "--connlimit-mask 128") {
+		t.Error("KILLSWITCH4 получил v6-маску")
+	}
+}
+
+// ---- P2-9: парсер ndm — мусорный ip пропускается с предупреждением ----
+
+func TestParseHotspot_BadIPSkippedWithWarning(t *testing.T) {
+	render := `          interface: Bridge0
+             description: "Home"
+              hostname: "pc"
+                   mac: aa:bb:cc:dd:ee:01
+                    ip: not-an-ip
+                  active: yes
+              hostname: "ok"
+                   mac: aa:bb:cc:dd:ee:02
+                    ip: 192.168.1.20
+                  active: yes
+`
+	tbl := policy.ParseHotspot(render)
+	hosts := map[string]policy.Host{}
+	for _, h := range tbl.Hosts {
+		hosts[h.MAC] = h
+	}
+	if h := hosts["aa:bb:cc:dd:ee:01"]; h.IP != "" {
+		t.Errorf("мусорный ip не пропущен: %q", h.IP)
+	}
+	if h := hosts["aa:bb:cc:dd:ee:02"]; h.IP != "192.168.1.20" {
+		t.Errorf("валидный ip потерян: %q", h.IP)
+	}
+	if len(tbl.Warnings) == 0 || !strings.Contains(strings.Join(tbl.Warnings, "\n"), "not-an-ip") {
+		t.Errorf("нет предупреждения парсера о мусорном ip: %v", tbl.Warnings)
+	}
+}
+
+// ---- R7: kill_switch без segments — Load+Validate ok, no-op ----
+
+func TestTunTick_EmptySegments_NoOp(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.Tun.KillSwitch = model.KillSwitchStrict
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg)}
+	logs := &logcap{}
+	scripts := []string{}
+	d.shRunFn = func(script string) string {
+		scripts = append(scripts, script)
+		return ""
+	}
+	d.tunTick(logs.add)
+	if len(scripts) != 0 || len(logs.lines) != 0 {
+		t.Errorf("легаси no-op нарушен: scripts=%d logs=%v", len(scripts), logs.lines)
+	}
+}
+
+// ---- R3: dns-фильтр bind-ошибка — фильтр off, LAN DNS напрямую; тик-ветка ----
+
+func TestDNSFilterStart_BindFailureFailOpenDirect(t *testing.T) {
+	// pre-bound listener на порту фильтра: bind udp+tcp отказывает
+	pre, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pre.Close()
+	preTCP, err := net.Listen("tcp", pre.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer preTCP.Close()
+
+	cfg := &model.Config{}
+	cfg.DNS.AAAA = "deny"
+	cfg.Daemon.DNSFilterListen = pre.LocalAddr().String()
+	d := &Daemon{cfg: cfg}
+	var mu sync.Mutex
+	var scripts []string
+	d.shRunFn = func(script string) string {
+		mu.Lock()
+		scripts = append(scripts, script)
+		mu.Unlock()
+		return "dns-rules-applied"
+	}
+	logs := &logcap{}
+
+	// старт: bind отказывает → фильтр остаётся off, громкий лог
+	d.dnsFilterStart(logs.add)
+	if f := d.dnsFilterLoad(); f != nil {
+		t.Fatal("фильтр должен остаться off при bind-ошибке")
+	}
+	if c := logs.count("ОШИБКА bind"); c != 1 {
+		t.Errorf("bind-отказ должен быть громким (log-once): %v", logs.lines)
+	}
+	// LAN DNS напрямую: apply ушёл в direct-DNAT (fail-open), не в REDIRECT
+	d.iptablesApply()
+	mu.Lock()
+	last := scripts[len(scripts)-1]
+	mu.Unlock()
+	if !strings.Contains(last, "-A SBREDIRECT -p udp --dport 53 -j DNAT") {
+		t.Errorf("bind-ошибка: apply не direct-форма: %s", last)
+	}
+
+	// тик-ветка dnsF=nil: перезапуск не удаётся, логи молчат (warn потрачен),
+	// цепочка остаётся direct
+	logs.lines = nil
+	d.dnsFilterTick(logs.add)
+	if f := d.dnsFilterLoad(); f != nil {
+		t.Error("тик не должен поднять фильтр на занятом порту")
+	}
+	if c := logs.count("ОШИБКА bind"); c != 0 {
+		t.Errorf("log-once нарушен: %d повторов bind-варна", c)
+	}
+	mu.Lock()
+	last = scripts[len(scripts)-1]
+	mu.Unlock()
+	if !strings.Contains(last, "-A SBREDIRECT -p udp --dport 53 -j DNAT") {
+		t.Errorf("тик-ветка dnsF=nil: цепочка не direct-форма: %s", last)
+	}
+}
+
+// ---- R4: env-gated golden-проверка сгенерённого конфига реальным sing-box ----
+
+func TestGoldenConfig_RealSingBoxCheck(t *testing.T) {
+	bin := os.Getenv("KGATE_SINGBOX_BIN")
+	if bin == "" {
+		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
+	}
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()})
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, out, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// реальный check: золотой конфиг обязан проходить валидатор движка
+	check := sh(shQuote(bin) + " check -c " + shQuote(path))
+	if strings.HasPrefix(check, "ERR(") {
+		t.Fatalf("golden-конфиг отвергнут sing-box check: %s", check)
+	}
+}
+
+// ---- P2-7 (Code-F4): restore снимает OUTPUT-правило по РЕАЛЬНОМУ listen-порту ----
+
+func TestDNSDirectIptablesScript_CustomListenPort(t *testing.T) {
+	d := &Daemon{cfg: &model.Config{Host: "192.168.1.1"}}
+	d.cfg.Daemon.DNSFilterListen = "127.0.0.1:5400"
+	script := d.dnsDirectIptablesScript(dnsUpstreamPort)
+	if !strings.Contains(script, "-j REDIRECT --to-ports 5400 2>/dev/null") {
+		t.Errorf("restore не снимает deny-артефакт с кастомного порта 5400: %s", script)
+	}
+	// дефолт не изменился
+	d.cfg.Daemon.DNSFilterListen = ":5399"
+	if s := d.dnsDirectIptablesScript(dnsUpstreamPort); !strings.Contains(s, "--to-ports 5399 2>/dev/null") {
+		t.Errorf("restore потерял дефолтный порт 5399: %s", s)
+	}
+}
