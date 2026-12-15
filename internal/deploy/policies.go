@@ -102,9 +102,20 @@ func PolicyPlan(runCfg, ipPolicy string, want model.Policies) []policyVerb {
 		if current[seg] == pol {
 			continue // уже сходится — ndmc-записи не будет
 		}
+		// "none" — CLI/API-сентинел Снятия привязки, НЕ ndm-политика: верб —
+		// префикс no-форма (каскад P2: `ip hotspot policy Home none` — ndm
+		// parse error; форма зеркалит policy.BindSegmentCmd демона).
+		bind := pol
+		if bind == policy.PolicyNone {
+			bind = ""
+		}
+		cmd, err := policy.BindSegmentCmd(seg, bind)
+		if err != nil {
+			continue // валидация токена — не должен срабатывать на конфиге, прошедшем Validate; невалидный сегмент в план не попадает
+		}
 		plan = append(plan, policyVerb{
 			label: fmt.Sprintf("сегмент %s → %s", seg, pol),
-			cmd:   fmt.Sprintf("ip hotspot policy %s %s", seg, pol), // truth table 08.11
+			cmd:   cmd,
 		})
 	}
 	// 3. device-привязки (ParseHotspotBindings нормализует MAC в lower)
@@ -114,9 +125,18 @@ func PolicyPlan(runCfg, ipPolicy string, want model.Policies) []policyVerb {
 		if bindings[mac] == d.Policy {
 			continue
 		}
+		// "none" → no-форма (см. сегментные привязки выше, каскад P2)
+		bind := d.Policy
+		if bind == policy.PolicyNone {
+			bind = ""
+		}
+		cmd, err := policy.BindDeviceCmd(mac, bind)
+		if err != nil {
+			continue // невалидный MAC в план не попадает (Validate конфига его уже отфильтровал)
+		}
 		plan = append(plan, policyVerb{
 			label: fmt.Sprintf("устройство %s → %s", mac, d.Policy),
-			cmd:   fmt.Sprintf("ip hotspot host %s policy %s", mac, d.Policy),
+			cmd:   cmd,
 		})
 	}
 	return plan

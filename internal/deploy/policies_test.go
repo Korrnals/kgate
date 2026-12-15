@@ -306,3 +306,26 @@ func TestSplitShows_Order(t *testing.T) {
 		t.Fatalf("ipPolicy не содержит таблицу политик: %q", ip)
 	}
 }
+
+// каскад P2 (Design): pol == "none" — CLI-сентинел снятия привязки, НЕ
+// ndm-политика: план обязан давать префикс no-форму, не `ip hotspot policy
+// Home none` (ndm parse error).
+func TestPolicyPlanNoneSegmentNoVerb(t *testing.T) {
+	want := model.Policies{
+		Segments: map[string]string{"Home": "none", "Bridge2": "NO-VPN"},
+		Devices:  []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "none"}},
+	}
+	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, want)
+	cmds := verbsCmds(plan)
+	if !containsCmd(cmds, "no ip hotspot policy Home") {
+		t.Errorf("сегмент none: хочу no-форму, план: %v", cmds)
+	}
+	if !containsCmd(cmds, "no ip hotspot host 54:ae:bc:9c:de:bf policy") {
+		t.Errorf("device none: хочу no-форму, план: %v", cmds)
+	}
+	for _, c := range cmds {
+		if strings.HasSuffix(c, " none") {
+			t.Errorf("план содержит value-форму с none (ndm parse error): %q", c)
+		}
+	}
+}

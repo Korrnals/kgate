@@ -33,7 +33,9 @@ package policy
 
 import (
 	"fmt"
+	"net"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -71,6 +73,10 @@ type Segment struct {
 type Table struct {
 	Hosts    []Host
 	Segments []Segment
+	// Warnings — данные рендера, пропущенные парсером как мусор (каскад P2:
+	// некорректный ip: у хоста не доезжает до iptables-вербов/конфига).
+	// Парсер не печатает сам — потребители с логгером поверхят их.
+	Warnings []string
 }
 
 // splitKV reads one ndm `key: value` line (alignment-insensitive, quoted
@@ -312,6 +318,17 @@ func ParseHotspot(out string) Table {
 				if seg >= 0 {
 					cur.Segment = t.Segments[seg].Name
 				}
+			}
+			// ParseIP-гейт (каскад P2): мусор в ip: из ndm-рендера не доезжает
+			// до iptables-вербов/конфига — значение пропускается, предупреждение
+			// в Table.Warnings (поверится потребителем с логгером).
+			if net.ParseIP(val) == nil && val != "" {
+				label := val
+				if cur.Hostname != "" {
+					label = cur.Hostname + " (" + val + ")"
+				}
+				t.Warnings = append(t.Warnings, "некорректный ip "+strconv.Quote(val)+" у "+label+" — значение пропущено")
+				break
 			}
 			cur.IP = val
 		case "policy":

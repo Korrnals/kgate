@@ -677,3 +677,68 @@ func TestTunSectionSleeping(t *testing.T) {
 		t.Fatalf("пустая секция tun отклонена: %v", err)
 	}
 }
+
+// --- каскад fix-wave-1: дубликат MAC и kill_switch без segments ------------
+
+// каскад P3: дубликат MAC — форма, которую владелец не декларировал (обе
+// записи несут одну привязку и один /32-оверрайд).
+func TestValidateDuplicateMACRejected(t *testing.T) {
+	p := Policies{
+		Segments: map[string]string{"Home": "VPN"},
+		Devices: []DevicePolicy{
+			{MAC: "AA:BB:CC:DD:EE:01", Policy: "VPN", RU: RUTunnel},
+			{MAC: "aa:bb:cc:dd:ee:01", Policy: "VPN", Split: SplitOff}, // тот же MAC в другом регистре
+		},
+	}
+	err := p.Validate()
+	if err == nil {
+		t.Fatal("дубликат MAC обязан отклоняться")
+	}
+	if !strings.Contains(err.Error(), "указан дважды") {
+		t.Errorf("ошибка не называет причину (дубликат): %v", err)
+	}
+	// одиночная запись валидна
+	p.Devices = p.Devices[:1]
+	if err := p.Validate(); err != nil {
+		t.Fatalf("одиночный MAC отклонён: %v", err)
+	}
+}
+
+// каскад P1/регресс R7: kill_switch задан, tun.segments пуст — легаси-конфиг
+// валиден (спящая семантика), демон обязан быть no-op.
+func TestLoadKillSwitchWithoutSegmentsLegacyOK(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "tun:\n  kill_switch: strict\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Tun.Segments) != 0 || c.Tun.KillSwitch != KillSwitchStrict {
+		t.Fatalf("tun = %+v", c.Tun)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("kill_switch без segments обязан проходить валидацию (легаси no-op): %v", err)
+	}
+}
+
+// каскад P2 (Code-F5): неизвестное dns.aaaa через env KGATE_DNS_AAAA — полный
+// Validate() громко отклоняет (serve по нему отказывает в старте).
+func TestValidateUnknownAAAAViaEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte("dns:\n  aaaa: allow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KGATE_DNS_AAAA", "sometimes")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("неизвестный dns.aaaa из env обязан отклонять полный Validate")
+	} else if !strings.Contains(err.Error(), "sometimes") {
+		t.Errorf("ошибка не называет значение: %v", err)
+	}
+}
