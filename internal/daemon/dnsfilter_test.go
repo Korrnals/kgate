@@ -318,7 +318,7 @@ func TestDNSIptablesScripts(t *testing.T) {
 	}
 	direct := (&Daemon{cfg: &model.Config{Host: "192.168.1.1"}}).dnsDirectIptablesScript("5398")
 	for _, must := range []string{
-		"DNAT --to-destination 192.168.1.1", // динамический dnsRedirectIP() (фикс NAT'd-аплинков 6a7f37e)
+		"DNAT --to-destination 192.168.1.1",        // динамический dnsRedirectIP() (фикс NAT'd-аплинков 6a7f37e)
 		"-D OUTPUT -p udp -d 127.0.0.1 --dport 53", // deny-артефакт снимается
 		"-A PREROUTING -j SBREDIRECT",              // легаси-позиция (хвост)
 	} {
