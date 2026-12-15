@@ -887,12 +887,13 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	}
 }
 
-// AAAA=auto до пробника M1 (kgate-009/011): честный fail-closed placeholder.
+// AAAA=auto до пробника M1 (kgate-009/011): честный fail-closed placeholder
+// ПО СЛОВАРЮ СТАТУСОВ ADR-0002 п. 4 (каскад P2).
 func TestStatus_AutoAAA_ProbeDownPlaceholder(t *testing.T) {
 	d := statusTestDaemon(t)
 	d.cfg.DNS.AAAA = "auto"
-	if st := d.status(); st.AAAA != "auto (probe down → deny)" {
-		t.Fatalf("aaaa auto = %q, want placeholder fail-closed text", st.AAAA)
+	if st := d.status(); st.AAAA != "deny (auto: probe down)" {
+		t.Fatalf("aaaa auto = %q, want ADR-0002 п.4 dict placeholder", st.AAAA)
 	}
 	// allow-легаси не изменился
 	d.cfg.DNS.AAAA = ""

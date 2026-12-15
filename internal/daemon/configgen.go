@@ -55,6 +55,9 @@ const (
 	// redirectInboundType — redirect-инбаунд (:1081): в tun-режиме не
 	// генерится (ADR-0002 п.5/7); mixed :1080 остаётся до фазы L.
 	redirectInboundType = "redirect"
+	// legacyRedirectPort — порт redirect-инбаунда легаси-формы (шаблон deploy
+	// и legacySingBoxConfig). redirect-in :1081 — fallback-режим tun-матрицы.
+	legacyRedirectPort = 1081
 
 	// RU-класс целей: rule_set-теги скелета (ADR-0002 п.14, ось ru).
 	geositeRURuleSet = "geosite-category-ru"
@@ -72,16 +75,18 @@ type tunDeviceInput struct {
 	RU        string // direct|tunnel
 }
 
-// tunSegmentInput — сегмент tun-матрицы с резолвнутыми подсетями.
+// tunSegmentInput — сегмент tun-матрицы с резолвнутыми подсетями. Подсети —
+// ПОЛНЫЕ слайсы из единого источника (readIfaceSubnets, каскад P2:
+// мультиадресность/PD-делегирование больше не теряются).
 type tunSegmentInput struct {
-	Name      string // ndm-имя (Home) — вербальный токен политики
-	Iface     string // мост сегмента (Bridge0) — ключ fail-fast v6-блока
-	CIDR4     string // v4-подсеть (192.168.1.0/24); "" = не резолвился
-	CIDR6     string // v6-префикс (fd72:…/64); "" = не резолвился
-	IPv6      string // effective: tunnel|block (ADR-0002 п.1)
-	Protocols string // all|tcp|udp
-	Split     string // geo|off
-	RU        string // direct|tunnel (применяется при split: geo)
+	Name      string   // ndm-имя (Home) — вербальный токен политики
+	Iface     string   // мост сегмента (Bridge0) — ключ fail-fast v6-блока
+	CIDR4s    []string // v4-подсети (192.168.1.0/24); пусто = не резолвились
+	CIDR6s    []string // v6-префиксы (fd72:…/64, без link-local); пусто = не резолвились
+	IPv6      string   // effective: tunnel|block (ADR-0002 п.1)
+	Protocols string   // all|tcp|udp
+	Split     string   // geo|off
+	RU        string   // direct|tunnel (применяется при split: geo)
 	Devices   []tunDeviceInput
 }
 
@@ -95,11 +100,21 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) 
 	// fail-closed по гранулам: конфиг с пустой подсетью/мостом сегмента
 	// маршрутизировал бы молча — отказ до записи
 	for _, s := range segs {
-		if s.CIDR4 == "" {
+		if len(s.CIDR4s) == 0 {
 			return nil, fmt.Errorf("tun: сегмент %q без v4-подсети — матрица не собирается (fail-closed)", s.Name)
 		}
 		if s.Iface == "" {
 			return nil, fmt.Errorf("tun: сегмент %q без ndm-id моста — v6 fail-fast и лимиты не строятся", s.Name)
+		}
+	}
+	// cross-check (каскад P2): v4-нога tun не должна пересекаться с подсетью
+	// сегмента — коллизия маршрутизировала бы сегмент в собственный tun-адрес;
+	// fail-closed до записи конфига (точное значение адреса — проба M1).
+	for _, s := range segs {
+		for _, c := range s.CIDR4s {
+			if overlapsCIDR(tunInetAddress4, c) {
+				return nil, fmt.Errorf("tun: сегмент %q: подсеть %s пересекается с v4-ногой tun %s — коллизия, матрица не собирается (fail-closed)", s.Name, c, tunInetAddress4)
+			}
 		}
 	}
 	var cfg map[string]any
@@ -115,8 +130,13 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) 
 			tunnelTag = f
 		}
 	}
-	if err := verifyRuleSets(route, []string{geositeRURuleSet, geoipRURuleSet}); err != nil {
-		return nil, err
+	// geo rule_set'ы скелета нужны ТОЛЬКО при geo-гранулах (каскад P2):
+	// конфиг, где все гранулы split:off / ru:tunnel, geo-правил не генерит —
+	// требовать rule_set было бы ложным fail-closed
+	if matrixNeedsGeoRuleSets(segs) {
+		if err := verifyRuleSets(route, []string{geositeRURuleSet, geoipRURuleSet}); err != nil {
+			return nil, err
+		}
 	}
 
 	cfg["inbounds"] = rebuildInbounds(cfg["inbounds"])
@@ -184,6 +204,37 @@ func verifyRuleSets(route map[string]any, need []string) error {
 	return nil
 }
 
+// matrixNeedsGeoRuleSets — нужен ли в скелете geo rule_set: хоть одна гранула
+// (сегмент или устройство с оверрайдом) со split=geo И ru≠tunnel генерит
+// geosite/geoip-правила (форма tunGranuleRules: гео-ветка = default-case).
+func matrixNeedsGeoRuleSets(segs []tunSegmentInput) bool {
+	geo := func(split, ru string) bool { return split != model.SplitOff && ru != model.RUTunnel }
+	for _, s := range segs {
+		for _, d := range s.Devices {
+			if geo(d.Split, d.RU) {
+				return true
+			}
+		}
+		if geo(s.Split, s.RU) {
+			return true
+		}
+	}
+	return false
+}
+
+// overlapsCIDR — пересекаются ли две CIDR-подсети (для канонических
+// префикс-форм верно: при пересечении сетевой адрес меньшей всегда внутри
+// большей). Кривая форма трактуется как «не пересекается» — гейт fail-closed
+// у вызывающего и так валит конфиг до этой проверки.
+func overlapsCIDR(a, b string) bool {
+	_, na, err1 := net.ParseCIDR(a)
+	_, nb, err2 := net.ParseCIDR(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return na.Contains(nb.IP) || nb.Contains(na.IP)
+}
+
 // rebuildRouteRules — правила route: базовые правила скелета (порядок не
 // ломать) + блок матрицы. Блок вставляется между ДО-гео базовыми правилами
 // (sniff/clash_mode/private — исходный порядок) и гео-суффиксом скелета
@@ -227,8 +278,10 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 
 // tunMatrixRules — правила матрицы: сначала per-узловые оверрайды (/32 —
 // СТРОЖЕ сегментных, выше по порядку: sing-box — first match wins), затем
-// сегментные. Порядок внутри групп детерминирован (IP/MASC — дрейф DHCP не
-// меняет форму конфига без изменения гранул).
+// сегментные — ПО ВСЕМ подсетям сегмента (каскад P2: source_ip_cidr несёт
+// полный слайс подсетей одним правилом). Порядок внутри групп
+// детерминирован (IP/MASC — дрейф DHCP не меняет форму конфига без изменения
+// гранул).
 func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	var rules []map[string]any
 	for _, seg := range sortSegments(segs) {
@@ -237,7 +290,9 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 		}
 	}
 	for _, seg := range sortSegments(segs) {
-		rules = append(rules, tunGranuleRules(seg.CIDR4, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
+		for _, cidr := range seg.CIDR4s {
+			rules = append(rules, tunGranuleRules(cidr, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
+		}
 	}
 	return rules
 }
@@ -327,15 +382,18 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 		if seg.Id == "" {
 			return nil, warns, fmt.Errorf("tun: у сегмента %q не резолвится ndm-id моста — v6 fail-fast и подсети не строятся", name)
 		}
-		c4, c6 := d.ndmIfaceSubnets(seg.Id)
-		if c4 == "" {
-			return nil, warns, fmt.Errorf("tun: у сегмента %q (%s) не резолвится v4-подсеть (show interface %s) — конфиг и цепочки не применяются", name, seg.Id, seg.Id)
+		v4, v6, rerr := d.ifaceSubnets(seg.Id)
+		if rerr != nil {
+			return nil, warns, fmt.Errorf("tun: подсети %s (%s) не читаются: %v — конфиг и цепочки не применяются", seg.Id, name, rerr)
+		}
+		if len(v4) == 0 {
+			return nil, warns, fmt.Errorf("tun: у сегмента %q (%s) нет активной v4-подсети — конфиг и цепочки не применяются", name, seg.Id)
 		}
 		s := tunSegmentInput{
 			Name:      name,
 			Iface:     seg.Id,
-			CIDR4:     c4,
-			CIDR6:     c6,
+			CIDR4s:    sortedCIDRs(v4),
+			CIDR6s:    sortedCIDRs(v6),
 			IPv6:      d.cfg.Policies.EffectiveIPv6(name),
 			Protocols: axisOr(sp.Protocols, model.ProtocolsAll),
 			Split:     axisOr(sp.Split, model.SplitGeo),
@@ -374,45 +432,76 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 	return segs, warns, nil
 }
 
-// ndmIfaceSubnets резолвит v4/v6 подсеть моста из `show interface <id>`
-// (снимок для генератора и цепочек; netlink-watch NEWADDR/пересборку в тике
-// ведёт route-engine kgate-008). Ключи v4: "ip address"/"address", v6:
-// "ipv6 address"; значение addr/len (суффиксы типа "(auto)" отбрасываются).
-// Рендер прошивки верифицируется пробой TC-0 в M1 (kgate-011).
-func (d *Daemon) ndmIfaceSubnets(iface string) (cidr4, cidr6 string) {
-	if iface == "" {
-		return "", ""
+// ifaceSubnets — живые подсети интерфейса сегмента (каскад P2: ЕДИНЫЙ
+// источник подсетей с route-engine — readIfaceSubnets, `ip addr show`, все
+// v4-CIDR + глобальные v6-префиксы). run — seam: прод — sh, тесты — фейк.
+func (d *Daemon) ifaceSubnets(iface string) ([]string, []string, error) {
+	if d.subnetRunFn != nil {
+		return readIfaceSubnets(d.subnetRunFn, ipBinFor(), iface)
 	}
-	out := policy.StripANSI(d.ndm("show interface " + iface))
-	if ndmExecFailed(out) {
-		return "", "" // exec-сбой ndmc: резолв не удался — fail-closed у вызывающего
+	return readIfaceSubnets(sh, ipBinFor(), iface)
+}
+
+// sortedCIDRs — детерминированный порядок подсетей (ядро отдаёт в порядке
+// появления; сортировка = одинаковый вход → одинаковый конфиг/скрипт).
+func sortedCIDRs(list []string) []string {
+	out := append([]string(nil), list...)
+	sort.Strings(out)
+	return out
+}
+
+// legacySingBoxConfig — обратная сторона buildTunSingBoxConfig (легаси-путь
+// для rollback-скрипта, каскад P1): из ТЕКУЩЕГО (tun-режима) конфига
+// возвращается легаси-форма — tun-инбаунд снят, redirect-in (:1081) возвращён
+// (его генератор tun-режима убирает; mixed :1080 и прочие сохраняются),
+// правила-матрицы (source_ip_cidr) вычищены. Всё прочее (outbounds, dns,
+// rule_set, experimental) — как в текущем конфиге.
+func legacySingBoxConfig(cur []byte) ([]byte, error) {
+	var cfg map[string]any
+	if err := json.Unmarshal(cur, &cfg); err != nil {
+		return nil, fmt.Errorf("текущий конфиг sing-box: %w", err)
 	}
-	for _, raw := range strings.Split(out, "\n") {
-		i := strings.Index(raw, ":")
-		if i < 0 {
-			continue
+	ins, _ := cfg["inbounds"].([]any)
+	out := make([]any, 0, len(ins)+1)
+	hasRedirect := false
+	for _, in := range ins {
+		m, _ := in.(map[string]any)
+		t, _ := m["type"].(string)
+		if t == "tun" {
+			continue // артефакт tun-режима — снимается
 		}
-		key := strings.TrimSpace(raw[:i])
-		val := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw[i+1:]), `"`))
-		if j := strings.IndexAny(val, " \t("); j >= 0 {
-			val = val[:j] // "(auto)" и прочие суффиксы рендера
+		if t == redirectInboundType {
+			hasRedirect = true
 		}
-		ip, ipnet, err := net.ParseCIDR(val)
-		if err != nil {
-			continue
-		}
-		switch key {
-		case "ip address", "address":
-			if cidr4 == "" && ip.To4() != nil {
-				cidr4 = ipnet.String() // сетевая форма (192.168.1.0/24), не хостовая
+		out = append(out, in)
+	}
+	if !hasRedirect {
+		out = append(out, map[string]any{
+			"type":        redirectInboundType,
+			"tag":         "redirect-in",
+			"listen":      "0.0.0.0",
+			"listen_port": legacyRedirectPort,
+		})
+	}
+	cfg["inbounds"] = out
+	if route, ok := cfg["route"].(map[string]any); ok {
+		if rules, ok := route["rules"].([]any); ok {
+			cleaned := make([]any, 0, len(rules))
+			for _, r := range rules {
+				m, _ := r.(map[string]any)
+				if _, bad := m["source_ip_cidr"]; bad {
+					continue // правила-матрицы — артефакт tun-режима
+				}
+				cleaned = append(cleaned, r)
 			}
-		case "ipv6 address":
-			if cidr6 == "" && ip.To4() == nil && !ip.IsLinkLocalUnicast() {
-				cidr6 = ipnet.String()
-			}
+			route["rules"] = cleaned
 		}
 	}
-	return cidr4, cidr6
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("рендер легаси-конфига: %w", err)
+	}
+	return append(b, '\n'), nil
 }
 
 func axisOr(v, def string) string {

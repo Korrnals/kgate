@@ -17,17 +17,26 @@ package daemon
 // статически неизвестны — их приносит discovery живого состояния на тик
 // (routes.go: discoverNdmMarks / discoverWanIface); без найденных марок
 // исключение пустое + WARN (fail-closed: значения не выдумываются;
-// верификация реальных марок на роутере и наличия mark/conntrack-модулей
+// верификация реальных марок на роутере и наличия mark/connlimit-модулей
 // в Entware-iptables — пробы M1, kgate-011/014). Цепочки по source-subnet
 // иммунны к route-drift ndm (п.6b) и восстанавливают позицию 1 каждый тик
 // (гейт G2).
 //
-// Дисциплина 2>/dev/null (ADR-0002 п.8): глушатся ТОЛЬКО идемпотентные пробы
-// (-N создание существующей цепочки, -D/-C снятие отсутствующего правила);
-// мутирующие вербы (-F/-A/-I) — громкие: отказ виден в sh-выводе (ERR-префикс
-// поднимается вызывающим в лог). nf_conntrack.max скриптом НЕ применяется —
-// sysctl на ядре 4.9-ndm может не примениться, честный вербальный статус в
-// echo (ручной шаг пробы M1, kgate-011).
+// kill-направление слоя (b) действует ТОЛЬКО при kill_switch=strict (каскад
+// P1): backup — это осознанный ISP-fallback (ADR-0002 п.6: правило 8000 →
+// ndm-таблица 16387; утечка домашнего IP документируется) — слой (b) с
+// REJECT'ом WAN-egress зачеркнул бы смысл backup, поэтому в backup ставятся
+// только DoS-лимиты и ACCEPT живого туннеля.
+//
+// Дисциплина 2>/dev/null + маркеры отказа (ADR-0002 п.8, каскад P1): глушатся
+// ТОЛЬКО идемпотентные пробы (-N создание существующей цепочки, -D/-C снятие
+// отсутствующего правила); мутирующие вербы (-F/-A/-I) — громкие ДВАЖДЫ: sh-код
+// возврата (ERR-префикс при exec-сбое) и маркер `|| echo KGATE_FAIL:<i>` на
+// каждый мутирующий верб — iptables-отказ (модуль отсутствует, кривой верб)
+// не валит sh-скрипт (без set -e) и раньше молчал, теперь вызывающий
+// (tunApply) ловит подстроку KGATE_FAIL: и логирует log-once.
+// nf_conntrack.max скриптом НЕ применяется — sysctl на ядре 4.9-ndm может не
+// примениться, честный вербальный статус в echo (ручной шаг пробы M1, kgate-011).
 
 import (
 	"sort"
@@ -46,7 +55,8 @@ const (
 	ksConnRate    = "120/minute" // новых конн на источник (hashlimit)
 	ksConnBurst   = "40"
 	ksConnCap     = "256" // одновременных TCP-конн на источник (connlimit)
-	ksConnMask    = "32"  // per-srcip
+	ksConnMask    = "32"  // per-srcip v4
+	ksConnMask6   = "128" // per-srcip v6 (каскад P2: маска 32 на v6-адресе срезала адрес до /32 — весь сегмент считался одним источником)
 	ksChain4      = "KILLSWITCH4"
 	ksChain6      = "KILLSWITCH6"
 	ksRejectICMP  = "icmp-admin-prohibited"
@@ -56,13 +66,40 @@ const (
 	ksRejectHost4 = "icmp-host-prohibited"
 )
 
+// scriptEmitter — сборка iptables-скрипта с маркерами отказа (каскад P1).
+// mut() вешает на мутирующий верб `|| echo "KGATE_FAIL:<i>"` — отказ верба
+// не глушится и не остаётся незамеченным: sh-скрипт доезжает до конца
+// (без set -e), а вызывающий ищет подстроку KGATE_FAIL: в выводе.
+// probe()/raw() — строки без маркера (идемпотентные пробы с 2>/dev/null,
+// комментарии, echo-статус).
+type scriptEmitter struct {
+	b strings.Builder
+	i int
+}
+
+func (e *scriptEmitter) String() string { return e.b.String() }
+
+func (e *scriptEmitter) raw(line string) { e.b.WriteString(line + "\n") }
+
+// probe — идемпотентная проба (2>/dev/null внутри line — дисциплина ADR-0002 п.8).
+func (e *scriptEmitter) probe(line string) { e.raw(line) }
+
+// mut — мутирующий верб с маркером отказа KGATE_FAIL:<i>.
+func (e *scriptEmitter) mut(verb string) {
+	e.b.WriteString(verb + ` || echo "KGATE_FAIL:` + strconv.Itoa(e.i) + `"` + "\n")
+	e.i++
+}
+
 // ksKill — kill-вход слоя (b): результат discovery живого состояния на тик
 // (tun_apply.killInput → routes.go discover*). Wan — физический WAN-интерфейс
 // (main default route), "" = не опознан; Marks — ndm-fwmark значения
-// (ip rule prio 100–105), пусто = исключения нет (WARN у вызывающего).
+// (ip rule prio 100–105), пусто = исключения нет (WARN у вызывающего);
+// Strict — kill_switch=strict (слоя (b) REJECT'ит WAN-egress); false =
+// backup — ISP-fallback, слой (b) не блокирует (ADR-0002 п.6, каскад P1).
 type ksKill struct {
-	Wan   string
-	Marks []string
+	Wan    string
+	Marks  []string
+	Strict bool
 }
 
 // wanOK — можно ли строить aim-верб REJECT на WAN: интерфейс опознан, не tun
@@ -92,28 +129,27 @@ func markExclusion(marks []string) string {
 	return b.String()
 }
 
-// killSection — kill-направление слоя (b): на каждый tun-сегмент —
+// killSection — kill-направление слоя (b): на каждый tun-сегмент и КАЖДУЮ его
+// подсеть (каскад P2: подсети слайсами — мультиадресность/PD) —
 // ACCEPT -o utkg (живой туннель — легитимный путь) и СЛЕДОМ REJECT -o WAN
-// (окно route-drift; fail-fast REJECT, не тихий дроп). Wan не опознан/равен
-// tun/не-токен — REJECT-ветка не генерится (aim-верб строить нельзя),
-// ACCEPT-ветка остаётся. cidr решает сегмент-фильтр: v4 — все сегменты с
-// подсетью; v6 — только tunnel-сегменты с префиксом (block-сегменты уже
-// убиты fail-fast -i REJECT в голове цепочки — до kill-секции не доезжают).
-func killSection(segs []tunSegmentInput, kill ksKill, bin, chain, rejectWith string, cidr func(tunSegmentInput) (string, bool)) string {
-	var b strings.Builder
+// (окно route-drift; fail-fast REJECT, не тихий дроп). REJECT-ветка только
+// при strict И опознанном WAN (backup = ISP-fallback, слой (b) не блокирует;
+// Wan не опознан/равен tun/не-токен — REJECT-ветка не генерится, aim-верб
+// строить нельзя), ACCEPT-ветка остаётся. cidrs решает сегмент-фильтр:
+// v4 — все подсети сегмента; v6 — только tunnel-сегменты с префиксами
+// (block-сегменты уже убиты fail-fast -i REJECT в голове цепочки — до
+// kill-секции не доезжают).
+func killSection(e *scriptEmitter, segs []tunSegmentInput, kill ksKill, bin, chain, rejectWith string, cidrs func(tunSegmentInput) []string) {
 	for _, seg := range sortSegments(segs) {
-		c, ok := cidr(seg)
-		if !ok {
-			continue
-		}
-		b.WriteString("# kill (b): " + seg.Name + " " + c + "\n")
-		b.WriteString(bin + " -t filter -A " + chain + " -s " + c + " -o " + tunIfaceName + " -j ACCEPT\n")
-		if kill.wanOK() {
-			b.WriteString(bin + " -t filter -A " + chain + " -s " + c + " -o " + kill.Wan +
-				markExclusion(kill.Marks) + " -j REJECT --reject-with " + rejectWith + "\n")
+		for _, c := range cidrs(seg) {
+			e.raw("# kill (b): " + seg.Name + " " + c)
+			e.mut(bin + " -t filter -A " + chain + " -s " + c + " -o " + tunIfaceName + " -j ACCEPT")
+			if kill.Strict && kill.wanOK() {
+				e.mut(bin + " -t filter -A " + chain + " -s " + c + " -o " + kill.Wan +
+					markExclusion(kill.Marks) + " -j REJECT --reject-with " + rejectWith)
+			}
 		}
 	}
-	return b.String()
 }
 
 // killswitchScript4 — v4-гард: clamp-mss-to-pmtu на tun-интерфейсе (оба
@@ -123,100 +159,102 @@ func killSection(segs []tunSegmentInput, kill ksKill, bin, chain, rejectWith str
 // MTU-чёрная дыра), лимиты сохраняют DoS-гард и на utkg-путе. Позиция:
 // -D+-I FORWARD 1 — ПЕРЕД ndm-цепочками, детерминированно (паттерн SBREDIRECT).
 func killswitchScript4(segs []tunSegmentInput, kill ksKill) string {
-	var b strings.Builder
-	b.WriteString(`# KILLSWITCH4 (ADR-0002 п.6b/8): supervisor-гард FORWARD для tun-сегментов:
-# DoS-лимиты (п.8) + kill-направление слоя (b) — REJECT WAN-egress при route-drift.
-/opt/sbin/iptables -t filter -N ` + ksChain4 + ` 2>/dev/null
-/opt/sbin/iptables -t filter -F ` + ksChain4 + `
-/opt/sbin/iptables -t filter -A ` + ksChain4 + ` -o ` + tunIfaceName + ` -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-/opt/sbin/iptables -t filter -A ` + ksChain4 + ` -i ` + tunIfaceName + ` -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-`)
+	var e scriptEmitter
+	e.raw(`# KILLSWITCH4 (ADR-0002 п.6b/8): supervisor-гард FORWARD для tun-сегментов:
+# DoS-лимиты (п.8) + kill-направление слоя (b) — REJECT WAN-egress при route-drift.`)
+	e.probe("/opt/sbin/iptables -t filter -N " + ksChain4 + " 2>/dev/null")
+	e.mut("/opt/sbin/iptables -t filter -F " + ksChain4)
+	// clamp-mss-to-pmtu на tun-интерфейсе, оба направления форварда (стоит
+	// ДО терминального kill-ACCEPT — иначе SYN минует clamp, MTU-чёрная дыра)
+	e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -o " + tunIfaceName + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
+	e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -i " + tunIfaceName + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
 	for _, seg := range sortSegments(segs) {
-		if seg.CIDR4 == "" {
-			continue // resolver пустую подсеть не пропускает — страховка
+		for _, c := range seg.CIDR4s {
+			e.raw("# " + seg.Name + " " + c)
+			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
+				" -p icmp --icmp-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
+				" --hashlimit-burst " + ksIcmpBurst +
+				" --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with " + ksRejectICMP)
+			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
+				" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
+				" --hashlimit-burst " + ksConnBurst +
+				" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask +
+				" --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset")
+			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
+				" -p tcp -m connlimit --connlimit-above " + ksConnCap +
+				" --connlimit-mask " + ksConnMask + " -j REJECT --reject-with tcp-reset")
 		}
-		b.WriteString("# " + seg.Name + " " + seg.CIDR4 + "\n")
-		b.WriteString("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + seg.CIDR4 +
-			" -p icmp --icmp-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
-			" --hashlimit-burst " + ksIcmpBurst +
-			" --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with " + ksRejectICMP + "\n")
-		b.WriteString("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + seg.CIDR4 +
-			" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
-			" --hashlimit-burst " + ksConnBurst +
-			" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask +
-			" --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset\n")
-		b.WriteString("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + seg.CIDR4 +
-			" -p tcp -m connlimit --connlimit-above " + ksConnCap +
-			" --connlimit-mask " + ksConnMask + " -j REJECT --reject-with tcp-reset\n")
 	}
-	b.WriteString(killSection(segs, kill, "/opt/sbin/iptables", ksChain4, ksRejectHost4,
-		func(s tunSegmentInput) (string, bool) { return s.CIDR4, s.CIDR4 != "" }))
-	b.WriteString(`/opt/sbin/iptables -t filter -D FORWARD -j ` + ksChain4 + ` 2>/dev/null
-/opt/sbin/iptables -t filter -I FORWARD 1 -j ` + ksChain4 + `
-echo "killswitch4-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
-		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"
-`)
-	return b.String()
+	killSection(&e, segs, kill, "/opt/sbin/iptables", ksChain4, ksRejectHost4,
+		func(s tunSegmentInput) []string { return s.CIDR4s })
+	e.probe("/opt/sbin/iptables -t filter -D FORWARD -j " + ksChain4 + " 2>/dev/null")
+	e.mut("/opt/sbin/iptables -t filter -I FORWARD 1 -j " + ksChain4)
+	e.raw(`echo "killswitch4-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
+		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"`)
+	return e.String()
 }
 
 // killswitchScript6 — v6-гард: fail-fast REJECT v6-форварда block-сегментов
 // (ADR-0002 п.3: REJECT, не тихий дроп; эволюция SBREDIR6-паттерна — сам
 // SBREDIR6 DNS-блок сохраняется без изменений) + per-segment лимиты по
-// source-subnet + kill-секция слоя (b) после clamp-mss (перед -D+-I FORWARD).
-// Ключ block-правила — входной мост сегмента: правило префикс-независимо
-// (PD-ротация безопасна) и накрывает link-local тоже.
+// source-subnet (mask 128 — per-srcip честный на v6, каскад P2) + kill-секция
+// слоя (b) после clamp-mss (перед -D+-I FORWARD). Ключ block-правила — входной
+// мост сегмента: правило префикс-независимо (PD-ротация безопасна) и накрывает
+// link-local тоже.
 func killswitchScript6(segs []tunSegmentInput, kill ksKill) string {
-	var b strings.Builder
-	b.WriteString(`# KILLSWITCH6 (ADR-0002 п.6b/8/3): v6-гард FORWARD — fail-fast REJECT
+	var e scriptEmitter
+	e.raw(`# KILLSWITCH6 (ADR-0002 п.6b/8/3): v6-гард FORWARD — fail-fast REJECT
 # v6-форварда block-сегментов, лимиты tun-сегментов по source-subnet,
-# kill-направление слоя (b) — REJECT WAN-egress при route-drift.
-/opt/sbin/ip6tables -t filter -N ` + ksChain6 + ` 2>/dev/null
-/opt/sbin/ip6tables -t filter -F ` + ksChain6 + `
-`)
+# kill-направление слоя (b) — REJECT WAN-egress при route-drift.`)
+	e.probe("/opt/sbin/ip6tables -t filter -N " + ksChain6 + " 2>/dev/null")
+	e.mut("/opt/sbin/ip6tables -t filter -F " + ksChain6)
 	for _, seg := range sortSegments(segs) {
 		if seg.IPv6 == model.IPv6Block {
-			b.WriteString("# fail-fast v6-block: " + seg.Name + " (via " + seg.Iface + ")\n")
-			b.WriteString("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -i " + seg.Iface +
-				" -j REJECT --reject-with " + ksRejectICMP6 + "\n")
+			e.raw("# fail-fast v6-block: " + seg.Name + " (via " + seg.Iface + ")")
+			e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -i " + seg.Iface +
+				" -j REJECT --reject-with " + ksRejectICMP6)
 		}
 	}
 	for _, seg := range sortSegments(segs) {
-		if seg.CIDR6 == "" {
-			continue // v6-префикс не резолвился — лимиты сегмента честно не генерятся
+		for _, c := range seg.CIDR6s {
+			e.raw("# " + seg.Name + " " + c)
+			e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + c +
+				" -p ipv6-icmp --icmpv6-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
+				" --hashlimit-burst " + ksIcmpBurst +
+				" --hashlimit-mode srcip --hashlimit-name kgate_ks6_icmp -j REJECT --reject-with " + ksRejectICMP6)
+			e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + c +
+				" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
+				" --hashlimit-burst " + ksConnBurst +
+				" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask6 +
+				" --hashlimit-name kgate_ks6_tcp -j REJECT --reject-with " + ksRejectICMP6)
+			e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + c +
+				" -p tcp -m connlimit --connlimit-above " + ksConnCap +
+				" --connlimit-mask " + ksConnMask6 + " -j REJECT --reject-with " + ksRejectICMP6)
 		}
-		b.WriteString("# " + seg.Name + " " + seg.CIDR6 + "\n")
-		b.WriteString("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + seg.CIDR6 +
-			" -p ipv6-icmp --icmpv6-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
-			" --hashlimit-burst " + ksIcmpBurst +
-			" --hashlimit-mode srcip --hashlimit-name kgate_ks6_icmp -j REJECT --reject-with " + ksRejectICMP6 + "\n")
-		b.WriteString("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + seg.CIDR6 +
-			" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
-			" --hashlimit-burst " + ksConnBurst +
-			" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask +
-			" --hashlimit-name kgate_ks6_tcp -j REJECT --reject-with " + ksRejectICMP6 + "\n")
-		b.WriteString("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -s " + seg.CIDR6 +
-			" -p tcp -m connlimit --connlimit-above " + ksConnCap +
-			" --connlimit-mask " + ksConnMask + " -j REJECT --reject-with " + ksRejectICMP6 + "\n")
 	}
-	b.WriteString(`/opt/sbin/ip6tables -t filter -A ` + ksChain6 + ` -o ` + tunIfaceName + ` -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-/opt/sbin/ip6tables -t filter -A ` + ksChain6 + ` -i ` + tunIfaceName + ` -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-`)
-	b.WriteString(killSection(segs, kill, "/opt/sbin/ip6tables", ksChain6, ksRejectICMP6,
-		func(s tunSegmentInput) (string, bool) {
-			return s.CIDR6, s.CIDR6 != "" && s.IPv6 == model.IPv6Tunnel
-		}))
-	b.WriteString(`/opt/sbin/ip6tables -t filter -D FORWARD -j ` + ksChain6 + ` 2>/dev/null
-/opt/sbin/ip6tables -t filter -I FORWARD 1 -j ` + ksChain6 + `
-echo "killswitch6-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
-		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"
-`)
-	return b.String()
+	e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -o " + tunIfaceName + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
+	e.mut("/opt/sbin/ip6tables -t filter -A " + ksChain6 + " -i " + tunIfaceName + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
+	killSection(&e, segs, kill, "/opt/sbin/ip6tables", ksChain6, ksRejectICMP6,
+		func(s tunSegmentInput) []string {
+			if s.IPv6 != model.IPv6Tunnel {
+				return nil // block-сегмент уже убит fail-fast -i REJECT
+			}
+			return s.CIDR6s
+		})
+	e.probe("/opt/sbin/ip6tables -t filter -D FORWARD -j " + ksChain6 + " 2>/dev/null")
+	e.mut("/opt/sbin/ip6tables -t filter -I FORWARD 1 -j " + ksChain6)
+	e.raw(`echo "killswitch6-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
+		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"`)
+	return e.String()
 }
 
 // echo — честный вербальный статус kill-слоя в echo-строке скрипта (M1
-// прогоняет скрипт руками и видит, на что рассчитан apply): aim-интерфейс
-// или none, число найденных ndm-марок.
+// прогоняет скрипт руками и видит, на что рассчитан apply): aim-интерфейс,
+// none (WAN не опознан) или off(backup) — слой (b) сознательно выключен.
 func (k ksKill) echo() string {
+	if !k.Strict {
+		return "off(backup)"
+	}
 	if k.wanOK() {
 		return k.Wan
 	}
