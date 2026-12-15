@@ -1064,7 +1064,7 @@ type Status struct {
 	Stack    string `json:"stack"` // proxy0 | fallback (fallback = ndm Proxy0 недоступен)
 	Pins     string `json:"pins"`
 	DNSRules string `json:"dns_rules"`
-	AAAA     string `json:"aaaa"` // dns.aaaa-режим: allow | deny (filter running|DEAD) | auto (probe down → deny) — ADR-0002 п. 4
+	AAAA     string `json:"aaaa"` // dns.aaaa-режим: allow | deny (filter running|DEAD) | deny (auto: probe down) — ADR-0002 п. 4
 	Mode     string `json:"mode"`
 	Uptime   string `json:"uptime"`
 	Debug    string `json:"debug"`
@@ -1414,6 +1414,17 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.dnsFilterTick(logger)
 }
 
+// verifySupervisor — ensure() для /api/v1/verify. ensure мутирует proc-поля
+// (deferLoggedFor, backoff, fastDeaths, nextRetryAt), которыми одновременно
+// крутит supervisorTick под tickMu — HTTP-горутина с голым ensure() = data
+// race на параллельных verify+тик (волна 3 P3). Тот же tickMu, тот же
+// сериализованный кузов, что у тика.
+func (d *Daemon) verifySupervisor() []string {
+	d.tickMu.Lock()
+	defer d.tickMu.Unlock()
+	return d.mgr.ensure()
+}
+
 // gracefulRestore — единый путь SIGTERM/SIGINT (1.11.0 + каскад P2 Code-F3):
 // stopping останавливает МУТАЦИИ тика (текущий тик дожидается под tickMu),
 // затем восстановление direct-формы — финальное состояние iptables после
@@ -1543,7 +1554,7 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 		json.NewEncoder(w).Encode(map[string]string{"mode": d.clashMode()})
 	}))
 	mux.HandleFunc("/api/v1/verify", func(w http.ResponseWriter, r *http.Request) {
-		rep := d.mgr.ensure()
+		rep := d.verifySupervisor() // под tickMu (волна 3 P3): ensure мутирует proc-поля тика
 		json.NewEncoder(w).Encode(map[string]any{"status": d.status(), "supervisor": rep})
 	})
 	mux.HandleFunc("/api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
