@@ -8,7 +8,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 Пусто — волна каскада собрана в [1.12.0].
 
-## [1.12.0]
+## [1.12.0] - 2026-12-15
 
 Волна ADR-0002 + dns.aaaa. Спит до активации (кроме dns.aaaa, doctor и
 status-полей): конфиг-схема разбирается и валидируется уже сейчас,
@@ -1131,8 +1131,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.11.0...HEAD
-[1.12.0]: https://github.com/Korrnals/kgate/compare/v1.11.0...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/Korrnals/kgate/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/Korrnals/kgate/compare/v1.10.3...v1.11.0
 [1.1.0]: https://github.com/Korrnals/kgate/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Korrnals/kgate/releases/tag/v1.0.0
