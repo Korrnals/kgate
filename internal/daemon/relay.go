@@ -39,6 +39,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,7 +65,52 @@ func (d *Daemon) relayAlive() bool {
 	return true
 }
 
+// relayLoopbackAddr валидирует listen-адрес релея: только loopback
+// (ADR-0002 п.8). Пустой host (":1090" → 0.0.0.0), wildcard и любой
+// не-loopback адрес — отказ: релей обслуживает ЛОКАЛЬНЫЕ процессы
+// (ndm-tun2socks/радио-клиенты), слушающий в LAN релей — прямой слепой
+// прокси наружу мимо ndm-политик.
+func relayLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("relay listen %q: %v", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("relay listen %q: пустой host = wildcard bind — отклонён (релей только 127.0.0.1, ADR-0002 п.8)", addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("relay listen %q: host %q — не IP и не localhost", addr, host)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("relay listen %q: %s не loopback — отклонён (fail-closed, ADR-0002 п.8)", addr, host)
+	}
+	return nil
+}
+
+// relayAssertTick — тик-проверка loopback-бинда (ADR-0002 п.8: «каждый тик»).
+// Bind-time ассерт уже отсёк не-loopback при старте; тик-проверка —
+// belt-and-braces, ловящая регрессию «второго листенера мимо ассерта».
+// Конфиг иммутабелен в рантайме, поэтому log-once (шум каждые 15с не нужен).
+func (d *Daemon) relayAssertTick(logger func(string)) {
+	if d.relayAssertWarned {
+		return
+	}
+	if err := relayLoopbackAddr(d.cfg.Daemon.RelayListen); err != nil {
+		d.relayAssertWarned = true
+		logger("relay: АССЕРТ loopback: " + err.Error() + " — релей не должен слушать вне 127.0.0.1")
+	}
+}
+
 func (d *Daemon) relayListen(addr, upstream string) error {
+	// loopback-ассерт (ADR-0002 п.8): конфиг с 0.0.0.0/не-loopback — громкий
+	// отказ bind (fail-closed), а не тихий wildcard-листенер в LAN.
+	if err := relayLoopbackAddr(addr); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("relay listen %s: %w", addr, err)

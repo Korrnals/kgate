@@ -57,6 +57,9 @@ type Daemon struct {
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
 	dnsF       *dnsFilter                     // dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен
 	dnsFWarned bool                           // log-once: ошибка bind фильтра молчит после первой
+	// relayAssertWarned — log-once для тик-ассерта loopback-бинда релея
+	// (ADR-0002 п.8; bind-time ассерт отказывает до поднятия, тик — контроль).
+	relayAssertWarned bool
 }
 
 func New(cfg *model.Config) *Daemon {
@@ -343,7 +346,7 @@ func (d *Daemon) dnsRedirectIP() string {
 }
 
 func (d *Daemon) iptablesOK() bool {
-	if d.cfg.DNS.AAAA != "deny" {
+	if !d.aaaaDenyForm() { // deny-форма и для auto (спящий режим, kgate-009)
 		out := sh("/opt/sbin/iptables -t nat -L PREROUTING -n 2>/dev/null | grep -c SBREDIRECT")
 		return strings.HasPrefix(out, "1")
 	}
@@ -359,6 +362,12 @@ func (d *Daemon) iptablesOK() bool {
 	lines := strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), "\n", " "))
 	return len(lines) == 2 && lines[0] == "1" && lines[1] == "1"
 }
+
+// Дисциплина 2>/dev/null в наших iptables/ip6tables-скриптах (ADR-0002 п.8):
+// глушатся ТОЛЬКО идемпотентные пробы — -N создания СУЩЕСТВУЮЩЕЙ цепочки,
+// -D/-C снятия ОТСУТСТВУЮЩЕГО правила (повторный apply обязан быть no-op).
+// Мутирующие вербы (-F/-A/-I) — громкие: отказ виден в sh-выводе (ERR-префикс
+// поднимается iptablesApply/вызывающими в лог).
 
 // sbredir6Block — анти-утечка DNS по IPv6-транспорту (общая для обеих форм).
 const sbredir6Block = `/opt/sbin/ip6tables -t filter -N SBREDIR6 2>/dev/null
@@ -413,14 +422,23 @@ func (d *Daemon) iptablesApplyDirect() string {
 	return sh(d.dnsDirectIptablesScript(dnsUpstreamPort))
 }
 
+// aaaaDenyForm — действует ли deny-форма dns.aaaa (1.11.0 + ADR-0002 п.4).
+// "deny" — явный фильтр; "auto" — СОННО держит deny-форму: авто-allow
+// включится зелёным v6-пробником сквозь туннель (проба в kgate-011/M1, до
+// того fail-closed deny). Статус-словарь и авто-переключение — kgate-010/011;
+// здесь только форма цепочек.
+func (d *Daemon) aaaaDenyForm() bool {
+	return d.cfg.DNS.AAAA == "deny" || d.cfg.DNS.AAAA == "auto"
+}
+
 // iptablesApply — текущая форма цепочек по конфигу (фильтр или legacy).
 func (d *Daemon) iptablesApply() string {
-	if d.cfg.DNS.AAAA == "deny" && d.dnsF == nil {
+	if d.aaaaDenyForm() && d.dnsF == nil {
 		// фильтр не поднялся (bind-ошибка) — REDIRECT в пустоту зачёрнил бы
 		// весь LAN DNS: применяем direct-форму (fail-open, loud log при старте)
 		return d.iptablesApplyDirect()
 	}
-	if d.cfg.DNS.AAAA == "deny" {
+	if d.aaaaDenyForm() {
 		return sh(dnsFilterIptablesScript(portOfListen(d.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
 	}
 	return sh(d.dnsDirectIptablesScript(dnsUpstreamPort))
@@ -1007,10 +1025,15 @@ func (d *Daemon) Run() error {
 	d.mgr.killAll()
 	d.warnPlaceholders(logger)
 	logger("supervisor: принял стек (sing-box)")
+	// tun data-path (ADR-0002 п.5/6/14): пересборка конфига и цепочек ДО
+	// старта движка (первый тик не рестартует свежеподнятый sing-box).
+	// Легаси (tun-секции нет) — no-op, поведение байт-в-байт как сегодня.
+	d.tunTick(logger)
 	d.mgr.ensure()
 	// dns.aaaa: deny (1.11.0): фильтр стартует ДО iptablesApply — REDIRECT-цель
-	// обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN
-	if d.cfg.DNS.AAAA == "deny" {
+	// обязана уже слушать, иначе окно с DNS-чёрной дырой на LAN.
+	// auto держит deny-форму спящим режимом (aaaaDenyForm — ADR-0002 п.4).
+	if d.aaaaDenyForm() {
 		if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err != nil {
 			d.dnsF = nil
 			if !d.dnsFWarned {
@@ -1023,13 +1046,21 @@ func (d *Daemon) Run() error {
 			logger("dnsfilter: слушаю " + d.cfg.Daemon.DNSFilterListen + " -> " + dnsUpstreamAddr + " (dns.aaaa: deny — AAAA отдаётся пустым NOERROR, LAN+loopback)")
 		}
 	}
-	d.iptablesApply()
+	dnsOut := d.iptablesApply()
+	if strings.HasPrefix(dnsOut, "ERR(") {
+		// ADR-0002 п.8: отказ iptables-вербов громкий, не глушится
+		logger("supervisor: dns-rules ОШИБКА применения: " + dnsOut)
+	}
 	if err := d.relayListen(d.cfg.Daemon.RelayListen, d.cfg.Daemon.RelayUpstream); err != nil {
 		logger("relay: ОШИБКА " + err.Error())
 	} else {
 		logger("relay: слушаю " + d.cfg.Daemon.RelayListen + " -> " + d.cfg.Daemon.RelayUpstream + " (толерантный socks: замена xray)")
 	}
-	logger("supervisor: dns-rules применены")
+	if strings.HasPrefix(dnsOut, "ERR(") {
+		logger("supervisor: dns-rules НЕ применены (см. ОШИБКУ выше)")
+	} else {
+		logger("supervisor: dns-rules применены")
+	}
 
 	if d.proxyUnavailable() {
 		logger("stack: Proxy0 недоступен (ndm-компонент «Клиент прокси» не установлен?) — режим FALLBACK: tcp выбранных устройств → REDIRECT :1081 (kgate policy set device … VPN)")
@@ -1047,6 +1078,13 @@ func (d *Daemon) Run() error {
 		logger("supervisor: сигнал " + s.String() + " — восстанавливаю direct-DNAT и выхожу")
 		if d.dnsF != nil {
 			d.dnsF.stop()
+		}
+		// tun-эпоха: снять KILLSWITCH-цепочки вместе с остальным хозяйством
+		// (цепочки переживают смерть демона в iptables — явная уборка обязательна)
+		if len(d.cfg.Tun.Segments) > 0 {
+			if out := sh(killswitchRemoveScript()); strings.HasPrefix(out, "ERR(") {
+				logger("tun: снятие KILLSWITCH-цепочек не удалось: " + out)
+			}
 		}
 		d.iptablesApplyDirect()
 		os.Exit(0)
@@ -1112,11 +1150,16 @@ func (d *Daemon) Run() error {
 			}
 			if !d.iptablesOK() {
 				logger("supervisor: dns-rules снесены — восстанавливаю")
-				d.iptablesApply()
+				if out := d.iptablesApply(); strings.HasPrefix(out, "ERR(") {
+					logger("supervisor: dns-rules ОШИБКА восстановления: " + out)
+				}
 			}
+			d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
+			d.tunTick(logger)         // reconciler tun data-path (легаси — no-op)
 			// dns.aaaa: deny (1.11.0): фильтр умер (accept/bind fatal) — поднять
 			// заново и переприменить цепочку. Тихий лог между сменами состояния.
-			if d.cfg.DNS.AAAA == "deny" && !d.dnsF.alive() {
+			// auto держит deny-форму спящим режимом (aaaaDenyForm).
+			if d.aaaaDenyForm() && !d.dnsF.alive() {
 				if f, err := startDNSFilter(d.cfg.Daemon.DNSFilterListen, dnsUpstreamAddr); err == nil {
 					d.dnsF = f
 					if d.dnsFWarned {

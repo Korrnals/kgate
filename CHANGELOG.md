@@ -19,6 +19,31 @@ v4+v6 супервизором через /opt/sbin/ip (prio 7850/7900/8000, т�
 (RU-фронты vm-cloud-ru и beget без v6 по пробе 15.12) — до решения
 `aaaa=deny`, v6-нога tun не ставится.
 
+### Added — config-gen sing-box tun-режима + KILLSWITCH-цепочки (kgate-009)
+
+Генератор sing-box конфига tun-режима (ADR-0002 п.2/5/14): при секции `tun`
+демон каждый тик пересобирает `/opt/etc/sing-box/config.json` — inbound tun
+(v4 /30 + ULA `fd5a:1f:5401::1/126`, `auto_route: false`, MTU 1500), без
+redirect-in (:1081); mixed :1080 остаётся rollback-хвостом до фазы L;
+route-правила по 5-осевой матрице (source_ip_cidr сегмент/узел × network
+tcp/udp × geoip/geosite; per-узловые оверрайды /32 пересобираются каждый тик
+по ndm host-таблице; ICMP следует за осью all на уровне ядра). Без секции
+`tun` поведение байт-в-байт как раньше. Сопровождение:
+
+- цепочки iptables/ip6tables `KILLSWITCH4/6` по source-subnet tun-сегментов
+  (п.6b/8): hashlimit per-srcip новых конн, connlimit mask 32, icmp limit,
+  clamp-mss-to-pmtu на tun-интерфейсе; позиция `-I FORWARD 1` (перед
+  ndm-цепочками) восстанавливается каждый тик; nf_conntrack.max скриптом не
+  применяется (sysctl на ядре 4.9-ndm не гарантирован — вербальный статус);
+- fail-fast v6-блок (п.3): ip6tables REJECT (icmp6-adm-prohibited) v6-форварда
+  сегментов с `EffectiveIPv6=block` — по входному мосту, префикс-независимо;
+  SBREDIR6 DNS-блок сохранён;
+- supervisor-ассерт loopback релея (п.8): конфиг с 0.0.0.0/не-loopback
+  отклоняется на bind (fail-closed), тик-проверка каждый тик;
+- глушение `2>/dev/null` в iptables/ip6tables-скриптах сведено к
+  идемпотентным пробам, отказы вербов поднимаются в лог (п.8);
+- `dns.aaaa: auto` спит как deny (deny-форма цепочек; пробник — kgate-011/M1).
+
 ### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
 
 Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,
