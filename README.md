@@ -24,7 +24,7 @@
 
 | Что | Требование |
 |---|---|
-| Роутер | **Netcraze / Keenetic** (production) или **OpenWrt 23.05+/24.10, aarch64** (beta, ndm-shim) — архитектура **aarch64** (mipsel/legacy KN вне поддержки; экспериментальная mipsle-сборка — [requirements.md, раздел mipsel](docs/admin/requirements.md)) |
+| Роутер | **Netcraze / Keenetic** (production) или **OpenWrt 23.05+/24.10, aarch64** (beta, ndm-shim) — архитектура **aarch64** (mipsel/legacy KN вне поддержки; экспериментальный mipsle-путь — [alternatives-install.md, раздел mipsel](docs/admin/alternatives-install.md)) |
 | ОС | KeeneticOS / NetcrazeOS **4.x–5.x** + Entware в `/opt` (проверено: 5.01.C.7.0-4, Netcraze Ultra); OpenWrt — без Entware, shim-слой `platform/openwrt/` |
 | Место | **≥ 120 МБ** свободного под стек (рекомендуется USB; встроенная память Ultra — впритык) |
 | Ноутбук | Linux amd64/arm64 + ssh-ключ до роутера (ssh-бинарник **не нужен** — транспорт на Go) |

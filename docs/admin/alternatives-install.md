@@ -152,6 +152,46 @@ make build && ./kgate deploy -c kgate.yaml
 ./kgate verify                                      # всё зелёное — готово
 ```
 
+## 🅳 mipsel legacy (KN-1810 и др. MT7621-поколение) — экспериментально
+
+Официальная поддержка — только aarch64 (см. [requirements.md](requirements.md));
+ниже — рабочий путь для старого mipsle-железа, обкатанный на KN-1810
+(EAEU, KeeneticOS 5.01.C Archive). Условия поля — в
+[requirements.md, раздел mipsel](requirements.md).
+
+Сборка пакета (на ноутбуке с Go; движок скачивается автоматически —
+запиненный `sing-box-1.14.4-linux-mipsle-softfloat`, sha256-пин в Makefile):
+
+```bash
+make ipk-mipsel          # → dist/kgate_<ver>-1_mipsel-3.4.ipk
+scp dist/kgate_*_mipsel-3.4.ipk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'opkg install /tmp/kgate_*_mipsel-3.4.ipk'
+```
+
+Настройка после установки — та же, что для фида (шаги 1–4 выше); ndm-скрипт:
+
+```sh
+KGATE_SERVER_IP=203.0.113.10 sh /opt/etc/ndm-commands.sh
+```
+
+Варианты:
+
+- **opkg-фид для mipsel**: `ARCH_FILTER=mipsel-3.4 scripts/build-feed.sh dist feed-mipsel`
+  — индекс и пакеты публикуются рядом с aarch64-фидом (каталогом);
+- **деплойер**: `scripts/deploy-keenetic.sh` — собирает mipsle-стек
+  (kgate на go1.23.4 + движок) и прогоняет штатный CLI-deploy (полный путь,
+  включая mTLS-серты и ndm-стадию с верификацией Proxy0);
+- **свой движок**: положи проверенный бинарь в `build/sing-box-mipsle.local`
+  (приоритет над скачиванием) — способ для устройства с уже живым стеком.
+
+Отличия от aarch64-пути: sing-box — официальный mipsle-softfloat-бинарь
+(статический, полный набор тегов; QUIC-протоколы не считать рабочими —
+`subscription.drop_protocols`), kgate — сборка go1.23.4 (go1.25+ замерзает
+на ndm-ядре), ARCH-токен пакета `mipsel-3.4`. Пакет ставит те же пути
+(`/opt/sbin`, `/opt/etc`), тот же `S99kgate` и тот же ndm-скрипт —
+поле-уроки KN-1810 (route-pins через шлюз, Proxy0 до политик,
+standby-дефолт) входят в общий ndm-commands.sh.
+
 ## 👉 См. также
 
 - [install.md](install.md) — основной путь установки
