@@ -9,7 +9,7 @@
 | Требование | Детали | Как проверить |
 |---|---|---|
 | Платформа **Netcraze / Keenetic** (production) **или OpenWrt 23.05+/24.10** (beta) | production-путь глубоко завязан на ndm (Proxy-подключения, `ndmc`, политики); OpenWrt — через shim-слой `platform/openwrt/` (те же ndm-вербы → uci/ip/nft, Go-код не меняется); прочие прошивки не поддерживаются | бренд устройства / `/etc/openwrt_release` |
-| Архитектура **aarch64** | релизные бинари kgate и sing-box собраны под arm64; MIPS-роутеры (legacy KN-класс) не поддерживаются; x86_64 OpenWrt-боксы — архив `linux_amd64` | `uname -m` → `aarch64` |
+| Архитектура **aarch64** | релизные бинари kgate и sing-box собраны под arm64; MIPS-роутеры (legacy KN-класс) вне официальной поддержки — экспериментальный mipsle-путь: раздел mipsel ниже и [alternatives-install.md](alternatives-install.md); x86_64 OpenWrt-боксы — архив `linux_amd64` | `uname -m` → `aarch64` |
 | **KeeneticOS / NetcrazeOS 4.x–5.x** (для Keenetic) | проверено на 5.01.C.7.0-4 (Netcraze Ultra); ожидаемая совместимость — семейство 4.2+ (ndmc-команды стабильны), но каждой версии ОС требуется контроль после обновления | `ndmc -c "show version"` |
 | **OpenWrt 23.05+ / 24.10** (для OpenWrt, beta) | shim-based: `nft` + `uci` (ядро), рекомендованы `iptables-nft ip6tables-nft ca-bundle` (LAN-DNS bypass, TLS); `kmod-nft-tproxy` — Phase 2; Entware НЕ нужен | `cat /etc/openwrt_release && nft --version` |
 | **Entware (opkg) в `/opt`** (только Keenetic) | стек живёт в Entware: бинари, init-скрипт, зависимости (`iptables`, `openssh-server`); на OpenWrt стек живёт в `/usr/bin` + `/etc/kgate` | `[ -d /opt/etc/init.d ] && echo OK` |
@@ -88,7 +88,15 @@ df -h /opt                                # ≥ 120MB (Keenetic) / df -h / (Open
 |---|---|
 | Тулчейн kgate **go1.23.4** | go1.25+ замерзает в serve на ядре 4.9-ndm-5 (futex_wait, весь стек встаёт за минуту); go1.27 — SIGSEGV на runtime init. `make build-mipsel` пинует GOTOOLCHAIN |
 | Зависимости, совместимые с **go 1.23** | пин тулчейна ограничивает модули: x/crypto держится на v0.31.0 — даунгрейд с v0.58.0 при mipsel-мерже 1.11.0 (новейшая, совместимая с go 1.23). Принятый surface; фикс-волна 1.12.0 возвращает актуальную версию |
-| sing-box **без QUIC** | quic-go не работает на 32-bit mips → hysteria2/tuic недоступны; только vless/trojan/ss (TCP). Подписке задай `subscription.drop_protocols: ["hysteria2","tuic"]` |
+| sing-box **движок mipsle** | с 1.12: запиненный официальный релиз `sing-box-1.14.4-linux-mipsle-softfloat.tar.gz` — статический ELF32 (без INTERP, readelf), пины `SB_MIPSLE_VER`/`SB_MIPSLE_SHA256` в Makefile (sha256 сверены с GitHub-API digest 2026-12-15 и реальным скачиванием). Override-пути: `build/sing-box-mipsle.local` (проверенный движок, приоритет) и `SB_SRC=<dir>` (source-сборка **без QUIC**, offline-fallback). Официальный бинарь несёт полный набор тегов (включая QUIC): на KN-1810 live-поведение quic-go на mips32 не подтверждено — правило ниже остаётся |
+| sing-box **без QUIC** (правило подписки) | quic-go не заявлен на 32-bit mips → hysteria2/tuic не считать рабочими; только vless/trojan/ss (TCP). Подписке задай `subscription.drop_protocols: ["hysteria2","tuic"]` |
+| ipk **mipsel-3.4** | `make ipk-mipsel` → `dist/kgate_<ver>-1_mipsel-3.4.ipk`; ARCH-токен `mipsel-3.4` — конвенция Entware-репо mipselsf-k3.4 (сверено с Packages-индексом bin.entware.net). Контроль control-файла встроен в `scripts/build-ipk.sh` (обратное чтение из артефакта) |
 | ndm-компонент «Клиент прокси» | нужен для Proxy0 (политики VPN/NO-VPN). На EAEU-провайдерах с DNS-подменой (ТСПУ) докачка компонента может быть закрыта — деплой честно верифицирует Proxy0 и включает fallback-режим (iptables REDIRECT :1081, `kgate status → stack: fallback`) |
-| DNS роутера | sing-box DNS → системный путь (шаблон 192.168.1.1); внешний 77.88.8.8 блокируется провайдером — detour-схема из старого шаблона валила движок (FATAL «detour to an empty direct outbound») |
+| DNS роутера | sing-box DNS → системный путь (шаблон 192.168.1.1); внешний 77.88.8.8 блокируется провайдером (ТСПУ режет внешний UDP:53, подтверждено полем 2026-12-05) — pin/name-server 77.88.8.8 убраны из ndm-commands.sh; detour-схема из старого шаблона валила движок (FATAL «detour to an empty direct outbound») |
+| Маршруты ndm (поле 2026-12-05) | route-pins через шлюз дефолтного маршрута (on-link `ip route <ip> ISP` = чёрная дыра за NAT'd-аплинком, EHOSTUNREACH); Proxy0 поднимается ДО policy-permit'ов (policy-таблицы строятся в момент permit); standby `ip route 0.0.0.0/0 Proxy0` (priority 1200, активный дефолт = ISP) — всё уже в ndm-commands.sh для всех платформ |
+| Шаблон sing-box | `route.auto_detect_interface: false` — сетевой монитор ndm-ядер не резолвит default interface («missing default interface»), vless умирает EHOSTUNREACH; системная маршрутизация работает |
 | Логи UTC | /etc/localtime на Keenetic нет → задай `daemon.log_tz: MSK-3` в yaml |
+
+Установка: [alternatives-install.md, раздел mipsel](alternatives-install.md) —
+opkg-пакет `*_mipsel-3.4.ipk`, фид `ARCH_FILTER=mipsel-3.4` или деплойер
+`scripts/deploy-keenetic.sh` (сборка mipsle-стека + штатный CLI-deploy).

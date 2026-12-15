@@ -73,6 +73,11 @@ install_openwrt() {
   case "$(uname -m)" in
     aarch64 | arm64) GOARCH="arm64" ;;
     x86_64)          GOARCH="amd64" ;;
+    mips*)
+      die "архитектура $(uname -m) — legacy-класс (KN-1810 и др. MT7621): этот установщик не ставит mipsle-стек.
+kgate-install: путь для него: opkg-пакет kgate_*_mipsel-3.4.ipk (make ipk-mipsel, движок — запиненный sing-box linux-mipsle-softfloat)
+kgate-install: или деплойер scripts/deploy-keenetic.sh (go1.23.4-сборка, поле-уроки KN-1810).
+kgate-install: Подробности: docs/admin/requirements.md (раздел mipsel) и docs/admin/alternatives-install.md" ;;
     *) die "неподдерживаемая архитектура: $(uname -m) (нужен aarch64 — см. docs/admin/requirements.md)" ;;
   esac
 

@@ -96,6 +96,8 @@ lint: ensure-empty ## gofmt + go vet
 	go vet ./...
 test: ensure-empty ## go test ./...
 	go test ./...
+test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты
+	bash scripts/tests/mips-native.test.sh
 security: ## govulncheck на запиненном тулчейне: go run собирает analyzer тем же GOTOOLCHAIN —
 ## преbuilt-бинарь другой эпохи (напр. go1.25 на runner'е) не читает stdlib 1.26+
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
@@ -106,13 +108,24 @@ clean:
 # --- mipsel legacy (KN-1810 / MT7621 / EAEU) --------------------------------
 # Жёсткие пины поля: go1.25+ рантайм замерзает в serve на ядре 4.9-ndm-5
 # (futex_wait, поле 2026-11-30), go1.27 — SIGSEGV на init; рабочий тулчейн
-# для mipsle-бинарей — go1.23.4. sing-box для mipsle готовых musl-бинарей
-# не существует: сборка из исходников (SB_SRC) или локальный файл
-# build/sing-box-mipsle.local (например, снятый с живого роутера).
+# для mipsle-бинарей — go1.23.4.
+# sing-box-mipsle: НАТИВНЫЙ путь — запиненный релиз SagerNet (старое убеждение
+# «готовых mipsle-бинарей не существует» исправлено 2026-12-15: ассет
+# linux-mipsle-softfloat существует, имя и sha256 сверены с GitHub API, sha256
+# источника перекрёстно подтверждён — тот же API-digest совпал с уже
+# запиненным arm64-musl в scripts/install.sh; дополнительно сверено реальным
+# скачиванием). Переопределения: build/sing-box-mipsle.local (приоритет —
+# проверенный движок), SB_SRC=<dir> — source-сборка без QUIC, только как
+# offline-fallback при неудаче скачивания (checksum-пин не обходится никогда).
 # Член payload'а называется kgate-arm64 (deploy Files() ждёт это имя) —
 # mipsle-бинарь кладётся в payload под ним.
 MIPSLE_ENV := CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat
-SB_SRC ?= /root/sing-box-src
+# Пин движка mipsle (трекает SINGBOX_VER): ассет и sha256 сверены с GitHub API
+# release-метаданных 2026-12-15; при бампе — обновить sha256 (см. docs/admin/requirements.md)
+SB_MIPSLE_VER := 1.14.4
+SB_MIPSLE_SHA256 := 4abf94c284462bca0d9d23966b26e5675a2c0137b7945534f0fa1b0fc309b298
+SB_MIPSLE_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SB_MIPSLE_VER)/sing-box-$(SB_MIPSLE_VER)-linux-mipsle-softfloat.tar.gz
+SB_SRC ?=
 
 build/kgate-mipsle: ensure-empty
 	@mkdir -p build
@@ -121,11 +134,20 @@ build/kgate-mipsle: ensure-empty
 build/sing-box-mipsle:
 	@mkdir -p build
 	@if [ -f build/sing-box-mipsle.local ]; then cp -f build/sing-box-mipsle.local build/sing-box-mipsle; \
-	  echo "sing-box-mipsle: локальный файл (проверенный движок)"; elif [ -d "$(SB_SRC)" ]; then \
-	  (cd "$(SB_SRC)" && GOTOOLCHAIN=go1.25.6 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
-	    go build -tags "with_utls,with_clash_api" -trimpath -ldflags "-s -w" -o "$(CURDIR)/build/sing-box-mipsle" ./cmd/sing-box) && \
-	  echo "sing-box-mipsle: собран из $(SB_SRC) (без QUIC — hysteria2/tuic недоступны на 32-bit mips)"; else \
-	  echo "sing-box-mipsle: нет $(SB_SRC) и нет build/sing-box-mipsle.local"; exit 1; fi
+	  echo "sing-box-mipsle: локальный .local (проверенный движок — override)"; else \
+	  if ! curl -sSL --retry 3 -o build/sb-mipsle.tgz "$(SB_MIPSLE_URL)"; then \
+	    if [ -n "$(SB_SRC)" ] && [ -d "$(SB_SRC)" ]; then \
+	      (cd "$(SB_SRC)" && GOTOOLCHAIN=go1.25.6 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
+	        go build -tags "with_utls,with_clash_api" -trimpath -ldflags "-s -w" -o "$(CURDIR)/build/sing-box-mipsle" ./cmd/sing-box) && \
+	      echo "sing-box-mipsle: собран из $(SB_SRC) (offline-fallback, без QUIC — hysteria2/tuic недоступны на 32-bit mips)" && exit 0; \
+	      echo "sing-box-mipsle: source-сборка из $(SB_SRC) не удалась"; exit 1; \
+	    fi; \
+	    echo "sing-box-mipsle: скачивание $(SB_MIPSLE_URL) не удалось и SB_SRC=$(SB_SRC) нет"; exit 1; \
+	  fi; \
+	  echo "$(SB_MIPSLE_SHA256)  build/sb-mipsle.tgz" | sha256sum -c - || { rm -f build/sb-mipsle.tgz build/sing-box-mipsle.tmp; exit 1; }; \
+	  tar -xzf build/sb-mipsle.tgz -C build --strip-components=1 --wildcards '*/sing-box' -O > build/sing-box-mipsle.tmp && \
+	  mv -f build/sing-box-mipsle.tmp build/sing-box-mipsle && rm -f build/sb-mipsle.tgz && \
+	  echo "sing-box-mipsle: v$(SB_MIPSLE_VER) linux-mipsle-softfloat (sha256 ok)"; fi
 	@chmod +x build/sing-box-mipsle
 
 payload-mipsel: build/kgate-mipsle build/sing-box-mipsle
@@ -150,11 +172,10 @@ build-mipsel: payload-mipsel
 
 ipk-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@mkdir -p $(DIST_DIR)
-	@sed 's/ARCH="aarch64-3.10"/ARCH="mipsel-3.4"/' scripts/build-ipk.sh > build/build-ipk-mipsel.sh
-	@IPK_DIR=$(DIST_DIR) bash build/build-ipk-mipsel.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle
+	@IPK_DIR=$(DIST_DIR) scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4
 
 clean-mipsel:
-	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/build-ipk-mipsel.sh kgate-deployer internal/deploy/payload.tgz
+	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer internal/deploy/payload.tgz
 
 
-.PHONY: ensure-empty build/sing-box payload payload-release payload-common build release-binaries ipk install-cli update-ca-bundle verify lint test security clean build/kgate-mipsle build/sing-box-mipsle payload-mipsel payload-mipsel-common build-mipsel ipk-mipsel clean-mipsel
+.PHONY: ensure-empty build/sing-box payload payload-release payload-common build release-binaries ipk install-cli update-ca-bundle verify lint test test-scripts security clean build/kgate-mipsle build/sing-box-mipsle payload-mipsel payload-mipsel-common build-mipsel ipk-mipsel clean-mipsel

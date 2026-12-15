@@ -9,7 +9,7 @@ SRC=${1:-dist}
 OUT=${2:-feed}
 ARCH_FILTER=${ARCH_FILTER:-aarch64-3.10}
 
-command -v ar >/dev/null || { echo "нужен ar (binutils)"; exit 1; }
+command -v tar >/dev/null || { echo "нужен tar"; exit 1; }
 mkdir -p "$OUT"
 rm -f "$OUT"/Packages "$OUT"/Packages.gz "$OUT"/kgate_*.ipk
 
@@ -18,7 +18,14 @@ count=0
 for ipk in "$SRC"/kgate_*_${ARCH_FILTER}.ipk; do
   [ -f "$ipk" ] || continue
   tmp=$(mktemp -d)
-  ar p "$ipk" control.tar.gz | tar -xzf - -C "$tmp" 2>/dev/null
+  # Формат kgate-ipk — tar.gz (Debian ar opkg Entware не читает); control
+  # читается обратно из артефакта tar-в-tar. ar-вариант оставлен для чужих
+  # ipk; если control не читается вовсе — fail-loud (пустые поля в индексе
+  # = сломанный фид, молча такое не публикуем).
+  tar -xzOf "$ipk" ./control.tar.gz 2>/dev/null | tar -xz -C "$tmp" 2>/dev/null \
+    || ar p "$ipk" control.tar.gz 2>/dev/null | tar -xz -C "$tmp" 2>/dev/null \
+    || { echo "build-feed: control не читается из $ipk — пропускаю" >&2; rm -rf "$tmp"; continue; }
+  [ -f "$tmp/control" ] || { echo "build-feed: control пуст из $ipk — пропускаю" >&2; rm -rf "$tmp"; continue; }
   pkg=$(grep -E '^Package:'    "$tmp/control" | cut -d' ' -f2-)
   ver=$(grep -E '^Version:'    "$tmp/control" | cut -d' ' -f2-)
   arch=$(grep -E '^Architecture:' "$tmp/control" | cut -d' ' -f2-)

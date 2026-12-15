@@ -11,8 +11,11 @@
 #   KGATE_SSH_PASSWORD — одноразовый пароль root@роутер:222 для бутстрапа ssh-ключа
 #                        (первый деплой; дальше — ключ ~/.kgate/id_ed25519)
 #   KGATE_CONFIG       — путь kgate.yaml (default: ~/.kgate/kgate.yaml)
-#   SB_SRC             — исходники sing-box v1.14.4 (default: /root/sing-box-src);
-#                        либо положи проверенный бинарь в build/sing-box-mipsle.local
+#   SB_SRC             — (опционально) исходники sing-box для offline-source-сборки
+#                        без QUIC; штатный путь — запиненный релиз
+#                        sing-box-linux-mipsle-softfloat (пины в Makefile);
+#                        проверенный бинарь можно положить в build/sing-box-mipsle.local
+#                        (приоритет выше скачивания)
 set -euo pipefail
 
 ONLY="all"; DRY=""; SKIP_BUILD=""
