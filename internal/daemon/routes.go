@@ -1,0 +1,778 @@
+// Route-engine супервизора для tun data-path (ADR-0002 п. 5–6, kgate-008).
+//
+// Управляет ip-rule/таблицами per-семейство per-сегмент через /opt/sbin/ip:
+//
+//	7850: from <subnet> to <subnet> lookup main   — LAN↔LAN, роутер, ndnproxy
+//	7900: from <subnet> lookup 5401 (v4) / 5403 (v6) — TUN: default dev utkg
+//	8000: from <subnet> lookup 5402 (v4) / 5404 (v6) — fail-closed unreachable
+//	      (kill_switch: backup → ndm-таблица 16387 ISP вместо unreachable)
+//
+// Таблицы 5401–5404 — собственность kgate; ndm их не трогает. Приоритеты
+// ниже ndm-mark 100–105 → per-device NO-VPN работает без изменений. v6-нога
+// (таблица 5403) ставится только при EffectiveIPv6(segment) == tunnel —
+// дефолтный глобальный block оставляет спящую семантику ADR-0002 п. 12
+// («до активации v6-нога не ставится»), v6 при этом fail-closed unreachable.
+//
+// Дисциплина пересборки: desired-state вычисляется из ТЕКУЩЕГО состояния
+// (подсети сегментов читаются живьём — PD ротируется), свёрка с live-правилами
+// идемпотентна: повторный apply = 0 вербов. Триггеры: apply при старте, тик
+// супервизора (drift-backstop), netlink NEWADDR/DELADDR (PD-ротация — до ≤5 с).
+//
+// Деградация: tun-интерфейс utkg создаёт sing-box (kgate-009 config-gen);
+// пока его нет — правила не ставятся, громкий log-once, статус демона чистый
+// (не crash). Легаси-конфиг (tun.segments пуст) — полный zero-op.
+//
+// Выход из tun data-path — rollback-скрипт-генератор (rollbackScript), одна
+// точка отката для M1; на SIGTERM правила НЕ снимаются (рестарт демона не
+// должен рвать маршрутизацию).
+package daemon
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"kgate/internal/model"
+	"kgate/internal/policy"
+)
+
+const (
+	// tunIface — tun-интерфейс sing-box (kgate-009 config-gen, ADR-0002 п. 5).
+	tunIface = "utkg"
+	// envIPBin — конфигурируемый путь ip (лаба с mock-ndmc/mock-ip; ADR-0002
+	// фактура: прод-путь /opt/sbin/ip из Entware).
+	envIPBin     = "KGATE_DAEMON_IP_BIN"
+	ipBinDefault = "/opt/sbin/ip"
+)
+
+// Приоритеты и таблицы kgate (ADR-0002 п. 5, «к п. 5»). Приоритеты НИЖЕ
+// ndm-mark 100–105 и выше main (32766); диапазон 7850/7900/8000 — эксклюзивная
+// собственность kgate: sweep снимает с этих приоритетов всё чужое/устаревшее.
+const (
+	prefLAN   = 7850 // from S to S → main
+	prefTun   = 7900 // from S → 5401/5403
+	prefBlock = 8000 // from S → 5402/5404 (strict) | 16387 (backup)
+
+	tblMain = "main"
+
+	// Таблицы kgate: 5401 TUN v4, 5402 BLOCK v4 (unreachable), 5403 TUN v6,
+	// 5404 BLOCK v6. 16387 — ndm-таблица ISP (kill_switch: backup).
+	tblTunV4     = "5401"
+	tblBlockV4   = "5402"
+	tblTunV6     = "5403"
+	tblBlockV6   = "5404"
+	tblISPBackup = "16387"
+)
+
+// ourPrefs — приоритеты, которые engine считает своими и свипает.
+var ourPrefs = map[int]bool{prefLAN: true, prefTun: true, prefBlock: true}
+
+// routeFamily — семейство правил/маршрутов; v6 вербы несут флаг -6.
+type routeFamily int
+
+const (
+	famV4 routeFamily = iota
+	famV6
+)
+
+func (f routeFamily) flag() string {
+	if f == famV6 {
+		return " -6"
+	}
+	return ""
+}
+
+// routeRule — desired-правило ip-rule. tail() рендерит каноническую форму
+// селекторов — ровно в том виде, в каком её печатает `ip rule show`, чтобы
+// идентичность (семейство|приоритет|tail) сравнивалась строкой.
+type routeRule struct {
+	fam   routeFamily
+	pref  int
+	from  string // CIDR подсети сегмента
+	to    string // "" = селектора to нет
+	table string // tblMain | 5401/5402/5403/5404 | 16387
+}
+
+func (r routeRule) tail() string {
+	if r.to != "" {
+		return "from " + r.from + " to " + r.to + " lookup " + r.table
+	}
+	return "from " + r.from + " lookup " + r.table
+}
+
+func (r routeRule) addVerb(ipBin string) string {
+	return ipBin + r.fam.flag() + " rule add pref " + strconv.Itoa(r.pref) + " " + r.tail()
+}
+
+func (r routeRule) id() string {
+	return strconv.Itoa(int(r.fam)) + "|" + strconv.Itoa(r.pref) + "|" + r.tail()
+}
+
+// liveRule — правило из живого `ip rule show`: приоритет + селекторный хвост
+// VERBATIM (чужие правила могут нести fwmark/действия — del обязан
+// воспроизвести их дословно, иначе busybox-ip не сопоставит).
+type liveRule struct {
+	fam  routeFamily
+	pref int
+	tail string
+}
+
+func (l liveRule) delVerb(ipBin string) string {
+	return ipBin + l.fam.flag() + " rule del pref " + strconv.Itoa(l.pref) + " " + l.tail
+}
+
+func (l liveRule) id() string {
+	return strconv.Itoa(int(l.fam)) + "|" + strconv.Itoa(l.pref) + "|" + l.tail
+}
+
+// tableKind — содержимое таблицы kgate: TUN-дефолт через utkg либо BLOCK
+// (unreachable — терминальный маршрут, fail-closed ADR-0002 п. 6a).
+type tableKind int
+
+const (
+	kindTun tableKind = iota
+	kindBlock
+)
+
+type tableRoute struct {
+	fam   routeFamily
+	table string
+	kind  tableKind
+}
+
+func (t tableRoute) replaceVerb(ipBin string) string {
+	if t.kind == kindBlock {
+		return ipBin + t.fam.flag() + " route replace unreachable default table " + t.table
+	}
+	return ipBin + t.fam.flag() + " route replace default dev " + tunIface + " table " + t.table
+}
+
+func (t tableRoute) flushVerb(ipBin string) string {
+	return ipBin + t.fam.flag() + " route flush table " + t.table
+}
+
+func (t tableRoute) showVerb(ipBin string) string {
+	return ipBin + t.fam.flag() + " route show table " + t.table
+}
+
+// routePlan — желаемое состояние одного прохода: таблицы, правила, резолв
+// сегментов (для лога).
+type routePlan struct {
+	tables []tableRoute
+	rules  []routeRule
+	segs   []string
+}
+
+// tableOK — стоит ли в таблице ожидаемый маршрут (сигнатурная сверка, не
+// полный diff: в собственных таблицах kgate постороннего быть не должно).
+func (e *routeEngine) tableOK(t tableRoute) bool {
+	out := strings.TrimSpace(e.run(t.showVerb(e.ipBin)))
+	if execFailed(out) || out == "" {
+		return false
+	}
+	f := strings.Fields(out)
+	switch t.kind {
+	case kindTun:
+		return len(f) >= 3 && f[0] == "default" && f[1] == "dev" && f[2] == tunIface
+	default: // kindBlock
+		return len(f) >= 2 && f[0] == "unreachable" && f[1] == "default"
+	}
+}
+
+// routeSegment — резолв ndm-имени сегмента (verb-токен tun.segments) в
+// linux-интерфейс (Bridge0…), источник — живой `show ip hotspot`.
+type routeSegment struct {
+	Name string
+	Id   string
+}
+
+// routeEngine — супервизорный движок правил. Поля run/hotspot/watchFn —
+// seams для тестов (паттерн ndmcFn: прод-конструктор newRouteEngine ставит
+// реалы, тесты подменяют).
+type routeEngine struct {
+	cfg     *model.Config
+	ipBin   string                                // прод: /opt/sbin/ip; env KGATE_DAEMON_IP_BIN
+	run     func(string) string                   // sh-раннер (прод: sh)
+	hotspot func() ([]routeSegment, error)        // сегмент → iface (прод: show ip hotspot)
+	watchFn func(chan<- struct{}) (func(), error) // netlink NEWADDR/DELADDR (прод: netlinkWatch)
+
+	warned    map[string]bool // log-once per состояние (паттерн pinWarned)
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	eventCh   chan struct{}
+	watchStop func()
+}
+
+// execFailed — поверхность отказа sh-раннера (префикс "ERR(...)" из sh());
+// только префикс — содержимое вывода ip может содержать что угодно.
+func execFailed(out string) bool {
+	return strings.HasPrefix(out, "ERR(")
+}
+
+// newRouteEngine — прод-конструктор: seams по умолчанию. Путь ip берётся из
+// env (лаба с mock-ndmc подменяет бинарь), дефолт — Entware /opt/sbin/ip.
+func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
+	e := &routeEngine{
+		cfg:     cfg,
+		ipBin:   ipBinDefault,
+		run:     sh,
+		warned:  map[string]bool{},
+		watchFn: netlinkWatch,
+	}
+	if v := os.Getenv(envIPBin); v != "" {
+		e.ipBin = v
+	}
+	e.hotspot = func() ([]routeSegment, error) { return hotspotSegments(ndm) }
+	return e
+}
+
+// routesStart — ЕДИНСТВЕННАЯ точка вызова route-engine из жизненного цикла
+// демона (ADR-0002 п. 5–6): apply при старте + цикл пересборки (тик
+// супервизора + netlink-события). Легаси-конфиг — zero-op внутри Start.
+func (d *Daemon) routesStart(logger func(string), interval time.Duration) {
+	newRouteEngine(d.cfg, d.ndm).Start(logger, interval)
+}
+
+// hotspotSegments — резолв сегментов через живой `show ip hotspot` (одна
+// ndmc-запроска; binding-оверлей из running-config движку не нужен). Сегменты
+// без iface-id (legacy-рендер) возвращаются с Id="" — caller ругается.
+func hotspotSegments(ndm func(string) string) ([]routeSegment, error) {
+	out := ndm(policy.ShowHotspotCmd)
+	if ndmExecFailed(out) {
+		return nil, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
+	}
+	tbl := policy.ParseHotspot(out)
+	segs := make([]routeSegment, 0, len(tbl.Segments))
+	for _, s := range tbl.Segments {
+		segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})
+	}
+	return segs, nil
+}
+
+// warnOnce / clearWarn — log-once дисциплина (паттерн pinWarned/dnsFWarned):
+// аномальное состояние шумит один раз, восстановление молчит (или логирует
+// содержательный путь apply).
+func (e *routeEngine) warnOnce(logger func(string), key, msg string) {
+	if e.warned[key] {
+		return
+	}
+	e.warned[key] = true
+	logger("routes: " + msg)
+}
+
+func (e *routeEngine) clearWarn(key string) {
+	delete(e.warned, key)
+}
+
+// Start — единственная точка входа из жизненного цикла демона: начальный
+// apply + цикл пересборки (тик + netlink-события). Легаси-конфиг
+// (tun.segments пуст) — zero-op: ни одного ip-верба, один тихий лог.
+func (e *routeEngine) Start(logger func(string), interval time.Duration) {
+	if len(e.cfg.Tun.Segments) == 0 {
+		e.warnOnce(logger, "off", "tun.segments пуст — route-engine выключен (легаси-режим, zero-op)")
+		return
+	}
+	if e.stopCh != nil {
+		return // повторный Start — защита от двойного цикла
+	}
+	e.eventCh = make(chan struct{}, 16)
+	e.stopCh = make(chan struct{})
+	if stop, err := e.watchFn(e.eventCh); err != nil {
+		e.warnOnce(logger, "watch", "netlink-watch недоступен: "+err.Error()+" — пересборка только по тику супервизора")
+	} else {
+		e.watchStop = stop
+	}
+	go e.loop(logger, interval)
+}
+
+// Stop — остановка цикла (тесты; в проде демон живёт до выхода процесса).
+func (e *routeEngine) Stop() {
+	e.stopOnce.Do(func() {
+		if e.stopCh != nil {
+			close(e.stopCh)
+		}
+	})
+}
+
+func (e *routeEngine) loop(logger func(string), interval time.Duration) {
+	defer func() {
+		if e.watchStop != nil {
+			e.watchStop()
+		}
+	}()
+	e.rebuild(logger) // apply при старте
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C: // drift-backstop: ndm снёс таблицы/правила → восстанавливаем
+			e.rebuild(logger)
+		case <-e.eventCh: // netlink NEWADDR/DELADDR: PD-ротация — пересборка ≤5 с
+			e.rebuild(logger)
+			// коалесинг: события, пришедшие ВО ВРЕМЯ пересборки, уже покрыты
+			// свежим состоянием — повторять не нужно
+		drain:
+			for {
+				select {
+				case <-e.eventCh:
+				default:
+					break drain
+				}
+			}
+		}
+	}
+}
+
+// rebuild — один цикл свёрки: desired-state из текущей конфигурации и живых
+// подсетей → идемпотентный apply (таблицы → правила → sweep чужого/старого).
+func (e *routeEngine) rebuild(logger func(string)) {
+	if len(e.cfg.Tun.Segments) == 0 {
+		return // легаси: zero-op (про off уже сказано при старте)
+	}
+	// Деградация без tun (utkg создаёт sing-box, kgate-009): правила не
+	// ставим — правила стоят только при живом data-path.
+	if out := e.run(e.ipBin + " link show " + tunIface); execFailed(out) {
+		e.warnOnce(logger, "notun",
+			"tun-интерфейс "+tunIface+" отсутствует (sing-box ещё не поднял tun) — правила не ставлю (деградация, не crash; восстановлю при появлении)")
+		return
+	}
+	e.clearWarn("notun")
+
+	plan, err := e.plan(logger)
+	if err != nil {
+		e.warnOnce(logger, "plan", "desired-state недоступен: "+err.Error()+" — повторю на следующем тике")
+		return
+	}
+	e.clearWarn("plan")
+
+	n, fail := e.applyPlan(plan)
+	if fail {
+		e.warnOnce(logger, "fail", "часть вербов отклонена ядром/ip — повтор на следующем тике (состояние не доверяется до зелёного apply)")
+		return
+	}
+	if n > 0 {
+		e.clearWarn("fail")
+		logger(fmt.Sprintf("routes: применено изменений: %d (сегменты: %s; kill_switch=%s, v6=%s)",
+			n, strings.Join(plan.segs, ", "), e.killSwitch(), e.v6Mode()))
+		return
+	}
+	e.clearWarn("fail") // 0 изменений — тихо (идемпотентность не логируется каждый тик)
+}
+
+func (e *routeEngine) killSwitch() string {
+	if e.cfg.Tun.KillSwitch == model.KillSwitchBackup {
+		return model.KillSwitchBackup
+	}
+	return model.KillSwitchStrict
+}
+
+func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }
+
+// plan — desired-state: правила и таблицы из tun.segments × живых подсетей
+// интерфейсов сегментов. Ошибки источника (ndmc/ip) — наверх; частичные
+// проблемы (сегмент не найден, iface без подсетей) — warnOnce и пропуск.
+func (e *routeEngine) plan(logger func(string)) (routePlan, error) {
+	segs, err := e.hotspot()
+	if err != nil {
+		return routePlan{}, err
+	}
+	byName := make(map[string]routeSegment, len(segs))
+	for _, s := range segs {
+		byName[s.Name] = s
+	}
+	strict := e.killSwitch() != model.KillSwitchBackup
+	blockV4, blockV6 := tblBlockV4, tblBlockV6 // strict: fail-closed unreachable
+	if !strict {
+		blockV4, blockV6 = tblISPBackup, tblISPBackup // backup: ndm-таблица ISP (п. 6b)
+	}
+
+	var rules []routeRule
+	var resolved []string
+	for _, want := range e.cfg.Tun.Segments {
+		seg, ok := byName[want]
+		if !ok {
+			e.warnOnce(logger, "seg:"+want, "сегмент "+want+" не найден в show ip hotspot — правил для него не ставлю")
+			continue
+		}
+		if seg.Id == "" {
+			e.warnOnce(logger, "seg:"+want, "сегмент "+want+" без iface-id (Bridge0) в show ip hotspot (legacy-рендер) — подсети не резолвятся")
+			continue
+		}
+		e.clearWarn("seg:" + want)
+		v4, v6, err := e.readSubnets(seg.Id)
+		if err != nil {
+			e.warnOnce(logger, "iface:"+seg.Id, "подсети "+seg.Id+" ("+want+") не читаются: "+err.Error()+" — повторю на следующем тике")
+			continue
+		}
+		if len(v4)+len(v6) == 0 {
+			e.warnOnce(logger, "iface:"+seg.Id, "у интерфейса "+seg.Id+" ("+want+") нет активных подсетей — правил не ставлю")
+			continue
+		}
+		e.clearWarn("iface:" + seg.Id)
+		resolved = append(resolved, want)
+
+		// v4-нога — основа tun data-path (ADR-0002 п. 5).
+		for _, s := range v4 {
+			rules = append(rules,
+				routeRule{famV4, prefLAN, s, s, tblMain},
+				routeRule{famV4, prefTun, s, "", tblTunV4},
+				routeRule{famV4, prefBlock, s, "", blockV4},
+			)
+		}
+		// v6-нога — по EffectiveIPv6 (ADR-0002 п. 1, 12): tunnel → TUN-правила;
+		// block (дефолт/спящая семантика) → только LAN-и-роутер carve-out
+		// (7850) и fail-closed unreachable (8000): AAAA-зависимый класс
+		// умирает fail-fast, исходящее v6 не уходит в полусломанный t2s0.
+		tunnel6 := e.cfg.Policies.EffectiveIPv6(want) == model.IPv6Tunnel
+		for _, s := range v6 {
+			rules = append(rules, routeRule{famV6, prefLAN, s, s, tblMain})
+			if tunnel6 {
+				rules = append(rules, routeRule{famV6, prefTun, s, "", tblTunV6})
+			}
+			rules = append(rules, routeRule{famV6, prefBlock, s, "", blockV6})
+		}
+	}
+	// Таблицы — производные от правил: ставится только используемое; unused
+	// (смена kill_switch, отключение v6-ноги) вычищается sweep'ом в applyPlan.
+	var tables []tableRoute
+	hasBlock4, hasBlock6, hasTun6 := false, false, false
+	for _, r := range rules {
+		switch {
+		case r.fam == famV4 && r.table == tblBlockV4:
+			hasBlock4 = true
+		case r.fam == famV6 && r.table == tblBlockV6:
+			hasBlock6 = true
+		case r.fam == famV6 && r.table == tblTunV6:
+			hasTun6 = true
+		}
+	}
+	if len(rules) > 0 {
+		tables = append(tables, tableRoute{famV4, tblTunV4, kindTun})
+		if hasTun6 {
+			tables = append(tables, tableRoute{famV6, tblTunV6, kindTun})
+		}
+		if hasBlock4 {
+			tables = append(tables, tableRoute{famV4, tblBlockV4, kindBlock})
+		}
+		if hasBlock6 {
+			tables = append(tables, tableRoute{famV6, tblBlockV6, kindBlock})
+		}
+	}
+	return routePlan{tables: tables, rules: rules, segs: resolved}, nil
+}
+
+// ndmSegTokenOK — ndm-безопасный токен сегмента для rollback-вербов
+// (тот же charset-барьер, что model.ndmUnsafeName — она не экспортирована).
+func ndmSegTokenOK(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+}
+
+// ifaceTokenOK — защита-in-depth: iface-id приходит из вывода ndmc
+// (внешние данные) и попадает в sh-вербы; допустим только консервативный
+// токен (тот же дух, что ndmUnsafeName).
+func ifaceTokenOK(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// readSubnets — живые подсети интерфейса (`ip addr show dev X`): v4 — все
+// CIDR; v6 — глобальные (GUA/ULA), link-local отсеивается. Мультиадресность
+// сохраняется: PD может делегировать несколько /64 на сегмент.
+func (e *routeEngine) readSubnets(iface string) (v4, v6 []string, err error) {
+	if !ifaceTokenOK(iface) {
+		return nil, nil, fmt.Errorf("iface %q не похож на linux-токен — верб не строю", iface)
+	}
+	out := e.run(e.ipBin + " addr show dev " + iface)
+	if execFailed(out) {
+		return nil, nil, fmt.Errorf("ip addr show dev %s: %s", iface, strings.TrimSpace(out))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		var fam6 bool
+		switch f[0] {
+		case "inet":
+		case "inet6":
+			fam6 = true
+		default:
+			continue
+		}
+		cidr := f[1]
+		// Правило from-селектора смотрит в СЕТЬ (192.168.1.0/24), а не в
+		// host-форму адреса интерфейса (192.168.1.1/24) — ipnet из ParseCIDR.
+		_, ipnet, perr := net.ParseCIDR(cidr)
+		if perr != nil || ipnet == nil {
+			continue // служебные/кривые строки не фейлят чтение
+		}
+		if ipnet.IP.IsLinkLocalUnicast() || ipnet.IP.IsLoopback() {
+			continue
+		}
+		cidr = ipnet.String()
+		if fam6 {
+			v6 = append(v6, cidr)
+		} else {
+			v4 = append(v4, cidr)
+		}
+	}
+	return v4, v6, nil
+}
+
+// showRules — живые правила семейства. Голый `ip rule` (без подглагола):
+// листинг — дефолт и для iproute2, и для busybox-ip.
+func (e *routeEngine) showRules(fam routeFamily) []liveRule {
+	out := e.run(e.ipBin + fam.flag() + " rule")
+	if execFailed(out) {
+		return nil // sweep молча пропустит тик; следующий тик повторит
+	}
+	var rules []liveRule
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, ":")
+		if i <= 0 {
+			continue
+		}
+		pref, perr := strconv.Atoi(strings.TrimSpace(line[:i]))
+		if perr != nil || pref < 0 {
+			continue
+		}
+		tail := strings.TrimSpace(line[i+1:])
+		if tail == "" {
+			continue
+		}
+		rules = append(rules, liveRule{fam, pref, tail})
+	}
+	return rules
+}
+
+// applyPlan — идемпотентная свёрка: таблицы (replace по сигнатуре; unused
+// owned-таблицы с содержимым — flush), правила (diff desired×live по
+// идентичности; sweep снимает с 7850/7900/8000 всё чужое/устаревшее, чужие
+// приоритеты — ndm и прочие — неприкосновенны). Вербы собираются в ОДИН
+// sh-скрипт с маркерами KGATE_FAIL:<i> — отказ отдельного верба громок и не
+// глушится, скрипт доезжает до конца. Возврат: (исполнено мутирующих вербов,
+// был ли отказ).
+func (e *routeEngine) applyPlan(plan routePlan) (int, bool) {
+	desired := make(map[string]routeRule, len(plan.rules))
+	for _, r := range plan.rules {
+		desired[r.id()] = r
+	}
+
+	var verbs []string
+	// 1. таблицы: недостающее содержимое — replace (таблицы первыми: правила
+	// не должны смотреть в пустую таблицу дольше одного скрипта)
+	used := map[string]bool{}
+	for _, t := range plan.tables {
+		used[t.fam.flag()+"|"+t.table] = true
+		if !e.tableOK(t) {
+			verbs = append(verbs, t.replaceVerb(e.ipBin))
+		}
+	}
+	// 2. sweep unused owned-таблиц (смена kill_switch/оси v6): непустые — flush
+	for _, fam := range []routeFamily{famV4, famV6} {
+		owned := []string{tblTunV4, tblBlockV4}
+		if fam == famV6 {
+			owned = []string{tblTunV6, tblBlockV6}
+		}
+		for _, tbl := range owned {
+			if used[fam.flag()+"|"+tbl] {
+				continue
+			}
+			tr := tableRoute{fam, tbl, kindBlock} // kind на showVerb не влияет
+			if out := strings.TrimSpace(e.run(tr.showVerb(e.ipBin))); out != "" && !execFailed(out) {
+				verbs = append(verbs, tr.flushVerb(e.ipBin))
+			}
+		}
+	}
+	// 3. правила: adds перед dels (свёрка не оставляет окно без правил)
+	live := append(e.showRules(famV4), e.showRules(famV6)...)
+	liveSet := make(map[string]bool, len(live))
+	var stale []liveRule
+	for _, l := range live {
+		if !ourPrefs[l.pref] {
+			continue // ndm 100–105, main, local — не наши: не трогаем
+		}
+		liveSet[l.id()] = true
+		stale = append(stale, l)
+	}
+	ids := make([]string, 0, len(desired))
+	for id := range desired {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if !liveSet[id] {
+			verbs = append(verbs, desired[id].addVerb(e.ipBin))
+		}
+	}
+	sort.Slice(stale, func(i, j int) bool {
+		if stale[i].fam != stale[j].fam {
+			return stale[i].fam < stale[j].fam
+		}
+		if stale[i].pref != stale[j].pref {
+			return stale[i].pref < stale[j].pref
+		}
+		return stale[i].tail < stale[j].tail
+	})
+	for _, l := range stale {
+		if _, ok := desired[l.id()]; !ok {
+			verbs = append(verbs, l.delVerb(e.ipBin))
+		}
+	}
+
+	if len(verbs) == 0 {
+		return 0, false
+	}
+	// Маркер отказа — после каждого верба: отказ громок и адресен, скрипт
+	// доезжает до конца (без set -e), итог — честный fail на этом проходе.
+	var b strings.Builder
+	for i, v := range verbs {
+		b.WriteString(v + ` || echo "KGATE_FAIL:` + strconv.Itoa(i) + `"` + "\n")
+	}
+	b.WriteString("echo routes-applied\n")
+	out := strings.TrimSpace(e.run(b.String()))
+	if execFailed(out) || strings.Contains(out, "KGATE_FAIL:") {
+		return len(verbs), true
+	}
+	return len(verbs), false
+}
+
+// rollbackScript — генератор отката из tun data-path (ADR-0002 п. 5–6,
+// обязательная часть контракта M1): один прогон возвращает роутер в
+// декларированное состояние — снять правила 7850/7900/8000 (v4+v6), flush
+// таблиц 5401–5404, Proxy0 up, re-bind VPN-сегментов, dns.aaaa=deny.
+// Защита Proxy0-down НЕ здесь (kgate-009/011) — intent-механика уважается:
+// скрипт объявляет своё действие как intent=up, чтобы живой демон не принял
+// подъём за внешний тумблер и не перевернул намерение владельца.
+func (e *routeEngine) rollbackScript() string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("# kgate rollback: выход из tun data-path (ADR-0002 п.5-6, kgate-008).\n")
+	b.WriteString("# Один прогон: снять правила 7850/7900/8000 (v4+v6), flush 5401-5404,\n")
+	b.WriteString("# Proxy0 up, re-bind VPN-сегментов, dns.aaaa=deny. KILLSWITCH-цепочки\n")
+	b.WriteString("# iptables (kgate-009) при их появлении добавляются отдельным шагом.\n")
+	for _, p := range []int{prefLAN, prefTun, prefBlock} {
+		// del до пустого списка; редиректы — flow-control цикла, не глушение ошибок
+		fmt.Fprintf(&b, "while %s rule del pref %d >/dev/null 2>&1; do :; done\n", e.ipBin, p)
+		fmt.Fprintf(&b, "while %s -6 rule del pref %d >/dev/null 2>&1; do :; done\n", e.ipBin, p)
+	}
+	fmt.Fprintf(&b, "%s route flush table %s\n", e.ipBin, tblTunV4)
+	fmt.Fprintf(&b, "%s route flush table %s\n", e.ipBin, tblBlockV4)
+	fmt.Fprintf(&b, "%s -6 route flush table %s\n", e.ipBin, tblTunV6)
+	fmt.Fprintf(&b, "%s -6 route flush table %s\n", e.ipBin, tblBlockV6)
+	// intent-механика: объявляем действие (восстановление) как intent=up —
+	// flapSelfHeal живого демона не должен переписать подъём на down.
+	b.WriteString("echo up > /opt/etc/kgate/intent\n")
+	b.WriteString(`/bin/ndmc -c "interface Proxy0 up"` + "\n")
+	// re-bind: сегменты, декларированные как VPN (источник — конфиг;
+	// сортировка для детерминированного скрипта)
+	var vpnSegs []string
+	for seg, pol := range e.cfg.Policies.Segments {
+		if pol == policy.PolicyVPN && ndmSegTokenOK(seg) {
+			vpnSegs = append(vpnSegs, seg)
+		}
+	}
+	sort.Strings(vpnSegs)
+	for _, seg := range vpnSegs {
+		fmt.Fprintf(&b, "/bin/ndmc -c \"policy %s %s\"\n", seg, policy.PolicyVPN)
+	}
+	// dns.aaaa=deny: восстанавливаем deny-форму DNS-цепочки штатным
+	// генератором демона (тот же верб-набор, что при старте демона).
+	b.WriteString(dnsFilterIptablesScript(portOfListen(e.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
+	b.WriteString("\n")
+	b.WriteString("echo rollback-done\n")
+	return b.String()
+}
+
+// netlinkWatch — подписка на RTM_NEWADDR/RTM_DELADDR (IPv4+IPv6 ifaddr
+// группы): PD-ротация/флап дают событие → событие в канал → пересборка в
+// loop'е (≤5 с контракт ADR-0002 п. 5 / kgate-012). Буферизированный канал +
+// non-blocking send: события не блокируют ядро уведомлений, потери
+// компенсируются тиком супервизора.
+func netlinkWatch(events chan<- struct{}) (func(), error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, fmt.Errorf("netlink socket: %w", err)
+	}
+	sa := &unix.SockaddrNetlink{
+		Family: unix.AF_NETLINK,
+		Groups: unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR,
+	}
+	if err := unix.Bind(fd, sa); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("netlink bind: %w", err)
+	}
+	// Recvfrom с таймаутом: close() из другой горутины не будит blocked-recv —
+	// выход из цикла по done проверяется каждые ≤2 с.
+	tv := unix.Timeval{Sec: 2}
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("netlink rcvtimeo: %w", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer unix.Close(fd)
+		buf := make([]byte, 8192)
+		for {
+			n, _, err := unix.Recvfrom(fd, buf, 0)
+			if err != nil {
+				select {
+				case <-done:
+					return
+				default:
+					continue // EAGAIN (таймаут чтения) / EINTR
+				}
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+			scanNetlinkAddrs(buf[:n], events)
+		}
+	}()
+	stop := func() { close(done) } // fd закрывает горутина чтения на выходе
+	return stop, nil
+}
+
+// scanNetlinkAddrs — проходит серию nlmsghdr в datagram'е и на каждый
+// RTM_NEWADDR/RTM_DELADDR шлёт сигнал в events. nlmsghdr в host byte order
+// (little-endian arm64/x86_64 — целевые платформы демона).
+func scanNetlinkAddrs(buf []byte, events chan<- struct{}) {
+	const nlmsgHdrLen = 16 // unix.NLMSG_HDRLEN
+	for off := 0; off+nlmsgHdrLen <= len(buf); {
+		l := int(binary.LittleEndian.Uint32(buf[off:]))
+		t := binary.LittleEndian.Uint16(buf[off+4:])
+		if l < nlmsgHdrLen || t == unix.NLMSG_ERROR || t == unix.NLMSG_DONE {
+			return
+		}
+		if t == unix.RTM_NEWADDR || t == unix.RTM_DELADDR {
+			select {
+			case events <- struct{}{}:
+			default: // канал полон: тик компенсирует
+			}
+		}
+		off += (l + 3) &^ 3 // NLMSG_ALIGN
+	}
+}
