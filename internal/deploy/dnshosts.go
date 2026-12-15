@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/model"
 	"kgate/internal/policy"
 )
 
@@ -91,6 +92,22 @@ func dnsUnbindScript(hosts map[string]string) string {
 // dnsDeclared — есть ли хоть одна декларативная dns-запись.
 func dnsDeclared(hosts map[string]string) bool {
 	return len(hosts) > 0
+}
+
+// dnsUpstreamsUnbindScript рендерит destroy-скрипт снятия декларированных
+// dns-апстримов (kgate-015): РОВНО декларированные записи, no-форма
+// безопасна и на несуществующей (idempotent). Два семейства вербов: `no ip
+// name-server <ip>` (udp) и `no dns-proxy tls/https upstream …` (dot/doh,
+// truth table CLI 5.0 разд. 3.23.9–3.23.13). Health-добавления монитора тут
+// не видны (они runtime-only, не декларация) — но без save переживают только
+// до ребута; destroy снимает декларацию, остальное — перезагрузка/running-config.
+func dnsUpstreamsUnbindScript(ups []model.DNSUpstream) string {
+	var b strings.Builder
+	for _, up := range ups {
+		fmt.Fprintf(&b, "ndmc -c '%s'\n", up.RemoveVerb())
+	}
+	b.WriteString("echo \"declarative dns upstreams unbound\"\n")
+	return b.String()
 }
 
 // readStateRetrying — ретрай-ядро чтения show-состояния: до 3 попыток с

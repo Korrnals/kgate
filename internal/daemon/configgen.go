@@ -27,7 +27,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"kgate/internal/model"
@@ -94,7 +96,21 @@ type tunSegmentInput struct {
 // конфиг на роутере (источник истины по outbounds/dns/rule_set). Без
 // сегментов матрицы (легаси) — skel байт-в-байт, без перекодирования JSON.
 func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) {
-	if len(segs) == 0 {
+	return buildTunSingBoxConfigFull(skel, segs, nil)
+}
+
+// buildTunSingBoxConfigFull — генерация с dns-блоком из здоровых апстримов
+// (kgate-015 п. 3). dnsUps пуст/nil → dns-секция НЕ трогается вовсе:
+//   - секция dns.upstreams пуста (легаси) — поведение байт-в-байт как сегодня;
+//   - секция задана, но здоровых нет — fail-current: старый (последний
+//     живой) dns-блок продолжает работать, пустой блок никому не помогает.
+//
+// COMПРОМИСС СПЕЦЫ (kgate-015 п. 3): sing-box dns обновляется ТОЛЬКО в
+// составе полной перегенерации (apply/tunTick-дрейф матрицы/DHCP); отдельного
+// рестарта движка ради DNS-здоровья нет — 3с-штраф рестарта хуже несвежего
+// dns-блока (решение о применении — tunTick, см. tun_apply.go).
+func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream) ([]byte, error) {
+	if len(segs) == 0 && len(dnsUps) == 0 {
 		return skel, nil // легаси-гарантия: вывод байт-в-байт как сегодня
 	}
 	// fail-closed по гранулам: конфиг с пустой подсетью/мостом сегмента
@@ -139,22 +155,117 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) 
 		}
 	}
 
-	cfg["inbounds"] = rebuildInbounds(cfg["inbounds"])
-	rules, err := rebuildRouteRules(route, segs, tunnelTag)
-	if err != nil {
-		return nil, err
+	if len(segs) > 0 {
+		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"])
+		rules, err := rebuildRouteRules(route, segs, tunnelTag)
+		if err != nil {
+			return nil, err
+		}
+		if route == nil {
+			route = map[string]any{}
+		}
+		route["rules"] = rules
+		cfg["route"] = route
 	}
-	if route == nil {
-		route = map[string]any{}
+	if len(dnsUps) > 0 {
+		rebuildDNSBlock(cfg, dnsUps)
 	}
-	route["rules"] = rules
-	cfg["route"] = route
 
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("рендер конфига: %w", err)
 	}
 	return append(out, '\n'), nil
+}
+
+// ---- dns-блок sing-box из здоровых апстримов (kgate-015 п. 3) ----
+
+// singboxDNSType — proto декларации → type dns-сервера sing-box (формат
+// движка на роутере, sing-box 1.14: udp|tls|https; dot/doh — TLS-транспорт).
+func singboxDNSType(proto string) string {
+	switch proto {
+	case model.DNSProtoDOT:
+		return "tls"
+	case model.DNSProtoDOH:
+		return "https"
+	default:
+		return "udp"
+	}
+}
+
+// dnsTLSBlock — tls-опции dot/doh-сервера: server_name из sni (пусто =
+// host), SPKI-пин владельца → certificate_public_key_pin. insecure всегда
+// false: это ПРОД-конфиг резолвера, не проба (проба в dnsprobe — туда где
+// reachability-семантика).
+func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
+	sn := up.SNI
+	if sn == "" {
+		sn = host
+	}
+	tls := map[string]any{"enabled": true, "insecure": false, "server_name": sn}
+	if up.SPKI != "" {
+		tls["certificate_public_key_pin"] = []string{up.SPKI}
+	}
+	return tls
+}
+
+// rebuildDNSBlock — замена dns-секции конфига на блок из здоровых апстримов
+// (НЕПУСТАЯ секция dns.upstreams = kgate владеет dns-блоком sing-box).
+// Приоритет proto: dot/doh > udp (отдельной TCP-оси нет — TCP-транспорт
+// живёт в DoT; компромисс ратифицирован спекой kgate-015); внутри proto —
+// priority desc, порядок декларации. Теги kgate-up-N детерминированы
+// (одинаковый вход → одинаковый конфиг). doh «формат dnsm» — дефолт
+// sing-box, поле path из URL; default_domain_resolver перекидывается на
+// итоговый final (иначе остался бы dangling-тег старого сервера и check
+// отверг бы конфиг). Если точная схема dns-серверов tls/https движком не
+// принята — applyGeneratedConfig fail-closed: check отвергает .new, живой
+// конфиг не тронут (M1 подтверждает форму).
+func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
+	rank := map[string]int{model.DNSProtoDOT: 0, model.DNSProtoDOH: 1, model.DNSProtoUDP: 2}
+	ordered := model.OrderedUpstreams(ups)
+	sort.SliceStable(ordered, func(i, j int) bool { return rank[ordered[i].Proto] < rank[ordered[j].Proto] })
+	servers := make([]any, 0, len(ordered))
+	var final string
+	for i, up := range ordered {
+		tag := fmt.Sprintf("kgate-up-%d", i)
+		entry := map[string]any{"type": singboxDNSType(up.Proto), "tag": tag, "detour": directOutbound}
+		switch up.Proto {
+		case model.DNSProtoDOT:
+			entry["server"] = up.Server
+			entry["server_port"] = up.EffPort()
+			entry["tls"] = dnsTLSBlock(up, up.Server)
+		case model.DNSProtoDOH:
+			u, perr := url.Parse(up.Server)
+			host := up.Server
+			path := ""
+			if perr == nil {
+				host = u.Hostname()
+				path = u.Path
+				if p := u.Port(); p != "" {
+					if n, cerr := strconv.Atoi(p); cerr == nil {
+						entry["server_port"] = n
+					}
+				}
+			}
+			entry["server"] = host
+			if path != "" && path != "/" {
+				entry["path"] = path
+			}
+			entry["tls"] = dnsTLSBlock(up, host)
+		default:
+			entry["server"] = up.Server
+		}
+		servers = append(servers, entry)
+		if i == 0 {
+			final = tag
+		}
+	}
+	cfg["dns"] = map[string]any{"servers": servers, "final": final}
+	if route, ok := cfg["route"].(map[string]any); ok {
+		if ddr, ok := route["default_domain_resolver"].(map[string]any); ok {
+			ddr["server"] = final
+		}
+	}
 }
 
 // rebuildInbounds — inbounds tun-режима: убираются redirect-in (:1081) и

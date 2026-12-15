@@ -91,6 +91,11 @@ type Daemon struct {
 	// iptables-restore — SIGTERM посреди rebuild не укладывает правила после
 	// restore. nil до routesStart (тесты конструируют демон без движка).
 	routeEng *routeEngine
+	// dnsH — DNS health monitor (kgate-015): собственный тикер
+	// dns.health.probe_interval, state-машины апстримов и идемпотентная
+	// remediation ndm-вербов. nil = секция dns.upstreams пуста (легаси,
+	// unmanaged — поведение байт-в-байт).
+	dnsH *dnsHealthMonitor
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1075,6 +1080,11 @@ type Status struct {
 	// нет в конфиге (fillDefaults ставит strict — ратифицированный fail-closed,
 	// поэтому «—» виден только у сырой/легаси-структуры без прогонки Load).
 	KillSwitch string `json:"kill_switch"`
+	// DNS — kgate-015: healthy | degraded (<proto> <server> <latency|dead>) |
+	// degraded (ndnproxy <lat>) | dead (all upstreams) | unmanaged (секция
+	// dns.upstreams пуста) | starting (проб не было). ТОЛЬКО в конце
+	// структуры: панель/mTLS-клиенты читают JSON как есть (совместимость).
+	DNS string `json:"dns"`
 }
 
 func (d *Daemon) status() Status {
@@ -1127,7 +1137,40 @@ func (d *Daemon) status() Status {
 		Debug:      "raw=" + strconv.Quote(debugRaw),
 		Tun:        tunState,
 		KillSwitch: killSwitch,
+		DNS:        d.dnsStatusField(),
 	}
+}
+
+// dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
+// dns.upstreams пуста = unmanaged (легаси — честно, а не «healthy»).
+func (d *Daemon) dnsStatusField() string {
+	if d.dnsH == nil {
+		return "unmanaged"
+	}
+	return d.dnsH.statusString()
+}
+
+// healthyDNSUpstreams — здоровые апстримы для генератора sing-box (nil =
+// не управляем или здоровых нет — dns-блок скелета не трогается,
+// fail-current).
+func (d *Daemon) healthyDNSUpstreams() []model.DNSUpstream {
+	if d.dnsH == nil {
+		return nil
+	}
+	return d.dnsH.healthyList()
+}
+
+// dnsHealthStart — старт DNS health monitor (kgate-015): только при
+// непустой секции dns.upstreams; первый раунд в фоне (данные появляются к
+// следующим тикам tunTick, до того — fail-current в генераторе).
+func (d *Daemon) dnsHealthStart(logger func(string)) {
+	if !d.cfg.DNS.Managed() {
+		return
+	}
+	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logger)
+	go d.dnsH.run()
+	logger(fmt.Sprintf("dns-health: монитор стартовал (%d апстримов, интервал %v, timeout %v, порог degraded %dms)",
+		len(d.cfg.DNS.Upstreams), d.dnsH.probeInterval, d.dnsH.probeTimeout, d.dnsH.degradedMs))
 }
 
 // interfaceState — административный статус интерфейса: "up" | "down" |
@@ -1226,6 +1269,9 @@ func (d *Daemon) Run() error {
 	d.mgr.killAll()
 	d.warnPlaceholders(logger)
 	logger("supervisor: принял стек (sing-box)")
+	// DNS health monitor (kgate-015) стартует ДО tunTick: первый раунд идёт в
+	// фоне, к следующим тикам генератор уже видит healthy-подмножество
+	d.dnsHealthStart(logger)
 	// tun data-path (ADR-0002 п.5/6/14): пересборка конфига и цепочек ДО
 	// старта движка (первый тик не рестартует свежеподнятый sing-box).
 	// Легаси (tun-секции нет) — no-op, поведение байт-в-байт как сегодня.
@@ -1439,6 +1485,13 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	// restore.
 	if e := d.routeEng; e != nil {
 		e.Stop()
+	}
+	// kgate-015: монитор останавливаем; идущий раунд доезжает естественно.
+	// name-servers НЕ откатываем: последний healthy-набор продолжает
+	// резолвить, health-свертки runtime-only (flash не сохраняется) —
+	// после ребута роутер возвращается к deploy-базе (ndm-commands.sh).
+	if d.dnsH != nil {
+		d.dnsH.stop()
 	}
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()

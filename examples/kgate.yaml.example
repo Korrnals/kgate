@@ -89,6 +89,37 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #              # fail-open при bind-ошибке, рестарт супервизором, restore
 #              # direct-DNAT при SIGTERM и в S99 stop.
 #
+# --- dns.upstreams / dns.health (kgate-015, DNS resilience) ------------------
+# Декларативные DNS-апстримы, которыми kgate УПРАВЛЯЕТ: health-монитор демона
+# пробует каждый canary-запросом (udp/dot/doh независимо — ndnproxy это
+# параллельная гонка) и идемпотентно сводит running-config к здоровому
+# подмножеству. НЕПУСТАЯ секция = kgate владеет всей поверхностью DNS-апстримов
+# (недекларированные снимаются); секция отсутствует = поведение легаси.
+# Инвариант: последний здоровый апстрим НЕ удаляется никогда; все нездоровы —
+# ничего не трогается (fail-current). flash не сохраняется: при ребуте роутер
+# возвращается к deploy-базе (ip name-server 77.88.8.8 из ndm-commands.sh).
+# Рекомендуемый набор (поле 15.12: провайдер душит ЛЮБОЙ внешний UDP:53 —
+# UDP-плечо резервное, DoT первично):
+# dns:
+#   upstreams:
+#     - server: 77.88.8.8
+#       proto: udp
+#       priority: 2
+#     - server: 1.1.1.1
+#       proto: dot
+#       port: 853
+#       sni: cloudflare-dns.com
+#       on: eth3          # привязка к WAN-интерфейсу (детерминизм против дрейфа)
+#       priority: 1       # больший приоритет = раньше в списке
+#     # - server: https://cloudflare-dns.com/dns-query
+#     #   proto: doh
+#     #   sni: cloudflare-dns.com
+#     #   on: eth3
+#   health:
+#     probe_interval: 60s # период раунда проб (дефолт 60s)
+#     timeout: 750ms      # таймаут одной пробы (дефолт 750ms)
+#     degraded_ms: 1500   # порог p50-латентности degraded (дефолт 1500)
+#
 # --- daemon.dns_filter_listen (1.12.0) ---------------------------------------
 # Слушающий адрес DNS-фильтра AAAA (только при dns.aaaa: deny).
 # daemon:

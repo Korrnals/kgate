@@ -475,6 +475,11 @@ echo "pins removed"`
 	if dnsDeclared(r.c.DNS.Hosts) {
 		r.step("снятие декларированных dns-записей (dns.hosts)", dnsUnbindScript(r.c.DNS.Hosts))
 	}
+	// декларативные dns-апстримы (kgate-015): udp name-servers + dns-proxy
+	// tls/https — тот же структурный близнец, no-форма идемпотентна
+	if len(r.c.DNS.Upstreams) > 0 {
+		r.step("снятие декларированных dns-апстримов (dns.upstreams)", dnsUpstreamsUnbindScript(r.c.DNS.Upstreams))
+	}
 	// декларативные привязки снимаются ДО удаления политик: ndm отказывается
 	// удалять `no ip policy`, пока на политике остаются привязки (сегментные
 	// или device-); `no policy` верб безопасен и при отсутствии привязки

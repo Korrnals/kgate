@@ -1,0 +1,554 @@
+package daemon
+
+// dnshealth — DNS health monitor (kgate-015). Каждый тик пробника
+// (dns.health.probe_interval, дефолт 60s):
+//
+//	(a) проба КАЖДОГО декларативного апстрима независимым canary-запросом
+//	    (internal/dnsprobe; ndnproxy — ПАРАЛЛЕЛЬНАЯ ГОНКА, не
+//	    sequential-fallback, поэтому плечи меряются по отдельности);
+//	(b) латентность резолва через ndnproxy 127.0.0.1 (canary, timeout 2s) —
+//	    при deny-форме честно редиректится OUTPUT-правилом через локальный
+//	    фильтр и меряет реальный путь локального процесса;
+//	(c) state-машина per-апстрим: healthy → degraded (p50 > degraded_ms ИЛИ
+//	    ≥1 потеря из 3) → dead (3 подряд провала) → восстановление (2 подряд
+//	    успеха);
+//	(d) идемпотентная remediation: running-config сверяется с healthy-подмножеством
+//	    (порядок по приоритету), дрейф → добавление/удаление вербов ДВУХ
+//	    семейств — `ip name-server` (udp-плечо) и `dns-proxy tls/https
+//	    upstream` (TCP-плечо, CLI 5.0 Ultra разд. 3.23.9–3.23.13).
+//
+// ЖЕЛЕЗНЫЕ ИНВАРИАНТЫ (урок инцидента 15.12: удаление единственного
+// апстрима = смерть всей сети, question-mark WiFi у всех устройств):
+//   - replace-before-remove: ВСЕ добавления обоих семейств исполняются и
+//     ПОДТВЕРЖДАЮТСЯ ndmc-результатом ДО первого снятия (неуспешное add —
+//     снятия откладываются до следующего раунда: лишний апстрим безвреден,
+//     пустой список смертелен);
+//   - last-healthy ЧЕРЕЗ ВСЕ ПРОТОКОЛЫ: снятие записи допустимо только пока
+//     суммарно ≥1 healthy-апстрим любого протокола остаётся (пост-состояние
+//     всегда ⊇ desired ≠ ∅);
+//   - ВСЕ апстримы нездоровы → НИЧЕГО не удалять, CRITICAL-статус
+//     (fail-current > fail-empty);
+//   - syntax-отказ верба (argument parse error / system failed — класс
+//     error[7405602]) = громкий log-once + пометка семейства manage
+//     unsupported в статусе, не молчаливый пропуск (урок сигнатурных
+//     маркеров KGATE_FAIL).
+//
+// ДИСЦИПЛИНА СОСТОЯНИЯ: вербы идут через ndmc-seam (ndmcFn) в режиме
+// read-modify-verify; flash НЕ сохраняется умышленно — health-свертки
+// runtime-only, при ребуте роутер возвращается к deploy-базе (ndm-commands.sh),
+// никакого износа flash и никакой окаменевшей деградации. На SIGTERM
+// name-servers не откатываются: последний healthy-набор продолжает резолвить.
+// Вербы dns-proxy tls/https задокументированы (CLI 5.0, confidence high),
+// но на живом устройстве не подтверждены — фактическое применение = M1-окно
+// (kgate-011); синтакс-отказ на устройстве попадает в fail-loud ветку выше.
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"kgate/internal/dnsprobe"
+	"kgate/internal/model"
+)
+
+// Состояния state-машины и параметры (spec kgate-015 п. 2c).
+const (
+	upHealthy  = "healthy"
+	upDegraded = "degraded"
+	upDead     = "dead"
+
+	lossRingLen    = 3               // окно «≥1 потеря из 3»
+	deadStreak     = 3               // подряд провалов → dead
+	recoverStreak  = 2               // подряд успехов → восстановление
+	p50Window      = 9               // глубина окна латентностей для p50
+	ndnProbeBudget = 2 * time.Second // таймаут ndnproxy-пробы (spec п. 2b)
+)
+
+// upstreamState — state-машина одного апстрима (владелец — ключ в
+// monitor.st, сам апстрим живёт в monitor.ups).
+type upstreamState struct {
+	state     string
+	prevState string            // для лога переходов (round пишет в лог один раз)
+	fails     int               // подряд провалов
+	oks       int               // подряд успехов
+	ring      [lossRingLen]bool // последние 3 результата (true = успех)
+	ringN     int
+	ringI     int
+	lats      []time.Duration // последние успешные латентности (окно p50)
+	lastLat   time.Duration   // латентность последней пробы (0 = не было)
+}
+
+// step — один результат пробы через машину (чистые переходы по spec п. 2c).
+func (s *upstreamState) step(ok bool, lat time.Duration, degradedMs int) {
+	s.prevState = s.state
+	s.lastLat = lat
+	s.ring[s.ringI] = ok
+	s.ringI = (s.ringI + 1) % lossRingLen
+	if s.ringN < lossRingLen {
+		s.ringN++
+	}
+	if ok {
+		s.fails = 0
+		s.oks++
+		s.lats = append(s.lats, lat)
+		if len(s.lats) > p50Window {
+			s.lats = s.lats[len(s.lats)-p50Window:]
+		}
+	} else {
+		s.oks = 0
+		s.fails++
+	}
+	// 1. восстановление: 2 подряд успехов поднимают degraded|dead → healthy;
+	//    окно потерь сбрасывается — новый отсчёт после восстановления
+	//    (иначе застарелые потери держали бы «выздоровевшего» в degraded)
+	if (s.state == upDegraded || s.state == upDead) && s.oks >= recoverStreak {
+		s.state = upHealthy
+		s.fails = 0
+		s.ringN = 0
+		s.ringI = 0
+	}
+	// 2. смерть: 3 подряд провалов из healthy|degraded
+	if (s.state == upHealthy || s.state == upDegraded) && s.fails >= deadStreak {
+		s.state = upDead
+	}
+	// 3. деградация из healthy: ≥1 потеря из 3 ИЛИ p50 выше порога; потери
+	//    считаются по АКТУАЛЬНОМУ окну (после возможного сброса восстановлением)
+	losses := 0
+	for i := 0; i < s.ringN; i++ {
+		if !s.ring[i] {
+			losses++
+		}
+	}
+	if s.state == upHealthy && (losses >= 1 || p50(s.lats) > time.Duration(degradedMs)*time.Millisecond) {
+		s.state = upDegraded
+	}
+}
+
+// p50 — медиана окна успешных латентностей (0 = нет данных).
+func p50(lats []time.Duration) time.Duration {
+	if len(lats) == 0 {
+		return 0
+	}
+	sorted := append([]time.Duration(nil), lats...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	return sorted[len(sorted)/2]
+}
+
+// dnsHealthMonitor — пробник + state-машины + remediation. Собственный тикер
+// (dns.health.probe_interval), НЕ супервизорный 15s: раунд с N апстримами
+// занимает до N×timeout+2s и не должен стопорить supervisorTick.
+type dnsHealthMonitor struct {
+	ups           []model.DNSUpstream // в порядке декларации (упорядочивание — в healthyList)
+	probeInterval time.Duration       // период раунда (dns.health.probe_interval, resolved)
+	probeTimeout  time.Duration
+	degradedMs    int
+
+	mu        sync.Mutex
+	st        map[string]*upstreamState // по up.ID()
+	ndnLats   []time.Duration           // окно p50 ndnproxy-пробы
+	rounds    int
+	manageBad map[string]bool // proto → вербы семейства отклонены ndm (unsupported)
+	warned    map[string]bool // log-once per состояние (паттерн ksWarnOnce)
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+
+	// сеамы (nil в проде = прод-реализация; тесты подменяют фейками):
+	probeFn func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error)
+	ndnFn   func(timeout time.Duration) (time.Duration, error)
+	showFn  func() string           // show running-config (ndm, вычищенный от ANSI)
+	verbFn  func(cmd string) string // ndm-верб (ndm)
+	logger  func(string)
+}
+
+// newDNSHealthMonitor — монитор по декларативной секции (вызывается только
+// при cfg.DNS.Managed()). ndm — тот же seam, что у супервизора.
+func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func(string)) *dnsHealthMonitor {
+	interval, timeout, degradedMs := cfg.DNS.Health.Params()
+	m := &dnsHealthMonitor{
+		ups:           cfg.DNS.Upstreams,
+		probeInterval: interval,
+		probeTimeout:  timeout,
+		degradedMs:    degradedMs,
+		st:            map[string]*upstreamState{},
+		manageBad:     map[string]bool{},
+		warned:        map[string]bool{},
+		stopCh:        make(chan struct{}),
+		logger:        logger,
+	}
+	m.probeFn = probeUpstream
+	m.ndnFn = func(timeout time.Duration) (time.Duration, error) {
+		return dnsprobe.ProbeUDP("127.0.0.1:53", timeout)
+	}
+	m.showFn = func() string { return ndm("show running-config") }
+	m.verbFn = ndm
+	return m
+}
+
+// probeUpstream — прод-проба по proto (udp/dot/doh — реальные сокеты,
+// см. internal/dnsprobe).
+func probeUpstream(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) {
+	switch up.Proto {
+	case model.DNSProtoDOT:
+		sn := up.SNI // пусто → Go возьмёт dial-адрес
+		return dnsprobe.ProbeDOT(dnsprobe.JoinPort(up.Server, up.EffPort()), sn, up.SPKI, timeout)
+	case model.DNSProtoDOH:
+		return dnsprobe.ProbeDOH(up.Server, up.SNI, up.SPKI, timeout)
+	default:
+		return dnsprobe.ProbeUDP(dnsprobe.JoinPort(up.Server, 53), timeout)
+	}
+}
+
+// run — цикл монитора: первый раунд сразу (к моменту первого tunTick уже
+// есть данные или честный fail-current), далее по probe_interval.
+func (m *dnsHealthMonitor) run() {
+	m.round()
+	t := time.NewTicker(m.probeInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-t.C:
+			m.round()
+		}
+	}
+}
+
+// stop — останов цикла (идущий раунд доезжает естественно; вербы не откатываются,
+// см. шапку файла).
+func (m *dnsHealthMonitor) stop() { m.stopOnce.Do(func() { close(m.stopCh) }) }
+
+// round — один раунд: (a) пробы всех апстримов, (b) ndnproxy-проба,
+// (d) remediation. Последовательно: домашний объём — единицы апстримов,
+// последовательные пробы не делят слабый CPU роутера на горутины. Пробы
+// (секунды) идут БЕЗ mu — status()/healthyList() не ждут раунд; под mu —
+// только запись результатов и ndm-вербы remediation (быстрые pty-вызовы).
+func (m *dnsHealthMonitor) round() {
+	type probeRes struct {
+		up  model.DNSUpstream
+		ok  bool
+		lat time.Duration
+	}
+	results := make([]probeRes, 0, len(m.ups))
+	for _, up := range m.ups {
+		lat, err := m.probeFn(up, m.probeTimeout)
+		results = append(results, probeRes{up: up, ok: err == nil, lat: lat})
+	}
+	nlat, nerr := m.ndnFn(ndnProbeBudget)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range results {
+		st, ok := m.st[r.up.ID()]
+		if !ok {
+			st = &upstreamState{state: upHealthy, prevState: upHealthy}
+			m.st[r.up.ID()] = st
+		}
+		st.step(r.ok, r.lat, m.degradedMs)
+		if st.state != st.prevState {
+			m.logger("dns-health: " + r.up.ID() + " " + st.prevState + " → " + st.state + " " + st.detail())
+		}
+	}
+	if nerr == nil {
+		m.ndnLats = append(m.ndnLats, nlat)
+		if len(m.ndnLats) > p50Window {
+			m.ndnLats = m.ndnLats[len(m.ndnLats)-p50Window:]
+		}
+	}
+	m.rounds++
+	m.remediateLocked()
+}
+
+// detail — человеческая детализация последнего результата (лог переходов).
+func (s *upstreamState) detail() string {
+	if s.lastLat == 0 {
+		return "(нет ответа)"
+	}
+	return "(" + s.lastLat.Round(time.Millisecond).String() + ")"
+}
+
+// healthyList — здоровые апстримы в порядке приоритета (priority desc,
+// порядок декларации внутри равных). Источник для remediation (порядок
+// `ip name-server`) и dns-блока sing-box.
+func (m *dnsHealthMonitor) healthyList() []model.DNSUpstream {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.healthyListLocked()
+}
+
+func (m *dnsHealthMonitor) healthyListLocked() []model.DNSUpstream {
+	var healthy []model.DNSUpstream
+	for _, up := range m.ups {
+		if st, ok := m.st[up.ID()]; ok && st.state == upHealthy {
+			healthy = append(healthy, up)
+		}
+	}
+	return model.OrderedUpstreams(healthy)
+}
+
+// warnOnce / clearWarn — log-once per состояние (паттерн ksWarnOnce/pinWarned).
+func (m *dnsHealthMonitor) warnOnce(key, msg string) {
+	if m.warned[key] {
+		return
+	}
+	m.warned[key] = true
+	m.logger("dns-health: " + msg)
+}
+
+func (m *dnsHealthMonitor) clearWarn(key string) { delete(m.warned, key) }
+
+// parseDNSUpstreamIDs — записи DNS-апстримов из running-config в канонические
+// ID (форма model.DNSUpstream.ID). Вызывается ТОЛЬКО на выводе ndm через
+// ptyRun — он вычищен от ANSI/CR (kgate-002); ^-якорь отсекает indented
+// строки других секций. Undocumented-рендер секции dns-proxy в
+// running-config — пункт M1-чеклиста (show до/после).
+func parseDNSUpstreamIDs(runCfg string) []string {
+	var ids []string
+	for _, l := range strings.Split(runCfg, "\n") {
+		f := strings.Fields(strings.TrimSpace(l))
+		if len(f) < 3 {
+			continue
+		}
+		switch {
+		case f[0] == "ip" && f[1] == "name-server" && len(f) >= 3:
+			ids = append(ids, "udp:"+f[2])
+		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 5:
+			port := f[4]
+			if _, err := strconv.Atoi(port); err != nil {
+				port = "853" // undocumented-рендер без порта — дефолт RFC 7858
+			}
+			ids = append(ids, "dot:"+f[3]+":"+port)
+		case f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream" && len(f) >= 4:
+			ids = append(ids, "doh:"+f[3])
+		}
+	}
+	return ids
+}
+
+// removeVerbFor — верб снятия по каноническому ID (обратная сторона parse;
+// пары ID↔no-верб — единая truth table kgate-015).
+func removeVerbFor(id string) string {
+	switch {
+	case strings.HasPrefix(id, "dot:"):
+		rest := strings.TrimPrefix(id, "dot:")
+		i := strings.LastIndexByte(rest, ':')
+		if i < 0 {
+			return "no dns-proxy tls upstream " + rest + " 853"
+		}
+		return "no dns-proxy tls upstream " + rest[:i] + " " + rest[i+1:]
+	case strings.HasPrefix(id, "doh:"):
+		return "no dns-proxy https upstream " + strings.TrimPrefix(id, "doh:")
+	default:
+		return "no ip name-server " + strings.TrimPrefix(id, "udp:")
+	}
+}
+
+// ndmSyntaxRejected — syntax-класс отказа верба (argument parse error /
+// system failed, класс error[7405602]): верб такой ФОРМЫ это устройство не
+// принимает — ретрай бессмыслен, семейство помечается manage unsupported.
+// Exec-отказы (ERR( от pty/таймаута) — транзиент, ретрай следующего раунда.
+func ndmSyntaxRejected(out string) bool {
+	o := strings.ToLower(out)
+	return strings.Contains(o, "parse error") || strings.Contains(o, "system failed") || strings.Contains(o, "invalid")
+}
+
+// remediateLocked — идемпотентная remediation (spec п. 2d, инварианты в
+// шапке файла). Вызывается под m.mu в конце раунда.
+func (m *dnsHealthMonitor) remediateLocked() {
+	healthy := m.healthyListLocked()
+	if len(healthy) == 0 {
+		// ЖЕЛЕЗНЫЙ ИНВАРИАНТ: ВСЕ нездоровы → ничего не удалять
+		// (fail-current > fail-empty; CRITICAL-урок инцидента 15.12)
+		m.warnOnce("all-dead", "CRITICAL: все декларативные апстримы нездоровы — ndm-вербы не трогаю (fail-current), ndnproxy работает на последнем живом наборе")
+		return
+	}
+	m.clearWarn("all-dead")
+
+	runCfg := m.showFn()
+	if ndmExecFailed(runCfg) || strings.TrimSpace(runCfg) == "" {
+		m.warnOnce("show", "show running-config недоступен ("+firstLine(runCfg)+") — remediation отложена (fail-current)")
+		return
+	}
+	m.clearWarn("show")
+
+	desired := map[string]bool{}
+	for _, up := range healthy {
+		desired[up.ID()] = true
+	}
+	current := parseDNSUpstreamIDs(runCfg)
+	var adds []model.DNSUpstream
+	addIDs := map[string]bool{}
+	for _, up := range healthy {
+		if !containsID(current, up.ID()) {
+			adds = append(adds, up)
+			addIDs[up.ID()] = true
+		}
+	}
+	var removes []string
+	for _, id := range current {
+		if !desired[id] {
+			removes = append(removes, id)
+		}
+	}
+	if len(adds) == 0 && len(removes) == 0 {
+		m.clearWarn("drift")
+		m.clearWarn("defer")
+		return // сходится — ndm не тронут (идемпотентность)
+	}
+	m.warnOnce("drift", "remediation: дрейф running-config с декларацией — +"+strconv.Itoa(len(adds))+" / −"+strconv.Itoa(len(removes)))
+
+	// replace-before-remove: ВСЕ добавления обоих семейств — и подтверждение
+	// каждого ndmc-результатом — ДО первого снятия. Гейт отказа — КОМБИНИРОВАННЫЙ:
+	// ndmcFailed (system failed/invalid/ERR() и ndmSyntaxRejected (argument
+	// parse error — класс error[7405602], в ndmcFailed-словарь не попадает;
+	// полевая проба 15.12: `ip name-server X tcp-port 53` = argument parse
+	// error при живом вербе) — молчаливый пропуск здесь = ложный успех.
+	pending := 0
+	for _, up := range adds {
+		out := m.verbFn(up.AddVerb())
+		switch {
+		case ndmSyntaxRejected(out):
+			m.manageBad[up.Proto] = true
+			m.warnOnce("syntax:"+up.Proto, "FAIL-LOUD: ndm отклонил верб постановки (syntax-класс): "+up.AddVerb()+" → "+firstLine(out)+" — семейство "+up.Proto+" помечено manage unsupported, повтор на следующем раунде")
+			pending++
+		case ndmcFailed(out):
+			m.warnOnce("verb:"+up.ID(), "верб постановки не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
+			pending++
+		default:
+			delete(m.manageBad, up.Proto)
+			m.clearWarn("syntax:" + up.Proto)
+			m.logger("dns-health: + " + up.ID())
+		}
+	}
+	if pending > 0 {
+		m.warnOnce("defer", "есть неподтверждённые добавления — снятия отложены до следующего раунда (replace-before-remove; лишний апстрим безвреден, пустой список смертелен)")
+		return
+	}
+	m.clearWarn("defer")
+
+	// Снятия: пост-состояние всегда ⊇ desired ≠ ∅ (last-healthy через ВСЕ
+	// протоколы; дубль-гейт против регрессии — assert честного плана).
+	for _, id := range removes {
+		if len(desired) == 0 {
+			m.logger("dns-health: ГЕЙТ: удаление отменено — healthy-набор опустел посреди плана")
+			return
+		}
+		out := m.verbFn(removeVerbFor(id))
+		if ndmSyntaxRejected(out) || ndmcFailed(out) {
+			if ndmSyntaxRejected(out) {
+				m.manageBad[protoOfID(id)] = true
+				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия (syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out)+" — семейство помечено manage unsupported")
+			} else {
+				m.warnOnce("rm:"+id, "верб снятия "+id+" не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
+			}
+			continue
+		}
+		m.logger("dns-health: − " + id)
+	}
+
+	// verify: перечитываем running-config — сходимость обязательна, иначе
+	// повтор на следующем раунде (read-modify-verify, дисциплина syncServerPin).
+	if out2 := m.showFn(); !ndmExecFailed(out2) {
+		var missing []string
+		for _, up := range healthy {
+			if !containsID(parseDNSUpstreamIDs(out2), up.ID()) {
+				missing = append(missing, up.ID())
+			}
+		}
+		if len(missing) > 0 {
+			m.warnOnce("verify", "верификация не сошлась — в running-config нет "+strings.Join(missing, ", ")+" (повтор на следующем раунде)")
+			return
+		}
+		m.clearWarn("verify")
+	}
+}
+
+func containsID(ids []string, id string) bool {
+	for _, s := range ids {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+// protoOfID — семейство канонического ID (для пометки manage unsupported).
+func protoOfID(id string) string {
+	if i := strings.IndexByte(id, ':'); i > 0 {
+		return id[:i]
+	}
+	return ""
+}
+
+// statusString — словарь поля status.dns (kgate-015 п. 4): healthy |
+// degraded (<proto> <server> <latency|dead>) | degraded (ndnproxy <lat>) |
+// dead (all upstreams) | unmanaged; пометка manage unsupported при
+// отклонённых ndm вербах. Честность: до первого раунда — "starting".
+func (m *dnsHealthMonitor) statusString() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	note := ""
+	var bad []string
+	for proto := range m.manageBad {
+		bad = append(bad, proto)
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		note = " (manage unsupported: ndm отклонил верб [" + strings.Join(bad, ",") + "] — см. лог)"
+	}
+	if m.rounds == 0 {
+		return "starting (проб не было)" + note
+	}
+	deadN, degradedN, probedN := 0, 0, 0
+	for _, up := range m.ups {
+		if st, ok := m.st[up.ID()]; ok {
+			probedN++
+			switch st.state {
+			case upDead:
+				deadN++
+			case upDegraded:
+				degradedN++
+			}
+		}
+	}
+	if probedN == 0 {
+		return "unmanaged" // пробных (udp/dot/doh) апстримов нет — не управляем
+	}
+	if deadN == probedN {
+		return "dead (all upstreams)" + note
+	}
+	if deadN > 0 {
+		// первый dead в порядке декларации — proto server dead (словарь п. 4:
+		// proto входит в вывод статуса)
+		for _, up := range m.ups {
+			if st, ok := m.st[up.ID()]; ok && st.state == upDead {
+				return "degraded (" + up.Proto + " " + up.Server + " dead)" + note
+			}
+		}
+	}
+	if degradedN > 0 {
+		// худший по последней латентности degraded-апстрим
+		worst, worstLat := "", time.Duration(0)
+		for _, up := range m.ups {
+			st, ok := m.st[up.ID()]
+			if !ok || st.state != upDegraded {
+				continue
+			}
+			if st.lastLat >= worstLat {
+				worst, worstLat = up.Proto+" "+up.Server, st.lastLat
+			}
+		}
+		lat := worstLat.Round(10 * time.Millisecond).String()
+		if worstLat == 0 {
+			lat = "нет ответа"
+		}
+		return "degraded (" + worst + " " + lat + ")" + note
+	}
+	if p50(m.ndnLats) > time.Duration(m.degradedMs)*time.Millisecond {
+		return "degraded (ndnproxy " + p50(m.ndnLats).Round(10*time.Millisecond).String() + ")" + note
+	}
+	return "healthy" + note
+}

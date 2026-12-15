@@ -1,0 +1,170 @@
+package daemon
+
+// configgen_dns_test — kgate-015 п. 3: dns-блок sing-box из здоровых
+// апстримов (приоритет proto dot/doh > udp), легаси байт-в-байт при пустой
+// секции, fail-current при пустом healthy, ride-along решение tunTick.
+
+import (
+	"encoding/json"
+	"testing"
+
+	"kgate/internal/model"
+)
+
+type dnsServerView struct {
+	Type       string `json:"type"`
+	Tag        string `json:"tag"`
+	Server     string `json:"server"`
+	ServerPort int    `json:"server_port"`
+	Path       string `json:"path"`
+	Detour     string `json:"detour"`
+	TLS        struct {
+		Enabled    bool     `json:"enabled"`
+		Insecure   bool     `json:"insecure"`
+		ServerName string   `json:"server_name"`
+		SPKIPins   []string `json:"certificate_public_key_pin"`
+	} `json:"tls"`
+}
+
+func genDNSView(t *testing.T, out []byte) (servers []dnsServerView, final, ddr string) {
+	t.Helper()
+	var cfg struct {
+		DNS struct {
+			Servers []dnsServerView `json:"servers"`
+			Final   string          `json:"final"`
+		} `json:"dns"`
+		Route struct {
+			DefaultDomainResolver struct {
+				Server string `json:"server"`
+			} `json:"default_domain_resolver"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out, &cfg); err != nil {
+		t.Fatalf("рендер конфига не читается: %v", err)
+	}
+	return cfg.DNS.Servers, cfg.DNS.Final, cfg.Route.DefaultDomainResolver.Server
+}
+
+// Приоритет proto dot/doh > udp (отдельной TCP-оси нет), теги детерминированы,
+// detour direct, default_domain_resolver перекинут на итоговый final.
+func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
+	skel := testSkeleton(t)
+	ups := []model.DNSUpstream{
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 9}, // высший priority, но udp — низший rank
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 8853, SNI: "dns.google", Priority: 1},
+		{Server: "https://dns.google/dns-query", Proto: model.DNSProtoDOH, SNI: "dns.google", Priority: 2},
+	}
+	out, err := buildTunSingBoxConfigFull(skel, nil, ups)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	servers, final, ddr := genDNSView(t, out)
+	if len(servers) != 3 {
+		t.Fatalf("servers = %d, want 3", len(servers))
+	}
+	wantOrder := []struct{ typ, server, tag string }{
+		{"tls", "1.1.1.1", "kgate-up-0"}, // dot: rank 0, внутри proto — priority desc... одна dot-запись
+		{"https", "dns.google", "kgate-up-1"},
+		{"udp", "77.88.8.8", "kgate-up-2"},
+	}
+	for i, w := range wantOrder {
+		if servers[i].Type != w.typ || servers[i].Server != w.server || servers[i].Tag != w.tag {
+			t.Fatalf("servers[%d] = %+v, want %v", i, servers[i], w)
+		}
+		if servers[i].Detour != directOutbound {
+			t.Fatalf("servers[%d]: detour %q (dns-обмен обязан идти direct)", i, servers[i].Detour)
+		}
+	}
+	if final != "kgate-up-0" {
+		t.Fatalf("final = %q", final)
+	}
+	if ddr != "kgate-up-0" {
+		t.Fatalf("default_domain_resolver.server = %q — dangling-тег старого сервера", ddr)
+	}
+	// tls-опции DoT: server_name из sni, insecure false, порт явный
+	dot := servers[0]
+	if dot.ServerPort != 8853 || dot.TLS.ServerName != "dns.google" || !dot.TLS.Enabled || dot.TLS.Insecure {
+		t.Fatalf("tls-опции dot: %+v", dot.TLS)
+	}
+	// doh: path из URL
+	if servers[1].Path != "/dns-query" {
+		t.Fatalf("doh path = %q", servers[1].Path)
+	}
+}
+
+// SPKI-пин владельца попадает в certificate_public_key_pin.
+func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
+	skel := testSkeleton(t)
+	pin := "uU0nuZNNPilLq1R3-BuOoqiSxPvDk2KqEmp6XcXoeD0="
+	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT, SPKI: pin}}
+	out, err := buildTunSingBoxConfigFull(skel, nil, ups)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	servers, _, _ := genDNSView(t, out)
+	if len(servers) != 1 || len(servers[0].TLS.SPKIPins) != 1 || servers[0].TLS.SPKIPins[0] != pin {
+		t.Fatalf("spki pin не попал в tls-блок: %+v", servers)
+	}
+}
+
+// Легаси байт-в-байт: nil-апстримы → вывод идентичен старому вызову; оба nil
+// → скелет без перекодирования.
+func TestConfigGen_DNSBlock_LegacyByteForByte(t *testing.T) {
+	skel := testSkeleton(t)
+	out, err := buildTunSingBoxConfigFull(skel, nil, nil)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	if string(out) != string(skel) {
+		t.Fatal("Full(nil, nil) перекодировал скелет — легаси-гарантия нарушена")
+	}
+	seg := tunSegmentInput{Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"}, IPv6: model.IPv6Block, Protocols: model.ProtocolsAll, Split: model.SplitGeo, RU: model.RUDirect}
+	base, err := buildTunSingBoxConfig(skel, []tunSegmentInput{seg})
+	if err != nil {
+		t.Fatalf("генерация base: %v", err)
+	}
+	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, nil)
+	if err != nil {
+		t.Fatalf("генерация full: %v", err)
+	}
+	if string(base) != string(full) {
+		t.Fatal("Full без dns-апстримов ≠ buildTunSingBoxConfig — dns-секция тронута при пустой декларации")
+	}
+}
+
+// Fail-current: декларация есть, healthy пуст → dns-блок не тронут (старый
+// блок продолжает работать; пустой блок никому не помогает).
+func TestConfigGen_DNSBlock_NoHealthyFailCurrent(t *testing.T) {
+	skel := testSkeleton(t)
+	// tunTick передаёт nil при пустом healthy — этот случай = легаси-ветка;
+	// тут проверяем сам контракт Full(nil-слайс healthy) для сегментов
+	seg := tunSegmentInput{Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"}, IPv6: model.IPv6Block, Protocols: model.ProtocolsAll, Split: model.SplitGeo, RU: model.RUDirect}
+	base, err := buildTunSingBoxConfig(skel, []tunSegmentInput{seg})
+	if err != nil {
+		t.Fatalf("генерация base: %v", err)
+	}
+	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, []model.DNSUpstream{})
+	if err != nil {
+		t.Fatalf("генерация full: %v", err)
+	}
+	if string(base) != string(full) {
+		t.Fatal("пустой healthy изменил dns-блок — fail-current нарушен")
+	}
+}
+
+// ride-along решение: рестарт только когда изменилось НЕ только dns.
+func TestTunDnsOnlyDiff(t *testing.T) {
+	cur := []byte("a")
+	genSame := []byte("a")
+	genDNS := []byte("b")
+	if tunDnsOnlyDiff(genSame, genSame, cur) {
+		t.Fatal("нет диффа — рестарт не должен планироваться")
+	}
+	if !tunDnsOnlyDiff(genDNS, genSame, cur) {
+		t.Fatal("только dns изменился — рестарт не оправдан")
+	}
+	genMatrix := []byte("c")
+	if tunDnsOnlyDiff(genMatrix, genDNS, cur) {
+		t.Fatal("матрица изменилась — рестарт обязан состояться")
+	}
+}

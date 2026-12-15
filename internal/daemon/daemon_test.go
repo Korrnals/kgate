@@ -880,8 +880,9 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	if prefix := legacy[:len(legacy)-1]; !strings.HasPrefix(got, prefix+",") {
 		t.Fatalf("легаси-часть Status изменилась байт-в-байт:\n got:  %s\n want: %s...", got, prefix)
 	}
-	// деградации новых полей на легаси-конфиге: tun absent, kill_switch «—»
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—"}`
+	// деградации новых полей на легаси-конфиге: tun absent, kill_switch «—»,
+	// dns unmanaged (kgate-015: секции dns.upstreams нет — честное unmanaged)
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged"}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

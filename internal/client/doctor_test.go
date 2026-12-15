@@ -357,10 +357,14 @@ func TestDoctor_TC0_IPEntwareBusybox_OK(t *testing.T) {
 func TestDoctor_OutputParses(t *testing.T) {
 	out, code := doctorRun(t, okDeps())
 	rowRE := regexp.MustCompile(`^(OK|WARN|FAIL)\s+(\S[^\s]*(?: [^\s]+)*?)\s{2,}`)
-	failN, names, inTC0 := 0, map[string]bool{}, false
+	failN, names, inTC0, inDNS := 0, map[string]bool{}, false, false
 	for _, line := range strings.Split(out, "\n") {
 		if line == "--- TC-0 / платформа ---" {
 			inTC0 = true
+			continue
+		}
+		if line == "--- DNS / резолверы ---" {
+			inDNS = true
 			continue
 		}
 		m := rowRE.FindStringSubmatch(line)
@@ -375,14 +379,14 @@ func TestDoctor_OutputParses(t *testing.T) {
 			failN++
 		}
 	}
-	// зелёный прогон: 6 базовых проверок + 4 проверки TC-0 = 10 строк-проверок
-	if len(names) != 10 {
-		t.Fatalf("parsed %d check rows, want 10:\n%s", len(names), out)
+	// зелёный прогон: 6 базовых + 1 dns (легаси unmanaged) + 4 TC-0 = 11 строк
+	if len(names) != 11 {
+		t.Fatalf("parsed %d check rows, want 11:\n%s", len(names), out)
 	}
-	if !names["ip6tables"] || !names["ядро v6"] || !names["ip6t_REDIRECT"] || !names["ip (Entware)"] {
-		t.Fatalf("TC-0 rows not parsed as names:\n%s", out)
+	if !names["dns: upstreams"] || !names["ip6tables"] || !names["ядро v6"] || !names["ip6t_REDIRECT"] || !names["ip (Entware)"] {
+		t.Fatalf("dns/TC-0 rows not parsed as names:\n%s", out)
 	}
-	if inTC0 != true || failN != 0 || code != 0 {
-		t.Fatalf("green run: failN=%d code=%d (want 0/0), tc0 header seen=%v:\n%s", failN, code, inTC0, out)
+	if inTC0 != true || inDNS != true || failN != 0 || code != 0 {
+		t.Fatalf("green run: failN=%d code=%d (want 0/0), headers tc0/dns seen=%v/%v:\n%s", failN, code, inTC0, inDNS, out)
 	}
 }

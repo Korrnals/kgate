@@ -23,6 +23,12 @@ import (
 	"kgate/internal/model"
 )
 
+// tunDnsOnlyDiff — конфиг изменился ТОЛЬКО dns-блоком (ген без dns совпал с
+// живым файлом): рестарт движка ради dns не оправдан (kgate-015 п. 3).
+func tunDnsOnlyDiff(gen, genBase, cur []byte) bool {
+	return !bytes.Equal(gen, cur) && bytes.Equal(genBase, cur)
+}
+
 // tunTick — один проход reconciler'а tun-режима. Вызывается на старте демона
 // (до ensure — конфиг готов ДО спавна движка) и каждый супервизорный тик.
 func (d *Daemon) tunTick(logger func(string)) {
@@ -47,15 +53,29 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
-	gen, err := buildTunSingBoxConfig(cur, segs)
+	// dns-блок (kgate-015): генерируется ТОЛЬКО из healthy-апстримов и ТОЛЬКО
+	// в составе полной перегенерации. Пустой healthy (все деградировали/мертвы
+	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
+	// последний живой блок продолжает работать).
+	dnsUps := d.healthyDNSUpstreams()
+	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps)
 	if err != nil {
 		logger("tun: генерация конфига не удалась: " + err.Error() + " — файл не пишу")
 		return
 	}
 	if !bytes.Equal(gen, cur) {
-		// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
-		// перезакладка цепочек (гейт G2) обязательна каждый тик
-		d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
+		// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
+		// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
+		// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
+		// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
+		genBase, berr := buildTunSingBoxConfig(cur, segs)
+		if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
+			d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
+		} else {
+			// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
+			// перезакладка цепочек (гейт G2) обязательна каждый тик
+			d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
+		}
 	}
 	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
 	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход

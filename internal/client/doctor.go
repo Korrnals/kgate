@@ -36,6 +36,7 @@ import (
 
 	"kgate/internal/build"
 	"kgate/internal/deploy"
+	"kgate/internal/dnsprobe"
 	"kgate/internal/model"
 )
 
@@ -46,6 +47,10 @@ type doctorDeps struct {
 	tunnelProbe  func(proxy string) (int, error)       // socks5 → generate_204
 	certProbe    func(server string, sni string) error // TLS-рукопожатие + SAN
 	panelProbe   func(url string) (int, error)         // GET login-страницы
+	// DNS-пробы (kgate-015): те же canary-запросы, что у health-монитора
+	// (internal/dnsprobe) — read-only, мутаций нет by design.
+	dnsProbe func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) // udp|dot|doh → латентность
+	ndnProbe func(timeout time.Duration) (time.Duration, error)                       // ndnproxy 127.0.0.1:53
 	// TC-0 / платформа (ADR-0002 п. 8): пробы только-чтение, на живом
 	// роутере мутаций нет by design.
 	procRead   func(path string) (string, error)                 // /proc-файлы (ip6_tables_names)
@@ -141,6 +146,19 @@ func defaultDoctorDeps(c *model.Config) doctorDeps {
 				return "", err
 			}
 			return string(b), nil
+		},
+		dnsProbe: func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) {
+			switch up.Proto {
+			case model.DNSProtoDOT:
+				return dnsprobe.ProbeDOT(dnsprobe.JoinPort(up.Server, up.EffPort()), up.SNI, up.SPKI, timeout)
+			case model.DNSProtoDOH:
+				return dnsprobe.ProbeDOH(up.Server, up.SNI, up.SPKI, timeout)
+			default:
+				return dnsprobe.ProbeUDP(dnsprobe.JoinPort(up.Server, 53), timeout)
+			}
+		},
+		ndnProbe: func(timeout time.Duration) (time.Duration, error) {
+			return dnsprobe.ProbeUDP("127.0.0.1:53", timeout)
 		},
 		binVersion: func(path string, args ...string) (string, error) {
 			out, err := exec.Command(path, args...).CombinedOutput()
@@ -279,6 +297,56 @@ func tc0Checks(deps doctorDeps) []checkResult {
 // isNotExist — файл/бинарь отсутствует (degrade вне роутера).
 func isNotExist(err error) bool { return errors.Is(err, fs.ErrNotExist) }
 
+// dnsChecks — блок «DNS / резолверы» (kgate-015, read-only): латентность
+// ndnproxy (canary, timeout 2s), латентность КАЖДОГО декларативного
+// апстрима (те же пробы, что у health-монитора — ndnproxy гонка, плечи
+// независимы), вербальный вердикт degraded (latency ≥ dns.health.degraded_ms).
+//
+// Деградация вне роутера: если 127.0.0.1:53 не отвечает, мы почти наверняка
+// не на роутере — ndnproxy и апстримы деградируют в WARN (doctor не падает,
+// паттерн tc0Checks); ответивший ndnproxy доказывает роутер — тогда
+// недоступный апстрим это настоящий FAIL (LAN DNS деградировал).
+func dnsChecks(deps doctorDeps, c *model.Config) []checkResult {
+	if !c.DNS.Managed() {
+		return []checkResult{{"dns: upstreams", true, "секция dns.upstreams пуста — не управляется (unmanaged)", "", false}}
+	}
+	_, timeout, degradedMs := c.DNS.Health.Params()
+	degraded := time.Duration(degradedMs) * time.Millisecond
+	var out []checkResult
+
+	ndnLat, ndnErr := deps.ndnProbe(2 * time.Second)
+	onRouter := ndnErr == nil
+	switch {
+	case onRouter:
+		verdict := "OK"
+		if ndnLat >= degraded {
+			verdict = "degraded (порог " + fmt.Sprint(degradedMs) + "ms)"
+		}
+		out = append(out, checkResult{"dns: ndnproxy", ndnLat < degraded,
+			"127.0.0.1:53 → " + ndnLat.Round(time.Millisecond).String() + " — " + verdict, "", ndnLat >= degraded})
+	default:
+		out = append(out, checkResult{"dns: ndnproxy", false,
+			"127.0.0.1:53 не отвечает (" + ndnErr.Error() + ") — вероятно, не роутер; пробы апстримов будут WARN", "", true})
+	}
+
+	for _, up := range c.DNS.Upstreams {
+		name := "dns: " + up.Proto + " " + up.Server
+		lat, err := deps.dnsProbe(up, timeout)
+		switch {
+		case err != nil:
+			out = append(out, checkResult{name, false, err.Error(),
+				"апстрим не отвечает: LAN-DNS теряет это плечо (ndnproxy гонка компенсирует, пока живы другие)", !onRouter})
+		case lat >= degraded:
+			out = append(out, checkResult{name, false,
+				"ответ за " + lat.Round(time.Millisecond).String() + " — degraded (порог " + fmt.Sprint(degradedMs) + "ms)", "", true})
+		default:
+			out = append(out, checkResult{name, true,
+				"ответ за " + lat.Round(time.Millisecond).String(), "", false})
+		}
+	}
+	return out
+}
+
 // firstLine — первая строка вывода инструмента (однострочный стиль doctor).
 func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -356,6 +424,11 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 		}
 	}
 
+	// e2. DNS / резолверы (kgate-015): ndnproxy + каждый декларативный
+	// апстрим canary-пробой, вербальный вердикт degraded — read-only
+	dnsStart := len(results)
+	results = append(results, dnsChecks(deps, c)...)
+
 	// f. панель: логин-страница, если панель включена
 	if c.Panel.Password == "" {
 		fail(checkResult{"панель", true, "выключена (panel.password не задан)", "", false})
@@ -377,6 +450,9 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	fmt.Fprintln(w, "=== kgate doctor ===")
 	okAll, warnN := true, 0
 	for i, r := range results {
+		if i == dnsStart {
+			fmt.Fprintln(w, "--- DNS / резолверы ---")
+		}
 		if i == tc0Start {
 			fmt.Fprintln(w, "--- TC-0 / платформа ---")
 		}
