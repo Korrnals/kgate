@@ -283,6 +283,14 @@ type proc struct {
 	// (волна 2 P3): каждый тик в том же backoff-окне молчит; новое окно
 	// (новое nextRetryAt) шумит один раз.
 	deferLoggedFor time.Time
+	// killed — seam тестов: pidfile-фейл-путь запросил снятие процесса
+	// (выставляется ДО Kill, независимо от исхода доставки — факт запроса,
+	// не подтверждение смерти; смерть подтверждает exitCh).
+	killed bool
+	// exitCh — seam тестов: закрыт, когда reaper-горутина дождалась выхода
+	// (cmd.Wait() вернулся). Прямое доказательство «вышел И отрепан» —
+	// в отличие от kill(pid,0), который на зомби возвращает успех до репа.
+	exitCh chan struct{}
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -339,9 +347,14 @@ func (m *procManager) start(p *proc) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	// reaper: collect the exit status of a dead child (otherwise zombies in /proc lie to alive)
-	go cmd.Wait()
+	// reaper: collect the exit status of a dead child (otherwise zombies in /proc
+	// lie to alive); exitCh — детерминированный сигнал «отрепан» для тестов.
+	p.exitCh = make(chan struct{})
 	p.cmd = cmd
+	go func() {
+		_ = cmd.Wait()
+		close(p.exitCh)
+	}()
 	p.backoff = 0
 	p.nextRetryAt = time.Time{}
 	p.lastStart = time.Now()
@@ -349,7 +362,17 @@ func (m *procManager) start(p *proc) error {
 	// (каскад P3: иначе живой процесс БЕЗ pidfile переживал бы следующий тик
 	// как «мёртвый» и на каждом тике спавнился заново — стая сирот).
 	if err := os.WriteFile(p.pidfile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
-		cmd.Process.Kill()
+		p.killed = true
+		if kerr := cmd.Process.Kill(); kerr != nil {
+			// Либо уже умер и отрепан (os: process already done), либо доставка
+			// не удалась (harden-поды: seccomp/AppArmor signal mediation) — до
+			// этого места ошибка глоталась и сирота оставалась невидимой.
+			select {
+			case <-p.exitCh: // умер и отрепан — «снят» выполнено, kerr не важен
+			case <-time.After(2 * time.Second):
+				return fmt.Errorf("pidfile %s: %w (kill: %v — процесс НЕ подтверждённо снят)", p.pidfile, err, kerr)
+			}
+		}
 		return fmt.Errorf("pidfile %s: %w (процесс снят)", p.pidfile, err)
 	}
 	return nil
