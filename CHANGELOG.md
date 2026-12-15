@@ -6,7 +6,83 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Пусто — волна каскада собрана в [1.12.0].
+Пусто — волна собрана в [1.13.0].
+
+## [1.13.0] - 2026-12-15
+
+Волна mips-native (kgate-016): mipsel-линия становится первоклассной —
+нативный запиненный движок sing-box, параметризованный ipk-конвейер с
+control-readback, отдельный mipsel-фид и поле-уроки KN-1810, закодированные
+в общий стек. aarch64-путь — без изменений (control-файл байт-в-байт).
+
+### Added
+
+#### Нативный sing-box-mipsle (kgate-016)
+
+- Makefile: `build/sing-box-mipsle` скачивает запиненный официальный
+  релиз `sing-box-1.14.4-linux-mipsle-softfloat.tar.gz` — пины
+  `SB_MIPSLE_VER`/`SB_MIPSLE_SHA256`, digest сверен с GitHub-API и
+  реальным скачиванием, `sha256sum -c` — fail-closed гейт. Переопределения:
+  `build/sing-box-mipsle.local` — приоритет (проверенный движок),
+  `SB_SRC=<dir>` — source-сборка **без QUIC**, только как offline-fallback
+  при неудаче скачивания (checksum-пин не обходится никогда). Старое
+  убеждение «готовых mipsle-бинарей не существует» исправлено 2026-12-15.
+- `build-ipk.sh`: ARCH — четвёртый аргумент (env ARCH тоже читается);
+  дефолт aarch64-3.10 — байт-в-байт как раньше; mipsel legacy =
+  `mipsel-3.4` (токен Entware-репо mipselsf-k3.4, сверен с
+  Packages-индексом bin.entware.net 2026-12-15). Новый шаг 6 читает
+  control **обратно** из собранного .ipk (tar-in-tar) и ассертит
+  Package/Architecture/Version/Depends/postinst-x.
+- `build-feed.sh`: тот же readback-фикс — старый `ar p` тихо клал
+  **ПУСТЫЕ** Package/Version в opkg-индекс для наших tar.gz-ipk
+  (репродюс: «file format not recognized»); теперь tar-first с
+  ar-fallback, fail-loud на нечитаемом control.
+- `ipk-mipsel`: sed-оверрайд build-ipk.sh убран, ARCH передаётся
+  аргументом.
+- Тесты конвейера: `scripts/tests/mips-native.test.sh` (`make
+  test-scripts`) — aarch64-control байт-в-байт равен до-изменению,
+  mipsel-3.4 отличается только Architecture, S99kgate/ndm-commands.sh
+  внутри пакета == examples/, консистентность пинов (Makefile arm64/mipsle
+  + install.sh), поле-уроки заассерчены в ndm-commands.sh / sing-box-шаблоне
+  / deploy.go включая целостный kgate-015 dns-upstreams блок.
+
+#### Легаси-указатели и документация
+
+- `install.sh` (openwrt-ветка): `uname -m mips*` объясняет легаси-путь
+  (mipsel-3.4 ipk / deploy-keenetic.sh) вместо голого unsupported-arch die.
+- `deploy-keenetic.sh`: заголовок обновлён — SB_SRC опциональный
+  offline-fallback, дефолтный источник движка — запиненный релиз.
+- `docs/admin/requirements.md`: mipsel-секция обновлена после реализации —
+  движок (запиненный softfloat-релиз + переопределения, QUIC
+  live-верификация открыта), ipk (`make ipk-mipsel`, токен mipsel-3.4),
+  ndm-маршруты и auto_detect_interface (поле-уроки), DNS-строка (ТСПУ
+  режет внешний UDP:53, подтверждено 2026-12-05).
+- `docs/admin/alternatives-install.md`: новая секция «mipsel legacy» —
+  пути ipk/feeder/deployer, переопределения, отличия от aarch64 (канон:
+  primary manual остаётся лаконичным, легаси-путь живёт в alternatives).
+- `README.md`: mips/legacy-указатель перенесён в alternatives-install.md.
+
+### Fixed
+
+#### Поле-уроки KN-1810 live-инсталла (2026-12-05, закодированы в стек)
+
+- `ndm-commands.sh`: route-pins через **GATEWAY default-route** (форма
+  on-link `ip route <ip> ISP` чёрно-дырила запиненную ноду за NAT-д
+  аплинками — EHOSTUNREACH вплоть до собственного dial sing-box).
+- **Proxy0 поднимается ДО разрешения политик** (таблицы политик строятся
+  из permits в момент разрешения — построенные при лежащем Proxy0, VPN-
+  таблица не имела дефолта и устройства в ней чёрно-дырились).
+- standby-дефолт `ip route 0.0.0.0/0 Proxy0` добавлен (priority 1200
+  сохраняет активный дефолт = ISP); финальный assert инвертирован
+  (standby обязан СУЩЕСТВОВАТЬ, активный дефолт = ISP).
+- Мёртвый пин 77.88.8.8 + name-server убраны (ТСПУ режет внешний UDP:53).
+- sing-box-шаблон: `route.auto_detect_interface=false` — network monitor
+  не резолвит дефолтный интерфейс на ndm-ядрах («missing default
+  interface»), vless-dial умирал с EHOSTUNREACH; системная маршрутизация
+  работает.
+- deploy NDM-стадия: старый шаг «un-route stale 0/0 Proxy0» удалён и
+  инвертирован в presence-гейт.
+- `mergemd/` dev-инструмент закоммичен.
 
 ## [1.12.0] - 2026-12-15
 
@@ -1188,7 +1264,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/Korrnals/kgate/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/Korrnals/kgate/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/Korrnals/kgate/compare/v1.10.3...v1.11.0
 [1.1.0]: https://github.com/Korrnals/kgate/compare/v1.0.0...v1.1.0
