@@ -19,6 +19,28 @@ v4+v6 супервизором через /opt/sbin/ip (prio 7850/7900/8000, т�
 (RU-фронты vm-cloud-ru и beget без v6 по пробе 15.12) — до решения
 `aaaa=deny`, v6-нога tun не ставится.
 
+### Added — doctor «TC-0 / платформа» + status tun/kill_switch/aaaa-auto (kgate-010)
+
+ADR-0002 п. 8: без doctor-проверки платформы G4-v6 проверяет пустость
+дампа, а не механизм.
+
+- `kgate doctor` получил блок «TC-0 / платформа», всё read-only:
+  юзерленд ip6tables (`ip6tables -V`, версия в выводе), ядерная поддержка
+  filter/nat по /proc/net/ip6_tables_names (вербальный вердикт «юзерленд
+  есть, ядро filter/nat: да/нет»), /opt/sbin/ip — наличие, версия и
+  сравнение пути (Entware, не системный busybox). ip6t_REDIRECT — только
+  fail-loud пометка «требуется окно M1»: мутационную пробу doctor на живом
+  роутере не делает. Вне роутера проверки деградируют в WARN с понятным
+  текстом — doctor не падает (router-local fallback 1.10.1/1.10.2
+  сохранён); WARN не влияет на exit-код;
+- status демона (mTLS /api/v1/status и панель) дополнен полями в КОНЦЕ
+  JSON (совместимость клиента): `tun` = up|down|absent по интерфейсу utkg
+  (absent — tun-секция пуста, спящая семантика kgate-007), `kill_switch` =
+  значение tun.kill_switch («—» если секции нет; fillDefaults ставит
+  ратифицированный strict); aaaa-режим `auto` показывается как
+  `auto (probe down → deny)` — v6-пробник придёт с kgate-009/011,
+  fail-closed.
+
 ### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
 
 Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,

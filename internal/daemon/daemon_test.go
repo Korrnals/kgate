@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"kgate/internal/build"
 	"kgate/internal/model"
 )
 
@@ -818,5 +821,116 @@ func TestSyncServerPin_WanDNS_PinNeverRemoved(t *testing.T) {
 	}
 	if _, ok := d.pins["1.2.3.4"]; !ok {
 		t.Fatalf("актуальный endpoint-пин потерян")
+	}
+}
+
+// ---- status(): tun/kill_switch/aaaa-auto (kgate-010, ADR-0002 п. 4-6) ----
+
+// statusTestDaemon — детерминированный демон: все внешние пробы status()
+// подменены сеамами (shFn/clashModeFn/ndmcFn), sing-box живёт по pidfile
+// /opt/var/run/... которого на тестовом хосте нет → "DEAD" стабильно.
+func statusTestDaemon(t *testing.T) *Daemon {
+	t.Helper()
+	cfg := &model.Config{}
+	cfg.DNS.AAAA = "deny"
+	cfg.Daemon.RelayListen = "127.0.0.1:1" // ничего не слушает — dial отказывается мгновенно
+	d := New(cfg)
+	d.ndmcFn = func(string) string { return "state: up\n" }
+	d.shFn = func(script string) string {
+		switch {
+		case strings.HasPrefix(script, `echo "pins:`):
+			return "pins: 2"
+		case strings.HasPrefix(script, `echo "dns rules:`):
+			return "dns rules: 3"
+		case strings.HasPrefix(script, `grep "open files"`):
+			return "open files            8192"
+		case strings.HasPrefix(script, `cat /proc/uptime`):
+			return "1337.42 4321.00"
+		}
+		return "Proxy0: state is down, media: Ethernet" // debugRaw
+	}
+	d.clashModeFn = func() string { return "rule" }
+	return d
+}
+
+func statusJSON(t *testing.T, d *Daemon) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(d.status()); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+// Легаси-конфиг (нет tun-секции, aaaa != auto): прежняя часть Status-JSON
+// сохраняется байт-в-байт, новые поля appендятся в КОНЕЦ (совместимость
+// клиента: порядок ключей = порядок полей структуры).
+func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
+	d := statusTestDaemon(t)
+	got := statusJSON(t, d)
+
+	// реконструкция ДО-slice вывода: те же легаси-поля и замыкающая "}"
+	legacy := `{"version":"` + build.Version + `","singbox":"DEAD","relay":"DEAD",` +
+		`"fd_limit":"open files            8192","proxy0":"state: up","stack":"proxy0",` +
+		`"pins":"pins: 2","dns_rules":"dns rules: 3","aaaa":"deny (filter DEAD)","mode":"rule",` +
+		`"uptime":"1337.42s","debug":"raw=\"Proxy0: state is down, media: Ethernet\""}`
+	if !strings.HasSuffix(legacy, "}") {
+		t.Fatal("broken fixture")
+	}
+	if prefix := legacy[:len(legacy)-1]; !strings.HasPrefix(got, prefix+",") {
+		t.Fatalf("легаси-часть Status изменилась байт-в-байт:\n got:  %s\n want: %s...", got, prefix)
+	}
+	// деградации новых полей на легаси-конфиге: tun absent, kill_switch «—»
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—"}`
+	if got != want+"\n" {
+		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
+	}
+}
+
+// AAAA=auto до пробника M1 (kgate-009/011): честный fail-closed placeholder.
+func TestStatus_AutoAAA_ProbeDownPlaceholder(t *testing.T) {
+	d := statusTestDaemon(t)
+	d.cfg.DNS.AAAA = "auto"
+	if st := d.status(); st.AAAA != "auto (probe down → deny)" {
+		t.Fatalf("aaaa auto = %q, want placeholder fail-closed text", st.AAAA)
+	}
+	// allow-легаси не изменился
+	d.cfg.DNS.AAAA = ""
+	if st := d.status(); st.AAAA != "allow" {
+		t.Fatalf("aaaa legacy = %q, want allow", st.AAAA)
+	}
+}
+
+// Tun: absent (секция пуста, интерфейс не смотрится вовсе) / down (секция
+// есть, интерфейса нет) / up. KillSwitch: значение из конфига, «—» у сырой
+// легаси-структуры (fillDefaults поставил бы strict — модель не трогаем).
+func TestStatus_TunAndKillSwitch(t *testing.T) {
+	d := statusTestDaemon(t)
+	d.ifaceFn = func(string) string { return "up" } // utkg подняли бы кгате-008/009
+
+	// секция пуста — absent даже при «поднятом» интерфейсе: utkg не заводится
+	if st := d.status(); st.Tun != "absent" || st.KillSwitch != "—" {
+		t.Fatalf("legacy tun/ks = %q/%q, want absent/—", st.Tun, st.KillSwitch)
+	}
+
+	d.cfg.Tun.Segments = []string{"Home"}
+	d.cfg.Tun.KillSwitch = "backup"
+	if st := d.status(); st.Tun != "up" || st.KillSwitch != "backup" {
+		t.Fatalf("tun up/backup = %q/%q", st.Tun, st.KillSwitch)
+	}
+
+	d.ifaceFn = func(string) string { return "" } // интерфейса нет — data-path мёртв
+	if st := d.status(); st.Tun != "down" {
+		t.Fatalf("tun без интерфейса = %q, want down", st.Tun)
+	}
+	d.ifaceFn = func(string) string { return "down" }
+	if st := d.status(); st.Tun != "down" {
+		t.Fatalf("tun с down-интерфейсом = %q, want down", st.Tun)
+	}
+
+	// строгое значение проходит как есть
+	d.cfg.Tun.KillSwitch = "strict"
+	if st := d.status(); st.KillSwitch != "strict" {
+		t.Fatalf("kill_switch strict = %q", st.KillSwitch)
 	}
 }

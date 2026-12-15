@@ -6,8 +6,10 @@ package client
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -31,7 +33,39 @@ func doctorTestConfig(t *testing.T) *model.Config {
 	return c
 }
 
+func notExistErr(path string) error {
+	return fmt.Errorf("%s: %w", path, fs.ErrNotExist)
+}
+
+// routerPlatformDeps — живой роутер: юзерленд и ядро v6 на месте (фактура
+// ADR-0002: ip6tables v1.4.21, Entware busybox).
+func routerPlatformDeps() (procRead func(string) (string, error), binVersion func(string, ...string) (string, error), linkTarget func(string) (string, error)) {
+	procRead = func(path string) (string, error) {
+		if path == "/proc/net/ip6_tables_names" {
+			return "filter\nnat\n", nil
+		}
+		return "", notExistErr(path)
+	}
+	binVersion = func(path string, args ...string) (string, error) {
+		switch path {
+		case "/opt/sbin/ip6tables":
+			return "ip6tables v1.4.21 (legacy)", nil
+		case "/opt/sbin/ip":
+			return "iproute2, v5.10.0", nil
+		}
+		return "", notExistErr(path)
+	}
+	linkTarget = func(path string) (string, error) {
+		if path == "/opt/sbin/ip" {
+			return "/opt/sbin/ip", nil // не симлинк — EvalSymlinks вернул бы сам путь
+		}
+		return "", notExistErr(path)
+	}
+	return procRead, binVersion, linkTarget
+}
+
 func okDeps() doctorDeps {
+	procRead, binVersion, linkTarget := routerPlatformDeps()
 	return doctorDeps{
 		daemonStatus: func() (string, error) { return build.Version, nil },
 		ndmcShow: func(cmd string) (string, error) {
@@ -44,6 +78,9 @@ func okDeps() doctorDeps {
 		tunnelProbe: func(proxy string) (int, error) { return 204, nil },
 		certProbe:   func(server, sni string) error { return nil },
 		panelProbe:  func(url string) (int, error) { return 200, nil },
+		procRead:    procRead,
+		binVersion:  binVersion,
+		linkTarget:  linkTarget,
 	}
 }
 
@@ -59,8 +96,12 @@ func TestDoctor_AllOK(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0:\n%s", code, out)
 	}
-	if strings.Count(out, "FAIL") != 0 || !strings.Contains(out, "все проверки зелёные") {
-		t.Fatalf("expected all-OK table:\n%s", out)
+	// kgate-010: единственный WARN — ip6t_REDIRECT ждёт окно M1; FAIL-строк нет
+	if strings.Count(out, "FAIL") != 0 || !strings.Contains(out, "критичных проблем нет, предупреждений: 1") {
+		t.Fatalf("expected all-OK table with single M1-pending WARN:\n%s", out)
+	}
+	if !strings.Contains(out, "--- TC-0 / платформа ---") || !strings.Contains(out, "ip6tables v1.4.21") {
+		t.Fatalf("TC-0 platform block missing:\n%s", out)
 	}
 }
 
@@ -218,5 +259,130 @@ func TestPanelDaemonVersion_Fallback(t *testing.T) {
 	}
 	if _, err := panelDaemonVersion(srv.URL, "wrong"); err == nil {
 		t.Fatal("неверный пароль должен давать ошибку")
+	}
+}
+
+// ---- TC-0 / платформа (kgate-010, ADR-0002 п. 8) ----
+
+// Вне роутера (нет /opt, нет /proc-файла) проверки TC-0 деградируют в WARN —
+// doctor не падает и не валит exit-код (паттерн router-local fallback).
+func TestDoctor_TC0_Degrade_NotRouter(t *testing.T) {
+	deps := okDeps()
+	deps.binVersion = func(path string, args ...string) (string, error) { return "", notExistErr(path) }
+	deps.linkTarget = func(path string) (string, error) { return "", notExistErr(path) }
+	deps.procRead = func(path string) (string, error) { return "", notExistErr(path) }
+	out, code := doctorRun(t, deps)
+	if code != 0 {
+		t.Fatalf("вне роутера doctor должен деградировать без падения (exit=%d):\n%s", code, out)
+	}
+	if strings.Contains(out, "FAIL") {
+		t.Fatalf("degrade вне роутера не должен давать FAIL:\n%s", out)
+	}
+	// ip6tables + ядро + ip — три WARN-деградации, плюс постоянная пометка REDIRECT
+	warnN := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "WARN") {
+			warnN++
+		}
+	}
+	if warnN != 4 {
+		t.Fatalf("WARN rows = %d, want 4:\n%s", warnN, out)
+	}
+	if !strings.Contains(out, "не роутер или Entware") {
+		t.Fatalf("degrade-текст без объяснения:\n%s", out)
+	}
+	if !strings.Contains(out, "требуется окно M1") {
+		t.Fatalf("ip6t_REDIRECT pending note missing:\n%s", out)
+	}
+}
+
+// Ядерные таблицы без filter — FAIL с вербальным вердиктом и подсказкой про
+// пустость дампа (ровно сценарий ADR-0002 п. 8).
+func TestDoctor_TC0_KernelNoFilter_FAIL(t *testing.T) {
+	deps := okDeps()
+	deps.procRead = func(string) (string, error) { return "nat\n", nil } // filter не загружен
+	out, code := doctorRun(t, deps)
+	if code != 1 || !strings.Contains(out, "юзерленд есть, ядро filter/nat: нет") ||
+		!strings.Contains(out, "нет filter") || !strings.Contains(out, "пустость дампа") {
+		t.Fatalf("kernel-without-filter must FAIL with verbal verdict (exit=%d):\n%s", code, out)
+	}
+}
+
+// Роутер с юзерлендом, но без /proc/net/ip6_tables_names — модуль ip6_tables
+// не загружен: FAIL (это НЕ degrade: механизм отсутствует).
+func TestDoctor_TC0_KernelFileMissing_OnRouter_FAIL(t *testing.T) {
+	deps := okDeps()
+	deps.procRead = func(string) (string, error) { return "", notExistErr("/proc/net/ip6_tables_names") }
+	out, code := doctorRun(t, deps)
+	if code != 1 || !strings.Contains(out, "ядро filter/nat: нет") || !strings.Contains(out, "ip6_tables не загружен") {
+		t.Fatalf("missing ip6_tables_names on a router must FAIL (exit=%d):\n%s", code, out)
+	}
+}
+
+// /opt/sbin/ip указывает вне /opt — системный busybox, не Entware: WARN со
+// сравнением путей (ADR-0002 п. 8 TC-0c).
+func TestDoctor_TC0_IPSystemBusybox_WARN(t *testing.T) {
+	deps := okDeps()
+	deps.linkTarget = func(string) (string, error) { return "/bin/busybox", nil }
+	out, code := doctorRun(t, deps)
+	if code != 0 || !strings.Contains(out, "ВНЕ /opt") || !strings.Contains(out, "/bin/busybox") {
+		t.Fatalf("system busybox must WARN with path evidence (exit=%d):\n%s", code, out)
+	}
+}
+
+// Entware-busybox: /opt/sbin/ip → /opt/bin/busybox, версию applet по -V не
+// отдаёт — берём первую строку самого busybox (фактура ADR-0002: busybox 1.37).
+func TestDoctor_TC0_IPEntwareBusybox_OK(t *testing.T) {
+	deps := okDeps()
+	deps.linkTarget = func(string) (string, error) { return "/opt/bin/busybox", nil }
+	deps.binVersion = func(path string, args ...string) (string, error) {
+		switch {
+		case path == "/opt/sbin/ip6tables":
+			return "ip6tables v1.4.21 (legacy)", nil
+		case path == "/opt/sbin/ip" && len(args) > 0 && args[0] == "-V":
+			return "", nil // busybox-ip -V не понимает — пустой вывод
+		case path == "/opt/bin/busybox":
+			return "BusyBox v1.37.0 (2024-01-01) built-in shell (ash)\nusage: ...", nil
+		}
+		return "", notExistErr(path)
+	}
+	out, code := doctorRun(t, deps)
+	if code != 0 || !strings.Contains(out, "→ /opt/bin/busybox: BusyBox v1.37.0") {
+		t.Fatalf("Entware busybox version must be reported (exit=%d):\n%s", code, out)
+	}
+}
+
+// Вывод doctor парсится: каждая строка данных — OK|WARN|FAIL + имя + деталь;
+// имена уникальны; exit-код согласован с числом FAIL.
+func TestDoctor_OutputParses(t *testing.T) {
+	out, code := doctorRun(t, okDeps())
+	rowRE := regexp.MustCompile(`^(OK|WARN|FAIL)\s+(\S[^\s]*(?: [^\s]+)*?)\s{2,}`)
+	failN, names, inTC0 := 0, map[string]bool{}, false
+	for _, line := range strings.Split(out, "\n") {
+		if line == "--- TC-0 / платформа ---" {
+			inTC0 = true
+			continue
+		}
+		m := rowRE.FindStringSubmatch(line)
+		if m == nil {
+			continue // шапка, подсказки, итог
+		}
+		if names[m[2]] {
+			t.Fatalf("дублирующееся имя проверки: %q", m[2])
+		}
+		names[m[2]] = true
+		if m[1] == "FAIL" {
+			failN++
+		}
+	}
+	// зелёный прогон: 6 базовых проверок + 4 проверки TC-0 = 10 строк-проверок
+	if len(names) != 10 {
+		t.Fatalf("parsed %d check rows, want 10:\n%s", len(names), out)
+	}
+	if !names["ip6tables"] || !names["ядро v6"] || !names["ip6t_REDIRECT"] || !names["ip (Entware)"] {
+		t.Fatalf("TC-0 rows not parsed as names:\n%s", out)
+	}
+	if inTC0 != true || failN != 0 || code != 0 {
+		t.Fatalf("green run: failN=%d code=%d (want 0/0), tc0 header seen=%v:\n%s", failN, code, inTC0, out)
 	}
 }
