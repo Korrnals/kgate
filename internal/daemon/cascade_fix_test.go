@@ -803,7 +803,9 @@ func TestEnsure_BackoffGateNoSleep(t *testing.T) {
 func TestProcStart_PidfileFailure_KillsProcess(t *testing.T) {
 	dir := t.TempDir()
 	m := &procManager{procs: []*proc{{
-		name: "sleeper", bin: "/bin/sleep", args: []string{"30"},
+		// /bin/sh — жёсткая зависимость самого демона (sh(), killAll-фильтр),
+		// гарантирована в любом образе, где демон вообще работает
+		name: "sleeper", bin: "/bin/sh", args: []string{"-c", "sleep 30"},
 		logfile: filepath.Join(dir, "l.log"),
 		pidfile: filepath.Join(dir, "no-such-dir", "x.pid"), // запись не удастся
 	}}}
@@ -815,14 +817,19 @@ func TestProcStart_PidfileFailure_KillsProcess(t *testing.T) {
 	// процесс снят: после reaper'а pid исчезает (kill(pid,0) → ESRCH);
 	// чтение ProcessState напрямую — гонка с reaper-горутиной
 	pid := p.cmd.Process.Pid
-	deadline := time.Now().Add(2 * time.Second)
+	// 10s-бюджет: под cgroup cpu-quota (k3s-под) reaper-горутина cmd.Wait()
+	// получает планирование заметно позже 2с — релиз-конвейер 2/2 красный
+	// в поде при зелёном локе. Семантика не ослаблена: процесс обязан
+	// умереть, растёт только бюджет ожидания.
+	start := time.Now()
+	deadline := start.Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, syscall.Signal(0)); err == syscall.ESRCH {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("процесс не снят после провала записи pidfile (сирота на каждом тике)")
+	t.Fatalf("процесс не снят за %v после провала записи pidfile (сирота на каждом тике)", time.Since(start))
 }
 
 // ---- P3-22: shQuote — sh-безопасные одинарные кавычки ----
