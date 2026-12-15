@@ -92,7 +92,7 @@ ADR-0002 п. 8: без doctor-проверки платформы G4-v6 пров
   значение tun.kill_switch (fillDefaults ставит ратифицированный strict
   на пустую секцию — поле у живого демона всегда заполнено);
   aaaa-режим `auto` показывается как
-  `auto (probe down → deny)` — v6-пробник придёт с kgate-009/011,
+  `deny (auto: probe down)` — v6-пробник придёт с kgate-009/011,
   fail-closed.
 
 #### config-gen sing-box tun-режима + KILLSWITCH-цепочки (kgate-009)
