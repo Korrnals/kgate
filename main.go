@@ -100,6 +100,12 @@ func defaultCfgPath() string {
 // routerCfgPath — путь рендера конфига на роутере (S99kgate serve -c).
 const routerCfgPath = "/opt/etc/kgate/kgate.yaml"
 
+// routerIptablesPath — гард исполнения rollback (волна 2 P3): без --print
+// скрипт идёт в локальный /bin/sh; отсутствие iptables = это не роутер —
+// RunE отказывает до исполнения. var — seam теста (подменяют на отсутствующий
+// путь).
+var routerIptablesPath = "/opt/sbin/iptables"
+
 // canonicalCfgPath is the canonical location WITHOUT the CWD fallback —
 // `config create` targets it so a fresh setup never lands in the CWD.
 func canonicalCfgPath() string {
@@ -354,10 +360,22 @@ func newRootCmd() *cobra.Command {
   с ноутбука:   kgate routes rollback --print | ssh router 'sh -s -'`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			script := daemon.RollbackScript(load())
+			// генерация при нечитаемом роутерном конфиге — громкий отказ
+			// (волна 2 P2): и для --print, и для исполнения — скрипт с
+			// молчаливо пропущенным шагом восстановления sing-box опасен.
+			script, err := daemon.RollbackScript(load())
+			if err != nil {
+				return fmt.Errorf("rollback: %w", err)
+			}
 			fmt.Print(script)
 			if rollbackPrint {
 				return nil
+			}
+			// router-guard (волна 2 P3): без --print скрипт исполняется
+			// ЛОКАЛЬНО; отсутствие /opt/sbin/iptables = это не роутер (ноутбук)
+			// — громкий отказ вместо прострела ошибок по всем вербам.
+			if _, err := os.Stat(routerIptablesPath); err != nil {
+				return fmt.Errorf("это не роутер (%s отсутствует) — исполнение rollback отклонено; с ноутбука: kgate routes rollback --print | ssh router 'sh -s -'", routerIptablesPath)
 			}
 			fmt.Println("=== исполнение (/bin/sh на этом хосте) ===")
 			runner := exec.Command("/bin/sh", "-s")

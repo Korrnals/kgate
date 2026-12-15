@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -216,6 +217,11 @@ type routeEngine struct {
 	stopOnce  sync.Once
 	eventCh   chan struct{}
 	watchStop func()
+	// stopping + mu — SIGTERM × rebuild (волна 2 P3): stopping отсекает apply,
+	// mu сериализует rebuild с Stop() — gracefulRestore зовёт Stop ДО
+	// iptables-restore, и ни один apply не уложит правила ПОСЛЕ restore.
+	stopping atomic.Bool
+	mu       sync.Mutex
 }
 
 // execFailed — поверхность отказа sh-раннера (префикс "ERR(...)" из sh());
@@ -241,8 +247,13 @@ func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
 // routesStart — ЕДИНСТВЕННАЯ точка вызова route-engine из жизненного цикла
 // демона (ADR-0002 п. 5–6): apply при старте + цикл пересборки (тик
 // супервизора + netlink-события). Легаси-конфиг — zero-op внутри Start.
+// Движок сохраняется в d.routeEng (волна 2 P3): gracefulRestore зовёт
+// e.Stop() ДО iptables-restore. Вызывается до установки signal-handler —
+// запись видна сигнальной горутине без гонки.
 func (d *Daemon) routesStart(logger func(string), interval time.Duration) {
-	newRouteEngine(d.cfg, d.ndm).Start(logger, interval)
+	e := newRouteEngine(d.cfg, d.ndm)
+	d.routeEng = e
+	e.Start(logger, interval)
 }
 
 // hotspotSegments — резолв сегментов через живой `show ip hotspot` (одна
@@ -301,13 +312,20 @@ func (e *routeEngine) Start(logger func(string), interval time.Duration) {
 	go e.loop(logger, interval)
 }
 
-// Stop — остановка цикла (тесты; в проде демон живёт до выхода процесса).
+// Stop — остановка цикла + stopping-гейт (волна 2 P3, SIGTERM × rebuild):
+// stopping запрещает НОВЫЕ apply, mu-ожидание дожидается in-flight rebuild
+// (он выйдет по гейту в applyPlan либо завершится до Stop) — после возврата
+// Stop ни один apply не может уложить правила ПОСЛЕ iptables-restore
+// gracefulRestore (restore идёт СТРОГО после Stop). Идемпотентен.
 func (e *routeEngine) Stop() {
+	e.stopping.Store(true)
 	e.stopOnce.Do(func() {
 		if e.stopCh != nil {
 			close(e.stopCh)
 		}
 	})
+	e.mu.Lock()
+	e.mu.Unlock()
 }
 
 func (e *routeEngine) loop(logger func(string), interval time.Duration) {
@@ -349,16 +367,22 @@ func (e *routeEngine) loop(logger func(string), interval time.Duration) {
 // был zero-op и артефакты tun-режима после перехода конфига в легаси жили
 // вечно).
 func (e *routeEngine) rebuild(logger func(string)) {
+	if e.stopping.Load() {
+		return // сигнал завершения получен: rebuild/apply больше не делаем (волна 2 P3)
+	}
+	e.mu.Lock() // сериализация с Stop(): in-flight rebuild дожидается gracefulRestore
+	defer e.mu.Unlock()
 	if len(e.cfg.Tun.Segments) == 0 {
 		n, fail := e.applyPlan(routePlan{}, logger)
 		if fail {
 			e.warnOnce(logger, "downgrade", "routes: downgrade: часть вербов отклонена — повтор на следующем тике")
-			return
-		}
-		if n > 0 {
+		} else if n > 0 {
 			e.clearWarn("downgrade")
 			logger(fmt.Sprintf("routes: downgrade: снято артефактов tun-режима: %d (конфиг легаси — правила/таблицы 7850/7900/8000/5401-5404)", n))
 		}
+		// волна 2 P2: после sweep'а правил — призраки KILLSWITCH4/6 (цепочки
+		// переживают kill -9 в iptables и tunTick легаси-путь их не трогает).
+		e.downgradeKillChains(logger)
 		return
 	}
 	// Деградация без tun (utkg создаёт sing-box, kgate-009): правила не
@@ -396,6 +420,31 @@ func (e *routeEngine) killSwitch() string {
 		return model.KillSwitchBackup
 	}
 	return model.KillSwitchStrict
+}
+
+// downgradeKillChains — призраки KILLSWITCH4/6 в downgrade-режиме (волна 2
+// P2): kill -9 в tun-режиме оставляет supervisor-цепочки в iptables (они
+// переживают смерть демона по построению, kgate-009), владелец перевёл конфиг
+// в легаси, S99kgate start — демон в downgrade-пути обязан их снять. Контракт:
+// после sweep'а правил листинги `iptables -S KILLSWITCH4` / `ip6tables -S
+// KILLSWITCH6` непусты → ОДИН прогон killswitchRemoveScript (идемпотентное
+// снятие: -D/-F/-X с 2>/dev/null) + log-once «сняты kill-цепочки tun-эпохи».
+// Листинг пуст (цепочек нет / iptables не на хосте) — молча, zero-op.
+// Отказ прогона — громкий warnOnce, повтор на следующем тике.
+func (e *routeEngine) downgradeKillChains(logger func(string)) {
+	s4 := strings.TrimSpace(e.run("/opt/sbin/iptables -t filter -S " + ksChain4 + " 2>/dev/null"))
+	s6 := strings.TrimSpace(e.run("/opt/sbin/ip6tables -t filter -S " + ksChain6 + " 2>/dev/null"))
+	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") {
+		e.clearWarn("ksghost")
+		return // призраков нет: легаси-хост или цепочки уже сняты — молча
+	}
+	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
+	if execFailed(out) {
+		e.warnOnce(logger, "ksghost", "routes: downgrade: снятие kill-цепочек tun-эпохи не удалось ("+firstLine(out)+") — повтор на следующем тике")
+		return
+	}
+	e.clearWarn("ksghost")
+	e.warnOnce(logger, "ksghost-done", "routes: downgrade: сняты kill-цепочки tun-эпохи (KILLSWITCH4/6 пережили kill -9 tun-режима)")
 }
 
 func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }
@@ -857,6 +906,15 @@ func (e *routeEngine) applyPlan(plan routePlan, logger func(string)) (int, bool)
 	if len(verbs) == 0 {
 		return 0, false
 	}
+	// stopping-гейт (волна 2 P3, SIGTERM × rebuild): сигнал пришёл ПОСЛЕ
+	// discovery/dispatch — мутирующий batch не укладываем (правила поверх
+	// restore запрещены). gracefulRestore зовёт Stop() (stopping + mu-wait)
+	// ДО iptables-restore, поэтому apply, УЖЕ начавшийся до Stop, завершается
+	// до restore; здесь отсекается только ещё-не-начавшийся.
+	if e.stopping.Load() {
+		e.warnOnce(logger, "stopping", "routes: сигнал завершения посреди rebuild — apply отменён (правила после restore не укладываются)")
+		return 0, false
+	}
 	// Маркер отказа — после каждого верба: отказ громок и адресен, скрипт
 	// доезжает до конца (без set -e), итог — честный fail на этом проходе.
 	var b strings.Builder
@@ -881,7 +939,7 @@ func (e *routeEngine) applyPlan(plan routePlan, logger func(string)) (int, bool)
 // intent-механика уважается: скрипт объявляет своё действие как intent=up,
 // чтобы живой демон не принял подъём за внешний тумблер и не перевернул
 // намерение владельца.
-func (e *routeEngine) rollbackScript() string {
+func (e *routeEngine) rollbackScript() (string, error) {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# kgate rollback: выход из tun data-path (ADR-0002 п.5-6, kgate-008).\n")
@@ -901,8 +959,11 @@ func (e *routeEngine) rollbackScript() string {
 	// tun-хозяйством — они переживают смерть демона в iptables.
 	b.WriteString(killswitchRemoveScript())
 	// легаси sing-box конфиг: tun-инбаунд → redirect-in (ре-генерация
-	// легаси-пути configgen), правила-матрицы вычищены.
-	rollbackSingBoxSwap(&b, e.cfg.Daemon.SingBoxBin, e.cfg.Daemon.SingBoxConfig)
+	// легаси-пути configgen), правила-матрицы вычищены. Нечитаемый роутерный
+	// путь на ГЕНЕРАЦИИ — громкий отказ (волна 2 P2), не молчаливый пропуск.
+	if err := rollbackSingBoxSwap(&b, e.cfg.Daemon.SingBoxBin, e.cfg.Daemon.SingBoxConfig); err != nil {
+		return "", err
+	}
 	// intent-механика: объявляем действие (восстановление) как intent=up —
 	// flapSelfHeal живого демона не должен переписать подъём на down.
 	b.WriteString("echo up > /opt/etc/kgate/intent\n")
@@ -919,19 +980,49 @@ func (e *routeEngine) rollbackScript() string {
 	for _, seg := range vpnSegs {
 		fmt.Fprintf(&b, "/bin/ndmc -c \"policy %s %s\"\n", seg, policy.PolicyVPN)
 	}
-	// dns.aaaa=deny: восстанавливаем deny-форму DNS-цепочки штатным
-	// генератором демона (тот же верб-набор, что при старте демона).
+	// dns.aaaa=deny (волна 2 P2, rollback-хвост): deny-REDIRECT правилен
+	// ТОЛЬКО при живом демоне — фильтр обязан СЛУШАТЬ, иначе REDIRECT в
+	// пустоту = чёрная дыра LAN DNS. Демон жив — REDIRECT-форма (демон
+	// поднимет и держит фильтр); мёртв (rollback после kill -9) —
+	// direct-DNAT S99-стиля: host/dns_filter_listen парсит САМ СКРИПТ
+	// (исполняется на роутере, yaml там есть).
+	b.WriteString("if pgrep -x kgate >/dev/null 2>&1 || pidof kgate >/dev/null 2>&1; then\n")
 	b.WriteString(dnsFilterIptablesScript(portOfListen(e.cfg.Daemon.DNSFilterListen), dnsUpstreamPort))
+	b.WriteString("\nelse\n")
+	b.WriteString(rollbackDirectDNSScript())
+	b.WriteString("\nfi\n")
 	b.WriteString("\n")
 	b.WriteString("echo rollback-done\n")
-	return b.String()
+	return b.String(), nil
+}
+
+// routerYamlPath — путь рендера конфига на роутере (S99kgate serve -c);
+// rollback-скрипт исполняется на роутере и парсит его сам (CLI-двойник —
+// main.routerCfgPath; держать синхронно).
+const routerYamlPath = "/opt/etc/kgate/kgate.yaml"
+
+// rollbackDirectDNSScript — direct-DNAT-форма DNS-цепочки для rollback-скрипта
+// при мёртвом демоне (волна 2 P2): цель — собственный DNS-прокси роутера
+// (host из kgate.yaml при IP-форме, фолбэк wanDNS), listen-порт —
+// dns_filter_listen (фолбэк 5399). sed-морфология парсинга — та же, что в
+// S99kgate stop-ветке (порты дублируются shell-ом по необходимости). Мутирующие
+// вербы с маркерами KGATE_FAIL, идемпотентные пробы 2>/dev/null — та же
+// дисциплина, что dnsDirectIptablesScript (каскад P1).
+func rollbackDirectDNSScript() string {
+	return "ROUTER_IP=$(sed -n 's/^[[:space:]]*host:[[:space:]]*\"\\{0,1\\}\\([0-9][0-9.]*\\)\"\\{0,1\\}[[:space:]]*$/\\1/p' " + routerYamlPath + " 2>/dev/null | head -n 1)\n" +
+		`case "$ROUTER_IP" in ''|*[!0-9.]*) ROUTER_IP="` + wanDNS + `" ;; esac
+LISTEN_PORT=$(sed -n 's/^[[:space:]]*dns_filter_listen:[[:space:]]*"\{0,1\}\([^":]*\):\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\2/p' ` + routerYamlPath + ` 2>/dev/null | head -n 1)
+case "$LISTEN_PORT" in ''|*[!0-9]*) LISTEN_PORT="5399" ;; esac
+` + dnsDirectIptablesBody("${ROUTER_IP}", "${LISTEN_PORT}", dnsUpstreamPort)
 }
 
 // RollbackScript — экспортированная точка генерации rollback-скрипта (CLI
 // `kgate routes rollback`; одна точка отката M1, ADR-0002 п.5-6). Скрипт
 // исполняется НА РОУТЕРЕ (ip/ndmc/iptables/sing-box) — CLI печатает его и
-// запускает локальным /bin/sh.
-func RollbackScript(cfg *model.Config) string {
+// запускает локальным /bin/sh. Генерация при нечитаемом роутерном конфиге —
+// громкий отказ (волна 2 P2): скрипт с молчаливо пропущенным шагом
+// восстановления sing-box опаснее отказа генерации.
+func RollbackScript(cfg *model.Config) (string, error) {
 	e := &routeEngine{cfg: cfg, ipBin: ipBinFor(), warned: map[string]bool{}}
 	return e.rollbackScript()
 }
@@ -940,38 +1031,50 @@ func RollbackScript(cfg *model.Config) string {
 // sing-box (tun-инбаунд снят, redirect-in :1081 возвращён, правила-матрицы
 // вычищены — legacySingBoxConfig, каскад P1). Текущий конфиг читается на
 // ГЕНЕРАЦИИ скрипта и встраивается quoted-heredoc'ом (JSON — sh-безопасный
-// контент); check до подмены, отказ check мусор не оставляет. Конфиг нечитаем
-// → громкий echo, шаг пропущен (rollback всё равно снимает правила/цепочки —
-// трафик идёт напрямую; движок остаётся в tun-форме без маршрутизации).
-func rollbackSingBoxSwap(b *strings.Builder, singBoxBin, configPath string) {
+// контент); check до подмены, отказ check мусор не оставляет.
+//
+// Волна 2 P2: конфиг пуст/нечитаем НА ГЕНЕРАЦИИ — error наверх (CLI отвалится
+// громко с подсказкой), не молчаливый echo в скрипте: молча-пропущенный шаг
+// оставил бы роутер в tun-форме под видом отката. Легаси-форма не собирается
+// из ЧИТАЕМОГО конфига — честный echo в скрипте (файл может измениться на
+// роутере между генерацией и исполнением; rollback правил/цепочек всё равно
+// полон — трафик идёт напрямую). Волна 2 P2 (rollback-хвост): killall -9
+// sing-box ТОЛЬКО после успешных check+mv — отказ swap не убивает движок;
+// финальные echo честные (статус каждого шага).
+func rollbackSingBoxSwap(b *strings.Builder, singBoxBin, configPath string) error {
 	if configPath == "" {
-		b.WriteString("echo \"KGATE_ROLLBACK: singbox_config не задан в конфиге — легаси-конфиг не восстанавливаю\"\n")
-		return
+		return fmt.Errorf("singbox_config не задан в конфиге — легаси-конфиг sing-box не восстановить (поправь конфиг: секция daemon)")
 	}
 	cur, err := os.ReadFile(configPath)
 	if err != nil {
-		fmt.Fprintf(b, "echo \"KGATE_ROLLBACK: текущий конфиг %s не читается (%v) — легаси-конфиг не восстанавливаю\"\n", configPath, err)
-		return
+		return fmt.Errorf("роутерный конфиг %s не читается на хосте генерации (%v) — скрипт молча пропустил бы шаг восстановления; запускать на роутере либо использовать --print с живым роутерным путём", configPath, err)
 	}
 	legacy, err := legacySingBoxConfig(cur)
 	if err != nil {
 		fmt.Fprintf(b, "echo \"KGATE_ROLLBACK: легаси-конфиг не собирается (%v) — шаг пропущен\"\n", err)
-		return
+		return nil
 	}
 	newPath := configPath + ".rollback"
 	fmt.Fprintf(b, "cat > %s <<'KGATE_ROLLBACK_EOF'\n", shQuote(newPath))
 	b.Write(legacy)
 	b.WriteString("KGATE_ROLLBACK_EOF\n")
 	fmt.Fprintf(b, "if %s check -c %s >/dev/null 2>&1; then\n", shQuote(singBoxBin), shQuote(newPath))
-	fmt.Fprintf(b, "  mv %s %s && echo \"KGATE_ROLLBACK: легаси-конфиг восстановлен\"\n", shQuote(newPath), shQuote(configPath))
+	fmt.Fprintf(b, "  if mv %s %s; then\n", shQuote(newPath), shQuote(configPath))
+	b.WriteString("    echo \"KGATE_ROLLBACK: легаси-конфиг восстановлен\"\n")
+	// перезапуск движка ТОЛЬКО после успешной подмены (волна 2 P2): отказ
+	// swap не убивает живой tun-движок. При живом демоне supervisor сам
+	// поднимет sing-box с новым конфигом; при остановленном — S99kgate start.
+	b.WriteString("    killall -9 sing-box 2>/dev/null\n")
+	b.WriteString("    echo \"KGATE_ROLLBACK: движок перезапущен с легаси-конфигом (или поднимет S99kgate)\"\n")
+	b.WriteString("  else\n")
+	fmt.Fprintf(b, "    rm -f %s\n", shQuote(newPath))
+	b.WriteString("    echo \"KGATE_ROLLBACK: mv не удался — файл не заменён, движок НЕ убит (tun-инбаунд сохранён; правила/цепочки уже сняты — трафик напрямую)\"\n")
+	b.WriteString("  fi\n")
 	b.WriteString("else\n")
 	fmt.Fprintf(b, "  rm -f %s\n", shQuote(newPath))
-	b.WriteString("  echo \"KGATE_ROLLBACK: sing-box check отверг легаси-конфиг — файл не заменён\"\n")
+	b.WriteString("  echo \"KGATE_ROLLBACK: sing-box check отверг легаси-конфиг — файл не заменён, движок НЕ убит (текущий tun-конфиг работает дальше)\"\n")
 	b.WriteString("fi\n")
-	// перезапуск движка: при живом демоне supervisor сам поднимет sing-box с
-	// новым конфигом; при остановленном — S99kgate start.
-	b.WriteString("killall -9 sing-box 2>/dev/null\n")
-	b.WriteString("echo \"KGATE_ROLLBACK: движок перезапущен с легаси-конфигом (или поднимет S99kgate)\"\n")
+	return nil
 }
 
 // netlinkWatch — подписка на RTM_NEWADDR/RTM_DELADDR (IPv4+IPv6 ifaddr

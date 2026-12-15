@@ -86,6 +86,11 @@ type Daemon struct {
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
+	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
+	// gracefulRestore зовёт Stop() (stopping-гейт + mu-wait) ДО
+	// iptables-restore — SIGTERM посреди rebuild не укладывает правила после
+	// restore. nil до routesStart (тесты конструируют демон без движка).
+	routeEng *routeEngine
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -269,6 +274,10 @@ type proc struct {
 	nextRetryAt time.Time     // МЕНЬШЕ которого спавн отложен (каскад P3: вместо Sleep, блокировавшего весь тик до 5 минут)
 	lastStart   time.Time     // момент последнего успешного спавна (crash-loop детект)
 	fastDeaths  int           // подряд умерших в течение тика после старта
+	// deferLoggedFor — «спавн отложен до HH:MM:SS» залогирован для ЭТОГО окна
+	// (волна 2 P3): каждый тик в том же backoff-окне молчит; новое окно
+	// (новое nextRetryAt) шумит один раз.
+	deferLoggedFor time.Time
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -374,8 +383,14 @@ func (m *procManager) ensure() []string {
 		// (dns-rules/pins/tun) до 5 минут на каждый crash-loop тик.
 		if !p.nextRetryAt.IsZero() {
 			if now := time.Now(); now.Before(p.nextRetryAt) {
-				report = append(report, fmt.Sprintf("%s: мёртв — спавн отложен до %s (crash-loop backoff)",
-					p.name, p.nextRetryAt.Format("15:04:05")))
+				// log-once per окно (волна 2 P3): один и тот же «отложен до
+				// HH:MM:SS» не повторяется каждый тик; новое окно (новый
+				// nextRetryAt после crash-loop/START ERR) логируется один раз.
+				if !p.deferLoggedFor.Equal(p.nextRetryAt) {
+					p.deferLoggedFor = p.nextRetryAt
+					report = append(report, fmt.Sprintf("%s: мёртв — спавн отложен до %s (crash-loop backoff)",
+						p.name, p.nextRetryAt.Format("15:04:05")))
+				}
 				continue
 			}
 			p.nextRetryAt = time.Time{}
@@ -519,17 +534,25 @@ echo dns-rules-applied`
 // поведения. Снятие OUTPUT-правила — по РЕАЛЬНОМУ listen-порту конфига
 // (каскад P2, Code-F4: прежний portOfListenDefault снимал правило с чужим
 // портом при кастомном dns_filter_listen — deny-артефакт переживал restore).
-func (d *Daemon) dnsDirectIptablesScript(upstreamPort string) string {
-	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
+// dnsDirectIptablesBody — тело direct-формы (DNAT на targetIP): общий
+// билдер для restore-пути демона (dnsDirectIptablesScript, target известен
+// на генерации) и rollback-скрипта при мёртвом демоне (rollbackDirectDNSScript
+// в routes.go, target парсит сам sh — переменные ${ROUTER_IP}/${LISTEN_PORT}).
+func dnsDirectIptablesBody(targetIP, listenPort, upstreamPort string) string {
 	return `/opt/sbin/iptables -t nat -N SBREDIRECT 2>/dev/null
 /opt/sbin/iptables -t nat -F SBREDIRECT || echo "KGATE_FAIL:0"
-/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + ` || echo "KGATE_FAIL:1"
-/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + d.dnsRedirectIP() + ` || echo "KGATE_FAIL:2"
-/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + lp + ` 2>/dev/null
+/opt/sbin/iptables -t nat -A SBREDIRECT -p udp --dport 53 -j DNAT --to-destination ` + targetIP + ` || echo "KGATE_FAIL:1"
+/opt/sbin/iptables -t nat -A SBREDIRECT -p tcp --dport 53 -j DNAT --to-destination ` + targetIP + ` || echo "KGATE_FAIL:2"
+/opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport ` + upstreamPort + ` -j REDIRECT --to-ports ` + listenPort + ` 2>/dev/null
 /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
 /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT || echo "KGATE_FAIL:3"
 ` + sbredir6Block + `
 echo dns-rules-applied`
+}
+
+func (d *Daemon) dnsDirectIptablesScript(upstreamPort string) string {
+	lp := portOfListen(d.cfg.Daemon.DNSFilterListen)
+	return dnsDirectIptablesBody(d.dnsRedirectIP(), lp, upstreamPort)
 }
 
 // iptablesApplyDirect — restore-путь (SIGTERM, фолбэк bind-ошибки).
@@ -1399,6 +1422,13 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	d.stopping.Store(true)
 	d.tickMu.Lock() // дождаться завершения текущего тика; новые тики выходят по stopping
 	d.tickMu.Unlock()
+	// route-engine: stopping-гейт + mu-wait (волна 2 P3) — in-flight rebuild
+	// отменяется/завершается ДО restore; после Stop новые apply невозможны,
+	// SIGTERM посреди rebuild не укладывает правила 7850/7900/8000 после
+	// restore.
+	if e := d.routeEng; e != nil {
+		e.Stop()
+	}
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()
 	}

@@ -637,12 +637,35 @@ func TestRouteEngineHotspotDown(t *testing.T) {
 // Rollback-скрипт: полный набор вербов (7850/7900/8000 v4+v6, flush 5401-5404,
 // Proxy0 up, re-bind VPN-сегментов, aaaa=deny, intent=up), детерминированный.
 func TestRouteEngineRollbackScript(t *testing.T) {
+	// читаемый tun-конфиг (генерация обязана иметь живой роутерный путь —
+	// волна 2 P2) — общий для happy-path и heredoc-ассертов
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	tunCfg, err := buildTunSingBoxConfig(skel, []tunSegmentInput{{
+		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
+		IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct",
+	}})
+	if err != nil {
+		t.Fatalf("tun-конфиг: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, tunCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
+	cfg.Daemon.SingBoxConfig = cfgPath
 	cfg.Policies.Segments = map[string]string{"Home": policy.PolicyVPN, "Guest": policy.PolicyNoVPN}
 	cfg.Policies.IPv6.Mode = model.IPv6Block
 	e := testEngine(cfg, newFakeIP())
 
-	s := e.rollbackScript()
+	s, err := e.rollbackScript()
+	if err != nil {
+		t.Fatalf("rollbackScript: %v", err)
+	}
 	for _, want := range []string{
 		"rule del pref 7850",
 		"rule del pref 7900",
@@ -676,42 +699,29 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	if !strings.Contains(s, "echo up > /opt/etc/kgate/intent") {
 		t.Error("intent-механика не уважена: скрипт должен объявить intent=up")
 	}
-	if s != e.rollbackScript() {
+	sAgain, err := e.rollbackScript()
+	if err != nil {
+		t.Fatalf("rollbackScript (повтор): %v", err)
+	}
+	if s != sAgain {
 		t.Error("rollback-скрипт недетерминирован")
 	}
 
-	// легаси sing-box конфиг (каскад P1): конфиг нечитаем → громкий echo, шаг
-	// честно пропущен
-	if !strings.Contains(s, "не читается") {
-		t.Error("rollback: нечитаемый singbox_config не дал громкого echo")
+	// нечитаемый роутерный путь — ГРОМКИЙ ОТКАЗ генерации (волна 2 P2): не
+	// молчаливый echo «шаг пропущен» в скрипте
+	badCfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
+	badCfg.Daemon.SingBoxConfig = filepath.Join(dir, "no-such.json")
+	sBad, genErr := testEngine(badCfg, newFakeIP()).rollbackScript()
+	if genErr == nil {
+		t.Errorf("rollback: нечитаемый singbox_config обязан отказывать генерацию (волна 2 P2), скрипт: %.200s", sBad)
 	}
 
-	// читаемый tun-конфиг → скрипт встраивает легаси-форму (redirect-in)
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
-	if err != nil {
-		t.Fatalf("шаблон: %v", err)
-	}
-	tunCfg, err := buildTunSingBoxConfig(skel, []tunSegmentInput{{
-		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
-		IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct",
-	}})
-	if err != nil {
-		t.Fatalf("tun-конфиг: %v", err)
-	}
-	if err := os.WriteFile(cfgPath, tunCfg, 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg2 := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
-	cfg2.Daemon.SingBoxConfig = cfgPath
-	e2 := testEngine(cfg2, newFakeIP())
-	s2 := e2.rollbackScript()
+	// heredoc: скрипт встраивает легаси-форму (redirect-in)
 	legacy, err := legacySingBoxConfig(tunCfg)
 	if err != nil {
 		t.Fatalf("легаси-конфиг: %v", err)
 	}
-	if !strings.Contains(s2, string(legacy)) {
+	if !strings.Contains(s, string(legacy)) {
 		t.Error("rollback не встроил легаси-конфиг (redirect-in) heredoc'ом")
 	}
 	for _, want := range []string{
@@ -720,11 +730,11 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 		"check -c",            // check до подмены
 		"killall -9 sing-box", // перезапуск движка
 	} {
-		if !strings.Contains(s2, want) {
+		if !strings.Contains(s, want) {
 			t.Errorf("rollback sing-box swap без %q", want)
 		}
 	}
-	if strings.Contains(s2, `"type": "tun"`) {
+	if strings.Contains(s, `"type": "tun"`) {
 		t.Error("легаси-конфиг rollback содержит tun-инбаунд")
 	}
 }

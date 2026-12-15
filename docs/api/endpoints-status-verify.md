@@ -66,7 +66,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `stack` | активный стек: `proxy0` / `fallback` (ndm Proxy0 недоступен — iptables REDIRECT, mipsel-платформа) |
 | `pins` | route-pins: ожидаются `pins: 2` или больше |
 | `dns_rules` | счётчик правил `dpt:53` в цепочке SBREDIRECT (универсален для обеих форм — DNAT и REDIRECT-фильтр) |
-| `aaaa` | режим dns.aaaa: `allow` \| `deny (filter running)` \| `deny (filter DEAD)` \| `auto (probe down → deny)` — v6-пробника ещё нет, auto фактически = deny (окно M1) |
+| `aaaa` | режим dns.aaaa: `allow` \| `deny (filter running)` \| `deny (filter DEAD)` \| `deny (auto: probe down)` — v6-пробника ещё нет, auto фактически = deny (окно M1) |
 | `mode` | режим движка: `Rule` / `Global` / `unknown` |
 | `uptime` | аптайм роутера в секундах |
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
