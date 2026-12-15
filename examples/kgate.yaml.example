@@ -33,16 +33,45 @@ daemon:                  # секция для `kgate serve` (на роутер�
 # kgate apply применяет их идемпотентно после ndm-стадии (только недостающие
 # вербы), kgate destroy снимает перед удалением политик.
 # Ключ segments = ndm-имя интерфейса РОВНО как в running-config
-# (`policy Home VPN`), НЕ description («WLAN»). Разрешены VPN|NO-VPN:
+# (`policy Home VPN`), НЕ description («WLAN»). Разрешены VPN|NO-VPN|none
+# («none» = снять привязку; значение lowercase — канон internal/policy):
 # VPN → объект «VPN» («Туннель - весь трафик идет через VPN»),
 # NO-VPN → объект «NO-VPN» («Напрямую - …»).
+# Сегмент можно задать ОБЪЕКТОМ с осями маршрутизации (ADR-0002,
+# пятиосевая матрица). Оси на устройстве — только protocols/split/ru,
+# ключа ipv6 у устройства НЕТ (минимальная единица v6 — сегмент).
+# Валидация отвергает конфликты: оси routing с NO-VPN/none, ru при
+# split: off. Трафиковая семантика осей спит до активации tun data-path —
+# конфиг разбирается и валидируется уже сейчас.
 # policies:
+#   ipv6:
+#     mode: block          # block (дефолт = как сегодня) | tunnel
 #   segments:
-#     Home: VPN
+#     Home: VPN            # строковая форма = policy, остальные оси — дефолты
+#     Bridge1:             # объектная форма — оси явно
+#       policy: VPN
+#       ipv6: inherit      # inherit (наследовать глобальный mode) | tunnel | block
+#       protocols: all     # all | tcp | udp
+#       split: geo         # geo (RU-класс по оси ru) | off (всё в tun)
+#       ru: direct         # direct (домашний IP) | tunnel (выход через туннель)
 #     Bridge2: NO-VPN
 #   devices:
 #     - mac: "54:AE:BC:9C:DE:BF"
 #       policy: NO-VPN
+#       protocols: tcp     # оверрайды узла: protocols/split/ru
+#       split: geo
+#       ru: tunnel
+
+# --- tun: data-path sing-box (ADR-0002, спит до активации) ------------------
+# Секции нет — поведение байт-в-байт как раньше. Поля парсятся и
+# валидируются; включение сегментов в tun и kill-switch заработают волной
+# активации. Детали: docs/adr/0002-ipv6-dual-stack-tun-data-path.md.
+# tun:
+#   segments:              # ndm-имена сегментов в tun data-path
+#     - Home
+#   kill_switch: strict    # strict (дефолт, fail-closed: unreachable) |
+#                          # backup (правило → ndm-таблица ISP, утечка
+#                          # домашнего IP документирована)
 
 # --- dns: декларативные статические dns-записи (1.10.0) ---------------------
 # kgate apply применяет их идемпотентно после policies-стадии (дельта по живому
@@ -53,12 +82,14 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   hosts:
 #     nas.abyss.lab: 192.168.1.10
 #     vpn.abyss.lab: 203.0.113.10
-#   aaaa: deny # 1.11.0: фильтр AAAA-ответов для LAN (роутер без глобального v6:
-#              # клиенты на AAAA виснут). Пустой NOERROR на AAAA, остальное —
-#              # ретрансляция на upstream. Стойкость: fail-open при bind-ошибке,
-#              # рестарт супервизором, restore direct-DNAT при SIGTERM и в S99 stop.
+#   aaaa: deny # 1.12.0: allow|deny|auto. deny — фильтр AAAA-ответов для LAN
+#              # (роутер без глобального v6: клиенты на AAAA виснут). Пустой
+#              # NOERROR на AAAA, остальное — ретрансляция на upstream.
+#              # auto спит как deny до v6-пробника (окно M1). Стойкость:
+#              # fail-open при bind-ошибке, рестарт супервизором, restore
+#              # direct-DNAT при SIGTERM и в S99 stop.
 #
-# --- daemon.dns_filter_listen (1.11.0) ---------------------------------------
+# --- daemon.dns_filter_listen (1.12.0) ---------------------------------------
 # Слушающий адрес DNS-фильтра AAAA (только при dns.aaaa: deny).
 # daemon:
 #   dns_filter_listen: ":5399"

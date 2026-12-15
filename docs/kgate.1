@@ -1,5 +1,5 @@
 .\" kgate(1) man page — rendered by `kgate man` or `man ./kgate.1`
-.TH KGATE 1 "November 2026" "kgate 1.5.0" "User Commands"
+.TH KGATE 1 "December 2026" "kgate 1.12.0" "User Commands"
 .SH NAME
 kgate \- единая утилита управления VPN\-стеком на роутерах Netcraze/Keenetic:
 демон\-супервизор на роутере + mTLS\-клиент + деплойер
@@ -65,7 +65,28 @@ running\-config (остатки = шаг ✗ и код выхода 1).
 .TP
 .B status | verify
 статус стека через mTLS API / батарея проверок (демон + socks\-тест
-выходного IP через туннель).
+выходного IP через туннель). JSON статуса несёт все поля демона, включая
+новые \fBaaaa\fR / \fBtun\fR / \fBkill_switch\fR (ADR\-0002, спят до
+активации): словарь значений — docs/api/endpoints\-status\-verify.md.
+.TP
+.B doctor
+самодиагностика на роутере (read\-only): версия демона vs бинарник,
+egress\-проба через socks, TLS/SAN серта сервера, dry\-прогон декларативных
+планов, логин\-страница панели. Блок «TC\-0 / платформа» (ADR\-0002, всё
+только\-чтение): юзерленд ip6tables (\fIip6tables \-V\fR), ядерная поддержка
+filter/nat (/proc/net/ip6_tables_names), Entware\-путь /opt/sbin/ip;
+ip6t_REDIRECT — только fail\-loud пометка «требуется окно M1», мутационную
+пробу doctor на живом роутере не делает. FAIL\-строки с подсказкой, exit 1
+при проблемах; вне роутера проверки деградируют в WARN без влияния на
+exit\-код.
+.TP
+.B udp-smoke
+круговой UDP\-тест релея (гейт деплоя kgate\-004): идёт путём LAN\-клиентов
+— cmd=5 (диалект ndm) → датаграмма в control\-конн → DNS\-запрос через
+sing\-box и туннель → ответ кадром; ненулевой rc = UDP data\-path мёртв
+(автооткат деплоера). Опции: \fB\-\-addr\fR (адрес SOCKS\-релея, дефолт
+127.0.0.1:1090), \fB\-\-dns\fR (резолвер, дефолт 77.88.8.8),
+\fB\-\-rfc\fR (нога RFC 1928 §7 вместо ndm\-диалекта), \fB\-\-timeout\fR.
 .TP
 .B toggle <on|off>
 тумблер HYST VPN (Proxy0 up/down).
@@ -80,6 +101,19 @@ hostname/ip/mac/сегмент/политика), \fBdevices\fR, \fBsegments\fR,
 \fBall\-vpn\fR (все активные устройства в туннель),
 \fBall\-direct\fR (снять все привязки). Привязка устройства перекрывает
 сегментную; изменения сохраняются в ndm (save).
+.TP
+.B subscribe add <url> | update | remove | status
+подписка провайдера вместо статического конфига: base64 URI\-лист (vless
+включая Reality/flow, hysteria2, trojan, shadowsocks) или готовый sing\-box
+JSON разбираются в outbounds с селектором и применяются на роутер — свои
+инбаунды и RU\-сплит kgate сохраняются. Фид и все редиректы — только https
+(тот же host, до 10 переходов). Для mipsle\-сборок (движок без QUIC) вырежьте
+протоколы подписки: yaml \fIsubscription.drop_protocols\fR.
+.TP
+.B routes rollback
+откат route\-артефактов супервизора tun (ADR\-0002 route\-engine, семантика
+спит до активации): снимает правила 7850/7900/8000 и таблицы 5401–5404 —
+ручная очистка остатков после дрейфа/аварии.
 .TP
 .B ruexit <on|off>
 RU\-анонимизация: on = global, off = rule (нужен серверный RU\-rule).
@@ -102,10 +136,14 @@ RU\-анонимизация: on = global, off = rule (нужен серверн
 \fI~/.kgate/kgate.yaml\fR; если его нет, но есть \fI./kgate.yaml\fR — берётся он.
 .SH ТРЕБОВАНИЯ
 Роутер: Netcraze/Keenetic aarch64, KeeneticOS/NetcrazeOS 4.x–5.x, Entware
-в /opt, ≥120 МБ места. Туннель: hysteria2 (± obfs salamander) до
-своего/предоставленного сервера (TLS на домен). Подписки и другие
-протоколы не поддерживаются. Полная матрица:
-docs/admin/requirements.md.
+в /opt, ≥120 МБ места; OpenWrt 23.05+/24.10 (aarch64) — beta через
+ndm\-shim. mipsel/legacy KN\-класс (MT7621, KN\-1810) официально не
+поддерживается — экспериментальная mipsle\-сборка существует, её жёсткие
+условия описаны в разделе «mipsel legacy» docs/admin/requirements.md.
+Туннель: hysteria2 (± obfs salamander) до своего/предоставленного сервера
+(TLS на домен) ИЛИ подписка провайдера (\fBkgate subscribe add\fR —
+vless/Reality, hysteria2, trojan, shadowsocks, sing\-box JSON).
+Полная матрица: docs/admin/requirements.md.
 .SH CONFIGURATION
 Конфиг единый для ноутбука и роутера: клиент/деплойер читают
 \fBhost\fR, \fBserver_ip\fR, \fBssh_*\fR, \fBapi\fR; демон на роутере —

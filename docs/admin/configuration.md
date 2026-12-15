@@ -9,9 +9,10 @@
 |---|---|---|
 | `host`, `ssh_*` | деплойер | адрес/порт/ключ для `deploy` (ssh-транспорт — чистый Go x/crypto/ssh: ключ из `ssh_key`, host-ключи TOFU в `~/.ssh/known_hosts`) |
 | `api` | клиент + демон | порт mTLS API, пути сертификатов (`~/.kgate/`) |
-| `daemon` | демон на роутере | пути, `rlimit_nofile`, `supervisor_interval`, `boot_autoup`, `api_listen`, `web_root`, `log` |
-| `policies` | деплойер (apply) + destroy | декларативные hotspot-привязки: `segments` (ndm-имя → VPN\|NO-VPN) и `devices` (mac+policy); идемпотентный apply, см. [segments-and-policies](segments-and-policies.md) |
-| `dns` | деплойер (apply) + destroy | декларативные статические dns-записи: `hosts` (fqdn → IPv4); идемпотентный apply, см. [dns](dns.md). `aaaa: deny` (1.11.0) — фильтр AAAA-ответов для LAN: REDIRECT 53 на локальный листенер демона (dns_filter_listen), пустой NOERROR на AAAA, остальное — ретрансляция на upstream |
+| `daemon` | демон на роутере | пути, `rlimit_nofile`, `supervisor_interval`, `boot_autoup`, `api_listen`, `web_root`, `log`, `log_tz` (таймзона логов; без неё Keenetic пишет UTC), `dns_filter_listen` (адрес AAAA-фильтра, по умолчанию `:5399`) |
+| `policies` | деплойер (apply) + destroy | декларативные hotspot-привязки: `segments` (ndm-имя → политика VPN\|NO-VPN\|none — строкой или объектом с осями `ipv6`/`protocols`/`split`/`ru`), `devices` (mac+policy+оверрайды `protocols`/`split`/`ru`; оси `ipv6` на устройстве нет — минимальная единица v6-семантики сегмент), глобальный `policies.ipv6.mode: block\|tunnel`; идемпотентный apply, см. [segments-and-policies](segments-and-policies.md) |
+| `tun` | демон (route-engine + config-gen sing-box) | tun data-path (ADR-0002, семантика спит до активации): `segments` — ndm-имена сегментов, включаемых в tun; `kill_switch: strict\|backup` (дефолт strict, fail-closed). Секции нет — поведение байт-в-байт как раньше |
+| `dns` | деплойер (apply) + destroy | декларативные статические dns-записи: `hosts` (fqdn → IPv4); идемпотентный apply, см. [dns](dns.md). `aaaa: allow\|deny\|auto` (1.12.0) — `deny` фильтрует AAAA-ответы для LAN: REDIRECT 53 на локальный листенер демона (dns_filter_listen), пустой NOERROR на AAAA, остальное — ретрансляция на upstream; `auto` спит как deny до v6-пробника (окно M1) |
 
 > [!IMPORTANT]
 > Секретов в `kgate.yaml` нет. Секреты hy2 живут в `sing-box` конфиге
@@ -97,6 +98,8 @@
 | `KGATE_PANEL_PASSWORD` / `KGATE_PANEL_PORT` / `KGATE_PANEL_RETURN_URL` | panel.* (веб-панель) |
 | `KGATE_DAEMON_SINGBOX_BIN` / `_SINGBOX_CONFIG` / `_SINGBOX_LOG` | пути движка |
 | `KGATE_DAEMON_RELAY_LISTEN` / `_RELAY_UPSTREAM` | socks-relay |
+| `KGATE_DAEMON_DNSFILTER_LISTEN` | daemon.dns_filter_listen (адрес фильтра AAAA) |
+| `KGATE_DNS_AAAA` | dns.aaaa (allow\|deny\|auto) |
 | `KGATE_DAEMON_API_LISTEN` | адрес mTLS API |
 | `KGATE_DAEMON_WEB_ROOT` / `_LOG` | каталог сертов / лог |
 | `KGATE_DAEMON_RLIMIT_NOFILE` | FD-лимит sing-box |

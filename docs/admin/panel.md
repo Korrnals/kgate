@@ -40,7 +40,10 @@ panel:
 - **Статус**: sing-box / relay / Proxy0 / режим / uptime / exit-IP
   (exit-IP опрашивается через socks-туннель, кэш 60 с) + **большой тумблер
   VPN** с подтверждением — тот же кодовый путь, что `kgate toggle` (intent +
-  Proxy0 + ndm save).
+  Proxy0 + ndm save). JSON статуса панели (`/kgate/api/status`) несёт все
+  поля демона, включая новые `tun` / `kill_switch` / `aaaa` — карточки
+  показывают основной набор, словарь значений всех полей —
+  [endpoints-status-verify](../api/endpoints-status-verify.md).
 - **Политики**: сегменты — только просмотр; устройства — селект
   VPN / NO-VPN / прямое (unbind = `no ip hotspot host <MAC> policy`,
   prefix-форма) с inline-применением и тостом. Источник истины — живой

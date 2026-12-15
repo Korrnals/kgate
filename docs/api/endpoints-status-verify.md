@@ -36,28 +36,42 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 
 ```json
 {
+  "version": "1.12.0",
   "singbox": "running",
   "relay": "running",
   "fd_limit": "16383 16384",
   "proxy0": "state: up",
+  "stack": "proxy0",
   "pins": "pins: 2",
   "dns_rules": "dns rules: 2",
+  "aaaa": "deny (filter running)",
   "mode": "Rule",
   "uptime": "8628s",
-  "debug": "raw=\"...\""
+  "debug": "raw=\"...\"",
+  "tun": "absent",
+  "kill_switch": "strict"
 }
 ```
 
+Порядок ключей в JSON = порядок полей структуры демона; новые поля
+(`aaaa`, `tun`, `kill_switch`) добавлены В КОНЕЦ — клиенты, читающие JSON
+как есть, остаются совместимы.
+
 | Поле | Значение |
 |---|---|
+| `version` | версия работающего демона (`kgate doctor` сверяет с бинарником) |
 | `singbox` / `relay` | `running` / `DEAD` — процессы движка и socks-relay |
 | `fd_limit` | FD-лимит sing-box: soft/hard (`16383 16384`) |
 | `proxy0` | состояние туннельного интерфейса ndm: `state: up` / `state: down` |
+| `stack` | активный стек: `proxy0` / `fallback` (ndm Proxy0 недоступен — iptables REDIRECT, mipsel-платформа) |
 | `pins` | route-pins: ожидаются `pins: 2` или больше |
-| `dns_rules` | активные DNS-правила перехвата |
+| `dns_rules` | счётчик правил `dpt:53` в цепочке SBREDIRECT (универсален для обеих форм — DNAT и REDIRECT-фильтр) |
+| `aaaa` | режим dns.aaaa: `allow` \| `deny (filter running)` \| `deny (filter DEAD)` \| `auto (probe down → deny)` — v6-пробника ещё нет, auto фактически = deny (окно M1) |
 | `mode` | режим движка: `Rule` / `Global` / `unknown` |
 | `uptime` | аптайм роутера в секундах |
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
+| `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
+| `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
 
 ### 🚫 Ошибки
 
