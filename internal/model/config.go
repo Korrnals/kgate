@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"kgate/internal/policy"
 )
 
@@ -41,8 +43,13 @@ type Config struct {
 	// DNS — декларативные статические host-записи (1.10.0): применяются стадией
 	// deploy DNSHosts (после policies, идемпотентно), снимаются destroy'ом.
 	// AAAA (1.11.0): "deny" — фильтр AAAA-ответов для LAN (REDIRECT 53 на
-	// локальный листенер демона); ""/"allow" — легаси DNAT на upstream.
+	// локальный листенер демона); ""/"allow" — легаси DNAT на upstream;
+	// "auto" (ADR-0002 п. 4) — спящая семантика, включается в kgate-009/011.
 	DNS DNS `yaml:"dns"`
+
+	// Tun — секция tun (ADR-0002 п. 5–6): спящая семантика — поля парсятся
+	// и валидируются, tun data-path включается слайсом kgate-008/009.
+	Tun TunConfig `yaml:"tun"`
 
 	API struct {
 		Port int    `yaml:"port"` // daemon mTLS API port on the router
@@ -80,42 +87,471 @@ type Config struct {
 	} `yaml:"daemon"`
 }
 
-// DevicePolicy — MAC-привязка устройства к логической политике (VPN|NO-VPN).
+// Оси routing-матрицы и сопутствующие enum-значения (ADR-0002 п. 1–2, 14).
+// Значения совпадают с yaml-формами; строки — стиль всего конфига
+// (policy.PolicyVPN и другие — тоже строки).
+const (
+	IPv6Inherit = "inherit" // сегмент: следовать наследованию (сегмент → глобальный mode)
+	IPv6Tunnel  = "tunnel"  // v6 сегмента идёт в tun data-path (= глобальный mode tunnel)
+	IPv6Block   = "block"   // fail-fast REJECT v6 (= глобальный mode block — дефолт)
+
+	ProtocolsAll = "all" // дефолт: сегмент в tun целиком (TCP+UDP+ICMP)
+	ProtocolsTCP = "tcp" // sing-box route заворачивает только TCP
+	ProtocolsUDP = "udp" // sing-box route заворачивает только UDP
+
+	SplitGeo = "geo" // дефолт: RU-класс целей маршрутизируется по оси ru
+	SplitOff = "off" // весь трафик сегмента в tun; ось ru не применяется
+
+	RUDirect = "direct" // дефолт: RU-цели — с домашнего IP провайдера
+	RUTunnel = "tunnel" // RU-цели — через туннель (адрес выхода = RU-фронт)
+
+	KillSwitchStrict = "strict" // дефолт: ратифицированный fail-closed (ADR-0002 п. 6a)
+	KillSwitchBackup = "backup" // правило 8000 → ndm-таблица 16387 ISP (цена — утечка домашнего IP, п. 6b)
+)
+
+// DevicePolicy — MAC-привязка устройства к логической политике
+// (VPN|NO-VPN|none) с оверрайдами осей routing-матрицы (ADR-0002 п. 14):
+// устройство переопределяет СООТВЕТСТВУЮЩУЮ ось сегмента, пустое поле =
+// inherit. Оси ipv6 на устройстве НЕТ — минимальная единица v6-семантики
+// сегмент (anti-scope ADR-0002 п. 11; ключ ipv6 в объекте устройства —
+// ошибка разбора с отдельным сообщением).
 type DevicePolicy struct {
-	MAC    string `yaml:"mac"`
-	Policy string `yaml:"policy"` // VPN | NO-VPN
+	MAC       string `yaml:"mac"`
+	Policy    string `yaml:"policy"`              // VPN | NO-VPN | none
+	Protocols string `yaml:"protocols,omitempty"` // "" = inherit; all|tcp|udp
+	Split     string `yaml:"split,omitempty"`     // "" = inherit; geo|off
+	RU        string `yaml:"ru,omitempty"`        // "" = inherit; direct|tunnel
 }
 
-// Policies — секция policies в kgate.yaml. Ключ Segments — ndm-имя интерфейса
+// SegmentPolicy — значение union-типа сегмента (ADR-0002 п. 1, 14).
+// Строковая форма («Home: VPN») = {Policy: строка, остальные оси пусты
+// (дефолты)}. Объектная форма задаёт оси явно; routing-оси (ipv6, protocols,
+// split, ru) с политиками-исключениями NO-VPN/none запрещены — проверяется
+// при разборе (decodeSegmentPolicy): только там видны именно ЯВНО заданные
+// поля, fillDefaults оси protocols/split/ru не нормализует.
+//
+// Механика заворачивания (ADR-0002 п. 14, для реализаций ниже): ядро заводит
+// подсеть сегмента в tun ЦЕЛИКОМ (ip-rule протокол не матчит), протокольная
+// и гео-дифференциация — правилами sing-box route (source_ip_cidr + network +
+// geoip/geosite → выбор outbound); ICMP следует за осью all — sing-box не
+// маршрутизирует ICMP per-outbound, при protocols tcp/udp ICMP остаётся
+// напрямую.
+type SegmentPolicy struct {
+	Policy    string `yaml:"policy"`              // VPN | NO-VPN | none
+	IPv6      string `yaml:"ipv6,omitempty"`      // "" / inherit | tunnel | block
+	Protocols string `yaml:"protocols,omitempty"` // "" = all
+	Split     string `yaml:"split,omitempty"`     // "" = geo
+	RU        string `yaml:"ru,omitempty"`        // "" = direct (применяется при split: geo)
+}
+
+// IPv6Policy — глобальная ось v6 (ADR-0002 п. 1): block (дефолт = сегодняшнее
+// поведение байт-в-байт) | tunnel.
+type IPv6Policy struct {
+	Mode string `yaml:"mode,omitempty"` // block|tunnel, "" = block (fillDefaults)
+}
+
+// TunConfig — секция tun (ADR-0002 п. 5–6): спящая семантика — поля парсятся
+// и валидируются, поведение включается слайсом tun data-path (kgate-008/009).
+type TunConfig struct {
+	// Segments — сегменты, включаемые в tun data-path (ip-rule per-сегмент,
+	// таблицы 5401–5404 — собственность kgate).
+	Segments []string `yaml:"segments,omitempty"`
+	// KillSwitch — поведение при смерти туннеля: strict (fail-closed) | backup
+	// (правило 8000 → ISP-таблица ndm; утечка домашнего IP документируется).
+	KillSwitch string `yaml:"kill_switch,omitempty"`
+}
+
+// Policies — секция policies в kgate.yaml. Ключ сегмента — ndm-имя интерфейса
 // РОВНО КАК ЕГО ОТДАЁТ running-config (`policy Home VPN`), НЕ description:
 // резолвер описаний kgate не используется (bug 3de63d9e — show отдаёт
 // description, ndm-имя резолвится в пустоту; применяется напрямую).
+//
+// Union-тип осей (ADR-0002 п. 1, 14) разбирает кастомный UnmarshalYAML:
+// SegmentBindings несёт полную routing-матрицу, Segments — легаси-вьюха
+// «имя → имя политики», через которую deploy-стадия (internal/deploy)
+// работает без изменений. Вьюхи всегда согласованы: заполняются одним
+// разбором, Segments[k] == SegmentBindings[k].Policy.
 type Policies struct {
-	Segments map[string]string `yaml:"segments"` // ndm-имя интерфейса → VPN|NO-VPN
-	Devices  []DevicePolicy    `yaml:"devices"`
+	Segments        map[string]string        `yaml:"segments"` // ndm-имя интерфейса → VPN|NO-VPN|none
+	SegmentBindings map[string]SegmentPolicy `yaml:"-"`        // полная routing-матрица (union)
+	Devices         []DevicePolicy           `yaml:"devices"`
+	IPv6            IPv6Policy               `yaml:"ipv6"` // глобальная ось v6
 }
 
-// Validate проверяет декларацию: enum VPN|NO-VPN, форма MAC, ndm-безопасный
-// токен сегмента. Каждое сообщение называет оскорбивший элемент конфига.
+// UnmarshalYAML разбирает секцию policies: union-формы сегментов и устройств
+// (строка | объект), строгие подполя объектов (неизвестное поле = ошибка
+// разбора) и структурные конфликты, видимые только по явно заданным полям
+// (routing-ось × NO-VPN/none, ru × split: off, ipv6 на устройстве).
+// Перечисления ЗНАЧЕНИЙ проверяет Validate() — как у остального конфига
+// (dns.aaaa и др.); подполя самой секции policies остаются мягкими
+// (дисциплина yaml всего файла не меняется).
+func (p *Policies) UnmarshalYAML(value *yaml.Node) error {
+	if value.Tag == "!!null" { // `policies:` без содержимого — пустая декларация
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("policies: ожидалась секция-отображение, получен %s", value.Tag)
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key, val := value.Content[i], value.Content[i+1]
+		switch key.Value {
+		case "segments":
+			bindings, err := decodeSegments(val)
+			if err != nil {
+				return err
+			}
+			p.SegmentBindings = bindings
+			p.Segments = make(map[string]string, len(bindings))
+			for name, sp := range bindings {
+				p.Segments[name] = sp.Policy
+			}
+		case "devices":
+			devices, err := decodeDevices(val)
+			if err != nil {
+				return err
+			}
+			p.Devices = devices
+		case "ipv6":
+			if err := val.Decode(&p.IPv6); err != nil {
+				return fmt.Errorf("policies.ipv6: %v", err)
+			}
+		default:
+			// мягкое поле секции — см. комментарий метода
+		}
+	}
+	return nil
+}
+
+// decodeSegments разбирает map сегментов: ключ — ndm-имя интерфейса,
+// значение — union (строка-политика | объект-матрица).
+func decodeSegments(node *yaml.Node) (map[string]SegmentPolicy, error) {
+	if node.Tag == "!!null" {
+		return nil, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("policies.segments: ожидалось отображение имя→политика/объект, получен %s", node.Tag)
+	}
+	bindings := make(map[string]SegmentPolicy, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		name, val := node.Content[i], node.Content[i+1]
+		sp, err := decodeSegmentPolicy(name.Value, val)
+		if err != nil {
+			return nil, err
+		}
+		bindings[name.Value] = sp
+	}
+	return bindings, nil
+}
+
+// decodeSegmentPolicy — union-значение сегмента. Ошибки называют элемент
+// конфига: имя сегмента доступно только здесь (в yaml.v3-анмаршаллере
+// значения контекста ключа нет).
+func decodeSegmentPolicy(name string, node *yaml.Node) (SegmentPolicy, error) {
+	sp := SegmentPolicy{}
+	switch {
+	case node.Tag == "!!null": // `Home:` — пустая политика, отвергнет Validate
+	case node.Kind == yaml.ScalarNode: // строковая форма = {policy: строка}
+		if err := node.Decode(&sp.Policy); err != nil {
+			return sp, fmt.Errorf("policies.segments[%q]: %v", name, err)
+		}
+	case node.Kind == yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, val := node.Content[i], node.Content[i+1]
+			var dst *string
+			switch key.Value {
+			case "policy":
+				dst = &sp.Policy
+			case "ipv6":
+				dst = &sp.IPv6
+			case "protocols":
+				dst = &sp.Protocols
+			case "split":
+				dst = &sp.Split
+			case "ru":
+				dst = &sp.RU
+			default:
+				return sp, fmt.Errorf("policies.segments[%q]: неизвестное поле %q — разрешены policy|ipv6|protocols|split|ru", name, key.Value)
+			}
+			if err := val.Decode(dst); err != nil {
+				return sp, fmt.Errorf("policies.segments[%q]: поле %q: %v", name, key.Value, err)
+			}
+		}
+	default:
+		return sp, fmt.Errorf("policies.segments[%q]: ожидалась строка или объект, получен %s", name, node.Tag)
+	}
+	// Структурные конфликты — только здесь (ADR-0002 п. 14: «исключение не
+	// смешивается с матрицей»): после fillDefaults оси получают дефолты и
+	// явность исчезает.
+	if sp.Policy == policy.PolicyNoVPN || sp.Policy == policy.PolicyNone {
+		for _, axis := range []struct {
+			name string
+			v    string
+		}{{"ipv6", sp.IPv6}, {"protocols", sp.Protocols}, {"split", sp.Split}, {"ru", sp.RU}} {
+			if axis.v != "" {
+				return sp, fmt.Errorf("policies.segments[%q]: политика %q исключает сегмент из туннеля целиком — ось %q задавать нельзя", name, sp.Policy, axis.name)
+			}
+		}
+	}
+	if sp.RU != "" && sp.Split == SplitOff {
+		return sp, fmt.Errorf("policies.segments[%q]: ru: %q при split: off не имеет смысла — при split: off весь трафик сегмента идёт в туннель", name, sp.RU)
+	}
+	return sp, nil
+}
+
+// decodeDevices разбирает список устройств: элементы — union (строка-политика
+// без mac | объект {mac, policy, ...оверрайды осей}).
+func decodeDevices(node *yaml.Node) ([]DevicePolicy, error) {
+	if node.Tag == "!!null" {
+		return nil, nil
+	}
+	if node.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("policies.devices: ожидался список, получен %s", node.Tag)
+	}
+	devices := make([]DevicePolicy, 0, len(node.Content))
+	for i, item := range node.Content {
+		d, err := decodeDevice(i, item)
+		if err != nil {
+			return nil, err
+		}
+		devices = append(devices, d)
+	}
+	return devices, nil
+}
+
+// decodeDevice — union-элемент списка устройств (индекс — для сообщений об
+// ошибках; в списке нет ключа с именем элемента).
+func decodeDevice(i int, node *yaml.Node) (DevicePolicy, error) {
+	d := DevicePolicy{}
+	switch {
+	case node.Tag == "!!null":
+		return d, fmt.Errorf("policies.devices[%d]: пустой элемент списка", i)
+	case node.Kind == yaml.ScalarNode: // строковая форма: только политика, mac нет
+		if err := node.Decode(&d.Policy); err != nil {
+			return d, fmt.Errorf("policies.devices[%d]: %v", i, err)
+		}
+	case node.Kind == yaml.MappingNode:
+		for j := 0; j+1 < len(node.Content); j += 2 {
+			key, val := node.Content[j], node.Content[j+1]
+			var dst *string
+			switch key.Value {
+			case "mac":
+				dst = &d.MAC
+			case "policy":
+				dst = &d.Policy
+			case "protocols":
+				dst = &d.Protocols
+			case "split":
+				dst = &d.Split
+			case "ru":
+				dst = &d.RU
+			case "ipv6":
+				return d, fmt.Errorf("policies.devices[%d]: поле ipv6 на устройстве запрещено — минимальная единица v6-семантики сегмент (ADR-0002 п. 11)", i)
+			default:
+				return d, fmt.Errorf("policies.devices[%d]: неизвестное поле %q — разрешены mac|policy|protocols|split|ru", i, key.Value)
+			}
+			if err := val.Decode(dst); err != nil {
+				return d, fmt.Errorf("policies.devices[%d]: поле %q: %v", i, key.Value, err)
+			}
+		}
+	default:
+		return d, fmt.Errorf("policies.devices[%d]: ожидалась строка или объект, получен %s", i, node.Tag)
+	}
+	if d.Policy == policy.PolicyNoVPN || d.Policy == policy.PolicyNone {
+		for _, axis := range []struct {
+			name string
+			v    string
+		}{{"protocols", d.Protocols}, {"split", d.Split}, {"ru", d.RU}} {
+			if axis.v != "" {
+				return d, fmt.Errorf("policies.devices[%d]: политика %q исключает устройство из туннеля целиком — ось %q задавать нельзя", i, d.Policy, axis.name)
+			}
+		}
+	}
+	if d.RU != "" && d.Split == SplitOff {
+		return d, fmt.Errorf("policies.devices[%d]: ru: %q при split: off не имеет смысла — при split: off весь трафик устройства идёт в туннель", i, d.RU)
+	}
+	return d, nil
+}
+
+// ndmUnsafeName — true для пустых имён и токенов с символами, недопустимыми
+// в ndm-вербах (тот же charset, что в проверке сегментов 1.8.0).
+func ndmUnsafeName(s string) bool {
+	return s == "" || strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+}
+
+// checkAxes проверяет перечисления осей routing-матрицы (ADR-0002 п. 1, 14).
+// Пустая ось = дефолт (protocols=all, split=geo, ru=direct) или inherit
+// (ipv6) — валидна; ipv6Axis передаётся "" для устройств (оси нет).
+func checkAxes(what, ipv6Axis, protocols, split, ru string) error {
+	switch ipv6Axis {
+	case "", IPv6Inherit, IPv6Tunnel, IPv6Block:
+	default:
+		return fmt.Errorf("%s: ipv6 %q — разрешены inherit|tunnel|block", what, ipv6Axis)
+	}
+	switch protocols {
+	case "", ProtocolsAll, ProtocolsTCP, ProtocolsUDP:
+	default:
+		return fmt.Errorf("%s: protocols %q — разрешены all|tcp|udp", what, protocols)
+	}
+	switch split {
+	case "", SplitGeo, SplitOff:
+	default:
+		return fmt.Errorf("%s: split %q — разрешены geo|off", what, split)
+	}
+	switch ru {
+	case "", RUDirect, RUTunnel:
+	default:
+		return fmt.Errorf("%s: ru %q — разрешены direct|tunnel", what, ru)
+	}
+	return nil
+}
+
+// Validate проверяет декларацию: enum политик VPN|NO-VPN|none (перечень не
+// расширяется, ADR-0002 п. 1/14), форму MAC, ndm-безопасный токен сегмента,
+// перечисления осей routing-матрицы и глобальный mode. Каждое сообщение
+// называет оскорбивший элемент конфига. Структурные конфликты (routing-ось
+// с NO-VPN/none, ru с split: off, ipv6 на устройстве) проверяются при
+// РАЗБОРЕ (см. UnmarshalYAML) — только там видны именно явно заданные поля.
 func (p *Policies) Validate() error {
-	validPol := func(v string) bool { return v == policy.PolicyVPN || v == policy.PolicyNoVPN }
+	validPol := func(v string) bool { return v == policy.PolicyVPN || v == policy.PolicyNoVPN || v == policy.PolicyNone }
 	for seg, pol := range p.Segments {
 		if !validPol(pol) {
-			return fmt.Errorf("policies.segments[%q]: политика %q — разрешены VPN|NO-VPN", seg, pol)
+			return fmt.Errorf("policies.segments[%q]: политика %q — разрешены VPN|NO-VPN|none", seg, pol)
 		}
-		if seg == "" || strings.ContainsAny(seg, "\"'`$;&|<>\\\n\r\t ") {
+		if ndmUnsafeName(seg) {
 			return fmt.Errorf("policies.segments[%q]: имя сегмента пустое или содержит недопустимые для ndm символы", seg)
 		}
 	}
+	for name, sp := range p.SegmentBindings {
+		if !validPol(sp.Policy) {
+			return fmt.Errorf("policies.segments[%q]: политика %q — разрешены VPN|NO-VPN|none", name, sp.Policy)
+		}
+		if ndmUnsafeName(name) {
+			return fmt.Errorf("policies.segments[%q]: имя сегмента пустое или содержит недопустимые для ndm символы", name)
+		}
+		if err := checkAxes(fmt.Sprintf("policies.segments[%q]", name), sp.IPv6, sp.Protocols, sp.Split, sp.RU); err != nil {
+			return err
+		}
+	}
+	switch p.IPv6.Mode {
+	case "", IPv6Block, IPv6Tunnel:
+	default:
+		return fmt.Errorf("policies.ipv6.mode: %q — разрешены block|tunnel", p.IPv6.Mode)
+	}
 	for i, d := range p.Devices {
 		if !validPol(d.Policy) {
-			return fmt.Errorf("policies.devices[%d] (mac %q): политика %q — разрешены VPN|NO-VPN", i, d.MAC, d.Policy)
+			return fmt.Errorf("policies.devices[%d] (mac %q): политика %q — разрешены VPN|NO-VPN|none", i, d.MAC, d.Policy)
+		}
+		if d.MAC == "" {
+			// строковая форма union задаёт только политику — mac негде взять
+			return fmt.Errorf("policies.devices[%d]: нет mac — строковая форма задаёт только политику, устройство требует объект {mac, policy}", i)
 		}
 		if !policy.ValidMAC(d.MAC) {
 			return fmt.Errorf("policies.devices[%d]: mac %q не похож на MAC (aa:bb:cc:dd:ee:ff)", i, d.MAC)
 		}
+		if err := checkAxes(fmt.Sprintf("policies.devices[%d] (mac %q)", i, d.MAC), "", d.Protocols, d.Split, d.RU); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// Validate проверяет секцию tun: enum kill_switch и ndm-безопасные имена
+// сегментов без дубликатов.
+func (t *TunConfig) Validate() error {
+	switch t.KillSwitch {
+	case "", KillSwitchStrict, KillSwitchBackup:
+	default:
+		return fmt.Errorf("tun.kill_switch: %q — разрешены strict|backup", t.KillSwitch)
+	}
+	seen := map[string]bool{}
+	for i, seg := range t.Segments {
+		if ndmUnsafeName(seg) {
+			return fmt.Errorf("tun.segments[%d]: имя сегмента пустое или содержит недопустимые для ndm символы", i)
+		}
+		if seen[seg] {
+			return fmt.Errorf("tun.segments[%d]: сегмент %q указан дважды", i, seg)
+		}
+		seen[seg] = true
+	}
+	return nil
+}
+
+// Validate — полный гейт валидации конфига (policies + dns + tun). Deploy-стадии
+// вызывают частные Validate как и раньше; метод — для команд и тестов.
+func (c *Config) Validate() error {
+	if err := c.Policies.Validate(); err != nil {
+		return err
+	}
+	if err := c.DNS.Validate(); err != nil {
+		return err
+	}
+	return c.Tun.Validate()
+}
+
+// deviceByMAC — поиск устройства по MAC (регистр/пробелы нормализуются, как
+// в deploy-стадии: strings.ToLower(strings.TrimSpace)).
+func (p *Policies) deviceByMAC(mac string) *DevicePolicy {
+	mac = strings.ToLower(strings.TrimSpace(mac))
+	for i := range p.Devices {
+		if strings.ToLower(strings.TrimSpace(p.Devices[i].MAC)) == mac {
+			return &p.Devices[i]
+		}
+	}
+	return nil
+}
+
+// EffectiveIPv6 — разрешённая v6-ось сегмента (ADR-0002 п. 1): явный
+// tunnel|block сегмента сильнее наследования, inherit/пусто = глобальный mode
+// (пустой mode у программно собранной структуры = дефолт block). Устройства
+// в v6-оси не участвуют — минимальная единица v6 сегмент (anti-scope п. 11).
+func (p *Policies) EffectiveIPv6(segment string) string {
+	if sp, ok := p.SegmentBindings[segment]; ok && (sp.IPv6 == IPv6Tunnel || sp.IPv6 == IPv6Block) {
+		return sp.IPv6
+	}
+	if p.IPv6.Mode == IPv6Tunnel {
+		return IPv6Tunnel
+	}
+	return IPv6Block
+}
+
+// EffectiveProtocols — оверрайд-цепочка устройство → сегмент → дефолт оси
+// (ADR-0002 п. 14): устройство переопределяет ось ТОЛЬКО если поле задано,
+// пустое поле = inherit. Дефолты осей (all / geo / direct) применяются здесь,
+// а не в fillDefaults — иначе валидация конфликтов не отличит явную ось от
+// дефолтной.
+func (p *Policies) EffectiveProtocols(mac, segment string) string {
+	if d := p.deviceByMAC(mac); d != nil && d.Protocols != "" {
+		return d.Protocols
+	}
+	if sp, ok := p.SegmentBindings[segment]; ok && sp.Protocols != "" {
+		return sp.Protocols
+	}
+	return ProtocolsAll
+}
+
+// EffectiveSplit — см. EffectiveProtocols; дефолт geo (RU-сплит дефолтно
+// сохраняется, ADR-0002 п. 2).
+func (p *Policies) EffectiveSplit(mac, segment string) string {
+	if d := p.deviceByMAC(mac); d != nil && d.Split != "" {
+		return d.Split
+	}
+	if sp, ok := p.SegmentBindings[segment]; ok && sp.Split != "" {
+		return sp.Split
+	}
+	return SplitGeo
+}
+
+// EffectiveRU — см. EffectiveProtocols; дефолт direct (RU-цели — с домашнего
+// IP, ADR-0002 п. 14). Ось применяется при split: geo (semantic guard — на
+// потребителе).
+func (p *Policies) EffectiveRU(mac, segment string) string {
+	if d := p.deviceByMAC(mac); d != nil && d.RU != "" {
+		return d.RU
+	}
+	if sp, ok := p.SegmentBindings[segment]; ok && sp.RU != "" {
+		return sp.RU
+	}
+	return RUDirect
 }
 
 // DNS — секция dns в kgate.yaml: декларативные статические host-записи
@@ -125,13 +561,19 @@ func (p *Policies) Validate() error {
 //
 //	"" / "allow" — фильтра нет, SBREDIRECT DNAT'ит 53 на upstream (легаси);
 //	"deny"       — SBREDIRECT REDIRECT'ит 53 на локальный листенер демона
-//	               (dns_filter_listen), AAAA-запросы получают пустой NOERROR.
+//	               (dns_filter_listen), AAAA-запросы получают пустой NOERROR;
+//	"auto"       — ADR-0002 п. 4: allow только при зелёном v6-пробнике сквозь
+//	               туннель (v6-резолв + TCP-connect раз в N минут) ≥3 тика
+//	               супервизора И активном fail-fast-гарде, откат в deny
+//	               fail-closed. Спящая семантика: валидация принимает,
+//	               поведение включается в kgate-009/011 (демон пока держит
+//	               легаси-ветку allow — см. daemon.go dns.aaaa != "deny").
 //
 // Мотивация и полевой кейс — docs/admin/dns.md (роутер без глобального
 // IPv6-маршрута: клиенты, выбирающие AAAA первыми, виснут до таймаута).
 type DNS struct {
 	Hosts map[string]string `yaml:"hosts"` // fqdn → IPv4
-	AAAA  string            `yaml:"aaaa"`  // ""|allow|deny (1.11.0)
+	AAAA  string            `yaml:"aaaa"`  // ""|allow|deny|auto (1.11.0 + ADR-0002 п. 4)
 }
 
 // dnsFqdnRE — ndm-безопасная форма fqdn: только [a-z0-9.-], метки без
@@ -145,9 +587,9 @@ var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a
 // Каждое сообщение называет оскорбивший элемент конфига.
 func (d *DNS) Validate() error {
 	switch d.AAAA {
-	case "", "allow", "deny":
+	case "", "allow", "deny", "auto":
 	default:
-		return fmt.Errorf("dns.aaaa: %q — разрешены allow|deny (deny = фильтр AAAA-ответов для LAN)", d.AAAA)
+		return fmt.Errorf("dns.aaaa: %q — разрешены allow|deny|auto (deny = фильтр AAAA-ответов для LAN)", d.AAAA)
 	}
 	for fqdn, ip := range d.Hosts {
 		if !dnsFqdnRE.MatchString(fqdn) {
@@ -239,6 +681,24 @@ func (c *Config) fillDefaults() {
 	}
 	if d.Log == "" {
 		d.Log = "/opt/var/log/kgate.log"
+	}
+	// ADR-0002 п. 1/6: глобальный v6-mode block = сегодняшнее поведение
+	// байт-в-байт; kill_switch strict = ратифицированный fail-closed; ось
+	// ipv6 сегментов нормализуется в inherit. Оси protocols/split/ru
+	// НАМЕРЕННО не нормализуются («» = дефолт оси, применяется в Effective*):
+	// валидация структурных конфликтов (UnmarshalYAML) видит только явно
+	// заданные оси — нормализация уничтожила бы это знание.
+	if c.Policies.IPv6.Mode == "" {
+		c.Policies.IPv6.Mode = IPv6Block
+	}
+	for name, sp := range c.Policies.SegmentBindings {
+		if sp.IPv6 == "" {
+			sp.IPv6 = IPv6Inherit
+			c.Policies.SegmentBindings[name] = sp
+		}
+	}
+	if c.Tun.KillSwitch == "" {
+		c.Tun.KillSwitch = KillSwitchStrict
 	}
 }
 
