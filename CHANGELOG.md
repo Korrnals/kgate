@@ -315,9 +315,11 @@ degraded_ms 1500 по умолчанию). Валидация: `proto: tcp` от
   4.9-ndm-5; v0.56+ требует go1.26; proxy.golang.org, проверено 2026-12-15),
   x/sys → v0.41.0, x/term → v0.40.0 (MVS), go.mod → 1.24.0.
 - **Оставшиеся 9 called-уязвимостей x/crypto** (GO-2026-5013/5015/5017/
-  5018/5019/5020/5021/6354/6355) — accepted-findings манифест: justification
-  = mipsle field-pin constraint, revisit 2026-03-15. Security-гейт красный
-  только на не-манифестные находки, манифестные — WARN.
+  5018/5019/5020/5021/6354/6355) — accepted-findings: justification
+  = mipsle field-pin constraint, revisit 2027-03-15. Перечень живёт этой
+  докой в CHANGELOG (kgate гейтов и файлов манифеста не несёт); WARN-гейт
+  конвейера и манифест-файл — в release-pipeline v0.3.22: красный только
+  на не-манифестные находки, манифестные — WARN.
 - **mipsle-пин go1.23.4 → go1.24.13** — FIELD-TEST REQUIRED на KN-1810
   (ядро 4.9-ndm-5): полевая верификация до боевого использования
   mipsle-артефакта. build-mipsel-деплойер — глобальный тулчейн go1.27.5;

@@ -62,6 +62,12 @@ kgate-015 dns-upstreams block is asserted intact in ndm-commands.sh,
 the sing-box template and deploy.go. The release-runner pod canary for
 the AppArmor fix: 3/3 PASS (kill_rc=0, reap ≤1ms).
 
+This is build-level verification on the pinned toolchains only, not a
+field verification: the mipsle pin go1.24.13 is **FIELD-TEST REQUIRED**
+on KN-1810 (kernel 4.9-ndm-5) — until the M1 field run, mipsle
+artifacts stay out of production (see Compatibility above;
+docs/admin/requirements.md, docs/admin/alternatives-install.md).
+
 ## Compatibility
 
 Dormant-free release: no new config surface, no behavioral change on
