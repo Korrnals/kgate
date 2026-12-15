@@ -3,9 +3,11 @@ package model
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -576,11 +578,173 @@ func (p *Policies) EffectiveRU(mac, segment string) string {
 //	               aaaaDenyForm), авто-allow включится пробником в
 //	               kgate-011/M1 — до того fail-closed deny.
 //
+// Upstreams (kgate-015) — декларативный список DNS-апстримов, которыми kgate
+// УПРАВЛЯЕТ: health-монитор (internal/daemon/dnshealth.go) пробует каждый,
+// ведёт state-машину и идемпотентно сводит running-config к здоровому
+// подмножеству (два семейства вербов: `ip name-server` для udp и
+// `dns-proxy tls/https upstream` для dot/doh — CLI 5.0 Ultra, разд.
+// 3.23.9–3.23.13). Секция отсутствует/пуста = kgate DNS-вербы не пишет вовсе
+// (легаси, поведение байт-в-байт). НЕПУСТАЯ секция = kgate владеет ВСЕЙ
+// поверхностью DNS-апстримов ndnproxy: недекларированные записи снимаются.
+//
+// Модель ndnproxy — ПАРАЛЛЕЛЬНАЯ ГОНКА (dns-proxy proceed 500ms между
+// серверами, timeout 5000ms, ранжирование по скорости), поэтому здоровье
+// каждого апстрима пробуется НЕЗАВИСИМО, а не как sequential-fallback.
+// Удаление udp-записи допустимо только пока суммарно ≥1 healthy-апстрим
+// ЛЮБОГО протокола остаётся (инвариант last-healthy через все протоколы);
+// все нездоровы → ничего не удаляется (fail-current > fail-empty).
+//
 // Мотивация и полевой кейс — docs/admin/dns.md (роутер без глобального
 // IPv6-маршрута: клиенты, выбирающие AAAA первыми, виснут до таймаута).
 type DNS struct {
-	Hosts map[string]string `yaml:"hosts"` // fqdn → IPv4
-	AAAA  string            `yaml:"aaaa"`  // ""|allow|deny|auto (1.11.0 + ADR-0002 п. 4)
+	Hosts     map[string]string `yaml:"hosts"`     // fqdn → IPv4
+	AAAA      string            `yaml:"aaaa"`      // ""|allow|deny|auto (1.11.0 + ADR-0002 п. 4)
+	Upstreams []DNSUpstream     `yaml:"upstreams"` // kgate-015: управляемые апстримы ndnproxy
+	Health    DNSHealth         `yaml:"health"`    // kgate-015: параметры пробника
+}
+
+// Оси proto DNS-апстримов (kgate-015). Отдельного tcp НЕТ: ndm не
+// документирует TCP:53 как upstream (`ip name-server … tcp-port` = argument
+// parse error[7405602], полевая проба 15.12) — TCP-транспорт живёт в DoT.
+const (
+	DNSProtoUDP = "udp"
+	DNSProtoDOT = "dot"
+	DNSProtoDOH = "doh"
+)
+
+// dnsDotDefaultPort — порт DoT по умолчанию (RFC 7858). Явно рендерится в
+// вербах add/remove: форма отката `no dns-proxy tls upstream <addr> <port>`
+// порт требует.
+const dnsDotDefaultPort = 853
+
+// DNSUpstream — один декларативный DNS-апстрим (kgate-015):
+//
+//	udp: server = IPv4-литерал — верб `ip name-server <ip>`;
+//	dot: server = адрес (IPv4 или fqdn), port (дефолт 853), опционально
+//	     sni/spki/on — верб `dns-proxy tls upstream <addr> <port> [sni <fqdn>]
+//	     [spki <hash>] [on <iface>]`;
+//	doh: server = https://URL, опционально format/sni/spki/on — верб
+//	     `dns-proxy https upstream <url> [format dnsm|json]`.
+//
+// Priority — больший раньше в списке healthy-апстримов (порядок `ip
+// name-server` и тегов dns-блока sing-box); по умолчанию 0.
+type DNSUpstream struct {
+	Server   string `yaml:"server"`             // udp: IPv4; dot: addr; doh: https://URL
+	Proto    string `yaml:"proto"`              // udp | dot | doh (см. константы DNSProto*)
+	Priority int    `yaml:"priority,omitempty"` // больший = выше
+	Port     int    `yaml:"port,omitempty"`     // dot: порт TLS (дефолт 853)
+	SNI      string `yaml:"sni,omitempty"`      // dot/doh: ServerName TLS
+	SPKI     string `yaml:"spki,omitempty"`     // dot/doh: пин SPKI (base64 SHA-256)
+	On       string `yaml:"on,omitempty"`       // привязка к интерфейсу (ключ on <iface>, напр. eth3)
+	Format   string `yaml:"format,omitempty"`   // doh: dnsm | json
+}
+
+// EffPort — фактический порт DoT (дефолт 853 при незаданном).
+func (u DNSUpstream) EffPort() int {
+	if u.Port > 0 {
+		return u.Port
+	}
+	return dnsDotDefaultPort
+}
+
+// ID — канонический идентификатор записи для дрейф-сверки с running-config
+// и сообщений лога. Форма совпадает с парсером parseDNSUpstreamIDs (daemon).
+func (u DNSUpstream) ID() string {
+	switch u.Proto {
+	case DNSProtoDOT:
+		return "dot:" + u.Server + ":" + strconv.Itoa(u.EffPort())
+	case DNSProtoDOH:
+		return "doh:" + u.Server
+	default:
+		return "udp:" + u.Server
+	}
+}
+
+// AddVerb — ndm-верб постановки записи (truth table kgate-015: CLI 5.0
+// Ultra, разд. 3.23.9–3.23.13 для dns-proxy; `ip name-server <ip>` —
+// задокументированная udp-форма, живёт с первой версии deploy).
+// Ключи рендерятся в порядке мануала: addr/url, port, format, sni, spki, on.
+func (u DNSUpstream) AddVerb() string {
+	switch u.Proto {
+	case DNSProtoDOT:
+		v := "dns-proxy tls upstream " + u.Server + " " + strconv.Itoa(u.EffPort())
+		if u.SNI != "" {
+			v += " sni " + u.SNI
+		}
+		if u.SPKI != "" {
+			v += " spki " + u.SPKI
+		}
+		if u.On != "" {
+			v += " on " + u.On
+		}
+		return v
+	case DNSProtoDOH:
+		v := "dns-proxy https upstream " + u.Server
+		if u.Format != "" {
+			v += " format " + u.Format
+		}
+		if u.SNI != "" {
+			v += " sni " + u.SNI
+		}
+		if u.SPKI != "" {
+			v += " spki " + u.SPKI
+		}
+		if u.On != "" {
+			v += " on " + u.On
+		}
+		return v
+	default:
+		return "ip name-server " + u.Server
+	}
+}
+
+// RemoveVerb — ndm-верб снятия записи (формы отката: `no ip name-server
+// <ip>`, `no dns-proxy tls upstream <addr> <port>` — порт обязателен,
+// `no dns-proxy https upstream <url>`). no-форма безопасна и на
+// несуществующей записи (идемпотентный destroy/restore).
+func (u DNSUpstream) RemoveVerb() string {
+	switch u.Proto {
+	case DNSProtoDOT:
+		return "no dns-proxy tls upstream " + u.Server + " " + strconv.Itoa(u.EffPort())
+	case DNSProtoDOH:
+		return "no dns-proxy https upstream " + u.Server
+	default:
+		return "no ip name-server " + u.Server
+	}
+}
+
+// DNSHealth — параметры пробника health-монитора (kgate-015). Пустые поля =
+// дефолты (Params): 60s / 750ms / 1500ms.
+type DNSHealth struct {
+	ProbeInterval string `yaml:"probe_interval"` // период раунда проб (duration)
+	Timeout       string `yaml:"timeout"`        // таймаут одной пробы (duration)
+	DegradedMs    int    `yaml:"degraded_ms"`    // порог p50-латентности degraded (ms)
+}
+
+// Params — разрешённые значения с дефолтами. Длительности через model.Dur
+// (как daemon.supervisor_interval): невалидная строка тихо = дефолт, но
+// ВАЛИДАЦИЯ (DNS.Validate) битую строку отвергает громко — сюда доходит
+// только осмысленное.
+func (h DNSHealth) Params() (probeInterval, timeout time.Duration, degradedMs int) {
+	probeInterval = Dur(h.ProbeInterval, 60*time.Second)
+	timeout = Dur(h.Timeout, 750*time.Millisecond)
+	degradedMs = h.DegradedMs
+	if degradedMs <= 0 {
+		degradedMs = 1500
+	}
+	return probeInterval, timeout, degradedMs
+}
+
+// Managed — секция dns.upstreams непуста: kgate управляет апстримами ndnproxy.
+func (d *DNS) Managed() bool { return len(d.Upstreams) > 0 }
+
+// OrderedUpstreams — апстримы в порядке приоритета (priority по убыванию,
+// равные — в порядке декларации). Единый порядок для healthy-списка
+// (remediation) и dns-блока sing-box (configgen).
+func OrderedUpstreams(ups []DNSUpstream) []DNSUpstream {
+	out := append([]DNSUpstream(nil), ups...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Priority > out[j].Priority })
+	return out
 }
 
 // dnsFqdnRE — ndm-безопасная форма fqdn: только [a-z0-9.-], метки без
@@ -589,9 +753,15 @@ type DNS struct {
 // в Policies.Validate).
 var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 
+// spkiRE — форма SPKI-пина: base64 SHA-256 SubjectPublicKeyInfo — ровно
+// 43 символа base64 + '=' (32 байта → 44 символа с одним паддингом).
+var spkiRE = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=$`)
+
 // Validate проверяет декларацию dns.hosts: ndm-безопасный fqdn и строгая
-// IPv4-форма адреса, плюс политику aaaa (1.11.0: enum ""|allow|deny).
-// Каждое сообщение называет оскорбивший элемент конфига.
+// IPv4-форма адреса, политику aaaa (1.11.0: enum ""|allow|deny), а также
+// upstreams + health (kgate-015): известный proto (udp|dot|doh; tcp отвергнут
+// с пояснением), формы server/port/sni/spki/on/format по семействам,
+// дубликаты записей. Каждое сообщение называет оскорбивший элемент конфига.
 func (d *DNS) Validate() error {
 	switch d.AAAA {
 	case "", "allow", "deny", "auto":
@@ -606,6 +776,85 @@ func (d *DNS) Validate() error {
 		if parsed == nil || parsed.To4() == nil {
 			return fmt.Errorf("dns.hosts[%q]: адрес %q — не IPv4 (ожидается форма 192.168.1.10)", fqdn, ip)
 		}
+	}
+	seen := map[string]bool{} // дубликат записи (по ID) = недекларированная неоднозначность плана
+	for i, up := range d.Upstreams {
+		what := fmt.Sprintf("dns.upstreams[%d] (proto %q, server %q)", i, up.Proto, up.Server)
+		switch up.Proto {
+		case DNSProtoUDP, DNSProtoDOT, DNSProtoDOH:
+		case "":
+			return fmt.Errorf("%s: не задан proto — разрешены udp|dot|doh", what)
+		default:
+			return fmt.Errorf("%s: proto %q — разрешены udp|dot|doh (отдельного tcp нет: ndm TCP:53-upstream не документирован, TCP-транспорт = DoT)", what, up.Proto)
+		}
+		if ndmUnsafeName(up.Server) || strings.ContainsAny(up.Server, ":[]") && up.Proto != DNSProtoDOH {
+			// server идёт в ndm-верб как argv-токен без кавычек; порт/скобки —
+			// формы host:port, они живут в отдельных полях (port), не в server
+			return fmt.Errorf("%s: server пустой или содержит недопустимые для ndm символы", what)
+		}
+		for _, tok := range []struct{ name, v string }{{"sni", up.SNI}, {"spki", up.SPKI}, {"on", up.On}} {
+			if tok.v != "" && ndmUnsafeName(tok.v) {
+				return fmt.Errorf("%s: %s %q — пустой или недопустимый для ndm токен", what, tok.name, tok.v)
+			}
+		}
+		switch up.Proto {
+		case DNSProtoUDP:
+			ip := net.ParseIP(up.Server)
+			if ip == nil || ip.To4() == nil {
+				return fmt.Errorf("%s: server %q — не IPv4-литерал (верб ip name-server принимает адрес)", what, up.Server)
+			}
+			if up.Port != 0 || up.Format != "" {
+				return fmt.Errorf("%s: у udp-апстрима нет полей port/format (порт UDP:53 фиксирован вербом)", what)
+			}
+		case DNSProtoDOT:
+			if net.ParseIP(up.Server) == nil && !dnsFqdnRE.MatchString(up.Server) {
+				return fmt.Errorf("%s: server %q — не IPv4 и не fqdn (форма 1.1.1.1 или one.one.one.one)", what, up.Server)
+			}
+			if up.Port < 0 || up.Port > 65535 {
+				return fmt.Errorf("%s: port %d — вне 1..65535", what, up.Port)
+			}
+			if up.Format != "" {
+				return fmt.Errorf("%s: у dot-апстрима нет поля format (format — только у doh)", what)
+			}
+		case DNSProtoDOH:
+			u, err := url.Parse(up.Server)
+			if err != nil || u.Scheme != "https" || u.Host == "" {
+				return fmt.Errorf("%s: server %q — не https://URL (верб dns-proxy https upstream принимает URL)", what, up.Server)
+			}
+			switch up.Format {
+			case "", "dnsm", "json":
+			default:
+				return fmt.Errorf("%s: format %q — разрешены dnsm|json", what, up.Format)
+			}
+			if up.Port != 0 {
+				return fmt.Errorf("%s: у doh-апстрима нет поля port — порт часть URL", what)
+			}
+		}
+		if up.SNI != "" && !dnsFqdnRE.MatchString(up.SNI) {
+			return fmt.Errorf("%s: sni %q — не fqdn", what, up.SNI)
+		}
+		if up.SPKI != "" && !spkiRE.MatchString(up.SPKI) {
+			return fmt.Errorf("%s: spki %q — не base64-форма SHA-256 пина (43–44 символа [A-Za-z0-9+/=])", what, up.SPKI)
+		}
+		id := up.ID()
+		if seen[id] {
+			return fmt.Errorf("%s: запись %q указана дважды — одной записи соответствует один ndm-верб", what, id)
+		}
+		seen[id] = true
+	}
+	if h := d.Health; h.ProbeInterval != "" && Dur(h.ProbeInterval, 0) <= 0 {
+		return fmt.Errorf("dns.health.probe_interval: %q — не длительность (форма 60s/2m)", h.ProbeInterval)
+	}
+	if h := d.Health; h.Timeout != "" && Dur(h.Timeout, 0) <= 0 {
+		return fmt.Errorf("dns.health.timeout: %q — не длительность (форма 750ms/2s)", h.Timeout)
+	}
+	if d.Health.DegradedMs < 0 {
+		return fmt.Errorf("dns.health.degraded_ms: %d — отрицательный", d.Health.DegradedMs)
+	}
+	// непустая секция dns (задан health) без апстримов — секция-полумера:
+	// health без upstream ничего не пробует и молча игнорировался бы
+	if d.Health != (DNSHealth{}) && !d.Managed() {
+		return fmt.Errorf("dns.health задан без dns.upstreams — некем управлять; декларируй upstreams или убери секцию health")
 	}
 	return nil
 }

@@ -1,0 +1,562 @@
+package daemon
+
+// dnshealth_test — kgate-015: state-машина, инварианты remediation
+// (last-healthy ЧЕРЕЗ ВСЕ ПРОТОКОЛЫ, replace-before-remove, all-dead
+// fail-current), идемпотентность, fail-loud на syntax-класс, парсер
+// running-config, словарь статуса, -race на монитор+читатели.
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"kgate/internal/model"
+)
+
+// healthNDM — фейковый ndm: running-config как набор строк + журнал вербов с
+// реальным применением (add/no-формы мутируют текст). reject — ручной
+// отказо-предикат (syntax-класс/транзиент).
+type healthNDM struct {
+	mu      sync.Mutex
+	lines   []string
+	verbs   []string
+	reject  func(cmd string) (string, bool)
+	showErr bool
+}
+
+func newHealthNDM(runCfg string) *healthNDM {
+	var lines []string
+	for _, l := range strings.Split(runCfg, "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	return &healthNDM{lines: lines}
+}
+
+func (n *healthNDM) show() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.showErr {
+		return "ERR(ndmc: timeout)"
+	}
+	return strings.Join(n.lines, "\n")
+}
+
+func (n *healthNDM) verb(cmd string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.verbs = append(n.verbs, cmd)
+	if n.reject != nil {
+		if out, rej := n.reject(cmd); rej {
+			return out
+		}
+	}
+	if out, rej := applyFakeVerb(&n.lines, cmd); rej {
+		return out
+	}
+	return "" // ndm-успех = молчание
+}
+
+// applyFakeVerb — применение верба к тексту running-config (канонические
+// строки: `ip name-server X`, `dns-proxy tls upstream <addr> <port> …`,
+// `dns-proxy https upstream <url> …`). false = верб опознан и применён.
+func applyFakeVerb(lines *[]string, cmd string) (string, bool) {
+	f := strings.Fields(cmd)
+	inv := func() (string, bool) { return "[C] ndm: Cli::Main: system failed [0xc7405602]", true }
+	switch {
+	case len(f) == 3 && f[0] == "ip" && f[1] == "name-server":
+		*lines = append(*lines, "ip name-server "+f[2])
+	case len(f) == 4 && f[0] == "no" && f[1] == "ip" && f[2] == "name-server":
+		removeLine(lines, "ip name-server "+f[3])
+	case len(f) >= 5 && f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream":
+		*lines = append(*lines, strings.Join(f[:5], " "))
+	case len(f) == 6 && f[0] == "no" && f[1] == "dns-proxy" && f[2] == "tls" && f[3] == "upstream":
+		removeLine(lines, "dns-proxy tls upstream "+f[4]+" "+f[5])
+	case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream":
+		*lines = append(*lines, strings.Join(f[:4], " "))
+	case len(f) == 5 && f[0] == "no" && f[1] == "dns-proxy" && f[2] == "https" && f[3] == "upstream":
+		removeLine(lines, "dns-proxy https upstream "+f[4])
+	default:
+		return inv()
+	}
+	return "", false
+}
+
+func removeLine(lines *[]string, canon string) {
+	out := (*lines)[:0]
+	for _, l := range *lines {
+		if l != canon {
+			out = append(out, l)
+		}
+	}
+	*lines = out
+}
+
+// newTestMonitor — монитор с фейками: сценарий проб (имя апстрима → ok?,
+// латентность), ndn 10ms, фейковый ndm.
+func newTestMonitor(t *testing.T, ups []model.DNSUpstream, ndm *healthNDM, probe func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error)) *dnsHealthMonitor {
+	t.Helper()
+	cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
+	m := newDNSHealthMonitor(cfg, func(cmd string) string {
+		if strings.Contains(cmd, "show running-config") {
+			return ndm.show()
+		}
+		return ndm.verb(cmd)
+	}, func(s string) {})
+	m.probeFn = probe
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return 10 * time.Millisecond, nil }
+	return m
+}
+
+// ---- state-машина (чистые переходы) ----
+
+func stepN(st *upstreamState, ok bool, lat time.Duration, ms int) {
+	st.step(ok, lat, ms)
+}
+
+func TestDNSStateMachine(t *testing.T) {
+	t.Run("healthy остаётся при успехах", func(t *testing.T) {
+		st := &upstreamState{state: upHealthy, prevState: upHealthy}
+		stepN(st, true, 50*time.Millisecond, 1500)
+		if st.state != upHealthy {
+			t.Fatalf("healthy + ok = %s", st.state)
+		}
+	})
+
+	t.Run("healthy→degraded: одна потеря из 3", func(t *testing.T) {
+		st := &upstreamState{state: upHealthy, prevState: upHealthy}
+		stepN(st, false, 0, 1500)
+		if st.state != upDegraded {
+			t.Fatalf("healthy + 1 потеря = %s (ожидался degraded)", st.state)
+		}
+	})
+
+	t.Run("healthy→degraded: p50 выше порога", func(t *testing.T) {
+		st := &upstreamState{state: upHealthy, prevState: upHealthy}
+		stepN(st, true, 2*time.Second, 1500)
+		if st.state != upDegraded {
+			t.Fatalf("healthy + p50 2s = %s (ожидался degraded)", st.state)
+		}
+	})
+
+	t.Run("degraded→dead: 3 подряд провала", func(t *testing.T) {
+		st := &upstreamState{state: upDegraded, prevState: upDegraded}
+		for i := 0; i < 3; i++ {
+			stepN(st, false, 0, 1500)
+		}
+		if st.state != upDead {
+			t.Fatalf("degraded + 3 провала = %s (ожидался dead)", st.state)
+		}
+	})
+
+	t.Run("dead остаётся при одиночном успехе", func(t *testing.T) {
+		st := &upstreamState{state: upDead, prevState: upDead}
+		stepN(st, true, 30*time.Millisecond, 1500)
+		if st.state != upDead {
+			t.Fatalf("dead + 1 успех = %s (ожидался dead)", st.state)
+		}
+	})
+
+	t.Run("dead→healthy: 2 подряд успеха (восстановление)", func(t *testing.T) {
+		st := &upstreamState{state: upDead, prevState: upDead, fails: 3}
+		stepN(st, true, 30*time.Millisecond, 1500)
+		stepN(st, true, 30*time.Millisecond, 1500)
+		if st.state != upHealthy {
+			t.Fatalf("dead + 2 успеха = %s (ожидался healthy)", st.state)
+		}
+		// ring сброшен восстановлением: свежая потеря снова деградирует (не «мертвит»)
+		stepN(st, false, 0, 1500)
+		if st.state != upDegraded {
+			t.Fatalf("после восстановления 1 потеря = %s (ожидался degraded)", st.state)
+		}
+	})
+
+	t.Run("degraded→healthy: 2 подряд успеха", func(t *testing.T) {
+		st := &upstreamState{state: upDegraded, prevState: upDegraded}
+		stepN(st, true, 30*time.Millisecond, 1500)
+		stepN(st, true, 30*time.Millisecond, 1500)
+		if st.state != upHealthy {
+			t.Fatalf("degraded + 2 успеха = %s (ожидался healthy)", st.state)
+		}
+	})
+
+	t.Run("неуспех обнуляет серию успехов", func(t *testing.T) {
+		st := &upstreamState{state: upDead, prevState: upDead, fails: 3}
+		stepN(st, true, 30*time.Millisecond, 1500)
+		stepN(st, false, 0, 1500) // серия сброшена
+		stepN(st, true, 30*time.Millisecond, 1500)
+		if st.state != upDead {
+			t.Fatalf("прерванная серия = %s (ожидался dead)", st.state)
+		}
+	})
+}
+
+// ---- remediation: инварианты ----
+
+// replace-before-remove + last-healthy: живой апстрим НЕ в running-config,
+// устаревший (в running-config) нездоров. Если добавление НЕ подтверждается —
+// снятия отложены (лишний апстрим безвреден, пустой список смертелен).
+func TestDNSRemediation_FailedAddDefersRemoval(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoUDP, Priority: 2},   // healthy, не в rc
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 1}, // нездоров, в rc
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\n")
+	ndm.reject = func(cmd string) (string, bool) {
+		if strings.HasPrefix(cmd, "ip name-server") {
+			return "ERR(ndmc: timeout)", true // транзиент: add не подтверждён
+		}
+		return "", false
+	}
+	m := newTestMonitor(t, ups, ndm, func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Server == "1.1.1.1" {
+			return 20 * time.Millisecond, nil // healthy
+		}
+		return 0, fmt.Errorf("timeout") // нездоров
+	})
+	m.round()
+
+	for _, v := range ndm.verbs {
+		if strings.HasPrefix(v, "no ip name-server") {
+			t.Fatalf("инвариант нарушен: снятие %q при неподтверждённом добавлении (verbs=%v)", v, ndm.verbs)
+		}
+	}
+	if got := ndm.show(); !strings.Contains(got, "ip name-server 77.88.8.8") {
+		t.Fatalf("последний (устаревший) апстрим снят при неподтверждённом add: %q", got)
+	}
+}
+
+// Тот же сценарий с УСПЕШНЫМ добавлением: replace-before-remove — add
+// подтверждён, снятие исполняется.
+func TestDNSRemediation_ReplaceBeforeRemove(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoUDP, Priority: 2},
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 1},
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\n")
+	m := newTestMonitor(t, ups, ndm, func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Server == "1.1.1.1" {
+			return 20 * time.Millisecond, nil
+		}
+		return 0, fmt.Errorf("timeout")
+	})
+	m.round()
+
+	found := map[string]bool{}
+	for _, v := range ndm.verbs {
+		found[v] = true
+	}
+	if !found["ip name-server 1.1.1.1"] || !found["no ip name-server 77.88.8.8"] {
+		t.Fatalf("replace-before-remove не состоялся: verbs=%v", ndm.verbs)
+	}
+	// порядок: add раньше remove (порядок в журнале)
+	addIdx, rmIdx := -1, -1
+	for i, v := range ndm.verbs {
+		if v == "ip name-server 1.1.1.1" && addIdx < 0 {
+			addIdx = i
+		}
+		if v == "no ip name-server 77.88.8.8" && rmIdx < 0 {
+			rmIdx = i
+		}
+	}
+	if addIdx > rmIdx {
+		t.Fatalf("порядок нарушен: снятие раньше добавления: %v", ndm.verbs)
+	}
+	// post-state ⊇ desired ≠ ∅
+	if got := ndm.show(); !strings.Contains(got, "ip name-server 1.1.1.1") || strings.Contains(got, "77.88.8.8") {
+		t.Fatalf("итоговое состояние не сходится с декларацией: %q", got)
+	}
+}
+
+// Инвариант через ВСЕ протоколы: udp-запись снимается, пока живо DoT-плечо;
+// при мёртвом DoT (в rc) и живом udp (не в rc) всё симметрично.
+func TestDNSRemediation_CrossProtoLastHealthy(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},   // DoT-плечо живо
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2}, // udp нездоров
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\nip route 0.0.0.0/0 ISP\n")
+	m := newTestMonitor(t, ups, ndm, func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Proto == model.DNSProtoDOT {
+			return 20 * time.Millisecond, nil
+		}
+		return 0, fmt.Errorf("timeout")
+	})
+	m.round()
+
+	found := map[string]bool{}
+	for _, v := range ndm.verbs {
+		found[v] = true
+	}
+	if !found["dns-proxy tls upstream 1.1.1.1 853"] || !found["no ip name-server 77.88.8.8"] {
+		t.Fatalf("cross-proto remediation не состоялась: verbs=%v", ndm.verbs)
+	}
+	got := ndm.show()
+	if !strings.Contains(got, "dns-proxy tls upstream 1.1.1.1 853") || strings.Contains(got, "ip name-server") {
+		t.Fatalf("итог: udp снят, DoT стоит: %q", got)
+	}
+	if !strings.Contains(got, "ip route 0.0.0.0/0 ISP") {
+		t.Fatalf("чужие строки running-config тронуты: %q", got)
+	}
+}
+
+// ВСЕ нездоровы → НИЧЕГО не удалять (fail-current > fail-empty, урок
+// инцидента: удаление единственного апстрима = смерть сети).
+func TestDNSRemediation_AllUnhealthy_NoMutations(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP},
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 853},
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\ndns-proxy tls upstream 1.1.1.1 853\n")
+	var logs []string
+	cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
+	m := newDNSHealthMonitor(cfg, func(cmd string) string {
+		if strings.Contains(cmd, "show running-config") {
+			return ndm.show()
+		}
+		return ndm.verb(cmd)
+	}, func(s string) { logs = append(logs, s) })
+	m.probeFn = func(model.DNSUpstream, time.Duration) (time.Duration, error) { return 0, fmt.Errorf("down") }
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return 0, fmt.Errorf("down") }
+	for i := 0; i < 3; i++ { // 3 раунда: все уходят в dead
+		m.round()
+	}
+	if len(ndm.verbs) != 0 {
+		t.Fatalf("all-dead: вербы не должны исполняться: %v", ndm.verbs)
+	}
+	crit := false
+	for _, l := range logs {
+		if strings.Contains(l, "CRITICAL") {
+			crit = true
+		}
+	}
+	if !crit {
+		t.Fatalf("all-dead: нет CRITICAL-лога: %v", logs)
+	}
+	if st := m.statusString(); !strings.HasPrefix(st, "dead (all upstreams)") {
+		t.Fatalf("all-dead статус = %q", st)
+	}
+}
+
+// Идемпотентность: сошедшееся состояние — второй раунд без вербов.
+func TestDNSRemediation_Idempotent(t *testing.T) {
+	ups := []model.DNSUpstream{{Server: "77.88.8.8", Proto: model.DNSProtoUDP}}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\n")
+	m := newTestMonitor(t, ups, ndm, func(model.DNSUpstream, time.Duration) (time.Duration, error) {
+		return 20 * time.Millisecond, nil
+	})
+	m.round()
+	n1 := len(ndm.verbs)
+	m.round()
+	if len(ndm.verbs) != n1 {
+		t.Fatalf("повторный раунд не идемпотентен: было %d вербов, стало %d (%v)", n1, len(ndm.verbs), ndm.verbs)
+	}
+}
+
+// Fail-loud на syntax-класс: ndm отклонил DoT-верб формой (parse error —
+// класс error[7405602]) → громкий лог + manage unsupported в статусе;
+// udp-семейство продолжает управляться.
+func TestDNSRemediation_SyntaxErrorFailLoud(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2},
+	}
+	ndm := newHealthNDM("ip route 0.0.0.0/0 ISP\n")
+	ndm.reject = func(cmd string) (string, bool) {
+		if strings.HasPrefix(cmd, "dns-proxy tls upstream") {
+			return "ndm: Cli::Main: argument parse error [7405602]", true
+		}
+		return "", false
+	}
+	var logs []string
+	cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
+	m := newDNSHealthMonitor(cfg, func(cmd string) string {
+		if strings.Contains(cmd, "show running-config") {
+			return ndm.show()
+		}
+		return ndm.verb(cmd)
+	}, func(s string) { logs = append(logs, s) })
+	m.probeFn = func(model.DNSUpstream, time.Duration) (time.Duration, error) {
+		return 20 * time.Millisecond, nil
+	}
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return 10 * time.Millisecond, nil }
+	m.round()
+
+	loud := false
+	for _, l := range logs {
+		if strings.Contains(l, "FAIL-LOUD") && strings.Contains(l, "7405602") {
+			loud = true
+		}
+	}
+	if !loud {
+		t.Fatalf("syntax-отказ не залогирован громко: %v", logs)
+	}
+	if st := m.statusString(); !strings.Contains(st, "manage unsupported") || !strings.Contains(st, "dot") {
+		t.Fatalf("статус без пометки manage unsupported (dot): %q", st)
+	}
+	// udp-семейство живо: udp-верб применён
+	if got := ndm.show(); !strings.Contains(got, "ip name-server 77.88.8.8") {
+		t.Fatalf("udp-семейство сломано вместе с dot: %q", got)
+	}
+}
+
+// show running-config недоступен → remediation отложена (fail-current), вербов нет.
+func TestDNSRemediation_ShowUnavailable_NoMutations(t *testing.T) {
+	ups := []model.DNSUpstream{{Server: "77.88.8.8", Proto: model.DNSProtoUDP}}
+	ndm := newHealthNDM("")
+	ndm.showErr = true
+	m := newTestMonitor(t, ups, ndm, func(model.DNSUpstream, time.Duration) (time.Duration, error) {
+		return 20 * time.Millisecond, nil
+	})
+	m.round()
+	if len(ndm.verbs) != 0 {
+		t.Fatalf("show недоступен, но вербы исполнялись: %v", ndm.verbs)
+	}
+}
+
+// ---- парсер running-config и remove-вербы ----
+
+func TestParseDNSUpstreamIDs(t *testing.T) {
+	rc := `ip host nas.abyss.lab 192.168.1.10
+ip name-server 77.88.8.8
+dns-proxy tls upstream 1.1.1.1 853 sni cloudflare-dns.com on eth3
+dns-proxy https upstream https://dns.google/dns-query
+    ip hotspot policy VPN
+ip route 0.0.0.0/0 ISP`
+	ids := parseDNSUpstreamIDs(rc)
+	want := []string{"udp:77.88.8.8", "dot:1.1.1.1:853", "doh:https://dns.google/dns-query"}
+	if len(ids) != len(want) {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("ids[%d] = %q, want %q", i, ids[i], want[i])
+		}
+	}
+	for _, id := range ids {
+		// remove-верб по ID всегда соответствует семейству
+		switch {
+		case strings.HasPrefix(id, "udp:") && !strings.HasPrefix(removeVerbFor(id), "no ip name-server"):
+			t.Fatalf("udp remove-верб: %s", removeVerbFor(id))
+		case strings.HasPrefix(id, "dot:") && !strings.HasPrefix(removeVerbFor(id), "no dns-proxy tls"):
+			t.Fatalf("dot remove-верб: %s", removeVerbFor(id))
+		case strings.HasPrefix(id, "doh:") && !strings.HasPrefix(removeVerbFor(id), "no dns-proxy https"):
+			t.Fatalf("doh remove-верб: %s", removeVerbFor(id))
+		}
+	}
+}
+
+// ---- словарь статуса ----
+
+func TestDNSStatusStrings(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP, Priority: 2},
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\ndns-proxy tls upstream 1.1.1.1 853\n")
+	m := newTestMonitor(t, ups, ndm, nil)
+	if st := m.statusString(); !strings.HasPrefix(st, "starting") {
+		t.Fatalf("до первого раунда: %q (ожидался starting)", st)
+	}
+	m.probeFn = func(model.DNSUpstream, time.Duration) (time.Duration, error) {
+		return 20 * time.Millisecond, nil
+	}
+	m.round()
+	if st := m.statusString(); st != "healthy" {
+		t.Fatalf("все живы: %q", st)
+	}
+	// udp деградирует (потеря), DoT жив: degraded с proto и сервером
+	m.probeFn = func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Proto == model.DNSProtoUDP {
+			return 0, fmt.Errorf("loss")
+		}
+		return 20 * time.Millisecond, nil
+	}
+	m.round()
+	if st := m.statusString(); !strings.HasPrefix(st, "degraded (udp 77.88.8.8") {
+		t.Fatalf("udp деградировал: %q (словарь п. 4: proto server latency)", st)
+	}
+	// ndnproxy медленный при живых апстримах → degraded (ndnproxy …)
+	m.probeFn = func(model.DNSUpstream, time.Duration) (time.Duration, error) {
+		return 20 * time.Millisecond, nil
+	}
+	// восстановим udp (2 успеха) и сделаем ndn медленным
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return 2 * time.Second, nil }
+	m.round()
+	m.round()
+	if st := m.statusString(); st != "degraded (ndnproxy 2s)" {
+		t.Fatalf("ndnproxy медленный: %q", st)
+	}
+}
+
+// Легаси: секция пуста — монитор не стартует, status unmanaged, ndm не трогается.
+func TestDNSLegacy_Unmanaged(t *testing.T) {
+	cfg := &model.Config{}
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}, ksKillWarned: map[string]bool{}}
+	var dnsVerbs []string
+	d.ndmcFn = func(cmd string) string {
+		// статус-пробы (show interface/show ip route) легитимны; фиксируем
+		// ТОЛЬКО DNS-мутирующие вербы — их при unmanaged быть не должно
+		if strings.Contains(cmd, "name-server") || strings.Contains(cmd, "dns-proxy") {
+			dnsVerbs = append(dnsVerbs, cmd)
+		}
+		return "state: up"
+	}
+	d.dnsHealthStart(func(string) {})
+	if d.dnsH != nil {
+		t.Fatal("монитор стартовал при пустой секции dns.upstreams")
+	}
+	if st := d.status().DNS; st != "unmanaged" {
+		t.Fatalf("легаси status.dns = %q (ожидался unmanaged)", st)
+	}
+	if len(dnsVerbs) != 0 {
+		t.Fatalf("легаси: ndm DNS-вербы исполнялись: %v", dnsVerbs)
+	}
+	if ups := d.healthyDNSUpstreams(); ups != nil {
+		t.Fatalf("healthyDNSUpstreams при nil-мониторе = %v", ups)
+	}
+}
+
+// -race: монитор (раунды с remediation) параллельно с читателями
+// status/healthyList — полная чистота под гонкой.
+func TestDNSMonitor_Race(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP},
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Priority: 1},
+	}
+	ndm := newHealthNDM("ip name-server 77.88.8.8\n")
+	m := newTestMonitor(t, ups, ndm, func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Proto == model.DNSProtoUDP {
+			return 1 * time.Millisecond, nil
+		}
+		// флап: половина раундов — потеря (драйвит переходы состояния)
+		if time.Now().UnixNano()/int64(time.Millisecond)%2 == 0 {
+			return 0, fmt.Errorf("flap")
+		}
+		return 1 * time.Millisecond, nil
+	})
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			m.round()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = m.statusString()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = m.healthyList()
+		}
+	}()
+	wg.Wait()
+}
