@@ -229,6 +229,24 @@ degraded_ms 1500 по умолчанию). Валидация: `proto: tcp` от
   проба ip6t_REDIRECT — окно M1), line-цитаты кода заменены символами
   (`relayLoopbackAddr`, `sbredir6Block`).
 
+### Security
+
+- **Тулчейн/stdlib: пин go1.27.4 → go1.27.5** — закрыты все 6 called-уязвимостей
+  stdlib: GO-2026-7052/7051/7049/7037 (net/http + http2), GO-2026-7039
+  (mime/multipart), GO-2026-7038 (encoding/json).
+- **Зависимости**: x/crypto v0.41.0 → v0.48.0 — максимум с go-directive
+  ≤ 1.24.0 (v0.49+ требует go1.25 — field-proven замерзает на ядре
+  4.9-ndm-5; v0.56+ требует go1.26; proxy.golang.org, проверено 2026-12-15),
+  x/sys → v0.41.0, x/term → v0.40.0 (MVS), go.mod → 1.24.0.
+- **Оставшиеся 9 called-уязвимостей x/crypto** (GO-2026-5013/5015/5017/
+  5018/5019/5020/5021/6354/6355) — accepted-findings манифест: justification
+  = mipsle field-pin constraint, revisit 2026-03-15. Security-гейт красный
+  только на не-манифестные находки, манифестные — WARN.
+- **mipsle-пин go1.23.4 → go1.24.13** — FIELD-TEST REQUIRED на KN-1810
+  (ядро 4.9-ndm-5): полевая верификация до боевого использования
+  mipsle-артефакта. build-mipsel-деплойер — глобальный тулчейн go1.27.5;
+  .goreleaser.yaml 1.27.3 → 1.27.5 (дрфт-фикс).
+
 ## [1.11.0] - 2026-12-05
 
 mipsel legacy: стек собирается и живёт на 32-bit MIPS (KN-1810 и прочее

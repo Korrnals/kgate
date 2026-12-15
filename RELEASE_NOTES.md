@@ -78,6 +78,20 @@ Full test suite across all 9 packages green, `go test -race` clean;
 gofmt and go vet pass; arm64 and mipsle release builds verified on their
 pinned toolchains; architecture review closed after two clean fix waves.
 
+## Security
+
+- Toolchain pin go1.27.4 → go1.27.5 closes all six called standard-library
+  vulnerabilities (net/http + http2, mime/multipart, encoding/json).
+- `golang.org/x/crypto` bumped v0.41.0 → v0.48.0 — the maximum version whose
+  go-directive fits this release (v0.49+ requires go1.25, which field-proven
+  freezes on the 4.9-ndm-5 kernel; v0.56+ requires go1.26). The nine remaining
+  called x/crypto findings are tracked in an accepted-findings manifest
+  (justification: mipsle field-pin constraint; revisit 2026-03-15) — the
+  security gate fails only on non-manifest findings.
+- The mipsle toolchain pin moved go1.23.4 → go1.24.13 (FIELD-TEST REQUIRED on
+  KN-1810 / 4.9-ndm-5: field verification required before the mipsle artifact
+  is used in production).
+
 ## Compatibility
 
 Dormant by default: without a `tun` config section and with the legacy
