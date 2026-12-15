@@ -23,12 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +46,11 @@ type doctorDeps struct {
 	tunnelProbe  func(proxy string) (int, error)       // socks5 → generate_204
 	certProbe    func(server string, sni string) error // TLS-рукопожатие + SAN
 	panelProbe   func(url string) (int, error)         // GET login-страницы
+	// TC-0 / платформа (ADR-0002 п. 8): пробы только-чтение, на живом
+	// роутере мутаций нет by design.
+	procRead   func(path string) (string, error)                 // /proc-файлы (ip6_tables_names)
+	binVersion func(path string, args ...string) (string, error) // версии инструментов (/opt/sbin/*)
+	linkTarget func(path string) (string, error)                 // разрешение симлинков (Entware vs системный путь)
 }
 
 type checkResult struct {
@@ -51,6 +58,7 @@ type checkResult struct {
 	ok     bool
 	detail string
 	hint   string // подсказка только для FAIL
+	warn   bool   // WARN: виден в выводе, но НЕ валит exit-код (degrade вне роутера / отложенная проба M1)
 }
 
 func defaultDoctorDeps(c *model.Config) doctorDeps {
@@ -127,6 +135,26 @@ func defaultDoctorDeps(c *model.Config) doctorDeps {
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
 			return resp.StatusCode, nil
 		},
+		procRead: func(path string) (string, error) {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			return string(b), nil
+		},
+		binVersion: func(path string, args ...string) (string, error) {
+			out, err := exec.Command(path, args...).CombinedOutput()
+			if s := strings.TrimSpace(string(out)); s != "" {
+				// Непустой вывод информативен даже с ненулевым кодом (busybox
+				// печатает usage на неподдерживаемый -V) — версия/наличие доказаны.
+				return s, nil
+			}
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", path, err)
+			}
+			return "", nil
+		},
+		linkTarget: filepath.EvalSymlinks,
 	}
 }
 
@@ -157,15 +185,113 @@ func serverEndpoint(singboxConfig string) (server, sni string, err error) {
 	return "", "", fmt.Errorf("в %s нет outbound с tls.server_name", singboxConfig)
 }
 
+// tc0Checks — блок «TC-0 / платформа» (ADR-0002 п. 8: «kgate doctor проверяет
+// наличие ip6tables и ip6t_REDIRECT — иначе G4-v6 проверяет пустость дампа,
+// а не механизм»). Всё READ-ONLY: мутационную пробу ip6t_REDIRECT doctor на
+// живом роутере НЕ делает — только fail-loud пометка WARN, сама проба ждёт
+// окно обслуживания M1 (фазовая таблица ADR-0002). Проверки, недоступные вне
+// роутера (нет /opt, нет /proc-файла), деградируют в WARN с понятным текстом —
+// doctor не падает (паттерн router-local fallback 1.10.1/1.10.2).
+func tc0Checks(deps doctorDeps) []checkResult {
+	const (
+		ip6tablesPath   = "/opt/sbin/ip6tables"
+		ip6TablesNames  = "/proc/net/ip6_tables_names"
+		entwareIP       = "/opt/sbin/ip"
+		redirectPending = "мутационную пробу doctor не делает — требуется окно M1 (TC-0, живой роутер)"
+	)
+	var out []checkResult
+
+	// (a) юзерленд: бинарник + версия в выводе
+	v6ver, v6err := deps.binVersion(ip6tablesPath, "-V")
+	userspace := v6err == nil
+	switch {
+	case userspace:
+		out = append(out, checkResult{"ip6tables", true, firstLine(v6ver), "", false})
+	case isNotExist(v6err):
+		out = append(out, checkResult{"ip6tables", false,
+			"не найден (" + ip6tablesPath + ") — не роутер или Entware ip6tables не установлен", "", true})
+	default:
+		out = append(out, checkResult{"ip6tables", false, ip6tablesPath + ": " + v6err.Error(),
+			"юзерленд-инструмент есть, но не отвечает — v6-механизм проверить нельзя", false})
+	}
+
+	// (b) ядерная поддержка: таблицы filter/nat в ip6_tables_names —
+	// вербальный вердикт «юзерленд есть, ядро filter/nat: да/нет»
+	names, perr := deps.procRead(ip6TablesNames)
+	switch {
+	case perr == nil:
+		have := map[string]bool{}
+		for _, t := range strings.Fields(names) {
+			have[t] = true
+		}
+		var missing []string
+		for _, t := range []string{"filter", "nat"} {
+			if !have[t] {
+				missing = append(missing, t)
+			}
+		}
+		if len(missing) == 0 {
+			out = append(out, checkResult{"ядро v6", true, "юзерленд есть, ядро filter/nat: да", "", false})
+		} else {
+			out = append(out, checkResult{"ядро v6", false,
+				"юзерленд есть, ядро filter/nat: нет (нет " + strings.Join(missing, ", ") + ")",
+				"G4-v6 проверит пустость дампа, а не механизм (ADR-0002 п. 8) — ip6_tables не несёт таблицы", false})
+		}
+	case userspace:
+		out = append(out, checkResult{"ядро v6", false,
+			"юзерленд есть, ядро filter/nat: нет (" + ip6TablesNames + " не читается: " + perr.Error() + ")",
+			"модуль ip6_tables не загружен — v6-цепочки не построить", false})
+	default:
+		out = append(out, checkResult{"ядро v6", false,
+			"файл недоступен (" + ip6TablesNames + ") — вне роутера ядерную поддержку v6 не видно", "", true})
+	}
+
+	// (b2) ip6t_REDIRECT — только вербальная пометка (fail-loud, каждый прогон)
+	out = append(out, checkResult{"ip6t_REDIRECT", false, redirectPending, "", true})
+
+	// (c) ip: наличие + Entware-путь (не системный busybox — сравни пути) + версия
+	target, lerr := deps.linkTarget(entwareIP)
+	switch {
+	case lerr == nil && strings.HasPrefix(target, "/opt/"):
+		detail := "→ " + target
+		if ver, verr := deps.binVersion(entwareIP, "-V"); verr == nil && firstLine(ver) != "" {
+			detail += ": " + firstLine(ver)
+		} else if strings.Contains(filepath.Base(target), "busybox") {
+			if bb, berr := deps.binVersion(target); berr == nil && firstLine(bb) != "" {
+				detail += ": " + firstLine(bb)
+			}
+		}
+		out = append(out, checkResult{"ip (Entware)", true, detail, "", false})
+	case lerr == nil:
+		out = append(out, checkResult{"ip (Entware)", false,
+			"→ " + target + ": путь ВНЕ /opt — системный busybox/iproute2, а не Entware",
+			"маршрутизация tun (ADR-0002 п. 5) зовёт /opt/sbin/ip — проверь установку Entware ip-full", true})
+	case isNotExist(lerr):
+		out = append(out, checkResult{"ip (Entware)", false,
+			"не найден (" + entwareIP + ") — не роутер или Entware не установлен", "", true})
+	default:
+		out = append(out, checkResult{"ip (Entware)", false, entwareIP + ": " + lerr.Error(),
+			"маршрутизация tun (ADR-0002 п. 5) зовёт этот путь — путь не разрешается", false})
+	}
+	return out
+}
+
+// isNotExist — файл/бинарь отсутствует (degrade вне роутера).
+func isNotExist(err error) bool { return errors.Is(err, fs.ErrNotExist) }
+
+// firstLine — первая строка вывода инструмента (однострочный стиль doctor).
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
 // runDoctor выполняет все проверки, печатает таблицу и возвращает код выхода
-// (1 = есть FAIL). Инъекция deps — точка моков в тестах.
+// (1 = есть FAIL; WARN не влияет). Инъекция deps — точка моков в тестах.
 func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	var results []checkResult
 	fail := func(r checkResult) {
-		if !r.ok {
-			results = append(results, r)
-			return
-		}
 		results = append(results, r)
 	}
 
@@ -173,38 +299,38 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	dv, err := deps.daemonStatus()
 	if err != nil {
 		fail(checkResult{"версия демона", false, "mTLS /status: " + err.Error(),
-			"проверь, жив ли демон: S99kgate status"})
+			"проверь, жив ли демон: S99kgate status", false})
 	} else if dv == build.Version {
-		fail(checkResult{"версия демона", true, dv + " (= бинарнику " + build.Version + ")", ""})
+		fail(checkResult{"версия демона", true, dv + " (= бинарнику " + build.Version + ")", "", false})
 	} else {
 		fail(checkResult{"версия демона", false,
 			"бинарник " + build.Version + ", демон " + dv + " — рестарт не активировал апгрейд",
-			"на роутере: S99kgate restart"})
+			"на роутере: S99kgate restart", false})
 	}
 
 	// b. туннель: socks → generate_204 (инцидент x509 12.11/16.11)
 	code, err := deps.tunnelProbe(c.Daemon.RelayListen)
 	if err != nil {
 		fail(checkResult{"туннель (egress)", false, c.Daemon.RelayListen + ": " + err.Error(),
-			"туннель не несёт трафик: S99kgate status, логи sing-box (kgate logs singbox), сервер жив?"})
+			"туннель не несёт трафик: S99kgate status, логи sing-box (kgate logs singbox), сервер жив?", false})
 	} else if code == http.StatusNoContent {
-		fail(checkResult{"туннель (egress)", true, fmt.Sprintf("%s → generate_204", c.Daemon.RelayListen), ""})
+		fail(checkResult{"туннель (egress)", true, fmt.Sprintf("%s → generate_204", c.Daemon.RelayListen), "", false})
 	} else {
 		fail(checkResult{"туннель (egress)", false,
 			fmt.Sprintf("%s → HTTP %d (ожидался 204)", c.Daemon.RelayListen, code),
-			"прокси отвечает, но egress ведёт не туда — проверь сервер/серты"})
+			"прокси отвечает, но egress ведёт не туда — проверь сервер/серты", false})
 	}
 
 	// c. серт сервера: рукопожатие + SAN ДО смерти туннеля
 	server, sni, err := serverEndpoint(c.Daemon.SingBoxConfig)
 	if err != nil {
 		fail(checkResult{"серт сервера", false, err.Error(),
-			"конфиг sing-box не читается/без tls.server_name — проверь " + c.Daemon.SingBoxConfig})
+			"конфиг sing-box не читается/без tls.server_name — проверь " + c.Daemon.SingBoxConfig, false})
 	} else if err := deps.certProbe(server, sni); err != nil {
 		fail(checkResult{"серт сервера", false, fmt.Sprintf("%s:443 SNI=%s: %v", server, sni, err),
-			"серт не покрывает SNI → туннель умрёт при следующем handle — обнови серт/подписку заранее"})
+			"серт не покрывает SNI → туннель умрёт при следующем handle — обнови серт/подписку заранее", false})
 	} else {
-		fail(checkResult{"серт сервера", true, fmt.Sprintf("%s:443 SNI=%s OK", server, sni), ""})
+		fail(checkResult{"серт сервера", true, fmt.Sprintf("%s:443 SNI=%s OK", server, sni), "", false})
 	}
 
 	// d/e. политики + dns.hosts: dry-прогон декларативных планов
@@ -212,43 +338,55 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	ipPolicy, ipErr := deps.ndmcShow("show ip policy")
 	if rcErr != nil || ipErr != nil {
 		fail(checkResult{"политики (дрейф)", false, firstErr(rcErr, ipErr),
-			"ndmc не отвечает — read-only show не должен падать"})
+			"ndmc не отвечает — read-only show не должен падать", false})
 	} else {
 		plan := deploy.PolicyPlan(runCfg, ipPolicy, c.Policies)
 		if len(plan) == 0 {
-			fail(checkResult{"политики (дрейф)", true, "план пуст — декларация сходится", ""})
+			fail(checkResult{"политики (дрейф)", true, "план пуст — декларация сходится", "", false})
 		} else {
 			fail(checkResult{"политики (дрейф)", false, fmt.Sprintf("дрейф: %d вербов", len(plan)),
-				"кто-то правил ndm руками — выполни kgate apply"})
+				"кто-то правил ndm руками — выполни kgate apply", false})
 		}
 		dnsPlan := deploy.DNSHostsPlan(runCfg, c.DNS.Hosts)
 		if len(dnsPlan) == 0 {
-			fail(checkResult{"dns.hosts (дрейф)", true, "план пуст — декларация сходится", ""})
+			fail(checkResult{"dns.hosts (дрейф)", true, "план пуст — декларация сходится", "", false})
 		} else {
 			fail(checkResult{"dns.hosts (дрейф)", false, fmt.Sprintf("дрейф: %d вербов", len(dnsPlan)),
-				"выполни kgate apply"})
+				"выполни kgate apply", false})
 		}
 	}
 
 	// f. панель: логин-страница, если панель включена
 	if c.Panel.Password == "" {
-		fail(checkResult{"панель", true, "выключена (panel.password не задан)", ""})
+		fail(checkResult{"панель", true, "выключена (panel.password не задан)", "", false})
 	} else if code, err := deps.panelProbe(fmt.Sprintf("https://127.0.0.1:%d/kgate/login", c.Panel.Port)); err != nil {
 		fail(checkResult{"панель", false, err.Error(),
-			"панель включена, но не отвечает — S99kgate status, порт " + fmt.Sprint(c.Panel.Port)})
+			"панель включена, но не отвечает — S99kgate status, порт " + fmt.Sprint(c.Panel.Port), false})
 	} else if code != http.StatusOK {
 		fail(checkResult{"панель", false, fmt.Sprintf("HTTP %d (ожидался 200)", code),
-			"логин-страница панели отвечает не-200 — проверь S99kgate логи"})
+			"логин-страница панели отвечает не-200 — проверь S99kgate логи", false})
 	} else {
-		fail(checkResult{"панель", true, fmt.Sprintf("https://127.0.0.1:%d/kgate/login → 200", c.Panel.Port), ""})
+		fail(checkResult{"панель", true, fmt.Sprintf("https://127.0.0.1:%d/kgate/login → 200", c.Panel.Port), "", false})
 	}
 
+	// g. TC-0 / платформа (ADR-0002 п. 8): юзерленд ip6tables, ядро filter/nat,
+	// ip6t_REDIRECT (вербальная пометка), ip Entware — read-only
+	tc0Start := len(results)
+	results = append(results, tc0Checks(deps)...)
+
 	fmt.Fprintln(w, "=== kgate doctor ===")
-	okAll := true
-	for _, r := range results {
+	okAll, warnN := true, 0
+	for i, r := range results {
+		if i == tc0Start {
+			fmt.Fprintln(w, "--- TC-0 / платформа ---")
+		}
 		mark, cls := "OK  ", ""
 		if !r.ok {
-			mark, cls, okAll = "FAIL", " (!!)", false
+			if r.warn {
+				mark, cls, warnN = "WARN", " (!)", warnN+1
+			} else {
+				mark, cls, okAll = "FAIL", " (!!)", false
+			}
 		}
 		fmt.Fprintf(w, "%s %-20s %s%s\n", mark, r.name, r.detail, cls)
 		if r.hint != "" {
@@ -256,7 +394,11 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 		}
 	}
 	if okAll {
-		fmt.Fprintln(w, "итог: все проверки зелёные")
+		if warnN > 0 {
+			fmt.Fprintf(w, "итог: критичных проблем нет, предупреждений: %d — см. WARN выше\n", warnN)
+		} else {
+			fmt.Fprintln(w, "итог: все проверки зелёные")
+		}
 		return 0
 	}
 	fmt.Fprintln(w, "итог: есть проблемы — см. подсказки выше")

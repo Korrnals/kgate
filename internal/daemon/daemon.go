@@ -57,6 +57,11 @@ type Daemon struct {
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
 	dnsF       *dnsFilter                     // dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен
 	dnsFWarned bool                           // log-once: ошибка bind фильтра молчит после первой
+	// сеамы проб status() (kgate-010; nil = прод-реализация, паттерн ndm()):
+	// тестам нужен детерминированный Status без shell/dial/clash-опроса.
+	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
+	clashModeFn func() string       // опрос clash /configs (на хосте без :9090 вернул бы unknown)
+	ifaceFn     func(string) string // состояние интерфейса: "up" | "down" | "" (нет такого)
 }
 
 func New(cfg *model.Config) *Daemon {
@@ -66,6 +71,9 @@ func New(cfg *model.Config) *Daemon {
 	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
 	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
 	d.singboxStartedAt = time.Now()    // движок стартует вместе с демоном
+	d.shFn = sh
+	d.clashModeFn = d.clashMode
+	d.ifaceFn = interfaceState
 	return d
 }
 
@@ -75,6 +83,31 @@ func (d *Daemon) ndm(cmd string) string {
 		return d.ndmcFn(cmd)
 	}
 	return d.ndmc(cmd)
+}
+
+// shp — shell-проба status() через seam (в проде sh(); nil = прод, чтобы
+// прямо сконструированные в тестах демоны не падали).
+func (d *Daemon) shp(script string) string {
+	if d.shFn != nil {
+		return d.shFn(script)
+	}
+	return sh(script)
+}
+
+// clashState — опрос clash-режима через seam (в проде d.clashMode()).
+func (d *Daemon) clashState() string {
+	if d.clashModeFn != nil {
+		return d.clashModeFn()
+	}
+	return d.clashMode()
+}
+
+// ifaceStateFn — состояние интерфейса через seam (в проде interfaceState).
+func (d *Daemon) ifaceStateFn(name string) string {
+	if d.ifaceFn != nil {
+		return d.ifaceFn(name)
+	}
+	return interfaceState(name)
 }
 
 // warnPlaceholders fails loud on un-edited template configs: the packaged
@@ -889,40 +922,83 @@ type Status struct {
 	Stack    string `json:"stack"` // proxy0 | fallback (fallback = ndm Proxy0 недоступен)
 	Pins     string `json:"pins"`
 	DNSRules string `json:"dns_rules"`
-	AAAA     string `json:"aaaa"` // dns.aaaa-режим: allow | deny (filter running|DEAD) — 1.11.0
+	AAAA     string `json:"aaaa"` // dns.aaaa-режим: allow | deny (filter running|DEAD) | auto (probe down → deny) — ADR-0002 п. 4
 	Mode     string `json:"mode"`
 	Uptime   string `json:"uptime"`
 	Debug    string `json:"debug"`
+	// Новые поля (kgate-010) — ТОЛЬКО в конец структуры: панель/mTLS-клиенты
+	// читают JSON как есть, порядок ключей = порядок полей (совместимость).
+	Tun string `json:"tun"` // ADR-0002 п. 5: up|down|absent — интерфейс utkg; absent = tun-секция пуста (спящая семантика kgate-007)
+	// KillSwitch — ADR-0002 п. 6: strict|backup из tun.kill_switch; «—» = секции
+	// нет в конфиге (fillDefaults ставит strict — ратифицированный fail-closed,
+	// поэтому «—» виден только у сырой/легаси-структуры без прогонки Load).
+	KillSwitch string `json:"kill_switch"`
 }
 
 func (d *Daemon) status() Status {
-	pin := sh(`echo "pins: $(/bin/ndmc -c "show ip route" | grep -cE "/32 .*ISP")"`)
+	pin := d.shp(`echo "pins: $(/bin/ndmc -c "show ip route" | grep -cE "/32 .*ISP")"`)
 	// счётчик dpt:53 — универсальный для обеих форм цепочки (deny-форма
 	// REDIRECT'ит на локальный фильтр, direct-форма DNAT'ит на
 	// динамический dnsRedirectIP()); grep по upstream-IP/цели давал бы 0
 	// в deny-режиме (поле 15.12: 131 реставрация при живых запросах)
-	dns := sh(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -c "dpt:53")"`)
-	fd := sh(`grep "open files" /proc/$(pidof sing-box)/limits`)
-	up := sh(`cat /proc/uptime`)
-	debugRaw := sh(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
+	dns := d.shp(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -c "dpt:53")"`)
+	fd := d.shp(`grep "open files" /proc/$(pidof sing-box)/limits`)
+	up := d.shp(`cat /proc/uptime`)
+	debugRaw := d.shp(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
 		aaaaMode = "deny (filter " + boolStr(d.dnsF.alive()) + ")"
+	} else if d.cfg.DNS.AAAA == "auto" {
+		// ADR-0002 п. 4: auto = allow только при зелёном v6-пробнике сквозь
+		// туннель (резолв + TCP-connect ≥3 тика) с авто-откатом в deny.
+		// Пробник — деливерабл kgate-009/011; до него честный placeholder,
+		// fail-closed: auto ведёт себя как deny (окна с живым AAAA нет).
+		aaaaMode = "auto (probe down → deny)"
+	}
+	// Tun (ADR-0002 п. 5): секция пуста = utkg не заводится вовсе (спящая
+	// семантика kgate-007) — absent. Секция есть, интерфейса нет = data-path
+	// мёртв (down) — самый полезный сигнал панели при смерти туннеля.
+	tunState := "absent"
+	if len(d.cfg.Tun.Segments) > 0 {
+		tunState = "down"
+		if d.ifaceStateFn("utkg") == "up" {
+			tunState = "up"
+		}
+	}
+	killSwitch := d.cfg.Tun.KillSwitch
+	if killSwitch == "" {
+		killSwitch = "—" // секции нет в конфиге
 	}
 	return Status{
-		Version:  build.Version,
-		SingBox:  boolStr(d.mgr.alive(d.mgr.procs[0])),
-		Relay:    boolStr(d.relayAlive()),
-		FDLimit:  strings.TrimSpace(fd),
-		Proxy0:   d.proxyState(),
-		Stack:    map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
-		Pins:     strings.TrimSpace(pin),
-		DNSRules: strings.TrimSpace(dns),
-		AAAA:     aaaaMode,
-		Mode:     d.clashMode(),
-		Uptime:   strings.Fields(up)[0] + "s",
-		Debug:    "raw=" + strconv.Quote(debugRaw),
+		Version:    build.Version,
+		SingBox:    boolStr(d.mgr.alive(d.mgr.procs[0])),
+		Relay:      boolStr(d.relayAlive()),
+		FDLimit:    strings.TrimSpace(fd),
+		Proxy0:     d.proxyState(),
+		Stack:      map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
+		Pins:       strings.TrimSpace(pin),
+		DNSRules:   strings.TrimSpace(dns),
+		AAAA:       aaaaMode,
+		Mode:       d.clashState(),
+		Uptime:     strings.Fields(up)[0] + "s",
+		Debug:      "raw=" + strconv.Quote(debugRaw),
+		Tun:        tunState,
+		KillSwitch: killSwitch,
 	}
+}
+
+// interfaceState — административный статус интерфейса: "up" | "down" |
+// "" (интерфейса нет). utkg заводится только слайсом tun data-path
+// (kgate-008/009), поэтому сейчас на роутере честно вернёт "".
+func interfaceState(name string) string {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return ""
+	}
+	if ifc.Flags&net.FlagUp != 0 {
+		return "up"
+	}
+	return "down"
 }
 
 func boolStr(b bool) string {
