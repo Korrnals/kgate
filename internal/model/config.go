@@ -842,8 +842,17 @@ func (d *DNS) Validate() error {
 		}
 		seen[id] = true
 	}
-	if h := d.Health; h.ProbeInterval != "" && Dur(h.ProbeInterval, 0) <= 0 {
-		return fmt.Errorf("dns.health.probe_interval: %q — не длительность (форма 60s/2m)", h.ProbeInterval)
+	if h := d.Health; h.ProbeInterval != "" {
+		pi := Dur(h.ProbeInterval, 0)
+		if pi <= 0 {
+			return fmt.Errorf("dns.health.probe_interval: %q — не длительность (форма 60s/2m)", h.ProbeInterval)
+		}
+		// пол 5s (каскад-2): раунд проб это N×timeout последовательных ndmc/сокет
+		// операций + remediation-вербы; интервалы ниже пола изнашивают ndmc/pty и
+		// устраивают гонки remediation самой с собой — конфигурация-ошибка
+		if pi < 5*time.Second {
+			return fmt.Errorf("dns.health.probe_interval: %q — ниже пола 5s (раунд проб = N×timeout + remediation; чаще — износ ndmc и самогонки remediation)", h.ProbeInterval)
+		}
 	}
 	if h := d.Health; h.Timeout != "" && Dur(h.Timeout, 0) <= 0 {
 		return fmt.Errorf("dns.health.timeout: %q — не длительность (форма 750ms/2s)", h.Timeout)

@@ -36,3 +36,20 @@ func TestDNSValidate(t *testing.T) {
 		}
 	}
 }
+
+// Каскад-2: пол probe_interval — интервалы ниже 5s изнашивают ndmc/pty и
+// устраивают самогонки remediation; валидация отвергает громко.
+func TestDNSValidateProbeIntervalFloor(t *testing.T) {
+	up := []DNSUpstream{{Server: "77.88.8.8", Proto: DNSProtoUDP}}
+	if err := (&DNS{Upstreams: up, Health: DNSHealth{ProbeInterval: "60s"}}).Validate(); err != nil {
+		t.Fatalf("легитимный интервал отклонён: %v", err)
+	}
+	if err := (&DNS{Upstreams: up, Health: DNSHealth{ProbeInterval: "5s"}}).Validate(); err != nil {
+		t.Fatalf("пол 5s принят ошибочно: %v", err)
+	}
+	for _, bad := range []string{"4s", "1s", "500ms"} {
+		if err := (&DNS{Upstreams: up, Health: DNSHealth{ProbeInterval: bad}}).Validate(); err == nil {
+			t.Fatalf("%q принят — пол 5s не работает", bad)
+		}
+	}
+}
