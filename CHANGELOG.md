@@ -6,6 +6,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — ADR-0002: IPv6 dual-stack и полный трафик в tun data-path
+
+Ратифицирован АрхКомом 2026-12-15 — docs/adr/0002-ipv6-dual-stack-tun-data-path.md.
+Ключевое: IPv6 — отдельная ось политик (`policies.ipv6.mode: block|tunnel`,
+наследование устройство → сегмент → глобальный; дефолт block = сегодняшнее
+поведение байт-в-байт); v6-блок fail-fast (ip6tables REJECT вместо тихого
+дропа); `dns.aaaa: auto` с v6-пробником и авто-откатом в deny; маршрутизация
+v4+v6 супервизором через /opt/sbin/ip (prio 7850/7900/8000, таблицы 5401–5404);
+двуслойный kill-switch (`tun.kill_switch: strict|backup`, дефолт strict);
+фазы M1→M2→M3 с гейтами G1–G7. Развилка владельца: v6-egress туннеля
+(RU-фронты vm-cloud-ru и beget без v6 по пробе 15.12) — до решения
+`aaaa=deny`, v6-нога tun не ставится.
+
 ### Added — dns.aaaa: deny — фильтр AAAA-ответов для LAN-DNS (1.11.0)
 
 Роутер без глобального IPv6-маршрута + резолвер, отдающий AAAA = клиенты,
