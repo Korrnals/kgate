@@ -352,7 +352,7 @@ func (m *procManager) aliveCheck(p *proc) (running bool, poisoned bool, poisoned
 }
 
 // alive — ensure-путь (ТОЛЬКО под tickMu): проверка + обновление
-// poisoned/poisonLogged. Мутации этих флагов — монополия ensure: HTTP-горутина
+// poisoned/poisonLogged. Мутации этих флагов — только под tickMu (ensure и restart-путь tunTick): HTTP-горутина
 // с мутирующей alive = гонка с supervisorTick (волна 4 P3).
 func (m *procManager) alive(p *proc) bool {
 	running, poisoned, ok := m.aliveCheck(p)
