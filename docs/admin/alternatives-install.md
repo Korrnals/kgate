@@ -163,7 +163,7 @@ make build && ./kgate deploy -c kgate.yaml
 запиненный `sing-box-1.14.4-linux-mipsle-softfloat`, sha256-пин в Makefile):
 
 ```bash
-make ipk-mipsel          # → dist/kgate_<ver>-1_mipsel-3.4.ipk
+make ipk-mipsel          # → dist/kgate_<ver>-mipsel-1_mipsel-3.4.ipk
 scp dist/kgate_*_mipsel-3.4.ipk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 'opkg install /tmp/kgate_*_mipsel-3.4.ipk'
 ```

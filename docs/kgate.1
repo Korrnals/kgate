@@ -67,7 +67,8 @@ running\-config (остатки = шаг ✗ и код выхода 1).
 статус стека через mTLS API / батарея проверок (демон + socks\-тест
 выходного IP через туннель). JSON статуса несёт все поля демона, включая
 новые \fBaaaa\fR / \fBtun\fR / \fBkill_switch\fR (ADR\-0002, спят до
-активации): словарь значений — docs/api/endpoints\-status\-verify.md.
+активации) и \fBdns\fR (kgate\-015: healthy / degraded / dead / unmanaged /
+starting): словарь значений — docs/api/endpoints\-status\-verify.md.
 .TP
 .B doctor
 самодиагностика на роутере (read\-only): версия демона vs бинарник,
@@ -76,7 +77,10 @@ egress\-проба через socks, TLS/SAN серта сервера, dry\-п�
 только\-чтение): юзерленд ip6tables (\fIip6tables \-V\fR), ядерная поддержка
 filter/nat (/proc/net/ip6_tables_names), Entware\-путь /opt/sbin/ip;
 ip6t_REDIRECT — только fail\-loud пометка «требуется окно M1», мутационную
-пробу doctor на живом роутере не делает. FAIL\-строки с подсказкой, exit 1
+пробу doctor на живом роутере не делает. Блок «DNS / резолверы» (kgate\-015,
+read\-only): canary ndnproxy (127.0.0.1:53) плюс каждый декларативный апстрим
+dns.upstreams теми же пробами, что у health\-монитора; секция пуста — одна
+строка unmanaged. FAIL\-строки с подсказкой, exit 1
 при проблемах; вне роутера проверки деградируют в WARN без влияния на
 exit\-код.
 .TP

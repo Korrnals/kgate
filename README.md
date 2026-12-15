@@ -29,7 +29,7 @@
 | Место | **≥ 120 МБ** свободного под стек (рекомендуется USB; встроенная память Ultra — впритык) |
 | Ноутбук | Linux amd64/arm64 + ssh-ключ до роутера (ssh-бинарник **не нужен** — транспорт на Go) |
 | Туннель | **hysteria2** (± obfs salamander) до своего/предоставленного сервера, **или подписка провайдера** (vless/Reality, hysteria2, trojan, ss — `kgate subscribe add <url>`) |
-| Локально | SOCKS5 `:1080`/`1090`, redirect `:1081`; RU-сплит (geosite/geoip в комплекте); тумблер Proxy0 + per-device политики |
+| Локально | SOCKS5 `:1080`/`1090`, redirect `:1081`; RU-сплит (geosite/geoip в комплекте); тумблер Proxy0 + per-device политики; DNS-resilience (1.12.0): управляемые апстримы `dns.upstreams` с health-монитором и self-healing ([dns.md](docs/admin/dns.md)) |
 
 **Поддерживается:** hysteria2 и подписки (vless/hysteria2/trojan/ss, sing-box JSON). **Нет из коробки:** wireguard/tuic/vmess-парсинг, режим сервера, нативная карточка в веб-UI.
 
@@ -201,4 +201,5 @@ ndm-скриптов — `examples/` (проверяется на этапе с�
 
 - [ ] ADR-0002: активация tun data-path (фазы M1→M3, гейты G1–G7) — dual-stack v6, весь трафик и пятиосевая матрица в бою
 - [ ] `dns.aaaa: auto` — v6-пробник сквозь туннель (окно обслуживания M1)
+- [ ] Field-test M1: mipsle-пин go1.24.13 на KN-1810 (**FIELD-TEST REQUIRED**, [requirements.md](docs/admin/requirements.md)) — до прогона mipsle-артефакты в поле не выпускать
 - [ ] OpenWrt Phase 2: LAN-redirect (tproxy) и per-device политики на реальном железе (Phase 1 — beta уже в релизах)

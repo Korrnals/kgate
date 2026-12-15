@@ -1,4 +1,4 @@
-# Декларативные DNS-записи (`dns.hosts`)
+# Декларативный DNS (`dns.hosts`, `dns.aaaa`, `dns.upstreams`)
 
 Секция `dns.hosts` в `kgate.yaml` — статические host-записи роутера
 (fqdn → IPv4), применяемые `kgate apply` идемпотентно. Структурный близнец
@@ -50,6 +50,88 @@ dns:
 `kgate destroy` снимает ровно декларированные записи (`no ip host <fqdn>`)
 до снятия policies-привязок и удаления политик; пункт отражён в плане
 destroy.
+
+## Управляемые апстримы (`dns.upstreams` / `dns.health`, 1.12.0)
+
+kgate-015, DNS resilience: декларативный список апстримов, которыми kgate
+УПРАВЛЯЕТ через health-монитор демона. Пустая/отсутствующая секция = легаси
+(kgate DNS-вербов не пишет, поведение байт-в-байт); НЕПУСТАЯ = kgate владеет
+всей поверхностью DNS-апстримов ndnproxy — недекларированные записи снимаются.
+
+```yaml
+dns:
+  upstreams:
+    - server: 1.1.1.1
+      proto: udp          # udp | dot | doh
+      priority: 2         # больший = раньше в списке healthy
+    - server: 1.1.1.1
+      proto: dot
+      port: 853           # дефолт 853
+      sni: cloudflare-dns.com
+      # spki: <base64 SHA-256>   # опциональный пин SPKI
+      on: eth3            # привязка к WAN-интерфейсу
+  health:
+    probe_interval: 60s   # период раунда проб (дефолт 60s)
+    timeout: 750ms        # таймаут одной пробы (дефолт 750ms)
+    degraded_ms: 1500     # порог p50-латентности degraded (дефолт 1500)
+```
+
+Поля апстрима: `server` (udp — IPv4-литерал; dot — адрес; doh — `https://`-URL),
+`proto` (`udp|dot|doh` — отдельного `tcp` нет: ndm не документирует TCP:53 как
+upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `sni`/`spki`
+(dot/doh), `on`, `format` (doh: `dnsm|json`).
+
+### Health-монитор и self-healing
+
+Каждый тик `probe_interval` монитор (`internal/daemon/dnshealth.go`):
+
+- пробует КАЖДЫЙ апстрим независимым canary-запросом — ndnproxy это
+  параллельная гонка, плечи меряются по отдельности (не sequential-fallback);
+- ведёт state-машину per-апстрим: healthy → degraded (p50 выше порога или
+  ≥1 потеря из 3) → dead (3 провала подряд) → восстановление (2 успеха
+  подряд); отдельно меряется латентность ndnproxy (127.0.0.1);
+- идемпотентно сводит running-config к здоровому подмножеству (порядок по
+  `priority`): дрейф → добавление/снятие вербов.
+
+Железные инварианты (урок инцидента 15.12: удаление единственного апстрима =
+смерть всей сети):
+
+- **replace-before-remove** — все добавления исполняются и подтверждаются
+  ndmc-результатом ДО первого снятия; неуспешный add откладывает снятия
+  (лишний апстрим безвреден, пустой список смертелен);
+- **last-healthy через все протоколы** — снятие записи допустимо, только пока
+  суммарно ≥1 healthy-апстрим любого протокола остаётся;
+- **all-dead → fail-current** — все нездоровы: ничего не удаляется
+  (fail-current важнее fail-empty), статус `dead (all upstreams)`;
+- **fail-loud** — syntax-отказ верба (argument parse error) = громкий
+  log-once + пометка `manage unsupported` в статусе, не молчаливый пропуск.
+
+### Remediation: два семейства вербов
+
+| proto | add | remove |
+|---|---|---|
+| udp | `ip name-server <ip>` | `no ip name-server <ip>` |
+| dot | `dns-proxy tls upstream <addr> <port> [sni] [spki] [on]` | `no dns-proxy tls upstream <addr> <port>` |
+| doh | `dns-proxy https upstream <url> [format] [sni] [spki] [on]` | `no dns-proxy https upstream <url>` |
+
+### Runtime-only: flash не сохраняется
+
+Health-свертки идут через ndmc в режиме read-modify-verify БЕЗ
+`system configuration save` — никакого износа flash и никакой окаменевшей
+деградации. На SIGTERM name-servers не откатываются: последний healthy-набор
+продолжает резолвить. При ребуте роутер возвращается к deploy-базе из
+ndm-commands.sh, а послемодемный DNS определяет последний health-раунд
+монитора (идемпотентная сгонка running-config к healthy-подмножеству).
+
+### Наблюдаемость
+
+- `kgate status` / `GET /api/v1/status` — поле `dns` (словарь значений —
+  [endpoints-status-verify](../api/endpoints-status-verify.md#get-apiv1status));
+- `kgate doctor` — блок «DNS / резолверы» (read-only): canary ndnproxy плюс
+  каждый декларативный апстрим теми же пробами, что у монитора.
+
+Полные внутренние инварианты и truth-table вербов —
+`internal/daemon/dnshealth.go` и `internal/model/config.go` (kgate-015).
 
 ## Фильтр AAAA (`dns.aaaa`, 1.12.0)
 

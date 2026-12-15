@@ -49,13 +49,14 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "uptime": "8628s",
   "debug": "raw=\"...\"",
   "tun": "absent",
-  "kill_switch": "strict"
+  "kill_switch": "strict",
+  "dns": "healthy"
 }
 ```
 
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
-(`aaaa`, `tun`, `kill_switch`) добавлены В КОНЕЦ — клиенты, читающие JSON
-как есть, остаются совместимы.
+(`aaaa`, `tun`, `kill_switch`, `dns`) добавлены В КОНЕЦ — клиенты, читающие
+JSON как есть, остаются совместимы.
 
 | Поле | Значение |
 |---|---|
@@ -72,6 +73,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
 | `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
+| `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
 
 ### 🚫 Ошибки
 
