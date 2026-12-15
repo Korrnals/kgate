@@ -10,7 +10,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [1.12.0] - 2026-12-15
 
-Волна ADR-0002 + dns.aaaa. Спит до активации (кроме dns.aaaa, doctor и
+Волна ADR-0002 + DNS-устойчивость (kgate-015) + dns.aaaa. Спит до
+активации (кроме dns.aaaa, DNS-health/self-healing, doctor и
 status-полей): конфиг-схема разбирается и валидируется уже сейчас,
 трафиковая семантика (tun data-path, route-engine, config-gen, KILLSWITCH,
 v6-оси) включается фазами M1→M3 — до активации поведение стека
@@ -173,6 +174,36 @@ transmissiond перестал анонситься на зеркала kinozal 
   живой фильтр UDP/TCP против echo-фейка, конкурентные обмены через общий
   upstream-сокет, билдеры iptables-скриптов обеих форм, целостность
   shell-предохранителя S99; docs/admin/dns.md — раздел фильтра.
+
+#### Декларативные DNS-upstream'ы, health monitor и self-healing (kgate-015)
+
+DNS-устойчивость на «потеряющем» провайдере: каждый объявленный upstream
+прощупывается независимо (ndnproxy — параллельная гонка, руки друг друга
+не страховуют), стейт-машина по upstream'у ведёт идемпотентную ремедиацию
+двух семейств ndm-команд: `ip name-server` (UDP-рука) и dns-proxy
+tls/https-upstream (TCP-рука; CLI 5.0 Ultra 3.23.9–3.23.13).
+
+Железные инварианты (урок полевого инцидента 15.12: удаление последнего
+upstream'а валило DNS всей LAN):
+
+- **replace-before-remove**: каждое добавление по ОБОИМ семействам
+  подтверждается через ndmc до первого удаления; несостоявшиеся добавления
+  откладывают удаления на раунд;
+- **last-healthy по всем протоколам**: пост-состояние всегда надмножество
+  непустого здорового набора;
+- **все upstream'ы нездоровы — ничего не трогаем**: CRITICAL-лог,
+  fail-current бьёт fail-empty;
+- синтакс-класс отказов ndm-глаголов (класс error[7405602]) — громкий
+  отказ: log-once + per-family флаг manage-unsupported, никогда тихий
+  skip.
+
+Конфиг: `dns.upstreams` [{server, proto udp|dot|doh, priority, port, sni,
+spki, on, format}] + `dns.health` (probe_interval 60s, timeout 750ms,
+degraded_ms 1500 по умолчанию). Валидация: `proto: tcp` отвергается явно
+(документированного ndm TCP:53-upstream'а нет; TCP-транспорт — это DoT),
+кривые формы server по семействам, дубликаты, health-without-upstreams.
+Тест-пуйн: 3s-penalty-репродукция против живого локального пира
+(dnsfilter) — регресс-защита инцидента 15.12.
 
 ### Fixed
 

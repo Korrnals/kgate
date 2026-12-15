@@ -1,12 +1,15 @@
-# kgate v1.12.0 — IPv6 dual-stack groundwork (ADR-0002 wave) + AAAA DNS filter
+# kgate v1.12.0 — IPv6 dual-stack groundwork (ADR-0002 wave) + DNS resilience
 
 This release lands the ratified ADR-0002 architecture wave — a dual-stack
 config schema, a supervisor route engine and a sing-box tun config generator —
 in a **dormant** posture: the new config surface parses and validates today,
 while the traffic semantics (tun data-path, route engine, KILLSWITCH, v6
 axes) activate in phases M1→M3. Without the new options the stack behaves
-byte-for-byte as in v1.11.x. The user-visible piece that works right now is
-the `dns.aaaa` AAAA filter, which fixes LAN clients hanging on
+byte-for-byte as in v1.11.x. The user-visible pieces that work right now are
+the DNS-resilience wave (declarative upstreams, per-upstream health monitor
+and self-healing remediation — born from the field incident of 15.12 where
+ndnproxy's parallel race left the LAN without working DNS) and the
+`dns.aaaa` AAAA filter, which fixes LAN clients hanging on
 IPv6-preferring resolvers when the router has no global IPv6 route.
 
 ## Highlights
@@ -21,6 +24,18 @@ IPv6-preferring resolvers when the router has no global IPv6 route.
   `dns.aaaa: deny` (or `auto`, which sleeps as deny until the v6 probe
   ships); `""`/`allow` keeps the legacy DNAT forwarding. `status` reports
   the live mode.
+- **Declarative DNS upstreams + health monitor + self-healing (live,
+  kgate-015)** — every declared upstream is probed independently (ndnproxy
+  is a parallel race; its arms do not back each other up), and a
+  per-upstream state machine drives idempotent remediation across two ndm
+  verb families: `ip name-server` (UDP arm) and dns-proxy tls/https
+  upstream (TCP arm). Iron invariants from the field incident 15.12 lesson
+  (removing the last upstream killed the whole LAN): replace-before-remove
+  confirmed via ndmc, the post-state is always a superset of the non-empty
+  healthy set, all-upstreams-unhealthy touches nothing (CRITICAL log,
+  fail-current wins over fail-empty), and syntax-class verb rejections fail
+  loud instead of silent-skipping. Config: `dns.upstreams` + `dns.health`
+  (probe interval 60s, timeout 750ms, degraded 1500ms defaults).
 - **Dual-stack config schema (kgate-007)** — `policies.ipv6.mode:
   block|tunnel` with segment→global inheritance, the five-axis segment
   object (policy / ipv6 / protocols / split / ru), per-device overrides,
