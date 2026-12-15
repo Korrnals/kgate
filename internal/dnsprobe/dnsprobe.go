@@ -152,10 +152,10 @@ func readMsg(c net.Conn) ([]byte, error) {
 }
 
 // spkiVerifier — проверка SPKI-пина (base64 SHA-256 SubjectPublicKeyInfo)
-// поверх InsecureSkipVerify-транспорта: стандартная цепочка не верифицируется
-// (probe меряет достижимость; ДОВЕРИЕ резолверу обеспечивают СВОИ TLS-сессии
-// ndnproxy/sing-box со своей валидацией), но заданный владельцем пин —
-// обязателен: проба на чужом сертификате честно проваливается.
+// поверх InsecureSkipVerify-транспорта: в режиме пина ДОВЕРИЕ задано
+// владельцем (пин заменяет CA-цепочку — trust-on-pin), стандартная валидация
+// цепочки не выполняется, но заданный пин — обязателен: проба на чужом
+// сертификате честно проваливается.
 func spkiVerifier(spki string) func([][]byte, [][]*x509.Certificate) error {
 	want, err := base64.StdEncoding.DecodeString(spki)
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -176,20 +176,25 @@ func spkiVerifier(spki string) func([][]byte, [][]*x509.Certificate) error {
 	}
 }
 
-// tlsConfig — общий TLS-профиль проб DoT/DoH: SNI из конфига (пусто = Go
-// возьмёт dial-адрес), пин spki обязателен при заданном, без пина —
-// InsecureSkipVerify (см. spkiVerifier).
+// tlsConfig — общий TLS-профиль проб DoT/DoH (каскад-2, MITM-нога):
+//   - без пина — ПОЛНАЯ chain-validation: проба с самоподписанным/чужим
+//     сертификатом (MITM-пир) честно падает — «достижимость» больше не
+//     измеряется сквозь подменённый TLS;
+//   - с пином — trust-on-pin: InsecureSkipVerify + VerifyPeerCertificate по
+//     raw-цепочке (пин владельца заменяет CA-доверие; семантика пина не
+//     изменилась).
 func tlsConfig(serverName, spki string) *tls.Config {
+	if spki != "" {
+		return &tls.Config{
+			ServerName:            serverName,
+			MinVersion:            tls.VersionTLS12,
+			InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin: пин владельца заменяет CA-валидацию (см. spkiVerifier)
+			VerifyPeerCertificate: spkiVerifier(spki),
+		}
+	}
 	return &tls.Config{
-		ServerName:         serverName,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, //nolint:gosec // probe measures reachability; trust belongs to ndm/sing-box sessions (see spkiVerifier)
-		VerifyPeerCertificate: func(rawCerts [][]byte, units [][]*x509.Certificate) error {
-			if spki == "" {
-				return nil // пина нет — достижимость, верификация не наша зона
-			}
-			return spkiVerifier(spki)(rawCerts, units)
-		},
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
 	}
 }
 
@@ -219,12 +224,20 @@ func ProbeDOT(addr, serverName, spki string, timeout time.Duration) (time.Durati
 }
 
 // ProbeDOH — одна DoH-проба (RFC 8484): POST application/dns-message с
-// canary-запросом по url; ответ обязан нести наш ID.
+// canary-запросом по url; ответ обязан нести наш ID. Редиректы запрещены
+// (каскад-2): проба меряет РОВНО объявленный endpoint — редирект на
+// не-https (даунгрейд) или на другой хост скрыл бы подмену за «достижимо».
 func ProbeDOH(rawURL, serverName, spki string, timeout time.Duration) (time.Duration, error) {
 	q := Query(CanaryName())
 	t0 := time.Now()
 	hc := &http.Client{
 		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("doh redirect на не-https %s запрещён — проба не следует редиректам", req.URL)
+			}
+			return fmt.Errorf("doh redirect на %s запрещён — проба меряет только объявленный endpoint", req.URL)
+		},
 		Transport: &http.Transport{
 			TLSClientConfig:   tlsConfig(serverName, spki),
 			DisableKeepAlives: true, // проба одноразовая — соединение не переиспользуем

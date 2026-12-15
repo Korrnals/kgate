@@ -227,3 +227,71 @@ func TestProbeDOH_RoundTripAndPin(t *testing.T) {
 		t.Fatal("неверный spki pin принят")
 	}
 }
+
+// Каскад-2 (MITM-нога): без пина проба идёт с ПОЛНОЙ chain-validation —
+// самоподписанный MITM-пир больше не считается «достижимым».
+func TestProbeDOT_MITMSelfSignedNoPinFails(t *testing.T) {
+	cert, _ := selfCert(t, "mitm.test")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+	defer tlsLn.Close()
+	go func() {
+		for {
+			c, err := tlsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				msg, err := readMsg(c)
+				if err != nil {
+					return
+				}
+				binary.BigEndian.PutUint16(msg[2:4], binary.BigEndian.Uint16(msg[2:4])|0x8180)
+				_ = writeMsg(c, msg)
+			}(c)
+		}
+	}()
+	if _, err := ProbeDOT(ln.Addr().String(), "mitm.test", "", time.Second); err == nil {
+		t.Fatal("MITM-пир (самоподписанный, без пина) принят — chain-validation не работает")
+	}
+}
+
+func TestProbeDOH_MITMSelfSignedNoPinFails(t *testing.T) {
+	cert, _ := selfCert(t, "mitm.test")
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(Query("ignored." + canaryZone))
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+	if _, err := ProbeDOH(srv.URL, "mitm.test", "", time.Second); err == nil {
+		t.Fatal("MITM-пир (самоподписанный, без пина) принят — chain-validation не работает")
+	}
+}
+
+// Каскад-2: DoH-редиректы запрещены — проба меряет РОВНО объявленный endpoint
+// (даунгрейд на http и перевод стрелки на другой хост не проходят молча).
+func TestProbeDOH_RedirectForbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/downgrade" {
+			http.Redirect(w, r, "http://example.invalid/dns-query", http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, "https://"+r.Host+"/real", http.StatusFound)
+	}))
+	defer srv.Close()
+	// 1) редирект на https — сам редирект запрещён
+	if _, err := ProbeDOH(srv.URL+"/dns-query", "", "", time.Second); err == nil {
+		t.Fatal("redirect принят — проба обязана отказать")
+	}
+	// 2) даунгрейд на не-https — запрещён тем же гейтом
+	if _, err := ProbeDOH(srv.URL+"/downgrade", "", "", time.Second); err == nil {
+		t.Fatal("redirect на не-https принят")
+	}
+}

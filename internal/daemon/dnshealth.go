@@ -64,6 +64,7 @@ const (
 	recoverStreak  = 2               // подряд успехов → восстановление
 	p50Window      = 9               // глубина окна латентностей для p50
 	ndnProbeBudget = 2 * time.Second // таймаут ndnproxy-пробы (spec п. 2b)
+	ndnDeadStreak  = 2               // подряд провалов ndnproxy-пробы → degraded (ndnproxy dead) (каскад-2)
 )
 
 // upstreamState — state-машина одного апстрима (владелец — ключ в
@@ -148,6 +149,7 @@ type dnsHealthMonitor struct {
 	mu        sync.Mutex
 	st        map[string]*upstreamState // по up.ID()
 	ndnLats   []time.Duration           // окно p50 ndnproxy-пробы
+	ndnStreak int                       // подряд провалов ndnproxy-пробы (каскад-2: ndnproxy-dead)
 	rounds    int
 	manageBad map[string]bool // proto → вербы семейства отклонены ndm (unsupported)
 	warned    map[string]bool // log-once per состояние (паттерн ksWarnOnce)
@@ -253,9 +255,16 @@ func (m *dnsHealthMonitor) round() {
 		}
 	}
 	if nerr == nil {
+		m.ndnStreak = 0
+		m.clearWarn("ndnproxy-dead") // успех — предупреждение снято (каскад-2)
 		m.ndnLats = append(m.ndnLats, nlat)
 		if len(m.ndnLats) > p50Window {
 			m.ndnLats = m.ndnLats[len(m.ndnLats)-p50Window:]
+		}
+	} else {
+		m.ndnStreak++
+		if m.ndnStreak >= ndnDeadStreak {
+			m.warnOnce("ndnproxy-dead", "ndnproxy-проба (127.0.0.1:53) не отвечает "+strconv.Itoa(m.ndnStreak)+" подряд — локальный резолв LAN под вопросом; status: degraded (ndnproxy dead)")
 		}
 	}
 	m.rounds++
@@ -315,10 +324,15 @@ func parseDNSUpstreamIDs(runCfg string) []string {
 		switch {
 		case f[0] == "ip" && f[1] == "name-server" && len(f) >= 3:
 			ids = append(ids, "udp:"+f[2])
-		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 5:
-			port := f[4]
-			if _, err := strconv.Atoi(port); err != nil {
-				port = "853" // undocumented-рендер без порта — дефолт RFC 7858
+		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 4:
+			// каскад-2: рендер без порта (len==4) — был недостижимый фолбэк
+			// (гейт len>=5 отсекал строку целиком); дефолт RFC 7858 = 853,
+			// нечисловой токен порта (мусор/ANSI) — тоже дефолт
+			port := "853"
+			if len(f) >= 5 {
+				if _, err := strconv.Atoi(f[4]); err == nil {
+					port = f[4]
+				}
 			}
 			ids = append(ids, "dot:"+f[3]+":"+port)
 		case f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream" && len(f) >= 4:
@@ -367,6 +381,22 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	}
 	m.clearWarn("all-dead")
 
+	// spki-гейт (каскад-2, MITM-нога): dot/doh БЕЗ пина не подлежат
+	// remediation — чужой ЛЕГАЛЬНЫЙ сертификат (MITM с валидной CA-цепочкой)
+	// не должен попадать в ndm-конфиг роутера автономным решением кгейта.
+	// Плечо остаётся probe-only: пробы и статус живут, ndm-вербов нет
+	// (sing-box-плечо не затронуто — у него своя chain-validation,
+	// insecure=false). desired строится по ПОЛНОМУ healthy: исключённое плечо
+	// не подлежит и снятию — мы им больше не управляем.
+	var managed []model.DNSUpstream
+	for _, up := range healthy {
+		if (up.Proto == model.DNSProtoDOT || up.Proto == model.DNSProtoDOH) && up.SPKI == "" {
+			m.warnOnce("spki:"+up.ID(), "remediation: "+up.ID()+" (dot/doh без spki) исключён из remediation — probe-only; задекларируй spki-пин, чтобы плечо управлялось ndm")
+			continue
+		}
+		managed = append(managed, up)
+	}
+
 	runCfg := m.showFn()
 	if ndmExecFailed(runCfg) || strings.TrimSpace(runCfg) == "" {
 		m.warnOnce("show", "show running-config недоступен ("+firstLine(runCfg)+") — remediation отложена (fail-current)")
@@ -381,7 +411,7 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	current := parseDNSUpstreamIDs(runCfg)
 	var adds []model.DNSUpstream
 	addIDs := map[string]bool{}
-	for _, up := range healthy {
+	for _, up := range managed {
 		if !containsID(current, up.ID()) {
 			adds = append(adds, up)
 			addIDs[up.ID()] = true
@@ -451,9 +481,11 @@ func (m *dnsHealthMonitor) remediateLocked() {
 
 	// verify: перечитываем running-config — сходимость обязательна, иначе
 	// повтор на следующем раунде (read-modify-verify, дисциплина syncServerPin).
+	// Сверка по managed: spki-исключённые плечи вербов не получали — их
+	// отсутствие в running-config не дрейф (probe-only).
 	if out2 := m.showFn(); !ndmExecFailed(out2) {
 		var missing []string
-		for _, up := range healthy {
+		for _, up := range managed {
 			if !containsID(parseDNSUpstreamIDs(out2), up.ID()) {
 				missing = append(missing, up.ID())
 			}
@@ -546,6 +578,12 @@ func (m *dnsHealthMonitor) statusString() string {
 			lat = "нет ответа"
 		}
 		return "degraded (" + worst + " " + lat + ")" + note
+	}
+	if m.ndnStreak >= ndnDeadStreak {
+		// каскад-2: локальный резолв-плечо мёртв (≥2 подряд провалов пробы
+		// 127.0.0.1:53) — для дома это хуже медленного апстрима, статус честно
+		// называет ndnproxy dead (WARN уже отлогирован в раунде)
+		return "degraded (ndnproxy dead)" + note
 	}
 	if p50(m.ndnLats) > time.Duration(m.degradedMs)*time.Millisecond {
 		return "degraded (ndnproxy " + p50(m.ndnLats).Round(10*time.Millisecond).String() + ")" + note

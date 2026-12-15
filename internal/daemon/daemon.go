@@ -291,6 +291,11 @@ type proc struct {
 	// (cmd.Wait() вернулся). Прямое доказательство «вышел И отрепан» —
 	// в отличие от kill(pid,0), который на зомби возвращает успех до репа.
 	exitCh chan struct{}
+	// poisoned — pidfile существует, но нечитаем/мусор (каскад-2): pid
+	// владельца неизвестен. Спавн без подтверждённой смерти старого процесса
+	// = сирота (два движка на один конфиг и порт); до ps-подтверждения смерти
+	// спавн заблокирован (ensure).
+	poisoned bool
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -307,17 +312,26 @@ func newProcManager(cfg *model.Config) *procManager {
 type procManager struct {
 	cfg   *model.Config
 	procs []*proc
+	// psFn — seam тестов: снимок "ps w" (прод: sh()). nil = прод-путь.
+	psFn func() string
 }
 
 func (m *procManager) alive(p *proc) bool {
 	b, err := os.ReadFile(p.pidfile)
 	if err != nil {
+		// pidfile есть, но нечитаем (права/диск) — отравлен: владельца не знаем
+		if !os.IsNotExist(err) {
+			p.poisoned = true
+		}
 		return false
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 0 {
+		// мусор в pidfile (обрыв записи, чужая строка) — отравлен (каскад-2)
+		p.poisoned = true
 		return false
 	}
+	p.poisoned = false
 	st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return false
@@ -392,6 +406,25 @@ func (m *procManager) killAll() {
 	time.Sleep(time.Second)
 }
 
+// processAliveByName — подтверждение смерти без pid (pidfile отравлен):
+// имя бинаря ищется в снимке "ps w" как argv-токен. Собственный sh-процесс,
+// исполняющий ps, имени бинаря не несёт — самоповтор исключён.
+func (m *procManager) processAliveByName(p *proc) bool {
+	snap := sh("ps w")
+	if m.psFn != nil {
+		snap = m.psFn()
+	}
+	name := filepath.Base(p.bin)
+	for _, line := range strings.Split(snap, "\n") {
+		for _, f := range strings.Fields(line) {
+			if f == name || strings.HasSuffix(f, "/"+name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *procManager) ensure() []string {
 	var report []string
 	for _, p := range m.procs {
@@ -405,6 +438,19 @@ func (m *procManager) ensure() []string {
 				p.fastDeaths = 0 // живёт дольше 5 минут — crash-loop счётчик в ноль
 			}
 			continue
+		}
+		// pidfile-poisoned (каскад-2): pidfile нечитаем/мусор — pid владельца
+		// неизвестен, alive() пометил p.poisoned. Спавн без подтверждённой
+		// смерти старого процесса = сирота (второй движок на тот же конфиг и
+		// порт); до ps-подтверждения смерти спавн заблокирован.
+		if p.poisoned {
+			if m.processAliveByName(p) {
+				report = append(report, p.name+": pidfile отравлен (нечитаем/мусор), процесс жив по ps — спавн заблокирован до подтверждённой смерти")
+				continue
+			}
+			os.Remove(p.pidfile) // смерть подтверждена: чистим мусорный pidfile
+			p.poisoned = false
+			report = append(report, p.name+": pidfile отравлен, процесс мёртв (ps подтверждена) — pidfile очищен, спавню заново")
 		}
 		// backoff-гейт (каскад P3): спавн отложен до nextRetryAt — ЗАМЕНА
 		// прежнего time.Sleep прямо в тике, который блокировал ВЕСЬ супервизор

@@ -108,12 +108,73 @@ grep -q 'un-route stale' internal/deploy/deploy.go \
   && fail "deploy.go: старый un-route шаг вернулся (9c1071c заменил его presence-gate)"
 grep -q 'dnsUpstreamsUnbindScript' internal/deploy/deploy.go \
   || fail "deploy.go: потерян kgate-015 dns-upstreams unbind (пересечение 9c1071c x main)"
-ok "field-уроки 9c1071c закодированы; kgate-015 блок не задет"
+grep -q '^ndmc -c "no ip route $SERVER_IP ISP"' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: нет cleanup легаси on-link пина \$SERVER_IP перед GW-формой (каскад-2 P2)"
+grep -q '^ndmc -c "no ip route 77.88.8.8 ISP"' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: нет cleanup легаси пина 77.88.8.8 перед GW-формой (каскад-2 P2)"
+grep -q 'FATAL: шлюз дефолтного маршрута не распознан' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: нет fail-loud на нераспознанный шлюз дефолтного маршрута (каскад-2 P3)"
+grep -q 'proxy0Missing' internal/deploy/deploy.go \
+  || fail "deploy.go: нет presence-гейта Proxy0 (каскад-2 P1: verify standby только при существующем Proxy0)"
+grep -q 'InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin' internal/dnsprobe/dnsprobe.go \
+  || fail "dnsprobe.go: режим пина изменён (trust-on-pin) или пропала no-pin chain-validation (каскад-2 P2)"
+ok "field-уроки 9c1071c закодированы; kgate-015 блок не задет; каскад-2: cleanup-пины, fail-loud шлюза, presence-гейт"
 
 # build-feed.sh: чтение control нашего tar-формата (ar на нём не работает)
 tar -xzOf "$IPK_A" ./control.tar.gz | tar -xz -C "$T/cf" 2>/dev/null && grep -q '^Package: kgate' "$T/cf/control" \
   || fail "build-feed паттерн (tar-в-tar) не читает наш ipk"
 grep -q 'ar p' scripts/build-feed.sh || fail "build-feed.sh: ar-fallback для чужих ipk удалён"
 ok "build-feed.sh: tar-чтение control (наш формат) + ar-fallback"
+
+# ---------- 5. каскад-2: build-feed fail-loud на битых ipk, build-ipk VER/ARCH ----------
+mk_valid_ipk() { # $1 = путь результата: минимальный ipk нашего tar-формата
+	local W
+	W=$(mktemp -d)
+	mkdir -p "$W/c"
+	printf 'Package: kgate\nVersion: 0.0.0-test-1\nArchitecture: aarch64-3.10\nDescription: test\n' > "$W/c/control"
+	tar -czf "$W/control.tar.gz" -C "$W/c" control
+	printf '2.0\n' > "$W/debian-binary"
+	tar -czf "$1" -C "$W" ./debian-binary ./control.tar.gz
+	rm -rf "$W"
+}
+
+# битый среди валидных → rc=1 с перечнем (НЕ тихий skip при rc=0)
+mkdir -p "$T/src-mixed" "$T/feed-mixed"
+mk_valid_ipk "$T/src-mixed/kgate_0.0.0-test-1_aarch64-3.10.ipk"
+printf 'это не tar, а мусор' > "$T/src-mixed/kgate_0.0.0-broken-1_aarch64-3.10.ipk"
+if bash scripts/build-feed.sh "$T/src-mixed" "$T/feed-mixed" >"$T/feed-mixed.log" 2>&1; then
+	fail "build-feed.sh: битый ipk среди валидных — rc=0 (skip-loud вернулся, каскад-2 P2)"
+fi
+grep -q 'kgate_0.0.0-broken-1_aarch64-3.10.ipk' "$T/feed-mixed.log" \
+  || fail "build-feed.sh: перечень битых ipk не выведен: $(cat "$T/feed-mixed.log")"
+[ ! -f "$T/feed-mixed/Packages" ] || fail "build-feed.sh: фид опубликован при битом ipk"
+ok "build-feed.sh: битый среди валидных → rc=1 + перечень"
+
+# только битые → rc=1
+mkdir -p "$T/src-broken" "$T/feed-broken"
+printf 'мусор' > "$T/src-broken/kgate_0.0.0-broken-1_aarch64-3.10.ipk"
+if bash scripts/build-feed.sh "$T/src-broken" "$T/feed-broken" >/dev/null 2>&1; then
+	fail "build-feed.sh: только битые ipk — rc=0"
+fi
+ok "build-feed.sh: только битые → rc=1"
+
+# только валидные → rc=0 (регресс-контроль fail-loud не сломал happy path)
+mkdir -p "$T/src-ok" "$T/feed-ok"
+mk_valid_ipk "$T/src-ok/kgate_0.0.0-test-1_aarch64-3.10.ipk"
+bash scripts/build-feed.sh "$T/src-ok" "$T/feed-ok" >"$T/feed-ok.log" 2>&1 \
+  || fail "build-feed.sh: валидный ipk — rc!=0: $(cat "$T/feed-ok.log")"
+grep -q '^Package: kgate' "$T/feed-ok/Packages" || fail "build-feed.sh: Packages без Package: kgate"
+ok "build-feed.sh: только валидные → rc=0, индекс собирается"
+
+# build-ipk.sh: VER/ARCH regex-валидация (каскад-2 P3) — метасимволы fail-loud
+if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh '1.0; rm -rf /' "$T/kgate-bin" "$T/sb-bin" >"$T/ver.log" 2>&1; then
+	fail "build-ipk.sh: VER с shell-метасимволом принят"
+fi
+grep -q 'FATAL: VER' "$T/ver.log" || fail "build-ipk.sh: нет FATAL на битом VER: $(cat "$T/ver.log")"
+if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-bin" 'aarch64$(x)' >"$T/arch.log" 2>&1; then
+	fail "build-ipk.sh: ARCH с shell-метасимволом принят"
+fi
+grep -q 'FATAL: ARCH' "$T/arch.log" || fail "build-ipk.sh: нет FATAL на битом ARCH: $(cat "$T/arch.log")"
+ok "build-ipk.sh: VER/ARCH regex-валидация fail-loud"
 
 echo "ALL PASS: mips-native tests"

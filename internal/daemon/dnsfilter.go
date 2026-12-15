@@ -165,15 +165,37 @@ func (f *dnsFilter) removeTID(tid uint16) {
 // startDNSFilter binds UDP+TCP on listen plus the shared loopback upstream
 // socket, and serves all three loops. Everything binds or an error is
 // returned and NOTHING runs (caller keeps the legacy DNAT path — fail-open).
-func startDNSFilter(listen, upstream string) (*dnsFilter, error) {
-	udp, err := net.ListenPacket("udp", listen)
-	if err != nil {
-		return nil, fmt.Errorf("udp bind %s: %w", listen, err)
+// bindBoth — ОБА сокетаListen-адреса биндятся одной атомарной попыткой с
+// ретраем (каскад-2, TOCTOU): прежняя последовательность udp→tcp между двумя
+// bind'ами оставляла окно, где конкурент занимал tcp — udp закрывался, фильтр
+// целиком уходил в fail-open на ровном месте. Ретрай закрывает частичный
+// захват и переигрывает пару целиком (TCP первым: он чаще оспариваем).
+func bindBoth(listen string) (net.PacketConn, net.Listener, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
+		tcp, err := net.Listen("tcp", listen)
+		if err != nil {
+			lastErr = fmt.Errorf("tcp bind %s: %w", listen, err)
+			continue
+		}
+		udp, err := net.ListenPacket("udp", listen)
+		if err != nil {
+			tcp.Close() // частичный захват не оставляем — udp-сироты нет
+			lastErr = fmt.Errorf("udp bind %s: %w", listen, err)
+			continue
+		}
+		return udp, tcp, nil
 	}
-	tcp, err := net.Listen("tcp", listen)
+	return nil, nil, lastErr
+}
+
+func startDNSFilter(listen, upstream string) (*dnsFilter, error) {
+	udp, tcp, err := bindBoth(listen)
 	if err != nil {
-		udp.Close()
-		return nil, fmt.Errorf("tcp bind %s: %w", listen, err)
+		return nil, err
 	}
 	uaddr, err := net.ResolveUDPAddr("udp", upstream)
 	if err != nil {

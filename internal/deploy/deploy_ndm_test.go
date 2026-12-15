@@ -1,0 +1,144 @@
+package deploy
+
+// deploy_ndm_test — каскад-2, P1: presence-гейт Proxy0 в NDM-стадии.
+// Паттерн из спеки Code-ноги: мок-ssh (transport seam) + продовая консольная
+// механика Runner — unable-to-find Proxy0 НЕ растит failures и НЕ роняет
+// деплой, verify standby исполняется только при существующем Proxy0.
+
+import (
+	"strings"
+	"testing"
+
+	"kgate/internal/model"
+)
+
+// fakeTransport — мок ssh-поверхности: журнал скриптов + настраиваемый
+// респондер (подстрока → вывод/ошибка). ptyRun = run (deploy-стадии читают
+// состояние через ptyRun, вербы через run — логика респондера та же).
+type fakeTransport struct {
+	scripts []string
+	respond func(script string) (string, error)
+}
+
+func (f *fakeTransport) run(script string) (string, error) {
+	f.scripts = append(f.scripts, script)
+	if f.respond != nil {
+		return f.respond(script)
+	}
+	return "", nil
+}
+
+func (f *fakeTransport) ptyRun(script string) (string, error) { return f.run(script) }
+
+func (f *fakeTransport) upload([]byte, string) error { return nil }
+
+func ndmTestRunner(t *testing.T, tr *fakeTransport) *Runner {
+	t.Helper()
+	c := &model.Config{}
+	c.Host = "192.0.2.1"
+	c.ServerIP = "192.0.2.10" // валидный IP: serverIPOrFatal не сработает
+	r := New(c, false)
+	r.ssh = tr
+	return r
+}
+
+func ranScriptContaining(tr *fakeTransport, sub string) bool {
+	for _, s := range tr.scripts {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// proxy0Missing — замкнутое множество вердиктов: точные ndmc-эхи отсутствия =
+// fallback-режим; пустой/мусорный/ANSI-обрыв — НЕ отсутствие (fail-closed).
+func TestProxy0Missing(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"unable to find Proxy0\n", true},
+		{"unsupported interface type\n", true},
+		{"[C] ndm: unable to find Proxy0\x1b[K\r\n", true}, // ANSI/PTY-мусор
+		{"  unable to find proxy0  \n", true},              // регистр
+		{"Interface: Proxy0\n State: up\n", false},
+		{"", false},   // пустой вывод = неубедительная проба → verify остаётся
+		{"\n", false}, //
+		{"мусор транспорта", false},
+		{"Proxy0 present", false},
+	}
+	for _, c := range cases {
+		if got := proxy0Missing(c.out); got != c.want {
+			t.Fatalf("proxy0Missing(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+}
+
+// P1: Proxy0 отсутствует (компонент не докачался) — verify НЕ растит failures,
+// verify-шаг (grep по show ip route) не исполняется вовсе; best-effort
+// установка компонента всё равно доезжает.
+func TestNDM_Proxy0Missing_SkipsVerifyNoFailures(t *testing.T) {
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, `show interface Proxy0`) {
+			return "unable to find Proxy0\n", nil
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	r.NDM()
+	if r.Failures() != 0 {
+		t.Fatalf("presence-гейт: деплой упал на отсутствии Proxy0 (%d failures) — прежний дефект воспроизведён", r.Failures())
+	}
+	if ranScriptContaining(tr, `grep -c "0.0.0.0/0.*Proxy0"`) {
+		t.Fatalf("verify standby исполнился при отсутствующем Proxy0: %v", tr.scripts)
+	}
+	if !ranScriptContaining(tr, "components commit") {
+		t.Fatalf("best-effort установка компонента пропущена: %v", tr.scripts)
+	}
+	if !ranScriptContaining(tr, "system configuration save") {
+		t.Fatalf("save пропущен: %v", tr.scripts)
+	}
+}
+
+// Проба неубедительна (пустой вывод — сбой транспорта): verify остаётся
+// (fail-closed, прежняя честность гейта не ослаблена).
+func TestNDM_ProbeUnconvincing_VerifyStays(t *testing.T) {
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, `show interface Proxy0`) {
+			return "", nil // транспорт отдал пустоту
+		}
+		return "standby default via Proxy0 present", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	r.NDM()
+	if r.Failures() != 0 {
+		t.Fatalf("неубедительная проба не должна ронять деплой: %d", r.Failures())
+	}
+	if !ranScriptContaining(tr, `grep -c "0.0.0.0/0.*Proxy0"`) {
+		t.Fatalf("verify standby не исполнился при неубедительной пробе: %v", tr.scripts)
+	}
+}
+
+// Proxy0 есть, но маршрут 0/0 отсутствует — прежний провал verify сохранён
+// (presence-гейт ослабил только fallback-кейс, не сам ассерт).
+func TestNDM_Proxy0Present_RouteMissingFails(t *testing.T) {
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, `show interface Proxy0`) {
+			return "Interface: Proxy0\n State: up\n", nil
+		}
+		if strings.Contains(script, `show ip route`) {
+			return "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта", errTestSSH{}
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	r.NDM()
+	if r.Failures() != 1 {
+		t.Fatalf("отсутствующий 0/0 via Proxy0 при живом Proxy0 обязан ронять шаг (failures=%d)", r.Failures())
+	}
+}
+
+type errTestSSH struct{}
+
+func (errTestSSH) Error() string { return "ssh exit 1" }

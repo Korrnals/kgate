@@ -91,7 +91,10 @@ update-ca-bundle:
 	@awk 'BEGIN{n=0} /BEGIN CERTIFICATE/{n++} END{print "CA bundle обновлён: " n " сертификатов"}' assets/ca-bundle.crt
 
 # --- release-pipeline verify gates (make verify/lint/test/security) ----------
-verify: ensure-empty ## compile all packages (embed needs the payload stub on fresh checkouts)
+# verify-цепочка несёт и shell-тесты (каскад-2, P2-10): bash -n + структурные
+# ассерты + негативные кейсы ipk/feed — build без них пропускал бы поломку
+# скриптов релиза до самого релиза
+verify: ensure-empty test-scripts ## compile all packages + shell-tests (embed needs the payload stub on fresh checkouts)
 	go build ./...
 lint: ensure-empty ## gofmt + go vet
 	@out=$$(gofmt -l . 2>/dev/null); if [ -n "$$out" ]; then echo "gofmt needed: $$out"; exit 1; fi

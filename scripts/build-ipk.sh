@@ -16,6 +16,15 @@ SB=${3:?}
 ARCH=${4:-${ARCH:-aarch64-3.10}}
 RULESETS_DIR=${RULESETS_DIR:-}
 OUT_DIR=${IPK_DIR:-dist}
+
+# VER/ARCH идут в имя артефакта и control-файл (каскад-2, P3): shell-метасимвол
+# или пустота в аргументах отравили бы имя пакета и путь установки — fail-loud
+# ДО любых файловых операций.
+VER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' # 1.13.0 | 1.13.0-mipsel
+ARCH_RE='^[a-z0-9]+(-[0-9.]+)?$'                   # aarch64-3.10 | mipsel-3.4
+[[ "$VER" =~ $VER_RE ]] || { echo "FATAL: VER \"$VER\" не формы X.Y.Z[-суффикс] (regex: $VER_RE)" >&2; exit 1; }
+[[ "$ARCH" =~ $ARCH_RE ]] || { echo "FATAL: ARCH \"$ARCH\" не формы <opkg-token>[-<abi>] (regex: $ARCH_RE)" >&2; exit 1; }
+
 PKG="${OUT_DIR}/kgate_${VER}-1_${ARCH}.ipk"
 
 T=$(mktemp -d)
