@@ -38,6 +38,15 @@ proc_alive() {
   return 0
 }
 
+# starttime_of PID — поле 22 /proc/PID/stat (тики с бута): доказательство
+# ИДЕНТИЧНОСТИ процесса поверх переиспользования pid (после ребута/воротова
+# pid_max другой процесс может иметь тот же pid и «живость»). comm несёт
+# скобки/пробелы — парсим хвост ПОСЛЕ последнего ')': state (поле 3) становится
+# первым полем остатка, starttime (поле 22) — двадцатым.
+starttime_of() {
+  sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+
 # stack_dead — ни одного живого (не-зомби) процесса kgate.
 stack_dead() {
   for p in $(pidof kgate 2>/dev/null); do
@@ -59,27 +68,46 @@ engine_dead() {
 
 # acquire_lock — guard от параллельных инвокаций start/stop/restart (две
 # инвокации = два демона/половинный stop). Переносимо: set -C (noclobber) —
-# busybox ash; flock в Entware-окружении не предполагается. Рецентрантность
-# для restart: он зовёт "$0" stop/start c KGATE_LOCK_HELD=1 (lock держит
-# родитель). Стеклянный lock (держатель умер в crash) вскрывается один раз.
+# busybox ash; flock в Entware-окружении не предполагается. В lock пишется
+# PID + starttime (каскад wave-3 F2: стеклянный lock с ПЕРЕИСПОЛЬЗОВАННЫМ
+# живим pid (обрыв питания — рядовое событие) вечно держал rc=1 — живость
+# совпадает у РАЗНЫХ процессов, идентичность доказывает starttime).
+# Реентрантность для restart: дети зовутся с --inner (wave-3 F6:
+# env-наследование демону — запах, флаг поверх argv).
+# Вскрытие стёкла атомарное mv (wave-3 Security N1): rm+create давал окно,
+# где проигравший гонку создавал ВТОРОЙ lock поверх чужого; после steal —
+# перечитываем и сверяем с $$ (wave-3 Quality P3-5).
 acquire_lock() {
-  [ "${KGATE_LOCK_HELD:-}" = "1" ] && return 0
-  if ( set -C; echo $$ > "$LOCK" ) 2>/dev/null; then
-    trap 'rm -f "$LOCK"' EXIT
+  [ "$INNER" = "1" ] && return 0
+  if ( set -C; echo "$$ $(starttime_of $$)" > "$LOCK" ) 2>/dev/null; then
+    trap 'rm -f "$LOCK" "$LOCK".*.broken' EXIT
     return 0
   fi
-  LP=$(cat "$LOCK" 2>/dev/null)
+  LP=""; LSTART=""
+  read -r LP LSTART < "$LOCK" 2>/dev/null || true   # rc≠0 при EOF без \n — переменные уже прочитаны
   case "$LP" in ''|*[!0-9]*) LP="" ;; esac
-  if [ -n "$LP" ] && ! proc_alive "$LP"; then
-    rm -f "$LOCK"
-    if ( set -C; echo $$ > "$LOCK" ) 2>/dev/null; then
-      trap 'rm -f "$LOCK"' EXIT
-      return 0
+  if [ -n "$LP" ] && [ -n "$LSTART" ] && proc_alive "$LP" && [ "$(starttime_of "$LP")" = "$LSTART" ]; then
+    echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK, держатель pid $LP)" >&2
+    exit 1
+  fi
+  # стеклянный (держатель мёртв) или переиспользованный (starttime другой) —
+  # вскрываем атомарно и перечитываем
+  if mv "$LOCK" "$LOCK.$$.broken" 2>/dev/null; then
+    if ( set -C; echo "$$ $(starttime_of $$)" > "$LOCK" ) 2>/dev/null; then
+      read -r RL < "$LOCK" 2>/dev/null || RL=""
+      if [ "$RL" = "$$" ]; then
+        trap 'rm -f "$LOCK" "$LOCK".*.broken' EXIT
+        rm -f "$LOCK".*.broken   # обломки прошлых обрывов питания — наш ход
+        return 0
+      fi
     fi
   fi
-  echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK, держатель pid ${LP:-?})" >&2
+  echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK занят)" >&2
   exit 1
 }
+
+INNER=0
+[ "$2" = "--inner" ] && INNER=1   # реентрантный вызов из restart (см. acquire_lock)
 
 case "$1" in
   start)
@@ -89,6 +117,26 @@ case "$1" in
     # the stack (two relays/APIs fighting over the same ports)
     killall kgate 2>/dev/null
     sleep 1
+    # честность stray-sweep (cascade wave-3 Security N3): стартовать второй
+    # супервизор поверх пережившего killall — та же ложь, что stop без
+    # verify; симметрично stop — честный отказ
+    if ! stack_dead; then
+      echo "kgate start FAILED (stray sweep не снял живой kgate: $(pidof kgate 2>/dev/null))" >&2
+      exit 1
+    fi
+    # кап boot.log (cascade wave-3 QA P2-1 + Design F3): лог append-only
+    # годами (в поле видало 466MB) — без капа «30s» верификации ломалось бы
+    # по wall-clock на wc/tail полных чтениях сотен MB. Хвост 8MB через
+    # tmp+mv (переносимый busybox; truncate -s недоступен). Стрижим ПОСЛЕ
+    # смерти старых демонов (никто не держит fd) и ДО снятия SIZE0
+    # (re-baseline-семантика окна безопасна при усечении — кейс c8 харнеса).
+    BSIZE=$(wc -c < "$BOOTLOG" 2>/dev/null) || BSIZE=0
+    [ -n "$BSIZE" ] || BSIZE=0
+    if [ $((BSIZE + 0)) -gt 8388608 ]; then
+      tail -c 8388608 "$BOOTLOG" > "$BOOTLOG.tmp" 2>/dev/null \
+        && mv -f "$BOOTLOG.tmp" "$BOOTLOG" \
+        || { rm -f "$BOOTLOG.tmp"; }   # стрим не удался — работаем как есть
+    fi
     # База tail-окна ДО спавна (cascade wave-2 P1: база после спавна гонится с
     # boot-строками демона, который пишет их через ~1.5-3с после exec). boot.log
     # append-only от запускa демона: прирост [SIZE0+1..EOF] — строки ИМЕННО
@@ -145,6 +193,12 @@ case "$1" in
     [ -f $PIDFILE ] && OLDPID=$(cat $PIDFILE 2>/dev/null)
     case "$OLDPID" in ''|*[!0-9]*) OLDPID="" ;; esac
     [ -n "$OLDPID" ] && proc_alive "$OLDPID" || OLDPID=""
+    # comm-валидация (cascade wave-3 QA P2-2): pidfile — данные, comm —
+    # истина; после ребута переиспользованный pid ЧУЖОГО процесса не получает
+    # SIGTERM от root (proc_alive такой pid пропустил бы — он же жив)
+    if [ -n "$OLDPID" ] && ! grep -qs '^kgate$' "/proc/$OLDPID/comm" 2>/dev/null; then
+      OLDPID=""
+    fi
     [ -n "$OLDPID" ] && kill "$OLDPID" 2>/dev/null
     killall kgate 2>/dev/null
     # BUG-S99: verify-dead — SIGTERM демона обрабатывается graceful-хендлером
@@ -218,12 +272,13 @@ case "$1" in
     exit 1 ;;
   restart)
     # BUG-S99: каждый шаг верифицируется в своей ветке; провал stop = провал
-    # рестарта (не стартуем второй демон поверх живого). KGATE_LOCK_HELD —
-    # реентрантность: lock держит родитель, дети его наследуют.
+    # рестарта (не стартуем второй демон поверх живого). --inner —
+    # реентрантность: lock держит родитель (каскад wave-3 F6: вместо
+    # env-наследования).
     acquire_lock
-    KGATE_LOCK_HELD=1 "$0" stop || { echo "kgate restart FAILED (stop не подтвердил смерть)" >&2; exit 1; }
+    "$0" stop --inner || { echo "kgate restart FAILED (stop не подтвердил смерть)" >&2; exit 1; }
     sleep 1
-    KGATE_LOCK_HELD=1 "$0" start || { echo "kgate restart FAILED (start не подтвердил recycle)" >&2; exit 1; }
+    "$0" start --inner || { echo "kgate restart FAILED (start не подтвердил recycle)" >&2; exit 1; }
     ;;
   *) echo "usage: $0 {start|stop|restart|status}" ;;
 esac
