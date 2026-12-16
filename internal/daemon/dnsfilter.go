@@ -456,11 +456,20 @@ func dnsAAAAOnly(pkt []byte) (onlyAAAA bool, ok bool) {
 	return onlyAAAA, true
 }
 
-// emptyNOERROR builds a header-only reply: QR=1 (response), the query's
-// OPCODE and RD echoed back, RA=1 (we are recursion-aware), RCODE=0, all
-// counts zero. An empty NOERROR answer for AAAA is the DNS-protocol-correct
+// emptyNOERROR builds the local AAAA reply: the query's QUESTION SECTION is
+// echoed back (QDCOUNT = the query's count + the original QNAME/QTYPE/QCLASS
+// bytes), ANCOUNT/NSCOUNT/ARCOUNT stay zero. Flags: QR=1, AA=1 (the filter
+// answers for the filtered AAAA space), OPCODE and RD echoed, RA=1,
+// RCODE=NOERROR. An empty NOERROR answer for AAAA is the DNS-protocol-correct
 // form of "this name has no IPv6 address" — the client moves on to the A
 // record instead of hanging.
+//
+// Why the question echo is LOAD-BEARING (field tcpdump, 16.12, M1 window):
+// the previous header-only form carried QDCOUNT=0, and a real client
+// (busybox nslookup — trace caught in the field) DISCARDS a response whose
+// question section does not match the query it sent, then retransmits 3×1s —
+// 3.00s per AAAA resolve. RFC 1035 clients match responses against the
+// question; a question-less response is unrecognizable, not "empty".
 func emptyNOERROR(query []byte) []byte {
 	flags := uint16(0)
 	if len(query) >= 4 {
@@ -468,11 +477,54 @@ func emptyNOERROR(query []byte) []byte {
 	}
 	opcode := flags & 0x7800 // preserve OPCODE
 	rd := flags & 0x0100     // echo Recursion-Desired
-	resp := make([]byte, dnsHeaderLen)
-	copy(resp[0:2], query[0:2])                                    // ID
-	binary.BigEndian.PutUint16(resp[2:4], 0x8000|0x0080|rd|opcode) // QR|RA|RD|OPCODE
-	// QDCOUNT/ANCOUNT/NSCOUNT/ARCOUNT stay zero
+	header := make([]byte, dnsHeaderLen)
+	copy(header[0:2], query)                                                // ID (copy() clips to min length — no panic on short input)
+	binary.BigEndian.PutUint16(header[2:4], 0x8000|0x0400|0x0080|rd|opcode) // QR|AA|RA|RD|OPCODE
+	qs, qd, ok := questionSection(query)
+	if !ok {
+		// Недостижимо в живом пути: answerUDP/serveTCP вызывают после того,
+		// как dnsAAAAOnly прогнал ТОТ ЖЕ walk (ok=true). На произвольном
+		// вводе деградируем к header-only форме, не гадая о вопросе.
+		return header
+	}
+	binary.BigEndian.PutUint16(header[4:6], uint16(qd)) // QDCOUNT = эхо вопросов (обычно 1)
+	resp := make([]byte, 0, dnsHeaderLen+len(qs))
+	resp = append(resp, header...)
+	resp = append(resp, qs...)
 	return resp
+}
+
+// questionSection — wire-байты вопрос-секции запроса (с 12-го байта до конца
+// последнего вопроса) и число вопросов. Границы считает walk, БАЙТ-В-БАЙТ
+// повторяющий dnsAAAAOnly: оба парсера обязаны видеть одну границу, иначе
+// эхо разъехалось бы с валидацией. ok=false на обрыве/мусоре.
+func questionSection(query []byte) (qs []byte, n int, ok bool) {
+	if len(query) < dnsHeaderLen {
+		return nil, 0, false
+	}
+	qd := int(binary.BigEndian.Uint16(query[4:6]))
+	if qd == 0 {
+		return nil, 0, false
+	}
+	pos := dnsHeaderLen
+	for i := 0; i < qd; i++ {
+		for {
+			if pos >= len(query) {
+				return nil, 0, false
+			}
+			l := int(query[pos])
+			pos++
+			if l == 0 {
+				break
+			}
+			pos += l
+		}
+		if pos+4 > len(query) {
+			return nil, 0, false
+		}
+		pos += 4 // QTYPE + QCLASS
+	}
+	return query[dnsHeaderLen:pos], qd, true
 }
 
 // cloneWithID / withID — transaction-id surgery for the shared upstream

@@ -67,18 +67,24 @@ func TestDNSAAAAOnly(t *testing.T) {
 	}
 }
 
+// TestEmptyNOERROR — контракт пустого NOERROR (поле 16.12, tcpdump): ответ
+// ОБЯЗАН нести question-секцию запроса (QDCOUNT=1 + байт-в-байт эхо имени,
+// qtype, qclass). Прежний header-only ответ с QDCOUNT=0 реальный клиент
+// (busybox nslookup) отбрасывал и ретрансмитил 3×1s — 3.00s на каждый AAAA.
+// Прежний вариант этого теста ассертил именно QDCOUNT=0 — он кодировал
+// дефект и переписан вместе с фиксом.
 func TestEmptyNOERROR(t *testing.T) {
 	q := dnsTestQuery(t, 0xBEEF, dnsTypeAAAA)
 	resp := emptyNOERROR(q)
-	if len(resp) != dnsHeaderLen {
-		t.Fatalf("длина ответа %d, want header-only %d", len(resp), dnsHeaderLen)
-	}
 	if got := binary.BigEndian.Uint16(resp[0:2]); got != 0xBEEF {
 		t.Fatalf("ID %x, want beef (эхо запроса)", got)
 	}
 	flags := binary.BigEndian.Uint16(resp[2:4])
 	if flags&0x8000 == 0 {
 		t.Fatal("QR не выставлен — клиент примет ответ за запрос")
+	}
+	if flags&0x0400 == 0 {
+		t.Fatal("AA не выставлен — фильтр отвечает авторитативно для отфильтрованного AAAA")
 	}
 	if flags&0x0080 == 0 {
 		t.Fatal("RA не выставлен")
@@ -89,9 +95,132 @@ func TestEmptyNOERROR(t *testing.T) {
 	if flags&0x000F != 0 {
 		t.Fatalf("rcode %d, want NOERROR(0)", flags&0x000F)
 	}
-	for i := 4; i < 12; i += 2 {
+	if got := binary.BigEndian.Uint16(resp[4:6]); got != 1 {
+		t.Fatalf("QDCOUNT %d, want 1 — ответ без question-секции реальный клиент отбросит (поле 16.12)", got)
+	}
+	for _, i := range []int{6, 8, 10} { // ANCOUNT/NSCOUNT/ARCOUNT — пустой ответ
 		if binary.BigEndian.Uint16(resp[i:i+2]) != 0 {
 			t.Fatalf("count-поле %d не нулевое — ответ не пустой", i)
+		}
+	}
+	if !bytes.Equal(resp[dnsHeaderLen:], q[dnsHeaderLen:]) {
+		t.Fatalf("question-секция не совпала байт-в-байт:\n got %v\nwant %v", resp[dnsHeaderLen:], q[dnsHeaderLen:])
+	}
+	// хвост вопроса — явно qtype=AAAA, qclass=IN (не полагаемся только на
+	// равенство срезов)
+	tail := resp[len(resp)-4:]
+	if binary.BigEndian.Uint16(tail[0:2]) != dnsTypeAAAA || binary.BigEndian.Uint16(tail[2:4]) != 1 {
+		t.Fatalf("хвост вопроса не AAAA/IN: %v", tail)
+	}
+}
+
+// dnsMultiQuery — запрос с НЕСКОЛЬКИМИ вопросами (pathological по RFC 1035,
+// но dnsAAAAOnly пропускает в emptyNOERROR батчи «все вопросы — AAAA»).
+func dnsMultiQuery(t *testing.T, id uint16, qtypes []uint16) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	binary.Write(&b, binary.BigEndian, id)
+	binary.Write(&b, binary.BigEndian, uint16(0x0100))      // RD=1
+	binary.Write(&b, binary.BigEndian, uint16(len(qtypes))) // QDCOUNT
+	binary.Write(&b, binary.BigEndian, uint16(0))           // AN/NS/AR = 0
+	binary.Write(&b, binary.BigEndian, uint16(0))
+	binary.Write(&b, binary.BigEndian, uint16(0))
+	for _, qtype := range qtypes {
+		for _, l := range []string{"multi", "test"} {
+			b.WriteByte(byte(len(l)))
+			b.WriteString(l)
+		}
+		b.WriteByte(0)
+		binary.Write(&b, binary.BigEndian, qtype)
+		binary.Write(&b, binary.BigEndian, uint16(1)) // QCLASS=IN
+	}
+	return b.Bytes()
+}
+
+// TestEmptyNOERROR_MultiQuestionEcho — несколько вопросов эхируются ВСЕ:
+// QDCOUNT=3 и полная question-секция (совместимость по RFC 1035 §4.1.2,
+// батч обязан вернуться узнаваемым для каждого вопроса).
+func TestEmptyNOERROR_MultiQuestionEcho(t *testing.T) {
+	q := dnsMultiQuery(t, 0x0F0F, []uint16{dnsTypeAAAA, dnsTypeAAAA, dnsTypeAAAA})
+	resp := emptyNOERROR(q)
+	if got := binary.BigEndian.Uint16(resp[4:6]); got != 3 {
+		t.Fatalf("QDCOUNT %d, want 3 (эхо всех вопросов)", got)
+	}
+	if !bytes.Equal(resp[dnsHeaderLen:], q[dnsHeaderLen:]) {
+		t.Fatalf("multi-question-секция не совпала байт-в-байт:\n got %v\nwant %v", resp[dnsHeaderLen:], q[dnsHeaderLen:])
+	}
+}
+
+// strictClientAccepts — СТРОГАЯ версия тест-пира (dnsprobe respOK принимает
+// QDCOUNT=0): реальный клиент (busybox nslookup, tcpdump-трасса 16.12)
+// сопоставляет ответ с запросом — чужой tid, не-ответ, не-NOERROR, ответ БЕЗ
+// question-секции или с чужим вопросом ОТБРАСЫВАЕТСЯ. Запросы харнесса —
+// header+question (без AR), поэтому question-секция запроса = query[12:].
+func strictClientAccepts(resp, query []byte) bool {
+	if len(resp) < dnsHeaderLen || len(query) < dnsHeaderLen {
+		return false
+	}
+	if resp[0] != query[0] || resp[1] != query[1] {
+		return false // чужой tid
+	}
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	if flags&0x8000 == 0 || flags&0x000F != 0 {
+		return false // не ответ или не NOERROR
+	}
+	if binary.BigEndian.Uint16(resp[4:6]) != binary.BigEndian.Uint16(query[4:6]) {
+		return false // QDCOUNT не эхирован (дефект прод-формы 1.11.0)
+	}
+	for _, i := range []int{6, 8, 10} { // AN/NS/AR — пустой ответ
+		if binary.BigEndian.Uint16(resp[i:i+2]) != 0 {
+			return false
+		}
+	}
+	return bytes.Equal(resp[dnsHeaderLen:], query[dnsHeaderLen:])
+}
+
+// TestFilterUDP_CollisionBurstStrictClient — конкурентный «collision-burst»
+// (AAAA+A «коллизия» реального резолва: клиент спрашивает оба типа имени)
+// через живой фильтр, каждый ответ валидируется строгим клиентом: до фикса
+// AAAA-нога отбрасывалась бы (QDCOUNT=0) — тот самый полевой 3.00s.
+func TestFilterUDP_CollisionBurstStrictClient(t *testing.T) {
+	up := fakeUpstream(t)
+	f, err := startDNSFilter("127.0.0.1:0", up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop()
+	const n = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := uint16(0x2000 + i)
+			if i%2 == 0 {
+				q := dnsTestQuery(t, id, dnsTypeAAAA)
+				resp := udpQuery(t, f.udp.LocalAddr().String(), q)
+				if !strictClientAccepts(resp, q) {
+					errs <- fmt.Errorf("AAAA id=%#x: строгий клиент отбросил ответ %v (QDCOUNT/question)", id, resp)
+					return
+				}
+			} else {
+				// A-нога коллизии уходит в upstream — ID клиента возвращён
+				q := dnsTestQuery(t, id, 1)
+				resp := udpQuery(t, f.udp.LocalAddr().String(), q)
+				if len(resp) < 2 || resp[0] != byte(id>>8) || resp[1] != byte(id) || resp[2]&0x80 == 0 {
+					errs <- fmt.Errorf("A id=%#x: ответ потерян/чужой: %v", id, resp)
+					return
+				}
+			}
+			errs <- nil
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 }
