@@ -376,7 +376,12 @@ func decodeDevice(i int, node *yaml.Node) (DevicePolicy, error) {
 }
 
 // ndmUnsafeName — true для пустых имён и токенов с символами, недопустимыми
-// в ndm-вербах (тот же charset, что в проверке сегментов 1.8.0).
+// в ndm-вербах (черный список). Осталась для dns-токенов (server/sni/spki/on —
+// там fqdn/URL/пины со своими формами выше по валидации). Имена СЕГМЕНТОВ с
+// ревью P3-R1 проверяются строже — policy.ValidPolicyName (единый токен-барьер
+// с baseline и ndm-вербами; мягкий blacklist допускал бы имена вроде
+// «Home.wifi», которые пост-чтение записало бы в baseline и создало вечный
+// «baseline неизвестен»).
 func ndmUnsafeName(s string) bool {
 	return s == "" || strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
 }
@@ -409,27 +414,35 @@ func checkAxes(what, ipv6Axis, protocols, split, ru string) error {
 }
 
 // Validate проверяет декларацию: enum политик VPN|NO-VPN|none (перечень не
-// расширяется, ADR-0002 п. 1/14), форму MAC, ndm-безопасный токен сегмента,
-// перечисления осей routing-матрицы и глобальный mode. Каждое сообщение
-// называет оскорбивший элемент конфига. Структурные конфликты (routing-ось
+// расширяется, ADR-0002 п. 1/14), форму MAC, ndm-токен сегмента, перечисления
+// осей routing-матрицы и глобальный mode. Каждое сообщение называет
+// оскорбивший элемент конфига. Структурные конфликты (routing-ось
 // с NO-VPN/none, ru с split: off, ipv6 на устройстве) проверяются при
 // РАЗБОРЕ (см. UnmarshalYAML) — только там видны именно явно заданные поля.
+//
+// Имя сегмента проверяется ТОЖЕ барьером policy.ValidPolicyName, что и
+// baseline (bindings.ParseBaseline) и ndm-вербы (policy.BindSegmentCmd) —
+// ревью P3-R1. Прежний мягкий blacklist (ndmUnsafeName) допускал имена вне
+// токен-чарсета («Home.wifi», кириллица): стадия применила бы их, свип
+// пост-чтения записал бы в baseline, а ParseBaseline такое имя отверг бы —
+// вечный «baseline неизвестен» на каждом деплое. Строгий барьер на декларации
+// валит конфиг громко и сразу (fail-loud), а не откладывает взрыв на рантайм.
 func (p *Policies) Validate() error {
 	validPol := func(v string) bool { return v == policy.PolicyVPN || v == policy.PolicyNoVPN || v == policy.PolicyNone }
 	for seg, pol := range p.Segments {
 		if !validPol(pol) {
 			return fmt.Errorf("policies.segments[%q]: политика %q — разрешены VPN|NO-VPN|none", seg, pol)
 		}
-		if ndmUnsafeName(seg) {
-			return fmt.Errorf("policies.segments[%q]: имя сегмента пустое или содержит недопустимые для ndm символы", seg)
+		if !policy.ValidPolicyName(seg) {
+			return fmt.Errorf("policies.segments[%q]: имя сегмента — не ndm-токен (буквы/цифры/_/-, 1..64)", seg)
 		}
 	}
 	for name, sp := range p.SegmentBindings {
 		if !validPol(sp.Policy) {
 			return fmt.Errorf("policies.segments[%q]: политика %q — разрешены VPN|NO-VPN|none", name, sp.Policy)
 		}
-		if ndmUnsafeName(name) {
-			return fmt.Errorf("policies.segments[%q]: имя сегмента пустое или содержит недопустимые для ndm символы", name)
+		if !policy.ValidPolicyName(name) {
+			return fmt.Errorf("policies.segments[%q]: имя сегмента — не ndm-токен (буквы/цифры/_/-, 1..64)", name)
 		}
 		if err := checkAxes(fmt.Sprintf("policies.segments[%q]", name), sp.IPv6, sp.Protocols, sp.Split, sp.RU); err != nil {
 			return err
@@ -464,8 +477,9 @@ func (p *Policies) Validate() error {
 	return nil
 }
 
-// Validate проверяет секцию tun: enum kill_switch и ndm-безопасные имена
-// сегментов без дубликатов.
+// Validate проверяет секцию tun: enum kill_switch и имена сегментов — тем же
+// ndm-токен-барьером, что и policies.segments (единый барьер, ревью P3-R1) —
+// без дубликатов.
 func (t *TunConfig) Validate() error {
 	switch t.KillSwitch {
 	case "", KillSwitchStrict, KillSwitchBackup:
@@ -474,8 +488,8 @@ func (t *TunConfig) Validate() error {
 	}
 	seen := map[string]bool{}
 	for i, seg := range t.Segments {
-		if ndmUnsafeName(seg) {
-			return fmt.Errorf("tun.segments[%d]: имя сегмента пустое или содержит недопустимые для ndm символы", i)
+		if !policy.ValidPolicyName(seg) {
+			return fmt.Errorf("tun.segments[%d]: имя сегмента — не ndm-токен (буквы/цифры/_/-, 1..64)", i)
 		}
 		if seen[seg] {
 			return fmt.Errorf("tun.segments[%d]: сегмент %q указан дважды", i, seg)

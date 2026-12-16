@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/bindings"
 	"kgate/internal/build"
 	"kgate/internal/deploy"
 	"kgate/internal/dnsprobe"
@@ -402,18 +403,27 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	}
 
 	// d/e. политики + dns.hosts: dry-прогон декларативных планов
+	// (policy-drift-diff: полный классификатор стадии Policies требует
+	// baseline с роутера, которого у read-only доктора нет — здесь класс
+	// всегда «B неизвестен»: любая расходящаяся строка = дрейф без
+	// разделения «декларация изменилась» / «руки»; подробности — kgate deploy)
 	runCfg, rcErr := deps.ndmcShow("show running-config")
-	ipPolicy, ipErr := deps.ndmcShow("show ip policy")
+	_, ipErr := deps.ndmcShow("show ip policy")
 	if rcErr != nil || ipErr != nil {
 		fail(checkResult{"политики (дрейф)", false, firstErr(rcErr, ipErr),
 			"ndmc не отвечает — read-only show не должен падать", false})
 	} else {
-		plan := deploy.PolicyPlan(runCfg, ipPolicy, c.Policies)
-		if len(plan) == 0 {
-			fail(checkResult{"политики (дрейф)", true, "план пуст — декларация сходится", "", false})
+		drift := bindings.DecisionRows(bindings.Classify(bindings.Snapshots{
+			D:             bindings.DeclaredSnapshot(c.Policies),
+			B:             bindings.Snapshot{},
+			L:             bindings.LiveSnapshot(runCfg),
+			BaselineKnown: false,
+		}, nil))
+		if len(drift) == 0 {
+			fail(checkResult{"политики (дрейф)", true, "живое сходится с декларацией", "", false})
 		} else {
-			fail(checkResult{"политики (дрейф)", false, fmt.Sprintf("дрейф: %d вербов", len(plan)),
-				"кто-то правил ndm руками — выполни kgate apply", false})
+			fail(checkResult{"политики (дрейф)", false, fmt.Sprintf("дрейф: %d строк (baseline доктора недоступен — классы и решения: kgate deploy)", len(drift)),
+				"расхождение живого с декларацией — разбор и решения: kgate deploy", false})
 		}
 		dnsPlan := deploy.DNSHostsPlan(runCfg, c.DNS.Hosts)
 		if len(dnsPlan) == 0 {

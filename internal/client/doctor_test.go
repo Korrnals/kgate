@@ -169,7 +169,7 @@ func TestDoctor_PolicyDrift(t *testing.T) {
 	var buf bytes.Buffer
 	code := runDoctor(c, deps, &buf)
 	if code != 1 || !strings.Contains(buf.String(), "политики (дрейф)") ||
-		!strings.Contains(buf.String(), "kgate apply") {
+		!strings.Contains(buf.String(), "kgate deploy") {
 		t.Fatalf("policy drift not reported:\n%s", buf.String())
 	}
 }

@@ -484,6 +484,14 @@ func TestStrictSchemaErrors(t *testing.T) {
 		{"bad kill_switch", "tun:\n  kill_switch: off\n", "validate", "tun.kill_switch"},
 		{"dup tun segment", "tun:\n  segments:\n    - Home\n    - Home\n", "validate", "дважды"},
 		{"unsafe tun name", "tun:\n  segments:\n    - \"Home; reboot\"\n", "validate", "tun.segments"},
+		// ревью P3-R1: имя сегмента обязано быть ndm-токеном ([A-Za-z0-9_-]) —
+		// тем же барьером, что baseline и ndm-вербы; мягкий blacklist пропускал
+		// бы имена, которые пост-чтение записало в baseline и сделало вечный
+		// «baseline неизвестен». Отвергается на границе конфига (fail-loud).
+		{"dot in segment name", "policies:\n  segments:\n    Home.wifi: VPN\n", "validate", "не ndm-токен"},
+		{"cyrillic segment name", "policies:\n  segments:\n    Дом: VPN\n", "validate", "не ndm-токен"},
+		{"object-form dot segment", "policies:\n  segments:\n    Home.v2:\n      policy: VPN\n", "validate", "не ndm-токен"},
+		{"unsafe tun name not token", "tun:\n  segments:\n    - \"Home.v2\"\n", "validate", "не ndm-токен"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
