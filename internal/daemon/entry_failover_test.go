@@ -67,7 +67,7 @@ func entryFODriver(t *testing.T, liveServer string, entries ...string) (*Daemon,
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), intentPath: filepath.Join(dir, "intent")}
 	d.entryAliveFn = func() bool { return true }
 	restarts := 0
-	d.entryRestartFn = func() { restarts++ }
+	d.entryRestartFn = func() error { restarts++; return nil }
 	h := &entryFOHarness{
 		logs:     &logcap{},
 		restarts: &restarts,

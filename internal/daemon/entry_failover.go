@@ -461,8 +461,7 @@ func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
 // нельзя (grace 30s существует только вокруг реального рестарта).
 func (d *Daemon) entryRestartEngine(logger func(string)) error {
 	if d.entryRestartFn != nil {
-		d.entryRestartFn() // тесты: spy без реального спавна
-		return nil
+		return d.entryRestartFn() // тесты: spy без реального спавна (nil = успех)
 	}
 	if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
 		logger("entry-failover: сервер переключён в конфиге, но ПЕРЕЗАПУСК ДВИЖКА НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — свитч не фиксируется, проба повторится")
