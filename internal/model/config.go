@@ -85,7 +85,8 @@ type Config struct {
 		APIListen       string `yaml:"api_listen"` // ":9443"
 		WebRoot         string `yaml:"web_root"`   // server CA/certs on the router
 		Log             string `yaml:"log"`
-		LogTZ           string `yaml:"log_tz"` // таймзона логов демона (пусто = системная/UTC)
+		LogMaxMB        int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
+		LogTZ           string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
 }
 
@@ -949,6 +950,12 @@ func (c *Config) fillDefaults() {
 	}
 	if d.Log == "" {
 		d.Log = "/opt/var/log/kgate.log"
+	}
+	// Поле 16.12: kgate.log разросся до 466MB за месяц (per-connection строки
+	// релея). Порог превышен на тике → усечение до последних 10MB (daemon).
+	// Явный log_max_mb < 0 — сознательное отключение ротации владельцем.
+	if d.LogMaxMB == 0 {
+		d.LogMaxMB = 50
 	}
 	// ADR-0002 п. 1/6: глобальный v6-mode block = сегодняшнее поведение
 	// байт-в-байт; kill_switch strict = ратифицированный fail-closed; ось

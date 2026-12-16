@@ -56,6 +56,22 @@ const udpIdleTimeout = 2 * time.Minute
 // дольше окна убивает сессию — дескрипторы не копятся.
 const udpPeerGraceTimeout = 15 * time.Second
 
+// relayLogSample — сэмпл per-connection lifecycle-строк релея (поле 16.12:
+// «cmd=N x:y -> upstream accepted» писались на КАЖДОЕ соединение —
+// thousands/hour, kgate.log 466MB за месяц). Каждая N-я строка логируется
+// (пульс живости), ОШИБКИ и «первый пакет сессии» (ndm-tcp first frame —
+// диагностика kgate-004) идут мимо сэмплера всегда.
+const relayLogSample = 100
+
+// relaySampled — true 1 раз из N (relayLogEvery — тестовый шов, 0 = прод).
+func (d *Daemon) relaySampled() bool {
+	every := d.relayLogEvery
+	if every <= 0 {
+		every = relayLogSample
+	}
+	return d.relayLogSeq.Add(1)%uint64(every) == 1
+}
+
 func (d *Daemon) relayAlive() bool {
 	c, err := net.DialTimeout("tcp", d.cfg.Daemon.RelayListen, time.Second)
 	if err != nil {
@@ -141,6 +157,13 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 			f.Close()
 		}
 	}
+	// life — lifecycle-строки (accepted/associate/closed): сэмпл 1 из N
+	// (поле 16.12). Ошибки — только через logl, всегда.
+	life := func(s string) {
+		if d.relaySampled() {
+			logl(s)
+		}
+	}
 	conn.SetDeadline(time.Now().Add(10 * time.Second)) // handshake phase only
 
 	// 1) greeting: VER, NMETHODS, METHODS... accepted as-is, reply "no auth"
@@ -214,8 +237,8 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	// именно он лавил tcp 0.0.0.0:0-dial в sing-box.
 	isZeroDst := (host == "0.0.0.0" || host == "::") && port == 0
 	if req[1] == 3 || (req[1] == 5 && isZeroDst) {
-		logl(fmt.Sprintf("cmd=%d %s:%d -> udp associate", req[1], host, port))
-		d.relayUDPAssociate(conn, logl, upstream)
+		life(fmt.Sprintf("cmd=%d %s:%d -> udp associate", req[1], host, port))
+		d.relayUDPAssociate(conn, logl, life, upstream)
 		return
 	}
 
@@ -223,7 +246,7 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	if err := socksReply(conn, 0, 1, net.IPv4zero, 0); err != nil {
 		return
 	}
-	logl(fmt.Sprintf("cmd=%d %s:%d -> upstream accepted", req[1], host, port))
+	life(fmt.Sprintf("cmd=%d %s:%d -> upstream accepted", req[1], host, port))
 	conn.SetDeadline(time.Time{}) // clear the handshake deadline
 
 	// 4) CONNECT to sing-box with the same target address
@@ -358,7 +381,7 @@ func socksServerReply(r io.Reader) (net.IP, uint16, byte, error) {
 // при живом control-conn; закрытие control-conn переводит ассоциацию в
 // grace-режим (udpPeerGraceTimeout) — датаграммы продолжают ходить, тишина
 // дольше окна завершает сессию (решение АрхКома фазы S по kgate-004).
-func (d *Daemon) relayUDPAssociate(conn net.Conn, logl func(string), upstream string) {
+func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstream string) {
 	up, err := net.DialTimeout("tcp", upstream, 5*time.Second)
 	if err != nil {
 		logl("udp: upstream dial err: " + err.Error())
@@ -458,7 +481,7 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl func(string), upstream st
 		}
 		// datagrams from anyone else: not this association's client
 	}
-	logl("udp: associate closed")
+	life("udp: associate closed")
 }
 
 // peer kinds of a UDP association's client leg (kgate-004).

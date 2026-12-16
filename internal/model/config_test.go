@@ -592,6 +592,31 @@ func TestDNSAAAAAutoSleeping(t *testing.T) {
 	}
 }
 
+// Поле 16.12 (гигиена лога): дефолт ротации kgate.log — 50MB (без ротации
+// лог разросся до 466MB за месяц); явное значение сохраняется, отрицательное
+// — сознательное отключение.
+func TestFillDefaults_LogRotation(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.LogMaxMB != 50 {
+		t.Fatalf("дефолт log_max_mb = %d, want 50", c.Daemon.LogMaxMB)
+	}
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "daemon:\n  log_max_mb: 20\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Daemon.LogMaxMB != 20 {
+		t.Fatalf("явный log_max_mb затёрт дефолтом: %d, want 20", c2.Daemon.LogMaxMB)
+	}
+}
+
 // (7) Дефолты fillDefaults (ADR-0002 п. 1/6/14): mode=block, ipv6=inherit
 // на сегментах, kill_switch=strict; явные значения сохраняются; оси
 // protocols/split/ru остаются сырыми (дефолты — в Effective*).

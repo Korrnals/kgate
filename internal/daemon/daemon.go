@@ -87,6 +87,14 @@ type Daemon struct {
 	// relayAssertWarned — log-once для тик-ассерта loopback-бинда релея
 	// (ADR-0002 п.8; bind-time ассерт отказывает до поднятия, тик — контроль).
 	relayAssertWarned bool
+	// relayLogSeq/relayLogEvery — сэмплер per-connection lifecycle-логов релея
+	// (поле 16.12: kgate.log 466MB/мес — каждая «cmd=N … accepted» строка).
+	// relayLogSeq atomic: каждое соединение — своя горутина. relayLogEvery —
+	// тестовый шов (0 = прод-дефолт relayLogSample).
+	relayLogSeq   atomic.Uint64
+	relayLogEvery int
+	// logRotateKeep — тестовый шов размера хвоста ротации (0 = прод 10MB).
+	logRotateKeep int64
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
@@ -1571,8 +1579,78 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		}
 	}
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
+	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
 	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
+}
+
+// logRotateKeepBytes — хвост лога, пережидающий ротацию (поле 16.12: порог
+// 50MB → последние 10MB; повышенный порог доли не несёт — хвост нужен для
+// диагноза инцидента, не для архива).
+const logRotateKeepBytes int64 = 10 << 20
+
+// rotateLogTick — проверка порога размера собственного лога на ТИКАХ
+// супервизора (не отдельная горутина — тот же цикл, что и весь self-heal).
+// Файл держится демоном через O_APPEND-фд (logger) и построчные O_APPEND
+// открытия релея — truncate с сохранением inode безопасен: O_APPEND пишет от
+// текущего конца, offset writers пересчитывается сам.
+func (d *Daemon) rotateLogTick(logger func(string)) {
+	if d.cfg.Daemon.LogMaxMB <= 0 {
+		return // log_max_mb < 0 — ротация сознательно выключена владельцем
+	}
+	path := d.cfg.Daemon.Log
+	st, err := os.Stat(path)
+	if err != nil {
+		return // лог ещё не создан — нечего ротировать
+	}
+	keep := d.logRotateKeep
+	if keep <= 0 {
+		keep = logRotateKeepBytes
+	}
+	threshold := int64(d.cfg.Daemon.LogMaxMB) << 20
+	// size <= keep: усекать нечего (весь файл — уже хвост). При заниженном
+	// пороге (< keep) файл ограничивается сверху keep'ом, а не порогом —
+	// honesty прежде точности маленьких порогов.
+	if st.Size() < threshold || st.Size() <= keep {
+		return
+	}
+	if err := truncateLogTail(path, keep); err != nil {
+		logger("logrotate: ОШИБКА усечения " + path + ": " + err.Error())
+		return
+	}
+	logger(fmt.Sprintf("logrotate: %s %.0fMB → последние %dMB (порог %dMB превышен, inode сохранён)",
+		path, float64(st.Size())/(1<<20), keep>>20, d.cfg.Daemon.LogMaxMB))
+}
+
+// truncateLogTail усекает файл до последних keep байт С СОХРАНЕНИЕМ inode:
+// truncate(0) + перезапись хвоста тем же fd (rename/replace сломали бы fd
+// демона-держателя). Окно между Truncate(0) и WriteAt может съесть одну
+// чужую строку (O_APPEND-писатель успел влезть на offset 0) — приемлемая
+// цена против 466MB/мес; события ротации редки (раз на порог).
+func truncateLogTail(path string, keep int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0644) // файл существует — см. Stat в rotateLogTick
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() <= keep {
+		return nil
+	}
+	tail := make([]byte, keep)
+	if _, err := f.ReadAt(tail, st.Size()-keep); err != nil {
+		return err
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.WriteAt(tail, 0); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // verifySupervisor — ensure() для /api/v1/verify. ensure мутирует proc-поля
