@@ -10,6 +10,10 @@ package daemon
 //
 //	probe    — HTTP GET на clash API sing-box …/proxies/hy2-out/delay
 //	           ({"delay":N} = жив; {"message":…}/таймаут/ошибка = мёртв);
+//	           bind'ы — из clashEndpoints() (локальный + LAN, живой конфиг
+//	           может слушать любой; рабочий кешируется, при его смерти —
+//	           перебор заново). Отказ КАНАЛА наблюдения (ни один bind не
+//	           отвечает / не-200) — НЕ смерть входа: счётчик заморожен;
 //	порог    — 3 неудачные пробы ПОДРЯД (интервал проб ~30s) = деградация
 //	           подтверждена количественно, не по единичному флапу;
 //	свитч    — точечная правка живого конфига: "server": "<old>" → "<next>"
@@ -52,8 +56,6 @@ const (
 	// скелет deploy; подписочный merge переименовывает — тогда WARN, см.
 	// entryCurrentServer).
 	entryProbeOutbound = "hy2-out"
-	// entryProbeBase — clash API sing-box: локальный контроллер-порт движка.
-	entryProbeBase = "http://127.0.0.1:9090"
 	// entryProbeQueryTimeoutMS — query-параметр timeout (мс) самой пробы
 	// sing-box'а: движение Generate 204 через hy2-out с этим потолком.
 	entryProbeQueryTimeoutMS = 5000
@@ -81,6 +83,7 @@ type entryFOState struct {
 	lastSwitch time.Time       // момент последнего свитча (cooldown-гейт)
 	awaitGreen bool            // свитч был: ждём первую зелёную пробу нового входа («поднялся, hy2 OK»)
 	started    bool            // стартовая проверка пинов выполнена (один раз)
+	probeEP    string          // закешированный отвечающий bind clash API ("" = нет — перебор с начала списка)
 	warned     map[string]bool // log-once per состояние (паттерн pinWarned)
 }
 
@@ -99,8 +102,20 @@ func (s *entryFOState) clearWarn(key string) { delete(s.warned, key) }
 
 // ---- сеамы (nil = прод; тестам нужны детерминированные проба/время/рестарт) ----
 
-// entryProbeGetFn — HTTP GET пробы; nil = прод net/http.
-type entryProbeGetFn func(url string, timeout time.Duration) ([]byte, error)
+// entryProbeGetFn — HTTP GET пробы (HTTP-status + тело); nil = прод net/http.
+type entryProbeGetFn func(url string, timeout time.Duration) (int, []byte, error)
+
+// entryProbeVerdict — класс исхода пробы (review P2): отказ КАНАЛА наблюдения
+// (ни один clash-bind не отвечает / API отвечает не-200) не должен имитировать
+// смерть ЗДОРОВОГО входа — в порог деградации считаются только probe-protocol
+// отказы (данные из 200-ответа).
+type entryProbeVerdict int
+
+const (
+	entryProbeAlive entryProbeVerdict = iota // 200 + {"delay":N} — вход жив
+	entryProbeDead                           // 200 + probe-protocol отказ: {"message":…}, не-JSON, без delay — считается в порог
+	entryProbeInfra                          // транспортный отказ всех bind'ов или не-200 — аномалия канала, счётчик ЗАМОРОЖЕН
+)
 
 // entryFailoverTick — вызов из tunTick КАЖДЫЙ супервизорный тик (до легаси-
 // early-return: hy2-вход общий для tun- и fallback-режимов). Внутри — тик-
@@ -161,20 +176,31 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		d.entryPinCoverage(logger, cur) // стартовая проверка: пин на текущий вход есть? (WARN если нет)
 	}
 
-	ok, why := d.entryProbe()
-	if ok {
+	verdict, why := d.entryProbe()
+	if verdict == entryProbeInfra {
+		// Инфра-аномалия КАНАЛА наблюдения (review P2): ни один clash-bind не
+		// отвечает (движок уже отфильтрован гейтом выше — значит сеть/bind) или
+		// API отвечает не-200 (401 — на clash_api добавили secret, 404 —
+		// выключили). Данных о входе НЕТ: счётчик ЗАМОРОЖЕН (не reset — не
+		// теряем накопленную деградацию; не ++ — отказ нашего канала не
+		// имитирует смерть входа и не должен свитчить ЗДОРОВЫЙ вход).
+		fo.warnOnce(logger, "infra", "entry-failover: clash API недостижим/не-200 ("+why+") — счётчик деградации заморожен, вход не трогаю (отказ канала наблюдения ≠ смерть входа)")
+		return
+	}
+	if verdict == entryProbeAlive {
 		if fo.fails > 0 {
 			fo.fails = 0 // зелёная проба обнуляет счётчик: порог только ПОДРЯД
 			fo.clearWarn("degraded")
 		}
 		fo.clearWarn("cooldown")
+		fo.clearWarn("infra") // канал наблюдения восстановился — инфра-WARN пере-вооружается
 		if fo.awaitGreen {
 			fo.awaitGreen = false
 			logger("entry-failover: вход " + cur + " поднялся, hy2 OK (" + why + ")")
 		}
 		return
 	}
-	fo.fails++
+	fo.fails++ // entryProbeDead: probe-protocol отказ (данные 200-ответа) — считается в порог
 	if fo.fails < entryFailThreshold {
 		return // количественный порог не набран — единичные флапы молчат
 	}
@@ -229,56 +255,104 @@ func (d *Daemon) entryEngineAlive() bool {
 	return d.mgr.aliveRead(d.mgr.procs[0]) // не-мутирующая: safe под tickMu
 }
 
+// entryProbeEndpointList — упорядоченный список баз clash API для пробы.
+// Прод: общий d.clashEndpoints() — те же два bind'а, что у clashMode/
+// setClashMode (локальный 127.0.0.1:9090 + LAN 192.168.1.1:9090: живой конфиг
+// может слушать любой — хардкод одного bind'а на LAN-конфиге давал бы вечный
+// «переключай-рестарт» на ЗДОРОВОМ входе, review P1). Тесты подменяют списком
+// httptest-серверов через сеам entryProbeBases.
+func (d *Daemon) entryProbeEndpointList() []string {
+	if len(d.entryProbeBases) > 0 {
+		return d.entryProbeBases
+	}
+	return d.clashEndpoints()
+}
+
 // entryProbe — одна проба текущего входа через clash API:
 // GET {base}/proxies/hy2-out/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204.
-// Ответ {"delay":N} = жив; {"message":…} (clash отдаёт отказ пробы), таймаут
-// клиента или транспортная ошибка = мёртв. Возвращает (alive, «почему» для
-// лога — delay или причина отказа).
-func (d *Daemon) entryProbe() (bool, string) {
-	base := entryProbeBase
-	if d.entryProbeBase != "" {
-		base = d.entryProbeBase // тесты: httptest-сервер clash API
-	}
+// Базы перебираются из entryProbeEndpointList(): первым пробуется
+// закешированный отвечающий bind (fo.probeEP), первый ОТВЕТИВШИЙ кешируется;
+// если кеш перестал отвечать — перебор продолжается по списку (re-fallback),
+// при смерти всех bind'ов кеш сбрасывается (review P1). Ответ 200:
+// {"delay":N} = жив (entryProbeAlive); {"message":…}/не-JSON/пустой =
+// probe-protocol отказ (entryProbeDead — считается в порог). Транспортный
+// отказ ВСЕХ bind'ов или не-200 (401 — secret на clash_api, 404 — выключена)
+// = инфра-аномалия канала (entryProbeInfra — счётчик заморожен; review P2).
+// Возвращает (вердикт, «почему» для лога — delay или причина отказа).
+func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
+	eps := d.entryProbeEndpointList()
+	fo := d.entryFOState()
 	timeout := entryProbeTimeout
 	if d.entryProbeTimeout > 0 {
 		timeout = d.entryProbeTimeout // тесты: короткий таймаут
 	}
-	target := base + "/proxies/" + entryProbeOutbound + "/delay?timeout=" +
-		fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
+	if len(eps) == 0 {
+		return entryProbeInfra, "probe: список clash-endpoint'ов пуст"
+	}
 	get := d.entryProbeGet
 	if get == nil {
-		get = func(u string, t time.Duration) ([]byte, error) {
+		get = func(u string, t time.Duration) (int, []byte, error) {
 			client := &http.Client{Timeout: t}
 			resp, err := client.Get(u)
 			if err != nil {
-				return nil, err
+				return 0, nil, err
 			}
 			defer resp.Body.Close()
 			body, err := readAllLimited(resp.Body, 4096)
 			if err != nil {
-				return nil, err
+				return resp.StatusCode, nil, err
 			}
-			return body, nil
+			return resp.StatusCode, body, nil
 		}
 	}
-	b, err := get(target, timeout)
-	if err != nil {
-		return false, "probe: " + err.Error()
+	// Порядок перебора: закешированный рабочий bind первым, остальные — в
+	// базовом порядке (cache-hit не дёргает мёртвый bind на каждом тике).
+	order := make([]string, 0, len(eps))
+	if fo.probeEP != "" {
+		order = append(order, fo.probeEP)
 	}
-	var r struct {
-		Delay   int    `json:"delay"`
-		Message string `json:"message"`
+	for _, ep := range eps {
+		if ep != fo.probeEP {
+			order = append(order, ep)
+		}
 	}
-	if json.Unmarshal(b, &r) != nil {
-		return false, "probe: не-JSON ответ: " + truncateForLog(string(b))
+	var lastErr error
+	for _, ep := range order {
+		target := ep + "/proxies/" + entryProbeOutbound + "/delay?timeout=" +
+			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
+		status, b, err := get(target, timeout)
+		if err != nil {
+			lastErr = err
+			continue // этот bind недостижим — пробуем следующий (re-fallback)
+		}
+		fo.probeEP = ep // bind ответил — кешируем (даже при не-200: канал жив, не-200 решается WARN'ом)
+		if status != http.StatusOK {
+			// не-200: API недоступен НАШИМ запросам — данных о входе нет
+			// (не transport и не probe-protocol, отдельный класс, review P2)
+			return entryProbeInfra, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
+		}
+		var r struct {
+			Delay   int    `json:"delay"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(b, &r) != nil {
+			return entryProbeDead, "probe: не-JSON ответ: " + truncateForLog(string(b))
+		}
+		if r.Delay > 0 {
+			return entryProbeAlive, "delay=" + fmt.Sprint(r.Delay) + "ms"
+		}
+		if r.Message != "" {
+			return entryProbeDead, "probe: " + r.Message
+		}
+		return entryProbeDead, "probe: пустой ответ без delay: " + truncateForLog(string(b))
 	}
-	if r.Delay > 0 {
-		return true, "delay=" + fmt.Sprint(r.Delay) + "ms"
+	// Все bind'ы недостижимы: канал наблюдения умер — о входе данных НЕТ.
+	// Кеш сбрасываем: следующий тик начнёт перебор с начала списка.
+	fo.probeEP = ""
+	if lastErr == nil {
+		lastErr = fmt.Errorf("нет endpoint'ов для пробы")
 	}
-	if r.Message != "" {
-		return false, "probe: " + r.Message
-	}
-	return false, "probe: пустой ответ без delay: " + truncateForLog(string(b))
+	return entryProbeInfra, "probe: " + lastErr.Error()
 }
 
 // readAllLimited — тело ответа пробы: потолок 4KB (clash отвечает строкой

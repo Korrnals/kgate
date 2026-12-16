@@ -76,21 +76,24 @@ func entryFODriver(t *testing.T, liveServer string, entries ...string) (*Daemon,
 		cfgPath:  cfgPath,
 	}
 	d.entryNowFn = func() time.Time { return h.clock }
-	d.entryProbeGet = func(u string, timeout time.Duration) ([]byte, error) {
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
 		*h.probeN++
-		return nil, fmt.Errorf("probe not scripted")
+		return 0, nil, fmt.Errorf("probe not scripted")
 	}
 	return d, h
 }
 
-// scriptProbe — задать исход пробы (детерминированная state machine без HTTP).
-func scriptProbe(d *Daemon, fn func() ([]byte, error)) {
-	d.entryProbeGet = func(u string, timeout time.Duration) ([]byte, error) { return fn() }
+// scriptProbe — задать исход пробы (детерминированная state machine без HTTP):
+// сеам возвращает HTTP-status + тело (prod-клиент отдаёт resp.StatusCode).
+func scriptProbe(d *Daemon, fn func() (int, []byte, error)) {
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) { return fn() }
 }
 
-func probeFail(msg string) ([]byte, error) { return []byte(`{"message":"` + msg + `"}`), nil }
+func probeFail(msg string) (int, []byte, error) {
+	return http.StatusOK, []byte(`{"message":"` + msg + `"}`), nil
+}
 
-func probeOK() ([]byte, error) { return []byte(`{"delay":123}`), nil }
+func probeOK() (int, []byte, error) { return http.StatusOK, []byte(`{"delay":123}`), nil }
 
 // entryServer — текущий server hy2-out из живого конфига (тот же JSON-взгляд,
 // что у демона в entryCurrentServer).
@@ -126,14 +129,17 @@ func TestEntryProbeClient_HTTPShapes(t *testing.T) {
 		status  int
 		body    string
 		delay   time.Duration
-		wantOK  bool
+		wantV   entryProbeVerdict
 		wantWhy string
 	}{
-		{"alive", 200, `{"delay":123}`, 0, true, "delay=123ms"},
-		{"message dead", 502, `{"message":"An error occurred in the delay test"}`, 0, false, "An error occurred"},
-		{"timeout dead", 200, `{"message":"timeout"}`, 300 * time.Millisecond, false, "probe:"},
-		{"bad json dead", 200, `hello`, 0, false, "не-JSON"},
-		{"empty dead", 200, `{}`, 0, false, "пустой ответ без delay"},
+		{"alive", 200, `{"delay":123}`, 0, entryProbeAlive, "delay=123ms"},
+		{"non-200 infra", 502, `{"message":"An error occurred in the delay test"}`, 0, entryProbeInfra, "HTTP 502"},
+		// клиент-таймаут = clash API сам не ответил за 6s (отказ пробы движка
+		// {"message":"timeout"} успевает приехать за 5s query и считается по
+		// ДАННЫМ, скриптовые тесты ниже) — инфра, не смерть входа (P2)
+		{"client timeout infra", 200, `{"delay":123}`, 300 * time.Millisecond, entryProbeInfra, "probe:"},
+		{"bad json dead", 200, `hello`, 0, entryProbeDead, "не-JSON"},
+		{"empty dead", 200, `{}`, 0, entryProbeDead, "пустой ответ без delay"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,11 +160,11 @@ func TestEntryProbeClient_HTTPShapes(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			d.entryProbeBase = srv.URL
+			d.entryProbeBases = []string{srv.URL}
 			d.entryProbeTimeout = 50 * time.Millisecond // короче sleep'а timeout-кейса
-			ok, why := d.entryProbe()
-			if ok != tc.wantOK {
-				t.Fatalf("ok = %v, хочу %v (why %q)", ok, tc.wantOK, why)
+			v, why := d.entryProbe()
+			if v != tc.wantV {
+				t.Fatalf("verdict = %v, хочу %v (why %q)", v, tc.wantV, why)
 			}
 			if !strings.Contains(why, tc.wantWhy) {
 				t.Fatalf("why = %q, хочу подстроку %q", why, tc.wantWhy)
@@ -171,13 +177,141 @@ func TestEntryProbeClient_ConnRefused(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
 	srv.Close() // порт освобождён — соединение отклоняется
-	d := &Daemon{entryProbeBase: url}
-	ok, why := d.entryProbe()
-	if ok {
-		t.Fatal("refused-проба не может быть живой")
+	d := &Daemon{entryProbeBases: []string{url}}
+	v, why := d.entryProbe()
+	if v != entryProbeInfra {
+		t.Fatalf("verdict = %v, хочу инфра-аномалию (refused — отказ канала, не смерть входа)", v)
 	}
 	if !strings.Contains(why, "probe:") {
 		t.Fatalf("why = %q, хочу транспортную ошибку с префиксом probe:", why)
+	}
+}
+
+// ---- P1: перебор bind'ов clashEndpoints() — кеш рабочего, re-fallback ----
+
+// Первый bind мёртв, второй жив: проба проходит через второй endpoint —
+// хардкод одного bind'а на LAN-конфиге давал бы вечный «свитч+рестарт» на
+// ЗДОРОВОМ входе (review P1).
+func TestEntryProbeEndpoints_FailoverToSecondBind(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close() // первый bind: соединение отклоняется
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"delay":7}`)
+	}))
+	defer live.Close()
+	d := &Daemon{entryProbeBases: []string{deadURL, live.URL}, entryProbeTimeout: 2 * time.Second}
+	v, why := d.entryProbe()
+	if v != entryProbeAlive {
+		t.Fatalf("verdict = %v, хочу alive через второй bind (why %q)", v, why)
+	}
+	if !strings.Contains(why, "delay=7ms") {
+		t.Fatalf("why = %q, хочу delay второго bind'а", why)
+	}
+}
+
+// Тик-уровень: LAN-bind жив, локальный мёртв — ни одной ложной деградации
+// за 5 пробных шагов, свитчей нет (инфра-классификация P2 + перебор P1).
+func TestEntryFailover_SecondBindAlive_NoFalseDegradation(t *testing.T) {
+	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	hits := 0
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/proxies/"+entryProbeOutbound+"/delay") {
+			t.Errorf("путь пробы неожиданный: %s", r.URL.Path)
+		}
+		hits++
+		fmt.Fprint(w, `{"delay":42}`)
+	}))
+	defer live.Close()
+	d.entryProbeGet = nil // реальный HTTP через prod-клиент (сеам спай выключен)
+	d.entryProbeBases = []string{deadURL, live.URL}
+	d.entryProbeTimeout = 2 * time.Second
+	for i := 0; i < 5; i++ {
+		h.step(d)
+	}
+	if *h.restarts != 0 {
+		t.Fatalf("второй bind жив — свитчей быть не должно (рестартов %d)", *h.restarts)
+	}
+	if h.logs.has("деградировал") {
+		t.Fatalf("транспортный отказ первого bind'а попал в порог деградации: %v", h.logs.lines)
+	}
+	if hits != 5 {
+		t.Fatalf("проб через живой bind = %d, хочу 5", hits)
+	}
+}
+
+// Кеш рабочего bind'а: повторная проба идёт в закешированный ПЕРВЫМ, и его
+// данные авторитетны — probe-protocol отказ кешированного bind'а не
+// проваливается в другой живой bind (канал-то жив, вердикт — по данным).
+func TestEntryProbeEndpoints_CachedBindTriedFirst(t *testing.T) {
+	hits1, hits2 := 0, 0
+	dead1 := false
+	ep1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits1++
+		if dead1 {
+			fmt.Fprint(w, `{"message":"timeout"}`)
+			return
+		}
+		fmt.Fprint(w, `{"delay":1}`)
+	}))
+	defer ep1.Close()
+	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits2++
+		fmt.Fprint(w, `{"delay":2}`)
+	}))
+	defer ep2.Close()
+	d := &Daemon{entryProbeBases: []string{ep1.URL, ep2.URL}, entryProbeTimeout: 2 * time.Second}
+	v, why := d.entryProbe()
+	if v != entryProbeAlive || d.entryFOState().probeEP != ep1.URL {
+		t.Fatalf("первая проба: verdict=%v probeEP=%q, хочу alive+кеш ep1 (why %q)", v, d.entryFOState().probeEP, why)
+	}
+	dead1 = true
+	v, why = d.entryProbe()
+	if v != entryProbeDead || !strings.Contains(why, "timeout") {
+		t.Fatalf("кеш должен пробоваться первым и его данные авторитетны: verdict=%v why=%q", v, why)
+	}
+	if hits1 != 2 || hits2 != 0 {
+		t.Fatalf("hits ep1=%d ep2=%d — хочу 2/0 (ep2 не дёргается при живом кеше)", hits1, hits2)
+	}
+}
+
+// Re-fallback: кешированный bind умер — перебор доходит до живого, кеш
+// переезжает; когда мёртвы оба — инфра-аномалия и кеш сброшен.
+func TestEntryProbeEndpoints_ReFallbackWhenCachedDies(t *testing.T) {
+	hits2 := 0
+	ep1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"delay":1}`)
+	}))
+	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits2++
+		fmt.Fprint(w, `{"delay":2}`)
+	}))
+	defer ep2.Close()
+	d := &Daemon{entryProbeBases: []string{ep1.URL, ep2.URL}, entryProbeTimeout: 2 * time.Second}
+	if v, _ := d.entryProbe(); v != entryProbeAlive || d.entryFOState().probeEP != ep1.URL {
+		t.Fatalf("старт: хочу alive с кешем ep1, есть verdict=%v probeEP=%q", v, d.entryFOState().probeEP)
+	}
+	ep1.Close() // кешированный bind умер
+	v, why := d.entryProbe()
+	if v != entryProbeAlive || d.entryFOState().probeEP != ep2.URL {
+		t.Fatalf("re-fallback: хочу alive с кешем ep2, есть verdict=%v probeEP=%q (why %q)", v, d.entryFOState().probeEP, why)
+	}
+	if hits2 != 1 {
+		t.Fatalf("hits ep2 = %d, хочу 1", hits2)
+	}
+	if v, _ := d.entryProbe(); v != entryProbeAlive || hits2 != 2 {
+		t.Fatalf("повтор должен идти в новый кеш ep2: verdict=%v hits2=%d", v, hits2)
+	}
+	ep2.Close() // мёртвы оба: инфра, кеш сброшен
+	v, why = d.entryProbe()
+	if v != entryProbeInfra || !strings.HasPrefix(why, "probe:") {
+		t.Fatalf("оба bind'а мертвы: хочу инфра-аномалию, есть verdict=%v why=%q", v, why)
+	}
+	if d.entryFOState().probeEP != "" {
+		t.Fatalf("при смерти всех bind'ов кеш должен сбрасываться, остался %q", d.entryFOState().probeEP)
 	}
 }
 
@@ -186,7 +320,7 @@ func TestEntryProbeClient_ConnRefused(t *testing.T) {
 func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
 	d.pins = map[string]string{} // сверка пинов уже шла (syncServerPin), пина нет
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	for i := 0; i < 2; i++ { // две неудачи — порога нет
 		h.step(d)
 	}
@@ -211,7 +345,7 @@ func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 func TestEntryFailover_GreenResetsCounter_AwaitGreenLog(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
 	fail := true
-	scriptProbe(d, func() ([]byte, error) {
+	scriptProbe(d, func() (int, []byte, error) {
 		if fail {
 			return probeFail("timeout")
 		}
@@ -241,7 +375,7 @@ func TestEntryFailover_GreenResetsCounter_AwaitGreenLog(t *testing.T) {
 
 func TestEntryFailover_CooldownGate(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185", "203.0.113.10")
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
 	h.step(d) // fails=3 → свитч на 45.147.176.185
@@ -269,7 +403,7 @@ func TestEntryFailover_CooldownGate(t *testing.T) {
 
 func TestEntryFailover_CircularRotation_Wraps(t *testing.T) {
 	d, h := entryFODriver(t, "203.0.113.10", "176.109.101.84", "45.147.176.185", "203.0.113.10")
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d)
 	h.step(d)
 	h.step(d) // 203.0.113.10 (позиция 2) → next = (2+1)%3 = 0 — обертка круга
@@ -280,11 +414,11 @@ func TestEntryFailover_CircularRotation_Wraps(t *testing.T) {
 
 func TestEntryFailover_StickToWorking_NoAutoReturn(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d)
 	h.step(d)
 	h.step(d) // свитч на 45.147.176.185
-	scriptProbe(d, func() ([]byte, error) { return probeOK() })
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	for i := 0; i < 20; i++ { // новый вход живёт — сколько угодно тиков
 		h.step(d)
 	}
@@ -293,6 +427,102 @@ func TestEntryFailover_StickToWorking_NoAutoReturn(t *testing.T) {
 	}
 	if got := entryServer(t, h.cfgPath); got != "45.147.176.185" {
 		t.Fatalf("server откатился на %q — авто-возврат запрещён осознанно", got)
+	}
+}
+
+// ---- P2: инфра-аномалия канала наблюдения ≠ смерть входа ----
+
+// Транспортный отказ clash API и не-200 (401 — secret на clash_api, 404 —
+// выключена) НЕ считаются в порог деградации: счётчик заморожен, WARN-once,
+// свитча нет (review P2: отказ канала наблюдения не должен свитчить здоровый
+// вход).
+func TestEntryFailover_InfraFailures_FreezeCounter_WarnOnce(t *testing.T) {
+	infraCases := []struct {
+		name string
+		out  func() (int, []byte, error)
+	}{
+		{"refused", func() (int, []byte, error) {
+			return 0, nil, fmt.Errorf("dial tcp 127.0.0.1:9090: connect: connection refused")
+		}},
+		{"401", func() (int, []byte, error) {
+			return http.StatusUnauthorized, []byte(`{"message":"Unauthorized"}`), nil
+		}},
+		{"404", func() (int, []byte, error) {
+			return http.StatusNotFound, []byte(`404 page not found`), nil
+		}},
+	}
+	for _, tc := range infraCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+			scriptProbe(d, tc.out)
+			for i := 0; i < 4; i++ {
+				h.step(d)
+			}
+			if *h.restarts != 0 {
+				t.Fatalf("инфра-отказ %s дал свитч (рестартов %d) — канал наблюдения не свидетель о входе", tc.name, *h.restarts)
+			}
+			if h.logs.has("деградировал") {
+				t.Fatalf("инфра-отказ %s попал в порог деградации: %v", tc.name, h.logs.lines)
+			}
+			if h.logs.count("заморожен") != 1 {
+				t.Fatalf("инфра-WARN %s не log-once (%d вхождений за 4 шага)", tc.name, h.logs.count("заморожен"))
+			}
+		})
+	}
+}
+
+// Заморозка ≠ сброс и ≠ инкремент: fail,fail,infra,fail — свитч ровно на
+// четвёртом шаге (reset сделал бы его 5-м несостоявшимся, ++ — на инфра-шаге).
+func TestEntryFailover_InfraFreeze_NotResetNotIncrement(t *testing.T) {
+	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	infra := false
+	scriptProbe(d, func() (int, []byte, error) {
+		if infra {
+			return 0, nil, fmt.Errorf("connection refused")
+		}
+		return probeFail("timeout")
+	})
+	h.step(d) // fails=1
+	h.step(d) // fails=2
+	infra = true
+	h.step(d) // инфра: счётчик заморожен — не 0 и не 3
+	if *h.restarts != 0 || h.logs.has("деградировал") {
+		t.Fatalf("инфра-проба не должна ни сбрасывать, ни инкрементировать счётчик (рестартов %d): %v", *h.restarts, h.logs.lines)
+	}
+	infra = false
+	h.step(d) // fails=3 → порог → свитч
+	if *h.restarts != 1 {
+		t.Fatalf("после инфры счётчик должен остаться 2 (свитч на 3-м считаемом отказе), рестартов %d", *h.restarts)
+	}
+	if !h.logs.has("деградировал (3 таймаутов)") {
+		t.Fatalf("нет громкого лога деградации на 3-м считаемом отказе: %v", h.logs.lines)
+	}
+}
+
+// Зелёная проба пере-вооружает инфра-WARN: следующий инфра-эпизод WARN-ит
+// заново (log-once — per эпизод, не per жизнь процесса).
+func TestEntryFailover_InfraWarn_ReArmsAfterGreen(t *testing.T) {
+	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	infra := false
+	scriptProbe(d, func() (int, []byte, error) {
+		if infra {
+			return 0, nil, fmt.Errorf("connection refused")
+		}
+		return probeOK()
+	})
+	h.step(d) // зелёная: WARN'ов нет
+	infra = true
+	h.step(d) // инфра-эпизод 1: WARN
+	h.step(d) // всё ещё инфра: WARN не дублируется
+	if got := h.logs.count("заморожен"); got != 1 {
+		t.Fatalf("WARN внутри эпизода дублируется (%d)", got)
+	}
+	infra = false
+	h.step(d) // зелёная: канал восстановился — WARN пере-вооружается
+	infra = true
+	h.step(d) // инфра-эпизод 2: WARN заново
+	if got := h.logs.count("заморожен"); got != 2 {
+		t.Fatalf("после зелёной пробы WARN должен пере-вооружиться: %d вхождений, хочу 2", got)
 	}
 }
 
@@ -338,7 +568,7 @@ func TestEntryFailover_SingleEntry_InertWarn(t *testing.T) {
 func TestEntryFailover_EngineDead_NoProbe(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
 	d.entryAliveFn = func() bool { return false } // движок мёртв целиком — зона супервизора
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	for i := 0; i < 10; i++ {
 		h.step(d)
 	}
@@ -349,7 +579,7 @@ func TestEntryFailover_EngineDead_NoProbe(t *testing.T) {
 
 func TestEntryFailover_IntentDown_ResetsCounter(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
 	if err := os.WriteFile(d.intentFile(), []byte("down\n"), 0644); err != nil {
@@ -370,7 +600,7 @@ func TestEntryFailover_IntentDown_ResetsCounter(t *testing.T) {
 
 func TestEntryFailover_CurrentNotInList_InertWarn(t *testing.T) {
 	d, h := entryFODriver(t, "198.51.100.7", "cdn.srwx.app", "45.147.176.185")
-	scriptProbe(d, func() ([]byte, error) { return probeOK() })
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	h.step(d)
 	if *h.probeN != 0 {
 		t.Fatal("неопознанный текущий вход не должен пробоваться")
@@ -387,7 +617,7 @@ func TestEntryFailover_NoHy2Outbound_Warn(t *testing.T) {
 	if err := os.WriteFile(h.cfgPath, []byte(skel), 0600); err != nil {
 		t.Fatal(err)
 	}
-	scriptProbe(d, func() ([]byte, error) { return probeOK() })
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	h.step(d)
 	if *h.probeN != 0 {
 		t.Fatal("без опознанного outbound пробовать нечего")
@@ -506,7 +736,7 @@ func TestEntryRewrite_FailLoud_NoToken_NoCharset(t *testing.T) {
 
 func TestEntryFailover_PinCoverageWarn(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
-	scriptProbe(d, func() ([]byte, error) { return probeOK() })
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	// (1) пинов ещё нет (syncServerPin не начинал сверку) — проверка молчит
 	h.step(d)
 	if h.logs.has("route-pin") {
@@ -543,7 +773,7 @@ func TestEntryFailover_PinCoverageWarn(t *testing.T) {
 
 func TestEntryFailover_DeployWindow_ResetsCounter(t *testing.T) {
 	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
-	scriptProbe(d, func() ([]byte, error) { return probeFail("timeout") })
+	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
 	// деплой-штамп свежий (deploy пишет его перед рестартом движка); время

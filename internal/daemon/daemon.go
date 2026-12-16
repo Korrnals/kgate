@@ -122,7 +122,7 @@ type Daemon struct {
 	entryFO *entryFOState
 	// Сеамы фейловера (nil = прод; тесты подменяют пробу/время/рестарт/живость
 	// — детерминированная state machine без реального HTTP и спавна):
-	entryProbeBase    string           // база clash API ("" = прод константа 127.0.0.1:9090)
+	entryProbeBases   []string         // базы clash API для перебора (nil/пусто = прод d.clashEndpoints(): 127.0.0.1 + 192.168.1.1)
 	entryProbeTimeout time.Duration    // HTTP-таймаут пробы (0 = прод 6s)
 	entryProbeGet     entryProbeGetFn  // HTTP GET пробы (nil = прод net/http)
 	entryNowFn        func() time.Time // часы (nil = time.Now) — cooldown-тесты
