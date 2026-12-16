@@ -301,8 +301,7 @@ func rebuildInbounds(v any) []any {
 		"type":           "tun",
 		"tag":            tunInboundTag,
 		"interface_name": tunIfaceName,
-		"inet4_address":  []string{tunInetAddress4},
-		"inet6_address":  []string{tunInetAddress6},
+		"address":        []string{tunInetAddress4, tunInetAddress6}, // sing-box 1.12+: address-список объединяет v4/v6 (легаси inet4/inet6_address удалены 1.12 — M1 field-verified 16.12 на 1.14.4)
 		"mtu":            tunMTU,
 		"auto_route":     false, // ратифицировано: маршрутизацию v4+v6 ведёт супервизор (ADR-0002 п.5)
 	})
