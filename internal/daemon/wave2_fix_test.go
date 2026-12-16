@@ -32,12 +32,15 @@ import (
 // ---- P2-1: downgrade × KILLSWITCH-призраки ----
 
 // ksGhostTables — stateful фейк iptables/ip6tables для downgrade-пути: хранит
-// листинги -S KILLSWITCH4/6, снимает цепочки реальными вербами removal-скрипта
-// (-D/-F/-X), считает прогоны removal.
+// листинги -S KILLSWITCH4/6 и INPUT-accept призраки (поле 16.12), снимает
+// цепочки/правило реальными вербами removal-скрипта (-D/-F/-X), считает
+// прогоны removal.
 type ksGhostTables struct {
 	mu         sync.Mutex
 	chains4    []string // листинг `-S KILLSWITCH4` (правила цепочки)
 	chains6    []string
+	input4     bool // INPUT-accept призрак v4 (-i utkg -j ACCEPT в INPUT)
+	input6     bool // INPUT-accept призрак v6
 	removeRuns int
 }
 
@@ -52,10 +55,22 @@ func (g *ksGhostTables) run(script string) string {
 			out = append(out, g.chains4...)
 		case strings.Contains(line, " -S KILLSWITCH6"):
 			out = append(out, g.chains6...)
+		case strings.Contains(line, " -S INPUT") && strings.Contains(line, "ip6tables"):
+			if g.input6 {
+				out = append(out, "-A INPUT -i utkg -j ACCEPT")
+			}
+		case strings.Contains(line, " -S INPUT"):
+			if g.input4 {
+				out = append(out, "-A INPUT -i utkg -j ACCEPT")
+			}
 		case strings.Contains(line, " -F KILLSWITCH4"), strings.Contains(line, " -X KILLSWITCH4"):
 			g.chains4 = nil
 		case strings.Contains(line, " -F KILLSWITCH6"), strings.Contains(line, " -X KILLSWITCH6"):
 			g.chains6 = nil
+		case strings.Contains(line, "-D INPUT -i utkg -j ACCEPT") && strings.Contains(line, "ip6tables"):
+			g.input6 = false
+		case strings.Contains(line, "-D INPUT -i utkg -j ACCEPT"):
+			g.input4 = false
 		case strings.Contains(line, "-D FORWARD -j KILLSWITCH4"),
 			strings.Contains(line, "-D FORWARD -j KILLSWITCH6"):
 			// идемпотентная проба снятия позиции — ок
@@ -69,13 +84,16 @@ func (g *ksGhostTables) run(script string) string {
 	return strings.Join(out, "\n")
 }
 
-// Контракт P2-1: kill -9 в tun-режиме оставил цепочки; владелец перевёл конфиг
-// в легаси; S99 start (downgrade-тик) — после sweep'а `-S` обеих цепочек пусты,
-// removal выполнен ОДИН раз, лог честный и log-once.
+// Контракт P2-1 (+ поле 16.12): kill -9 в tun-режиме оставил цепочки И
+// INPUT-accept; владелец перевёл конфиг в легаси; S99 start (downgrade-тик) —
+// после sweep'а `-S` обеих цепочек пусты и INPUT-призраки сняты, removal
+// выполнен ОДИН раз, лог честный и log-once.
 func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	g := &ksGhostTables{
 		chains4: []string{"-N KILLSWITCH4", "-A KILLSWITCH4 -o utkg -j ACCEPT", "-A KILLSWITCH4 -o eth3 -j REJECT"},
 		chains6: []string{"-N KILLSWITCH6", "-A KILLSWITCH6 -o utkg -p tcp -j TCPMSS --clamp-mss-to-pmtu"},
+		input4:  true,
+		input6:  true,
 	}
 	logs := &logcap{}
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
@@ -84,15 +102,18 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	e.rebuild(logs.add) // downgrade-тик после kill -9 → легаси → S99 start
 
 	g.mu.Lock()
-	c4, c6, runs := append([]string(nil), g.chains4...), append([]string(nil), g.chains6...), g.removeRuns
+	c4, c6, i4, i6, runs := append([]string(nil), g.chains4...), append([]string(nil), g.chains6...), g.input4, g.input6, g.removeRuns
 	g.mu.Unlock()
 	if len(c4) != 0 || len(c6) != 0 {
 		t.Errorf("призраки не сняты: KILLSWITCH4=%v KILLSWITCH6=%v", c4, c6)
 	}
+	if i4 || i6 {
+		t.Errorf("INPUT-accept призрак не снят (поле 16.12): v4=%v v6=%v", i4, i6)
+	}
 	if runs != 1 {
 		t.Errorf("прогонов killswitchRemoveScript %d, хочу ровно 1", runs)
 	}
-	if !logs.has("сняты kill-цепочки tun-эпохи") {
+	if !logs.has("сняты kill-цепочки и INPUT-accept tun-эпохи") {
 		t.Errorf("нет честного лога снятия: %v", logs.lines)
 	}
 
@@ -122,6 +143,44 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	g2.mu.Unlock()
 	if logs2.has("kill-цепочки") {
 		t.Errorf("чистый легаси зашумел: %v", logs2.lines)
+	}
+}
+
+// Контракт P2-1-ext (поле 16.12): цепочки уже сняты (например вручную или
+// чужим скриптом), а INPUT-accept пережил — downgrade обязан детектить и
+// снимать призрак НЕЗАВИСИМО от цепочек (листинг INPUT по телу правила).
+func TestRouteEngineDowngrade_InputAcceptGhostOnly(t *testing.T) {
+	g := &ksGhostTables{input4: true, input6: true}
+	logs := &logcap{}
+	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
+	e := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g.run, warned: map[string]bool{}}
+
+	e.rebuild(logs.add)
+
+	g.mu.Lock()
+	i4, i6, runs := g.input4, g.input6, g.removeRuns
+	g.mu.Unlock()
+	if i4 || i6 {
+		t.Errorf("INPUT-accept призрак не снят при пустых цепочках: v4=%v v6=%v", i4, i6)
+	}
+	if runs != 1 {
+		t.Errorf("прогонов removal %d, хочу ровно 1", runs)
+	}
+	if !logs.has("сняты kill-цепочки и INPUT-accept tun-эпохи") {
+		t.Errorf("нет честного лога снятия: %v", logs.lines)
+	}
+
+	// повторный тик — zero-op без повторного removal и лога (log-once)
+	logs.lines = nil
+	e.rebuild(logs.add)
+	g.mu.Lock()
+	runs = g.removeRuns
+	g.mu.Unlock()
+	if runs != 1 {
+		t.Errorf("повторный тик дал +%d прогонов removal (log-once/zero-op нарушен)", runs-1)
+	}
+	if len(logs.lines) != 0 {
+		t.Errorf("повторный тик зашумел: %v", logs.lines)
 	}
 }
 
@@ -187,6 +246,12 @@ func TestRollbackScript_TailByDaemonLiveness(t *testing.T) {
 	}
 	if !strings.Contains(s, "/opt/etc/kgate/kgate.yaml") {
 		t.Error("direct-форма парсит не роутерный yaml /opt/etc/kgate/kgate.yaml")
+	}
+	// (c) INPUT-accept tun data-path снят rollback-хвостом (поле 16.12,
+	// переживает kill -9 так же, как цепочки)
+	if !strings.Contains(s, "/opt/sbin/iptables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null") ||
+		!strings.Contains(s, "/opt/sbin/ip6tables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null") {
+		t.Error("rollback-хвост не снимает INPUT-accept (призрак data-path останется)")
 	}
 	// sh-структура развилки: else/fi обязаны начинать СТРОКУ (билдеры форм не
 	// оставляют хвостового \n — склейка глушила else: «…dns-rules-appliedelse»)

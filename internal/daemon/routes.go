@@ -422,29 +422,37 @@ func (e *routeEngine) killSwitch() string {
 	return model.KillSwitchStrict
 }
 
-// downgradeKillChains — призраки KILLSWITCH4/6 в downgrade-режиме (волна 2
-// P2): kill -9 в tun-режиме оставляет supervisor-цепочки в iptables (они
-// переживают смерть демона по построению, kgate-009), владелец перевёл конфиг
-// в легаси, S99kgate start — демон в downgrade-пути обязан их снять. Контракт:
-// после sweep'а правил листинги `iptables -S KILLSWITCH4` / `ip6tables -S
-// KILLSWITCH6` непусты → ОДИН прогон killswitchRemoveScript (идемпотентное
-// снятие: -D/-F/-X с 2>/dev/null) + log-once «сняты kill-цепочки tun-эпохи».
-// Листинг пуст (цепочек нет / iptables не на хосте) — молча, zero-op.
-// Отказ прогона — громкий warnOnce, повтор на следующем тике.
+// downgradeKillChains — призраки KILLSWITCH4/6 и INPUT-accept в downgrade-
+// режиме (волна 2 P2 + поле 16.12): kill -9 в tun-режиме оставляет
+// supervisor-цепочки и INPUT-accept tun data-path в iptables (оба переживают
+// смерть демона по построению, kgate-009), владелец перевёл конфиг в легаси,
+// S99kgate start — демон в downgrade-пути обязан их снять. Контракт: после
+// sweep'а правил листинги `iptables -S KILLSWITCH4` / `ip6tables -S
+// KILLSWITCH6` непусты ИЛИ листинг INPUT содержит accept для tun-интерфейса
+// (цепочки могли быть сняты, а INPUT-правило осталось жить) → ОДИН прогон
+// killswitchRemoveScript (идемпотентное снятие: -D/-F/-X с 2>/dev/null) +
+// log-once «сняты … tun-эпохи». Все листинги пусты (артефактов нет /
+// iptables не на хосте) — молча, zero-op. Отказ прогона — громкий warnOnce,
+// повтор на следующем тике.
 func (e *routeEngine) downgradeKillChains(logger func(string)) {
 	s4 := strings.TrimSpace(e.run("/opt/sbin/iptables -t filter -S " + ksChain4 + " 2>/dev/null"))
 	s6 := strings.TrimSpace(e.run("/opt/sbin/ip6tables -t filter -S " + ksChain6 + " 2>/dev/null"))
-	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") {
+	// призрак INPUT-accept (поле 16.12) детектируется по телу правила в
+	// листинге INPUT: spec уникален (-i utkg -j ACCEPT ничем другим не
+	// рождается), порт в spec не нужен — слушатель system-стека эфемерный
+	i4 := strings.Contains(e.run("/opt/sbin/iptables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
+	i6 := strings.Contains(e.run("/opt/sbin/ip6tables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
+	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") && !i4 && !i6 {
 		e.clearWarn("ksghost")
-		return // призраков нет: легаси-хост или цепочки уже сняты — молча
+		return // призраков нет: легаси-хост или артефакты уже сняты — молча
 	}
 	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
 	if execFailed(out) {
-		e.warnOnce(logger, "ksghost", "routes: downgrade: снятие kill-цепочек tun-эпохи не удалось ("+firstLine(out)+") — повтор на следующем тике")
+		e.warnOnce(logger, "ksghost", "routes: downgrade: снятие kill-цепочек/INPUT-accept tun-эпохи не удалось ("+firstLine(out)+") — повтор на следующем тике")
 		return
 	}
 	e.clearWarn("ksghost")
-	e.warnOnce(logger, "ksghost-done", "routes: downgrade: сняты kill-цепочки tun-эпохи (KILLSWITCH4/6 пережили kill -9 tun-режима)")
+	e.warnOnce(logger, "ksghost-done", "routes: downgrade: сняты kill-цепочки и INPUT-accept tun-эпохи (KILLSWITCH4/6 и INPUT -i utkg пережили kill -9 tun-режима)")
 }
 
 func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }
@@ -974,12 +982,14 @@ func (e *routeEngine) rollbackScript() (string, error) {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# kgate rollback: выход из tun data-path (ADR-0002 п.5-6, kgate-008).\n")
-	b.WriteString("# Хвост отката: снять KILLSWITCH-цепочки iptables, вернуть легаси sing-box\n")
-	b.WriteString("# конфиг (redirect-in), Proxy0 up, re-bind VPN-сегментов, dns.aaaa=deny.\n")
+	b.WriteString("# Хвост отката: снять KILLSWITCH-цепочки iptables и INPUT-accept tun\n")
+	b.WriteString("# интерфейса (system-stack local listener, поле 16.12), вернуть легаси\n")
+	b.WriteString("# sing-box конфиг (redirect-in), Proxy0 up, re-bind VPN-сегментов,\n")
+	b.WriteString("# dns.aaaa=deny.\n")
 	b.WriteString("# Маршруты/таблицы (правила 7850/7900/8000, flush 5401-5404) сняты ДО\n")
 	b.WriteString("# запуска скрипта движковой netlink-очисткой (kgate-017).\n")
-	// KILLSWITCH-цепочки iptables (kgate-014): снять вместе с остальным
-	// tun-хозяйством — они переживают смерть демона в iptables.
+	// KILLSWITCH-цепочки и INPUT-accept (kgate-014 + поле 16.12): снять вместе
+	// с остальным tun-хозяйством — переживают смерть демона в iptables.
 	b.WriteString(killswitchRemoveScript())
 	// легаси sing-box конфиг: tun-инбаунд → redirect-in (ре-генерация
 	// легаси-пути configgen), правила-матрицы вычищены. Нечитаемый роутерный

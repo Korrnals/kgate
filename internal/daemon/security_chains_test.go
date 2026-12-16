@@ -68,6 +68,10 @@ func TestKillswitchScript4_Content(t *testing.T) {
 		// clamp-mss-to-pmtu на tun-интерфейсе, оба направления
 		"-o utkg -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-i utkg -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		// INPUT-accept tun data-path (поле 16.12, M1): -D проба + -I мутант
+		// с маркером; без порта — слушатель system-стека эфемерный
+		"-D INPUT -i utkg -j ACCEPT 2>/dev/null",
+		`-I INPUT 1 -i utkg -j ACCEPT || echo "KGATE_FAIL:`,
 		// честный вербальный статус nf_conntrack (sysctl на 4.9-ndm не гарантирован)
 		"nf_conntrack.max=not-applied",
 		// оба сегмента
@@ -118,10 +122,17 @@ func TestKillswitchScript6_FailFastBlock(t *testing.T) {
 		// kill-слой (b) только для tunnel-сегмента с префиксом
 		"-s fd72:1a2b::/64 -o utkg -j ACCEPT",
 		"-s fd72:1a2b::/64 -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp6-adm-prohibited",
+		// v6-симметрия INPUT-accept (поле 16.12): utkg несёт и v6 адрес;
+		// accept спит (v6-форвард убит таблицей 5404), поверхность консистентна
+		`ip6tables -t filter -I INPUT 1 -i utkg -j ACCEPT || echo "KGATE_FAIL:`,
 	} {
 		if !strings.Contains(script, frag) {
 			t.Errorf("KILLSWITCH6: нет фрагмента %q", frag)
 		}
+	}
+	// семейства не перепутаны: ip6tables-скрипт не несёт v4-верб INPUT и наоборот
+	if strings.Contains(script, "/opt/sbin/iptables -t filter -I INPUT") {
+		t.Error("KILLSWITCH6: INPUT-accept построен v4-бином ip6tables-скриптом")
 	}
 	// tunnel-сегмент block-правила не имеет
 	if strings.Contains(script, "-i Bridge0 -j REJECT") {
@@ -234,12 +245,53 @@ func TestKillswitchApplyIdempotent(t *testing.T) {
 		t.Error("порядок марок во входе не должен менять скрипт")
 	}
 	rm := killswitchRemoveScript()
-	for _, frag := range []string{"-D FORWARD -j KILLSWITCH4", "-X KILLSWITCH4", "-D FORWARD -j KILLSWITCH6", "-X KILLSWITCH6"} {
+	for _, frag := range []string{"-D FORWARD -j KILLSWITCH4", "-X KILLSWITCH4", "-D FORWARD -j KILLSWITCH6", "-X KILLSWITCH6",
+		// INPUT-accept снимается тем же скриптом (переживает kill -9 — поле 16.12)
+		"/opt/sbin/iptables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null",
+		"/opt/sbin/ip6tables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null",
+	} {
 		if !strings.Contains(rm, frag) {
 			t.Errorf("remove-скрипт: нет %q", frag)
 		}
 	}
 	assertProbeOnlySilencing(t, rm, "killswitch-remove", true)
+}
+
+// TestKillswitchInputAccept_DataPath — INPUT-accept на tun-интерфейсе
+// (поле 16.12, M1 root-cause fix): system-стек sing-box stack=mixed релеит
+// клиентский TCP через локальный слушатель на адресе tun-интерфейса —
+// INPUT policy DROP ронял SYN к слушателю, клиентский TCP висел с таймаутом
+// при живом UDP. Контракт: пара -D проба + -I мутант с маркером в ОБОИХ
+// семействах, apply×2 байт-в-байт (идемпотентная перезакладка каждый тик),
+// снятие в remove-скрипте (rollback + downgrade).
+func TestKillswitchInputAccept_DataPath(t *testing.T) {
+	s4 := killswitchScript4(ksSegs(), ksKillInput())
+	s6 := killswitchScript6(ksSegs(), ksKillInput())
+	for _, tc := range []struct{ label, script, bin string }{
+		{"KILLSWITCH4", s4, "/opt/sbin/iptables"},
+		{"KILLSWITCH6", s6, "/opt/sbin/ip6tables"},
+	} {
+		probe := tc.bin + " -t filter -D INPUT " + ksInputAccept + " 2>/dev/null"
+		mut := tc.bin + ` -t filter -I INPUT 1 ` + ksInputAccept + ` || echo "KGATE_FAIL:`
+		if !strings.Contains(tc.script, probe) || !strings.Contains(tc.script, mut) {
+			t.Errorf("%s: нет пары INPUT-accept (-D проба + -I мутант с маркером)", tc.label)
+		}
+	}
+	// apply×2 — байт-в-байт (детерминизм перезакладки, гейт G2)
+	kill := ksKillInput()
+	if s4 != killswitchScript4(ksSegs(), kill) || s6 != killswitchScript6(ksSegs(), kill) {
+		t.Error("INPUT-accept: apply×2 дал разные скрипты")
+	}
+	// семейства не перепутаны
+	if strings.Contains(s6, "/opt/sbin/iptables -t filter -I INPUT") ||
+		strings.Contains(s4, "/opt/sbin/ip6tables -t filter -I INPUT") {
+		t.Error("INPUT-accept: v4/v6 семейства перепутаны")
+	}
+	// снятие зеркально в remove-скрипте (consumers: rollback + downgrade)
+	rm := killswitchRemoveScript()
+	if strings.Count(rm, "-D INPUT "+ksInputAccept+" 2>/dev/null") != 2 {
+		t.Errorf("remove-скрипт: -D INPUT вербов %d, хочу 2 (v4+v6)", strings.Count(rm, "-D INPUT "+ksInputAccept+" 2>/dev/null"))
+	}
 }
 
 func TestAAAAAutoSleepsAsDeny(t *testing.T) {

@@ -699,6 +699,10 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 		"-X KILLSWITCH4",
 		"-D FORWARD -j KILLSWITCH6",
 		"-X KILLSWITCH6",
+		// INPUT-accept tun data-path (поле 16.12): переживает kill -9 —
+		// rollback обязан снять оба семейства
+		"/opt/sbin/iptables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null",
+		"/opt/sbin/ip6tables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null",
 		`ndmc -c "interface Proxy0 up"`,
 		`ndmc -c "policy Home VPN"`,
 		"/opt/etc/kgate/intent",

@@ -28,6 +28,19 @@ package daemon
 // REJECT'ом WAN-egress зачеркнул бы смысл backup, поэтому в backup ставятся
 // только DoS-лимиты и ACCEPT живого туннеля.
 //
+// INPUT-accept tun data-path (поле 16.12, M1): sing-box tun inbound
+// stack=mixed (TCP=system-стек) релеит клиентский TCP через ЛОКАЛЬНЫЙ
+// слушатель на адресе tun-интерфейса (10.54.1.1:<эфемерный>; в туне видны
+// пакеты 10.54.1.2.x → 10.54.1.1.<порт> — NAT system-стека). INPUT policy
+// DROP Keenetic без accept для -i utkg ронял SYN к слушателю → SYN-ACK не
+// рождался → клиентский TCP висел с таймаутом при живом UDP (gvisor-нога
+// слушателя INPUT не требует). Верб без порта — слушатель эфемерный;
+// перезакладка каждый тик (гейт G2) — flush INPUT со стороны ndm
+// восстанавливается сам. Поле-верификация 16.12: TCP 9.9.9.9 через tun
+// 404 за 0.3s (connect 1.7ms) после верба, 8–10s тишина до; INPUT-accept
+// пережил kill -9 движка (iptables персистентен — снятие в
+// killswitchRemoveScript + ghost-детект downgrade-пути, routes.go).
+//
 // Дисциплина 2>/dev/null + маркеры отказа (ADR-0002 п.8, каскад P1): глушатся
 // ТОЛЬКО идемпотентные пробы (-N создание существующей цепочки, -D/-C снятие
 // отсутствующего правила); мутирующие вербы (-F/-A/-I) — громкие ДВАЖДЫ: sh-код
@@ -59,6 +72,10 @@ const (
 	ksConnMask6   = "128" // per-srcip v6 (каскад P2: маска 32 на v6-адресе срезала адрес до /32 — весь сегмент считался одним источником)
 	ksChain4      = "KILLSWITCH4"
 	ksChain6      = "KILLSWITCH6"
+	// Тело INPUT-accept tun data-path (поле 16.12, M1): без порта — слушатель
+	// system-стека эфемерный; тот же spec служит признаком призрака в
+	// листинге INPUT downgrade-пути (routes.go downgradeKillChains).
+	ksInputAccept = "-i " + tunIfaceName + " -j ACCEPT"
 	ksRejectICMP  = "icmp-admin-prohibited"
 	ksRejectICMP6 = "icmp6-adm-prohibited" // fail-fast v6 (ADR-0002 п.3)
 	// kill-направление слоя (b) (kgate-014): REJECT-with v4 — host-prohibited;
@@ -189,6 +206,11 @@ func killswitchScript4(segs []tunSegmentInput, kill ksKill) string {
 		func(s tunSegmentInput) []string { return s.CIDR4s })
 	e.probe("/opt/sbin/iptables -t filter -D FORWARD -j " + ksChain4 + " 2>/dev/null")
 	e.mut("/opt/sbin/iptables -t filter -I FORWARD 1 -j " + ksChain4)
+	// INPUT-accept tun data-path (поле 16.12, M1 — см. шапку файла): локальный
+	// слушатель system-стека на адресе tun-интерфейса обязан получать SYN;
+	// та же -D+-I дисциплина позиции 1, что и у FORWARD-jump выше
+	e.probe("/opt/sbin/iptables -t filter -D INPUT " + ksInputAccept + " 2>/dev/null")
+	e.mut("/opt/sbin/iptables -t filter -I INPUT 1 " + ksInputAccept)
 	e.raw(`echo "killswitch4-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
 		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"`)
 	return e.String()
@@ -243,6 +265,12 @@ func killswitchScript6(segs []tunSegmentInput, kill ksKill) string {
 		})
 	e.probe("/opt/sbin/ip6tables -t filter -D FORWARD -j " + ksChain6 + " 2>/dev/null")
 	e.mut("/opt/sbin/ip6tables -t filter -I FORWARD 1 -j " + ksChain6)
+	// v6-симметрия INPUT-accept (поле 16.12): utkg несёт и v6 адрес
+	// (fd5a:…::1/126); v6-форвард сейчас убит таблицей 5404 (unreachable) —
+	// accept спит вместе с v6 data-path, но поверхность INPUT консистентна
+	// с v4 и оживёт без нового поля
+	e.probe("/opt/sbin/ip6tables -t filter -D INPUT " + ksInputAccept + " 2>/dev/null")
+	e.mut("/opt/sbin/ip6tables -t filter -I INPUT 1 " + ksInputAccept)
 	e.raw(`echo "killswitch6-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
 		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"`)
 	return e.String()
@@ -261,8 +289,11 @@ func (k ksKill) echo() string {
 	return "none"
 }
 
-// killswitchRemoveScript — снятие цепочек (SIGTERM / переход в легаси): все
-// вербы — снятие возможно-отсутствующих артефактов, т.е. идемпотентные пробы.
+// killswitchRemoveScript — снятие цепочек и INPUT-accept (SIGTERM / переход
+// в легаси; consumers: rollbackScript + downgradeKillChains в routes.go):
+// все вербы — снятие возможно-отсутствующих артефактов, т.е. идемпотентные
+// пробы. INPUT-accept убирается тем же скриптом — он переживает kill -9
+// так же, как цепочки (iptables персистентен; поле 16.12).
 func killswitchRemoveScript() string {
 	return `/opt/sbin/iptables -t filter -D FORWARD -j ` + ksChain4 + ` 2>/dev/null
 /opt/sbin/iptables -t filter -F ` + ksChain4 + ` 2>/dev/null
@@ -270,6 +301,8 @@ func killswitchRemoveScript() string {
 /opt/sbin/ip6tables -t filter -D FORWARD -j ` + ksChain6 + ` 2>/dev/null
 /opt/sbin/ip6tables -t filter -F ` + ksChain6 + ` 2>/dev/null
 /opt/sbin/ip6tables -t filter -X ` + ksChain6 + ` 2>/dev/null
+/opt/sbin/iptables -t filter -D INPUT ` + ksInputAccept + ` 2>/dev/null
+/opt/sbin/ip6tables -t filter -D INPUT ` + ksInputAccept + ` 2>/dev/null
 echo killswitch-removed
 `
 }
