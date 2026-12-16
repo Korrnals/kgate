@@ -44,7 +44,7 @@ type tunConfigView struct {
 		Listen        string   `json:"listen"`
 		ListenPort    int      `json:"listen_port"`
 		InterfaceName string   `json:"interface_name"`
-		Address        []string `json:"address"`
+		Address       []string `json:"address"`
 		MTU           int      `json:"mtu"`
 		AutoRoute     bool     `json:"auto_route"`
 	} `json:"inbounds"`
