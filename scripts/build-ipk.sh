@@ -88,9 +88,22 @@ elif [ -f examples/etc/sing-box/config.json ]; then
 else
   echo "FATAL: no sing-box config template found (local/etc or examples/etc)" >&2; exit 1
 fi
-# operator/daemon yaml template
-test -f examples/kgate.yaml.example || { echo "FATAL: examples/kgate.yaml.example missing" >&2; exit 1; }
-cp examples/kgate.yaml.example "$T/data/opt/etc/kgate/kgate.yaml.example"
+# operator/daemon yaml template: real local/etc/kgate/kgate.yaml first (field
+# artifact 16.12: one-shot install — a remote KN-1810 has no operator to fill
+# placeholders; postinst seeds it as the live yaml), generic example otherwise.
+if [ -f local/etc/kgate/kgate.yaml ]; then
+  cp local/etc/kgate/kgate.yaml "$T/data/opt/etc/kgate/kgate.yaml.example"
+else
+  test -f examples/kgate.yaml.example || { echo "FATAL: examples/kgate.yaml.example missing" >&2; exit 1; }
+  cp examples/kgate.yaml.example "$T/data/opt/etc/kgate/kgate.yaml.example"
+fi
+# mTLS API certs: shipped REAL when generated in local/etc/kgate (field
+# artifact: serve needs the ca/client pair at first start; deploy normally
+# provisions them, a one-shot remote install cannot). Absent = generic
+# example install, operator generates later with `kgate certs`.
+for f in ca.crt client.crt client.key; do
+  [ -f "local/etc/kgate/$f" ] && cp "local/etc/kgate/$f" "$T/data/opt/etc/kgate/$f"
+done
 # rulesets: real local copies first, then RULESETS_DIR override, then vendored
 if [ -d local/etc/sing-box/rulesets ]; then
   cp local/etc/sing-box/rulesets/*.srs "$T/data/opt/etc/sing-box/rulesets/" 2>/dev/null || true
