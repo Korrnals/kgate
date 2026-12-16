@@ -66,40 +66,79 @@ engine_dead() {
   return 0
 }
 
-# acquire_lock — guard от параллельных инвокаций start/stop/restart (две
-# инвокации = два демона/половинный stop). Переносимо: set -C (noclobber) —
-# busybox ash; flock в Entware-окружении не предполагается. В lock пишется
-# PID + starttime (каскад wave-3 F2: стеклянный lock с ПЕРЕИСПОЛЬЗОВАННЫМ
-# живим pid (обрыв питания — рядовое событие) вечно держал rc=1 — живость
-# совпадает у РАЗНЫХ процессов, идентичность доказывает starttime).
-# Реентрантность для restart: дети зовутся с --inner (wave-3 F6:
-# env-наследование демону — запах, флаг поверх argv).
-# Вскрытие стёкла атомарное mv (wave-3 Security N1): rm+create давал окно,
-# где проигравший гонку создавал ВТОРОЙ lock поверх чужого; после steal —
-# перечитываем и сверяем с $$ (wave-3 Quality P3-5).
-acquire_lock() {
-  [ "$INNER" = "1" ] && return 0
-  if ( set -C; echo "$$ $(starttime_of $$)" > "$LOCK" ) 2>/dev/null; then
-    trap 'rm -f "$LOCK" "$LOCK".*.broken' EXIT
+# BID — идентификатор бута (каскад wave-4 P3-1): класс «тот же pid+starttime
+# после ребута» starttime не различает — различает boot_id. Отсутствие файла
+# на экзотических ядрах деградирует в общий "nobootid" с обеих сторон
+# (запись/чтение) — bootid-проверка не различает, остальные гварды живы.
+BID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \t\n\r')
+[ -n "$BID" ] || BID="nobootid"
+
+# publish_lock — атомарная публикация ПОЛНОГО содержимого lock (каскад
+# wave-4 P3-1: класс «обрыв записи посреди строки» уходит — читатель видит
+# либо отсутствующий lock, либо готовую строку). Пишем в уникальный tmp,
+# затем ln: жёсткая ссылка создаётся ТОЛЬКО если $LOCK ещё нет —
+# эксклюзивность сохранена (mv здесь нельзя — он молча перезаписал бы чужой).
+publish_lock() {
+  printf '%s %s %s\n' "$$" "$(starttime_of $$)" "$BID" > "$LOCK.$$.new" 2>/dev/null \
+    || { rm -f "$LOCK.$$.new"; return 1; }
+  if ln "$LOCK.$$.new" "$LOCK" 2>/dev/null; then
+    rm -f "$LOCK.$$.new"
     return 0
   fi
-  LP=""; LSTART=""
-  read -r LP LSTART < "$LOCK" 2>/dev/null || true   # rc≠0 при EOF без \n — переменные уже прочитаны
+  rm -f "$LOCK.$$.new"
+  return 1
+}
+
+# acquire_lock — guard от параллельных инвокаций start/stop/restart (две
+# инвокации = два демона/половинный stop). Переносимо: set -C/ln — busybox
+# ash/coreutils; flock в Entware-окружении не предполагается. В lock пишется
+# PID + starttime + boot_id: живость совпадает у РАЗНЫХ процессов (воротов
+# pid_max), идентичность доказывают starttime и бут (каскад wave-3 F2 +
+# wave-4 P3-1: стеклянный lock с переиспользованным живым pid после обрыва
+# питания вечно держал rc=1).
+# Реентрантность для restart: дети зовутся с --inner (wave-3 F6: вместо
+# env-наследования).
+# Вскрытие стёкла атомарное mv (wave-3 Security N1) с проверкой унесённого
+# (wave-4 Quality-informational, two-thief гонка): унесён обязан быть тем
+# стеклом, что мы прочли — иначе чужую свежую публикацию возвращаем на место.
+# После публикации — trap ДО сравнения (wave-4 P1(b): неудачная ветка чистит
+# свой lock) и сверка ТОЛЬКО pid-части (wave-4 P1(a): read с одной переменной
+# клал в RL всю строку «PID STARTTIME …» и сравнение всегда было false —
+# каждый steal умирал в «занят», запирая start/stop/restart навсегда).
+acquire_lock() {
+  [ "$INNER" = "1" ] && return 0
+  if publish_lock; then
+    trap 'rm -f "$LOCK" "$LOCK".*.broken "$LOCK".*.new' EXIT
+    return 0
+  fi
+  LP=""; LSTART=""; LBID=""
+  read -r LP LSTART LBID < "$LOCK" 2>/dev/null || true   # rc≠0 при EOF без \n — переменные уже прочитаны
   case "$LP" in ''|*[!0-9]*) LP="" ;; esac
-  if [ -n "$LP" ] && [ -n "$LSTART" ] && proc_alive "$LP" && [ "$(starttime_of "$LP")" = "$LSTART" ]; then
+  if [ -n "$LP" ] && [ -n "$LSTART" ] && proc_alive "$LP" \
+     && [ "$(starttime_of "$LP")" = "$LSTART" ] \
+     && { [ -z "$LBID" ] || [ -z "$BID" ] || [ "$LBID" = "$BID" ]; }; then
     echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK, держатель pid $LP)" >&2
     exit 1
   fi
-  # стеклянный (держатель мёртв) или переиспользованный (starttime другой) —
-  # вскрываем атомарно и перечитываем
+  # стеклянный (держатель мёртв), переиспользованный (starttime/boot_id
+  # другие) или мусор — вскрываем атомарно
   if mv "$LOCK" "$LOCK.$$.broken" 2>/dev/null; then
-    if ( set -C; echo "$$ $(starttime_of $$)" > "$LOCK" ) 2>/dev/null; then
-      read -r RL < "$LOCK" 2>/dev/null || RL=""
+    BP=""; BST=""; BBID=""
+    read -r BP BST BBID < "$LOCK.$$.broken" 2>/dev/null || true
+    if [ "$BP" != "$LP" ] || [ "$BST" != "$LSTART" ]; then
+      # унесён НЕ тот файл, что мы прочли — чужая свежая публикация, вернём
+      mv -f "$LOCK.$$.broken" "$LOCK" 2>/dev/null
+      echo "kgate: lock $LOCK перехвачен другой инвокацией — повторите команду" >&2
+      exit 1
+    fi
+    if publish_lock; then
+      trap 'rm -f "$LOCK" "$LOCK".*.broken "$LOCK".*.new' EXIT   # (b) до сравнения
+      rm -f "$LOCK".*.broken   # обломки прошлых обрывов питания — наш ход
+      read -r RL _ < "$LOCK" 2>/dev/null || RL=""              # (a) только PID-часть
       if [ "$RL" = "$$" ]; then
-        trap 'rm -f "$LOCK" "$LOCK".*.broken' EXIT
-        rm -f "$LOCK".*.broken   # обломки прошлых обрывов питания — наш ход
         return 0
       fi
+      rm -f "$LOCK"   # (b) неудачная ветка чистит свой lock
     fi
   fi
   echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK занят)" >&2

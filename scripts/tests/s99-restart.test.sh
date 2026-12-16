@@ -1,27 +1,30 @@
 #!/usr/bin/env bash
-# s99-restart.test.sh — BUG-S99: тесты examples/S99kgate (wave-2 семантика).
+# s99-restart.test.sh — BUG-S99: тесты examples/S99kgate (wave-4 семантика).
 #  1) Синтаксис: dash -n (POSIX, ближайший к Entware busybox ash) + bash -n.
 #  2) Структурные ассерты: честные вердикты (start/stop FAILED), эскалация
-#     SIGKILL с движком с 12-й секунды, валидация OLDPID, tail-окно boot.log
-#     (база ДО спавна), lock, rc=1 у status.
+#     SIGKILL с движком с 12-й секунды, валидация OLDPID (comm), tail-окно
+#     boot.log (база ДО спавна), кап 8MB, lock (pid+starttime+boot_id),
+#     rc=1 у status.
 #  3) Функциональная песочница с comm-фиделити (QA, wave-2): фейк-супервизор —
 #     КОПИЯ /bin/sh под именем kgate (comm=kgate — pidof/killall видят его как
 #     на роутере); поведенческие варианты — служебный скрипт ./serve в CWD
 #     песочницы (sh интерпретирует первый аргумент запуска как файл);
-#     boot-маркеры в boot.log пишет сам харнес (bg-писатель с задержкой) —
-#     верификация скрипта не различает, кто приложил строку, лишь бы она была
-#     в приросшем после SIZE0 хвосте. Фейк-движок для эскалации — копия sleep
-#     под именем sing-box (comm=sing-box).
+#     boot-маркеры в boot.log пишет САМ serve-скрипт фейк-демона (каузально:
+#     каждый exec кладёт свою строку в своё окно верификации); харнес-писатель
+#     (bg_line) — только для ПОСТОРОННИХ воздействий (шум, усечение).
+#     Фейк-движок для эскалации — копия /bin/sh под именем sing-box
+#     (comm=sing-box; cp sleep нельзя — coreutils-мультиколл по argv[0]).
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
 #     жив без маркера → таймаут / stop verified / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
-#     посреди окна (re-baseline) / валидация OLDPID («-1», мусор) /
-#     SIGKILL-эскалация с движком (TERM-игнорирующий супервизор).
+#     посреди окна (re-baseline) / кап boot.log 8MB / валидация OLDPID
+#     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
+#     с движком (TERM-игнорирующий супервизор) / s1 стеклянный lock /
+#     s2 переиспользованный живой pid (другой starttime) / s3 живой держатель
+#     (совпал pid+starttime) → refused.
 #
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
-# (путей /opt/sbin нет) — их канон покрыт TestS99SafetyHook; если на хосте
-# нет killall, эскалационный кейс проверяет честный FAILED-путь вместо
-# успешного снятия (фиделити снятия — поле при деплое).
+# (путей /opt/sbin нет) — их канон покрыт TestS99SafetyHook.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
@@ -324,5 +327,51 @@ else
     ok "c10: эскалация не сработала в окружении — честный FAILED, pidfile сохранён (живые перечислены)"
   fi
 fi
+
+# --- s1-s3: lock steal/hold — идентичность держателя (каскад wave-4 P1/P3-1).
+# starttime_of-копия для подготовки фикстур (та же семантика, что в скрипте).
+hstarttime_of() { sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+write_serve "$M1"
+mk_sandbox
+
+# --- s1: стеклянный lock (мёртвый pid) → start обязан пройти, вскрыв атомарно;
+# .broken-обломок подчищен, новый lock живой
+sleep 30 & DPID=$!
+DST=$(hstarttime_of "$DPID")       # настоящий starttime ДО смерти
+kill -9 "$DPID" 2>/dev/null || true
+wait "$DPID" 2>/dev/null || true   # pid гарантированно мёртв
+echo "$DPID $DST" > "$T/init.lock"
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "s1: стеклянный lock должен вскрываться (rc=$RC): $OUT"
+[ -z "$(ls "$T"/init.lock.*.broken 2>/dev/null)" ] || fail "s1: .broken-обломок не подчищен"
+[ -f "$T/init.lock" ] && fail "s1: lock должен быть освобождён trap'ом при выходе (held только на время инвокации)"
+ok "s1: стеклянный lock вскрыт атомарно, обломки подчищены, start rc=0"
+run stop >/dev/null 2>&1 || true   # гасим демона, lock освобождается trap'ом
+clean_state
+
+# --- s2: переиспользованный ЖИВОЙ чужой pid с ДРУГИМ starttime в lock →
+# start проходит (identity-гвард: живость совпадает, идентичность — нет),
+# чужой процесс выживает
+sleep 30 & SENT=$!
+FAKE_PIDS="$FAKE_PIDS $SENT"
+echo "$SENT 424242" > "$T/init.lock"   # starttime нарочно чужой
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "s2: переиспользованный pid с чужим starttime должен вскрываться: $OUT"
+kill -0 "$SENT" 2>/dev/null || fail "s2: чужой процесс ($SENT) убит — starttime-гвард не сработал"
+ok "s2: живой чужой pid (другой starttime) — lock вскрыт, чужой процесс выжил"
+run stop >/dev/null 2>&1 || true
+clean_state
+
+# --- s3: ЖИВОЙ держатель с совпавшими pid+starttime → refused rc=1 ---
+sleep 30 & HOLD=$!
+FAKE_PIDS="$FAKE_PIDS $HOLD"
+HST=$(hstarttime_of "$HOLD")
+echo "$HOLD $HST" > "$T/init.lock"
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -ne 0 ] || fail "s3: живой держатель lock обязан давать rc!=0: $OUT"
+echo "$OUT" | grep -q "параллельная инвокация" || fail "s3: нет вердикта параллельной инвокации: $OUT"
+kill -0 "$HOLD" 2>/dev/null || fail "s3: держатель ($HOLD) убит — refusal не должен трогать чужие процессы"
+[ -f "$T/init.lock" ] || fail "s3: отказ не должен вскрывать валидный lock"
+ok "s3: живой держатель (pid+starttime совпали) → refused rc=1, lock не тронут"
 
 echo "ВСЕ ТЕСТЫ S99kgate ПРОШЛИ"
