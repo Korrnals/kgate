@@ -1,101 +1,97 @@
-# kgate v1.14.0 — policy drift-diff, netlink route-engine, M1 field hygiene
+# kgate v1.15.0 — hy2 entry auto-failover, tun MTU + kernel buffers
 
-Per-device policy bindings become first-class: `kgate deploy` now performs
-a three-way reconciliation (declaration ↔ baseline ↔ live ndm bindings) and
-resolves every drifted row explicitly — keep a manual web-UI edit as-is,
-revert to the declaration, or adopt the live state into kgate.yaml. The
-route-engine moves off busybox `ip` onto Go netlink (kgate-017) after
-busybox table semantics proved dead in the field, and the M1 deploy gets
-its hygiene wave: INPUT accept for the tun data-path, a hashlimit
-capability gate, daemon log rotation with a quiet relay log sampler,
-netlink diagnostics tools (routedump, ruleadd), and a cred-gated one-shot
-ipk packaging path for the private feed — the public release train stays
-sanitized by construction.
+The daemon learns to switch hy2 entries on its own: declare an ordered
+`tun.entry_failover` list and the daemon probes the current entry through
+the clash API — three consecutive probe failures (~90 s) confirm the entry
+is degraded, rewrite the `server` token in the live sing-box config
+atomically, and restart the engine. The field that motivated it: the
+primary entry flapped over UDP for two days straight while a manual switch
+to the backup worked every time. The tun data-path gets its 1G-tariff prep
+wave (integrated tun-tuning line): a `tun.mtu` config field (default 1500 —
+byte-for-byte compatibility) and persistent kernel network buffers sized
+for QUIC/hy2 windows on the 76 ms RTT path.
 
 ## Added
 
-### Policy drift-diff at deploy
+### hy2 entry auto-failover (daemon)
 
-- **Three-way drift model** — declaration (kgate.yaml) ↔ baseline (what
-  kgate wrote at the last successful deploy) ↔ live ndm bindings; a pure
-  classifier labels every row; baseline and deploy-result are persisted
-  as JSON for post-deploy analysis.
-- **Drift-aware Policies stage** — `kgate deploy` shows a diff table with
-  the BASELINE column and per-row resolution: **keep** (manual edit
-  stays), **revert** (back to the declaration), **adopt** (admit the live
-  state into kgate.yaml). Bulk flags `--keep-user` /
-  `--enforce-declaration` / `--adopt-user` resolve all rows at once;
-  outside a terminal (script/cron) the default is keep-user; `--yes`
-  silences prompts, and an explicit bulk flag outranks `--yes`. Manual
-  edits made in the web UI are not a malfunction — they are owner
-  decisions to keep, revert or adopt.
-- **Review-wave hardening**: keep survives the baseline sweep, revert
-  failures are loud, device MAC keys canonicalize to lowercase at
-  baseline parse (hand-written mixed-case keys no longer leave an
-  un-swept duplicate), segment names enforce the ndm token charset, verb
-  reason truncation is rune-safe (UTF-8), tty detection goes through
-  x/term.
+- **`tun.entry_failover`** — an ordered list of hy2 entries (order =
+  priority); empty/absent field means the feature is off (byte-for-byte
+  compatibility — fillDefaults never writes it). Validation: an
+  IP/hostname token charset barrier (no shell metacharacters, no
+  host:port forms, no duplicates).
+- **Probe and threshold** — the current entry is probed via the clash API
+  (hy2-out delay, 5 s query / 6 s client timeout); three consecutive
+  failures (~90 s) confirm degradation.
+- **Switch** — a token-level rewrite of `server` in the live config.json
+  (charset-gated, atomic .new+rename, byte-preserving) plus an engine
+  restart, gated by a 60 s cooldown. Stick-to-working: only the current
+  entry is probed, there is no auto-return to the first entry (deliberate
+  — an entry with a failure tail is not picked up silently).
+- **Gates** — empty list = zero activity; a single entry is inert with a
+  WARN; a dead engine belongs to the supervisor zone; intent=down and the
+  deploy window reset the failure counter; pin coverage after a switch is
+  WARN-only (the new entry gets pinned on the next tick).
 
-### Route-engine on netlink (kgate-017)
+### Tun tuning: MTU and kernel buffers
 
-- **Route verbs migrate to vishvananda/netlink** — busybox `ip` table
-  semantics are dead in the field (M1: empty `ip rule` / `ip route` on
-  the 4.9-ndm-5 kernel); route verbs now go through netlink directly.
-- **Explicit zero-dst on default/unreachable verbs** — netlink rejects
-  Dst-less routes (M1 field fix).
-- **routedump and ruleadd** — netlink field diagnostics commands.
-
-### Data-path and field hygiene (M1)
-
-- **INPUT accept for the tun data-path** — the system-stack local
-  listener requires it; the M1 root cause is fixed.
-- **hashlimit capability gate** — Entware iptables without xt_hashlimit
-  failed the DoS batch KGATE_FAIL every tick; without the module the
-  connlimit match carries the DoS guard.
-- **Daemon log rotation** — `daemon.log_max_mb` (default 50 MB; over the
-  threshold the log is truncated to its last 10 MB; a negative value
-  disables rotation) plus a 1/100 relay log sampler: per-connection
-  relay lines grew kgate.log to 466 MB in a month.
-
-### Packaging
-
-- **One-shot ipk for the private feed** — a cred-embedded build (live
-  configs + mTLS certificates) is assembled by hand behind an explicit
-  build gate; without the gate the build embeds sanitized templates with
-  a WARN and a post-build placeholder assert — the public release train
-  never carries real credentials (the v1.3.1 lesson).
+- **`tun.mtu`** — MTU of the utkg tun interface; 0/unset = default 1500
+  (today's behavior byte-for-byte), range 68..65535 (68 — the minimum
+  IP-MTU per RFC 791). Edited through configgen: a hand edit of the live
+  config.json is reverted by the daemon regenerator within seconds (the
+  MTU 9000 experiment on Ultra arm64 — 1G tariff prep: fewer packets,
+  less per-packet overhead).
+- **Persistent kernel network buffers** — rmem_max/wmem_max = 16 MB,
+  tcp_rmem/tcp_wmem max = 16 MB: QUIC/hy2 window sizing for the 76 ms RTT
+  path (gigabit BDP ≈ 9.5 MB, 16 MB = ×1.7 margin; the values match the
+  owner's manual field edits). Entware ships no sysctl binary (verified in
+  the field) — printf-style verbs write /proc/sys directly; discipline:
+  idempotent read-before-write every tick, never lower a value that is
+  already at or above the target (manual owner edits and other services
+  are not rolled back), fail-loud KGATE_FAIL verbs (log-once, retried on
+  the next tick).
 
 ## Fixed
 
-- **netlink scan bounds** — an out-of-bounds scan in the netlink read
-  path could panic the mipsle build (security cascade wave).
-- **`daemon.log_max_mb` clamps at ≥ 12** — a threshold below the 10 MB
-  keep-tail would truncate every tick (flash wear); clamped to 12.
-- **destroy tty gate via term.IsTerminal** — ModeCharDevice treated
-  /dev/null as a terminal too, so a cron-run destroy asked for
-  confirmation; `--yes` help names the bulk-flag precedence.
+- **Failover probe base via clashEndpoints()** (review P1) — the probe
+  address is built from the declared clash endpoints, not a hardcoded
+  path.
+- **Infra-failure vs entry-death classification** (review P2) — an
+  unreachable clash API (infrastructure failure of the probe itself) no
+  longer counts as entry death: the failover is not tripped by the
+  probe's own problems.
 
 ## Verified
 
-The final security cascade (Security / Architecture / QA + Docs legs)
-landed on main (5211c0a) with its verdicts applied: the mipsle panic
-bound fixed, the ipk cred-gate covered by G0 tests with WARN sanitize
-semantics, the log threshold clamp, and the operations.md drift-diff
-docs. The release conveyor runs the repo verify chain (go build +
-shell tests, including the ipk control/cred-gate asserts) and the
-goreleaser build gate (`make verify` + sanitized `payload-release` +
-ipk before-hooks) on the release tag; the sanitized ipk is post-checked
-for the placeholder marker and the release artifacts are grepped clean
-of real credentials before publication.
+The integrated line carried its review wave: the entry-failover P1/P2
+findings are fixed (probe base, infra-failure classification) and the
+tun-tuning line was merged merge-ready before this release. The
+`internal/daemon` and `internal/model` suites pass on the release commit.
+The release conveyor runs the repo verify chain (go build + shell tests,
+including the ipk control/cred-gate asserts) and the sanitized build path
+(payload-release before-hook); the sanitized ipk is post-checked for the
+HY2_PASSWORD placeholder and the release artifacts are fingerprint-scanned
+clean of real credentials before publication.
+
+## Support matrix and supply-chain posture
+
+- **aarch64-3.10** (Entware): Netcraze Ultra / Keenetic arm64 — the
+  published ipk and the client/daemon tarballs.
+- **mipsel-3.4** (Entware): legacy KN-1810 / MT7621 — the build and its
+  sanitize gate run, but the artifacts are NOT published: the go1.24
+  runtime on the 4.9-ndm-5 kernel remains FIELD-TEST REQUIRED at KN-1810
+  (M1 gate), same posture as v1.14.0.
+- Sanitized by construction: built without KGATE_INTERNAL_IPK (the
+  cred-gate embeds the examples/etc templates with HY2_PASSWORD
+  placeholders; a post-build assert and a fingerprint scan over the
+  artifacts confirm zero real credentials).
 
 ## Compatibility
 
-MINOR, additive: the drift flags on `kgate deploy` are all optional —
-without them a terminal gets per-row prompts and a non-tty run keeps
-user edits (scripts keep working unchanged); `--yes` alone silences
-prompts. Log rotation is on by default (`daemon.log_max_mb: 50`); set
-`-1` to disable, values below 12 clamp to 12 (steady-state truncation
-every tick would wear the flash). The route-engine transport change
-affects the supervisor's route verbs only; the advertised ndm surface is
-unchanged. Rollback as usual: `git checkout v1.13.1 && make build &&
+MINOR, additive: without `tun.entry_failover` the failover is inert
+(byte-for-byte behavior); a single entry is inert with a WARN. `tun.mtu`
+defaults to 1500 — exactly today's behavior; out-of-range values are
+rejected at parse. The kernel buffer wave only raises values (never
+lowers): settings already ≥ 16 MB are left untouched, manual owner edits
+survive. Rollback as usual: `git checkout v1.14.0 && make build &&
 ./kgate deploy`, or install the previous release package.
