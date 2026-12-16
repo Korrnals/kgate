@@ -101,6 +101,11 @@ func (d *Daemon) tunTick(logger func(string)) {
 	} else {
 		d.ksClearWarn("sig")
 	}
+	// sysctl-персистентность (поле 16.12): ядра буферы ≥16MB для окон
+	// QUIC/hy2 на пути 76мс RTT — reboot сбрасывает ручные правки /proc,
+	// демон переживает их. Идемпотентно: read-before-write, значения УЖЕ
+	// ≥ целевых не понижаются; отказ верба — KGATE_FAIL, log-once.
+	d.applySysctls(logger, d.shRun)
 }
 
 // applyKillChain — прогон kill-скрипта: ERR-префикс sh ИЛИ маркер KGATE_FAIL
