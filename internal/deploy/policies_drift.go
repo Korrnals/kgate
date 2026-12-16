@@ -93,13 +93,15 @@ func (r *Runner) SetPolicyStdin(in io.Reader, tty bool) {
 }
 
 // printDriftTable — дифф-таблица дрейфа перед ndmc-вербами: ключ (MAC/сегмент),
-// род, декларация, живое, класс (+ примечание для K1/UB). Печатается ВСЕГДА,
-// когда есть дрейф — и в tty, и при bulk-флагах, и в non-tty keep (оператор
-// скрипта обязан видеть, что он preserve'ит).
+// род, декларация, baseline, живое, класс (+ примечание для K1/UB). Печатается
+// ВСЕГДА, когда есть дрейф — и в tty, и при bulk-флагах, и в non-tty keep
+// (оператор скрипта обязан видеть, что он preserve'ит). Колонка BASELINE —
+// ключевое свидетельство для U1/U2 (ревью P3-5): «kgate это записало» против
+// «писала рука человека» отличить по декларации и живому нельзя.
 func printDriftTable(rows []bindings.Row) {
 	fmt.Println("  обнаружен дрейф policy-привязок (решение до ndmc-вербов):")
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "    MAC/СЕГМЕНТ\tТИП\tДЕКЛАРАЦИЯ\tЖИВОЕ\tКЛАСС\tПРИМЕЧАНИЕ")
+	fmt.Fprintln(w, "    MAC/СЕГМЕНТ\tТИП\tДЕКЛАРАЦИЯ\tBASELINE\tЖИВОЕ\tКЛАСС\tПРИМЕЧАНИЕ")
 	for _, row := range rows {
 		note := ""
 		switch {
@@ -108,8 +110,8 @@ func printDriftTable(rows []bindings.Row) {
 		case row.Class == bindings.ClassUB:
 			note = "baseline отсутствует/бит"
 		}
-		fmt.Fprintf(w, "    %s\t%s\t%s\t%s\t%s %s\t%s\n",
-			row.Key.Raw(), row.Key.Type(), dashOrVal(row.D), dashOrVal(row.L),
+		fmt.Fprintf(w, "    %s\t%s\t%s\t%s\t%s\t%s %s\t%s\n",
+			row.Key.Raw(), row.Key.Type(), dashOrVal(row.D), dashOrVal(row.B), dashOrVal(row.L),
 			row.Class.String(), row.Class.Human(), note)
 	}
 	w.Flush()

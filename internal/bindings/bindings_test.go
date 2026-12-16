@@ -157,7 +157,7 @@ func TestClassify_AllClasses(t *testing.T) {
 			wantNote:   "error[7405602]: argument parse",
 		},
 		{
-			name:       "K1: пустая причина отказа — класс ставит сам факт",
+			name:       "K1: пустая причина отказа — класс ставит сам факт (плюс пометка об изменившейся декларации: l==b, d≠b — ревью P3-2)",
 			d:          snap("dev:"+macA, "VPN"),
 			b:          snap("dev:"+macA, "NO-VPN"),
 			l:          snap("dev:"+macA, "NO-VPN"),
@@ -165,7 +165,7 @@ func TestClassify_AllClasses(t *testing.T) {
 			rejected:   map[Key]string{"dev:" + macA: ""},
 			key:        "dev:" + macA,
 			want:       ClassK1,
-			wantNote:   "верб применения отклонён ndm (deploy.result)",
+			wantNote:   "верб применения отклонён ndm (deploy.result); декларация тоже изменилась",
 		},
 		{
 			name:       "K1 не перекрывает C0: после отказа состояние сошлось само",

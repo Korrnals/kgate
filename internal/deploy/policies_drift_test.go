@@ -189,7 +189,7 @@ func TestPrintDriftTable(t *testing.T) {
 	}
 	out := captureStdout(t, func() { printDriftTable(rows) })
 	for _, want := range []string{
-		"MAC/СЕГМЕНТ", "ТИП", "ДЕКЛАРАЦИЯ", "ЖИВОЕ", "КЛАСС",
+		"MAC/СЕГМЕНТ", "ТИП", "ДЕКЛАРАЦИЯ", "BASELINE", "ЖИВОЕ", "КЛАСС",
 		fixtureMAC, "устройство", "сегмент", "VPN", "NO-VPN",
 		"U1", "ручное изменение", "U3", "ручное добавление",
 		"K1", "отклонён ndm", "error[7405602]",
@@ -585,7 +585,7 @@ func TestNextBaseline(t *testing.T) {
 		bindings.DeviceKey("34:f3:9a:b5:13:19"): "NO-VPN",
 		// Segments["Old"] живого нет: unbind прошёл
 	}
-	out := nextBaseline(b, decl, postLive)
+	out := nextBaseline(b, decl, postLive, nil)
 	if out.Devices[fixtureMAC] != "VPN" || out.Devices["34:f3:9a:b5:13:19"] != "NO-VPN" {
 		t.Fatalf("управляемые ключи не записаны: %+v", out.Devices)
 	}
@@ -620,5 +620,125 @@ func TestRevertAppliesAndRecordsBaseline(t *testing.T) {
 	}
 	if m.saves == 0 {
 		t.Fatal("save после apply не вызван")
+	}
+}
+
+// ---- РЕГРЕССИЯ P1-1: keep-решение не должно испаряться в baseline-свипе ----
+
+// «keep по U1 + C1-вербы по другому ключу в одном прогоне → второй прогон =
+// та же U-строка, ноль вербов по ней, таблица показана». Без фикса свип
+// nextBaseline записывал бы ручное состояние устройства как «kgate-запись»,
+// и второй деплой молча ревертировал бы его как C1 — ни таблицы, ни вопроса.
+func TestKeepDecisionSurvivesBaselineSweep(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.Policies = model.Policies{
+		Segments: map[string]string{"Home": "VPN"},                                // C1: декларация изменилась
+		Devices:  []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "VPN"}}, // U1: руки
+	}
+	m := newPolicyMock()
+	// U1 на устройстве (kgate писал VPN, руки перекинули на NO-VPN),
+	// C1 на сегменте (kgate писал NO-VPN, декларация теперь VPN)
+	m.runCfg = "ip hotspot\n    policy Home NO-VPN\n    host " + fixtureMAC + " policy NO-VPN\n"
+	m.baseline = `{"devices":{"54:ae:bc:9c:de:bf":"VPN"},"segments":{"Home":"NO-VPN"}}`
+
+	r := New(cfg, false)
+	r.ssh = m
+	r.SetPolicyStdin(strings.NewReader(""), false) // non-tty: дрейф = keep
+	out1 := captureStdout(t, func() { r.Policies() })
+	if r.failures != 0 {
+		t.Fatalf("первый прогон с отказами:\n%s", out1)
+	}
+	if !containsCmd(m.verbCalls, "ndmc -c 'ip hotspot policy Home VPN'") {
+		t.Fatalf("C1-верб сегмента не применён: %v", m.verbCalls)
+	}
+	// фикс P1-1: keep-ключ сохранил прежнее baseline-значение (kgate-запись VPN),
+	// свип не вписал туда ручное NO-VPN
+	if !strings.Contains(m.baseline, `"54:ae:bc:9c:de:bf":"VPN"`) {
+		t.Fatalf("keep-ключ вытеснен из baseline свипом (регрессия P1-1): %s", m.baseline)
+	}
+
+	// второй прогон: U1 остаётся U1 — таблица показана, ноль вербов
+	r2 := New(cfg, false)
+	r2.ssh = m
+	r2.SetPolicyStdin(strings.NewReader(""), false)
+	verbsBefore := len(m.verbCalls)
+	out2 := captureStdout(t, func() { r2.Policies() })
+	if r2.failures != 0 {
+		t.Fatalf("второй прогон с отказами:\n%s", out2)
+	}
+	if !strings.Contains(out2, "обнаружен дрейф") {
+		t.Fatalf("таблица дрейфа не показана во втором прогоне:\n%s", out2)
+	}
+	if !strings.Contains(out2, "U1 ручное изменение") || !strings.Contains(out2, fixtureMAC) {
+		t.Fatalf("та же U-строка не показана:\n%s", out2)
+	}
+	if len(m.verbCalls) != verbsBefore {
+		t.Fatalf("второй прогон исполнял вербы (тихий реверт keep-ключа?): %v", m.verbCalls)
+	}
+}
+
+// U4-keep тоже переживает свип: прежнее baseline-значение сохраняется, ключ
+// остаётся U4 (а не становится C1-тихим apply).
+func TestKeepU4SurvivesBaselineSweep(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.Policies = model.Policies{
+		Segments: map[string]string{"Home": "VPN"},                                // C1-верб
+		Devices:  []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "VPN"}}, // U4: живого нет
+	}
+	m := newPolicyMock()
+	m.runCfg = "ip hotspot\n    policy Home NO-VPN\n" // привязки устройства нет
+	m.baseline = `{"devices":{"54:ae:bc:9c:de:bf":"VPN"},"segments":{"Home":"NO-VPN"}}`
+
+	r := New(cfg, false)
+	r.ssh = m
+	r.SetPolicyStdin(strings.NewReader(""), false)
+	out1 := captureStdout(t, func() { r.Policies() })
+	if r.failures != 0 || !containsCmd(m.verbCalls, "ndmc -c 'ip hotspot policy Home VPN'") {
+		t.Fatalf("первый прогон сломан:\n%s", out1)
+	}
+	if !strings.Contains(m.baseline, `"54:ae:bc:9c:de:bf":"VPN"`) {
+		t.Fatalf("U4-keep вытеснен из baseline свипом: %s", m.baseline)
+	}
+
+	r2 := New(cfg, false)
+	r2.ssh = m
+	r2.SetPolicyStdin(strings.NewReader(""), false)
+	verbsBefore := len(m.verbCalls)
+	out2 := captureStdout(t, func() { r2.Policies() })
+	if !strings.Contains(out2, "U4") {
+		t.Fatalf("U4 не остался U4:\n%s", out2)
+	}
+	if len(m.verbCalls) != verbsBefore {
+		t.Fatalf("тихий apply по U4-keep: %v", m.verbCalls)
+	}
+}
+
+// ---- P2-1: отказ построения revert-верба не исчезает молча ----
+
+func TestRevertPlanFailureIsLoud(t *testing.T) {
+	bad := bindings.Key("dev:not-a-mac")
+	rows := []bindings.Row{{Key: bad, D: "VPN", B: "VPN", Class: bindings.ClassU4}}
+	decisions := map[bindings.Key]policyDecision{bad: decisionRevert}
+	plan, failed := revertPlan(rows, decisions)
+	if len(plan) != 0 {
+		t.Fatalf("невалидный токен не должен давать верб: %v", plan)
+	}
+	if len(failed) != 1 || failed[0].Key != bad || !strings.Contains(failed[0].Reason, "не построен") {
+		t.Fatalf("отказ не зафиксирован: %v", failed)
+	}
+}
+
+// P2-1 (C1-ветка): buildPolicyPlan с warn-колбэком ругается на пропущенную
+// декларационную строку.
+func TestBuildPolicyPlanWarnsOnUnbuildableVerb(t *testing.T) {
+	bad := bindings.Key("dev:not-a-mac")
+	rows := []bindings.Row{{Key: bad, D: "VPN", B: "", L: "", Class: bindings.ClassC1}}
+	var warns []string
+	plan := buildPolicyPlan(rows, fixturePolicies, func(msg string) { warns = append(warns, msg) })
+	if len(plan) != 0 {
+		t.Fatalf("невалидный токен не должен давать верб: %v", verbsCmds(plan))
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "пропущена") {
+		t.Fatalf("WARN не прозвучал: %v", warns)
 	}
 }

@@ -288,10 +288,17 @@ func Classify(s Snapshots, rejected map[Key]string) []Row {
 		case hasKey(rejected, k):
 			// K1: причина может быть пустой (парсер deploy.result не обязан её
 			// хранить) — класс ставит сам факт отказа, текст только поясняет.
+			// Классификацию K1 не меняем (ревью P3-2), но когда отклонённый верб
+			// был ТИХИМ apply изменившейся декларации (l==b, d≠b), оператор в
+			// интерактивном resolve обязан видеть полный расклад — иначе повтор
+			// отклонённого верба выглядит единственной опцией.
 			row.Class = ClassK1
 			row.Note = rejected[k]
 			if row.Note == "" {
 				row.Note = "верб применения отклонён ndm (deploy.result)"
+			}
+			if l == b && d != b {
+				row.Note += "; декларация тоже изменилась"
 			}
 		case l == b:
 			row.Class = ClassC1

@@ -19,6 +19,8 @@ import (
 	"kgate/internal/certs"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+
+	"golang.org/x/term"
 )
 
 // Payload объявлен в deploy_stub.go (по умолчанию: 45B заглушка) и
@@ -61,9 +63,11 @@ type Runner struct {
 
 func New(c *model.Config, dry bool) *Runner {
 	// stdinTTY детектится один раз при конструкторе: разрушать интерактивный
-	// режим посреди деплоя нельзя, а переключать stdin в процессе — тоже
-	st, err := os.Stdin.Stat()
-	tty := err == nil && st.Mode()&os.ModeCharDevice != 0
+	// режим посреди деплоя нельзя, а переключать stdin в процессе — тоже.
+	// term.IsTerminal вместо os.ModeCharDevice (ревью P3-1): /dev/null в cron —
+	// ТОЖЕ character device, деплой по расписанию ошибочно включал бы
+	// интерактивный режим дрейф-вопросов; x/term уже в go.mod (ssh-транспорт).
+	tty := term.IsTerminal(int(os.Stdin.Fd()))
 	return &Runner{c: c, dry: dry, color: useColor(), ssh: newSSHRunner(c), stdin: os.Stdin, stdinTTY: tty}
 }
 

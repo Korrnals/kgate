@@ -94,19 +94,27 @@ func ParseBaseline(data []byte) (Baseline, error) {
 		return NewBaseline(), fmt.Errorf("baseline: %w", err)
 	}
 	for mac, pol := range b.Devices {
+		// форма ключа валидируется тем же Key.Validate, что и deploy.result
+		// (ревью P2-2): MAC не по форме — это битые данные, а не «нет записи»;
+		// потребитель трактовал бы такой baseline как достоверный
+		if err := DeviceKey(mac).Validate(); err != nil {
+			return NewBaseline(), fmt.Errorf("baseline: devices: %w", err)
+		}
 		if !validBindingValue(pol) {
 			return NewBaseline(), fmt.Errorf("baseline: devices[%q]: политика %q — разрешены VPN|NO-VPN", mac, pol)
 		}
-		if mac == "" {
-			return NewBaseline(), fmt.Errorf("baseline: devices: пустой MAC")
-		}
 	}
 	for seg, pol := range b.Segments {
+		if err := SegmentKey(seg).Validate(); err != nil {
+			return NewBaseline(), fmt.Errorf("baseline: segments: %w", err)
+		}
+		// сегмент обязан быть ndm-токеном: имя уходит в вербы (`no ip hotspot
+		// policy <seg>`) — токен вне [A-Za-z0-9_-] это parse error или инъекция
+		if !policy.ValidPolicyName(seg) {
+			return NewBaseline(), fmt.Errorf("baseline: segments[%q]: имя не ndm-токен (буквы/цифры/_/-)", seg)
+		}
 		if !validBindingValue(pol) {
 			return NewBaseline(), fmt.Errorf("baseline: segments[%q]: политика %q — разрешены VPN|NO-VPN", seg, pol)
-		}
-		if seg == "" {
-			return NewBaseline(), fmt.Errorf("baseline: segments: пустое имя сегмента")
 		}
 	}
 	return b, nil

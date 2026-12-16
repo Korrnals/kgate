@@ -37,7 +37,7 @@ func declarated() model.Policies {
 // план (та же пара функций, что крутит стадия).
 func classifyPlan(d, b, l bindings.Snapshot, baselineKnown bool, rejected map[bindings.Key]string, ipPolicy string) []policyVerb {
 	rows := bindings.Classify(bindings.Snapshots{D: d, B: b, L: l, BaselineKnown: baselineKnown}, rejected)
-	return buildPolicyPlan(rows, ipPolicy)
+	return buildPolicyPlan(rows, ipPolicy, nil)
 }
 
 func verbsCmds(plan []policyVerb) []string {

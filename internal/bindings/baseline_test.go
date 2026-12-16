@@ -78,6 +78,9 @@ func TestParseBaseline_Corrupt(t *testing.T) {
 		`{"segments":{"Home":"none"}}`,              // none не живёт в baseline
 		`{"devices":{"":"VPN"}}`,                    // пустой MAC
 		`{"segments":{"":"VPN"}}`,                   // пустое имя сегмента
+		`{"devices":{"not-a-mac":"VPN"}}`,           // MAC не по форме (ревью P2-2)
+		`{"segments":{"Bad\";rm -rf":"VPN"}}`,       // сегмент не ndm-токен (ревью P2-2)
+		`{"segments":{"Home.wifi":"VPN"}}`,          // точка вне ndm-токена
 	} {
 		if _, err := ParseBaseline([]byte(in)); err == nil {
 			t.Fatalf("битый baseline %q принят без ошибки", in)

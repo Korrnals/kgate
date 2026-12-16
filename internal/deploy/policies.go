@@ -115,8 +115,11 @@ func displayPolicy(v string) string {
 // создаёт ndm-commands.sh ndm-стадии; рецепты здесь — IaC-страховка) +
 // C1-строки ПЕРЕСЧИТАННОЙ классификации (декларационная дельта, тихий apply).
 // U/K/UB-строки сюда не попадают: их решает оператор, revert-решения
-// добавляются в план отдельным хвостом стадии (см. Policies).
-func buildPolicyPlan(rows []bindings.Row, ipPolicy string) []policyVerb {
+// добавляются в план отдельным хвостом стадии (см. Policies). warn — колбэк
+// консольного предупреждения (nil-безопасно для чистых тестов): ошибка
+// построения C1-верба не может пройти молча (ревью P2-1) — декларационная
+// строка, исчезнувшая без следа, выглядела бы как применённая.
+func buildPolicyPlan(rows []bindings.Row, ipPolicy string, warn func(string)) []policyVerb {
 	var plan []policyVerb
 	for _, name := range []string{policy.PolicyVPN, policy.PolicyNoVPN} {
 		if !policyObjectRE(name).MatchString(ipPolicy) {
@@ -131,7 +134,10 @@ func buildPolicyPlan(rows []bindings.Row, ipPolicy string) []policyVerb {
 		if err != nil {
 			// валидация токена верба: декларация прошла Policies.Validate —
 			// сюда не доходим; битый токен в план не тащим (fail-safe против
-			// мусора в ndmc-командах)
+			// мусора в ndmc-командах), но факт пропуска — громкий
+			if warn != nil {
+				warn(fmt.Sprintf("декларационная дельта %s %s: верб не построен: %v — строка пропущена", row.Key.Type(), row.Key.Raw(), err))
+			}
 			continue
 		}
 		plan = append(plan, v)
@@ -153,6 +159,35 @@ func sortPolicyPlan(plan []policyVerb) {
 		}
 		return plan[i].key < plan[j].key
 	})
+}
+
+// revertFailure — revert-решение, для которого верб не построился (токен вне
+// ndm-валидации): стадия превращает его в failures + WARN + deploy.result,
+// чтобы явное решение оператора не исчезало молча (ревью P2-1).
+type revertFailure struct {
+	Key    bindings.Key
+	Reason string
+}
+
+// revertPlan — вербы revert-решений + список отказов построения (в
+// детерминированном порядке ключей). Валидацию декларация прошла, поэтому в
+// проде список отказов пуст — ветка покрывает мусор из-под чужих рук.
+func revertPlan(drift []bindings.Row, decisions map[bindings.Key]policyDecision) ([]policyVerb, []revertFailure) {
+	var plan []policyVerb
+	var failed []revertFailure
+	for _, row := range drift {
+		if decisions[row.Key] != decisionRevert {
+			continue
+		}
+		v, err := bindVerb(row.Key, bindings.NormalizePolicy(row.D))
+		if err != nil {
+			failed = append(failed, revertFailure{Key: row.Key, Reason: fmt.Sprintf("верб не построен: %v", err)})
+			continue
+		}
+		plan = append(plan, v)
+	}
+	sort.SliceStable(failed, func(i, j int) bool { return failed[i].Key < failed[j].Key })
+	return plan, failed
 }
 
 // Разделители секций одного ssh-захода чтения состояния (дельта считается
@@ -282,30 +317,33 @@ func (r *Runner) Policies() {
 	// adopt-правками (adopt-строки стали C0), C1-строки — тихая
 	// декларационная дельта; revert-решения добавляются хвостом (их класс
 	// остаётся U — декларацию оператор не менял)
+	before := r.failures
+	rejectedNow := bindings.NewDeployResult()
 	rows2 := bindings.Classify(bindings.Snapshots{
 		D:             bindings.DeclaredSnapshot(r.c.Policies),
 		B:             baseline.Snapshot(),
 		L:             live,
 		BaselineKnown: baselineKnown,
 	}, prevResult.Rejected)
-	plan := buildPolicyPlan(rows2, ipPolicy)
-	for _, row := range drift {
-		if decisions[row.Key] != decisionRevert {
-			continue
-		}
-		v, err := bindVerb(row.Key, bindings.NormalizePolicy(row.D))
-		if err != nil {
-			// тот же fail-safe, что в buildPolicyPlan: валидацию декларация
-			// прошла, невалидный токен в ndmc не уходит
-			continue
-		}
-		plan = append(plan, v)
+	plan := buildPolicyPlan(rows2, ipPolicy, func(msg string) {
+		fmt.Printf("  %s %s\n", r.warnMark(), msg)
+	})
+	revVerbs, revFailed := revertPlan(drift, decisions)
+	for _, f := range revFailed {
+		// P2-1: явное решение оператора не исчезает молча — отказ построения
+		// верба = провал стадии + запись в deploy.result (ключ следующий
+		// прогон покажет с причиной, а не потеряет)
+		r.failures++
+		fmt.Printf("  %s revert %s %s: %s\n", r.mark(false), f.Key.Type(), f.Key.Raw(), f.Reason)
+		rejectedNow.Rejected[f.Key] = f.Reason
 	}
+	plan = append(plan, revVerbs...)
 	sortPolicyPlan(plan)
 
 	// 3. apply-цикл: только вербы плана, отказы — в deploy.result (K1)
 	if len(plan) == 0 {
-		if len(adoptUpdates) > 0 {
+		switch {
+		case len(adoptUpdates) > 0:
 			// adopt без вербов: живое не менялось — пост-чтение не нужно,
 			// B' = baseline с adopt-обновлениями (Ø усыновления U4 удаляет ключ)
 			b2 := baselineCopy(baseline, baselineKnown)
@@ -313,18 +351,19 @@ func (r *Runner) Policies() {
 				b2.Set(k, v)
 			}
 			r.writeBaselineIfChanged(b2, baselineRaw)
-		} else if len(drift) > 0 {
+		case r.failures > before:
+			// revert-вербы не построились — отказ уже отрапорчен ✗; молчаливый
+			// [OK]-итог недопустим
+		case len(drift) > 0:
 			fmt.Printf("  %s дрейф сохранён по решениям оператора (keep) — живое состояние не тронуто\n", r.mark(true))
-		} else {
+		default:
 			fmt.Printf("  %s состояние сходится — ndmc-записей не было (no-op, flash не тронут)\n", r.mark(true))
 		}
-		r.writeDeployResult(bindings.NewDeployResult(), prevResult, resultRaw, resultErr != nil)
+		r.writeDeployResult(rejectedNow, prevResult, resultRaw, resultErr != nil)
 		return
 	}
 
-	before := r.failures
 	applied := 0
-	rejectedNow := bindings.NewDeployResult()
 	for _, v := range plan {
 		out, err := r.ssh.run(`ndmc -c '` + v.cmd + `'`)
 		if err != nil || ndmcVerbFailed(out) {
@@ -356,7 +395,21 @@ func (r *Runner) Policies() {
 		if !ok {
 			fmt.Printf("  %s пост-чтение running-config не удалось — baseline не записан (следующий деплой перепроверит дрейф)\n", r.warnMark())
 		} else {
-			b2 := nextBaseline(baselineCopy(baseline, baselineKnown), bindings.DeclaredSnapshot(r.c.Policies), bindings.LiveSnapshot(policy.StripANSI(post)))
+			// P1-1: keep-решения ЭТОГО прогона исключаются из свипа — иначе свип
+			// записал бы ручное состояние как «kgate-запись», и следующий деплой
+			// классифицировал бы его C1 и МОЛЧА ревертировал (решение keep
+			// испарилось бы без таблицы и вопроса). Прежнее baseline-значение
+			// сохраняется: U1 остаётся U1, U4 остаётся U4.
+			keepKeys := map[bindings.Key]bool{}
+			for _, row := range drift {
+				if decisions[row.Key] == decisionKeep {
+					keepKeys[row.Key] = true
+				}
+			}
+			b2 := nextBaseline(baselineCopy(baseline, baselineKnown),
+				bindings.DeclaredSnapshot(r.c.Policies),
+				bindings.LiveSnapshot(policy.StripANSI(post)),
+				keepKeys)
 			r.writeBaselineIfChanged(b2, baselineRaw)
 		}
 	}
@@ -383,7 +436,13 @@ func baselineCopy(b bindings.Baseline, known bool) bindings.Baseline {
 // (декларация ∪ прежний baseline) берётся ФАКТИЧЕСКОЕ состояние пост-чтения
 // (ndm мог «принять» верб с отклонением — baseline отражает реальность, а
 // не намерение; расхождение следующий деплой перепримет как C1 тихо).
-func nextBaseline(b bindings.Baseline, decl, postLive bindings.Snapshot) bindings.Baseline {
+// keep — ключи keep-решений ЭТОГО прогона (P1-1): они исключаются из свипа,
+// прежнее baseline-значение сохраняется (для отсутствующих в baseline —
+// сохраняется отсутствие): иначе ручное состояние, сохранённое решением
+// оператора, записалось бы как kgate-запись и следующий деплой молча
+// ревертировал бы его как C1 (U1 → C1-тихий верб без таблицы и вопроса;
+// U4 → C1-тихий apply).
+func nextBaseline(b bindings.Baseline, decl, postLive bindings.Snapshot, keep map[bindings.Key]bool) bindings.Baseline {
 	managed := map[bindings.Key]bool{}
 	for k := range decl {
 		managed[k] = true
@@ -392,6 +451,9 @@ func nextBaseline(b bindings.Baseline, decl, postLive bindings.Snapshot) binding
 		managed[k] = true
 	}
 	for k := range managed {
+		if keep[k] {
+			continue
+		}
 		b.Set(k, postLive[k])
 	}
 	return b
