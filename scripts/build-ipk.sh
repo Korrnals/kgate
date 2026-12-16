@@ -88,22 +88,27 @@ elif [ -f examples/etc/sing-box/config.json ]; then
 else
   echo "FATAL: no sing-box config template found (local/etc or examples/etc)" >&2; exit 1
 fi
-# operator/daemon yaml template: real local/etc/kgate/kgate.yaml first (field
-# artifact 16.12: one-shot install — a remote KN-1810 has no operator to fill
-# placeholders; postinst seeds it as the live yaml), generic example otherwise.
-if [ -f local/etc/kgate/kgate.yaml ]; then
+# operator/daemon yaml template: real local/etc/kgate/kgate.yaml ONLY with the
+# explicit internal flag (KGATE_INTERNAL_IPK=1): local/etc carries REAL tunnel
+# credentials — a public release artifact must never embed them (field 16.12:
+# the cred-embedded one-shot ipk is a PRIVATE-feed artifact built by hand, the
+# release train always ships the sanitized examples). Without the flag —
+# generic example (safe default; postinst asks the operator to fill in).
+if [ "${KGATE_INTERNAL_IPK:-0}" = "1" ] && [ -f local/etc/kgate/kgate.yaml ]; then
   cp local/etc/kgate/kgate.yaml "$T/data/opt/etc/kgate/kgate.yaml.example"
 else
   test -f examples/kgate.yaml.example || { echo "FATAL: examples/kgate.yaml.example missing" >&2; exit 1; }
   cp examples/kgate.yaml.example "$T/data/opt/etc/kgate/kgate.yaml.example"
 fi
-# mTLS API certs: shipped REAL when generated in local/etc/kgate (field
-# artifact: serve needs the ca/client pair at first start; deploy normally
-# provisions them, a one-shot remote install cannot). Absent = generic
-# example install, operator generates later with `kgate certs`.
-for f in ca.crt client.crt client.key; do
-  [ -f "local/etc/kgate/$f" ] && cp "local/etc/kgate/$f" "$T/data/opt/etc/kgate/$f"
-done
+# mTLS API certs: shipped REAL only with KGATE_INTERNAL_IPK=1 AND generated in
+# local/etc/kgate (serve needs the ca/client pair at first start; deploy
+# normally provisions them, a one-shot remote install cannot). Absent or
+# non-internal = generic example install, operator generates with `kgate certs`.
+if [ "${KGATE_INTERNAL_IPK:-0}" = "1" ]; then
+  for f in ca.crt client.crt client.key; do
+    [ -f "local/etc/kgate/$f" ] && cp "local/etc/kgate/$f" "$T/data/opt/etc/kgate/$f"
+  done
+fi
 # rulesets: real local copies first, then RULESETS_DIR override, then vendored
 if [ -d local/etc/sing-box/rulesets ]; then
   cp local/etc/sing-box/rulesets/*.srs "$T/data/opt/etc/sing-box/rulesets/" 2>/dev/null || true
