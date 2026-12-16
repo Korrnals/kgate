@@ -585,6 +585,28 @@ func (e *routeEngine) readSubnets(iface string) (v4, v6 []string, err error) {
 	return readIfaceSubnets(e.run, e.ipBin, iface)
 }
 
+// ndmBridgeKernelName — Keenetic-конвенция имён бриджей: ndm-ID BridgeN
+// соответствует kernel-интерфейсу brN (поле проверено 16.12 на Ultra:
+// `ip addr show dev Bridge0` = not found, подсети ndm-сегмента Home отдаёт
+// `ip addr show dev br0`). Имена без бридж-формы (eth3, t2s0, …) маппинга
+// не имеют — "". Хвост строго цифровой: BridgeAbc, Bridge — не бриджи.
+func ndmBridgeKernelName(iface string) string {
+	const prefix = "Bridge"
+	if !strings.HasPrefix(iface, prefix) {
+		return ""
+	}
+	n := strings.TrimPrefix(iface, prefix)
+	if n == "" {
+		return ""
+	}
+	for _, r := range n {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return "br" + n
+}
+
 // readIfaceSubnets — живые подсети интерфейса (`ip addr show dev X`): v4 — все
 // CIDR; v6 — глобальные (GUA/ULA), link-local отсеивается. Мультиадресность
 // сохраняется: PD может делегировать несколько /64 на сегмент. ЕДИНЫЙ источник
@@ -596,7 +618,20 @@ func readIfaceSubnets(run func(string) string, ipBin, iface string) (v4, v6 []st
 	}
 	out := run(ipBin + " addr show dev " + iface)
 	if execFailed(out) {
-		return nil, nil, fmt.Errorf("ip addr show dev %s: %s", iface, strings.TrimSpace(out))
+		// ndm-ID сегмента ≠ kernel-имя для бриджей: ndm BridgeN = kernel brN
+		// (конвенция в ndmBridgeKernelName, поле 16.12). Фолбэк на kernel-имя
+		// ДО ошибки — без него подсети бридж-сегмента не резолвятся вовсе
+		// (M1-окно: fail-loud отработал честно, план правил не собирался).
+		if br := ndmBridgeKernelName(iface); br != "" {
+			if brOut := run(ipBin + " addr show dev " + br); !execFailed(brOut) {
+				out = brOut
+			} else {
+				return nil, nil, fmt.Errorf("ip addr show dev %s и %s: %s",
+					iface, br, strings.TrimSpace(out))
+			}
+		} else {
+			return nil, nil, fmt.Errorf("ip addr show dev %s: %s", iface, strings.TrimSpace(out))
+		}
 	}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)

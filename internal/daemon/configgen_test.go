@@ -514,6 +514,54 @@ func TestReadIfaceSubnets_Parse(t *testing.T) {
 	}
 }
 
+// TestReadIfaceSubnets_BridgeFallback — ndm-бридж BridgeN живёт в kernel как
+// brN (конвенция, поле 16.12 Ultra, kgate-008 M1-окно): `ip addr show dev
+// Bridge0` фейлит not found, фолбэк на br0 отдаёт подсети ndm-сегмента Home.
+// Фейл ОБЕИХ проб — честная ошибка; не-бридж имена фолбэка не получают.
+func TestReadIfaceSubnets_BridgeFallback(t *testing.T) {
+	br0 := `5: br0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500
+    inet 192.168.1.1/24 brd 192.168.1.255 scope global br0
+`
+	const notFound = "ERR(mock-ip): Device \"Bridge0\" does not exist."
+	run := func(script string) string {
+		switch script {
+		case "/opt/sbin/ip addr show dev Bridge0":
+			return notFound
+		case "/opt/sbin/ip addr show dev br0":
+			return br0
+		}
+		return "ERR(mock-ip): " + script
+	}
+	v4, v6, err := readIfaceSubnets(run, "/opt/sbin/ip", "Bridge0")
+	if err != nil {
+		t.Fatalf("фолбэк Bridge0→br0 обязан прочитать подсети: %v", err)
+	}
+	if len(v4) != 1 || v4[0] != "192.168.1.0/24" {
+		t.Errorf("v4 = %v, хочу [192.168.1.0/24] из br0 (сетевая форма)", v4)
+	}
+	if len(v6) != 0 {
+		t.Errorf("v6 = %v, хочу пусто", v6)
+	}
+	// маппинг конвенции: Bridge1 → br1; не-бридж/кривой хвост — без маппинга
+	for iface, want := range map[string]string{
+		"Bridge1": "br1", "Bridge23": "br23", "eth3": "", "Bridge": "", "BridgeAbc": "",
+	} {
+		if got := ndmBridgeKernelName(iface); got != want {
+			t.Errorf("ndmBridgeKernelName(%q) = %q, хочу %q", iface, got, want)
+		}
+	}
+	// обе пробы фейлят — ошибка называет оба имени (честная диагностика)
+	both := func(string) string { return "ERR(mock-ip): Device does not exist." }
+	if _, _, err := readIfaceSubnets(both, "/opt/sbin/ip", "Bridge0"); err == nil ||
+		!strings.Contains(err.Error(), "br0") {
+		t.Errorf("фейл Bridge0+br0 обязан дать ошибку с kernel-именем: %v", err)
+	}
+	// не-бридж iface — без фолбэка, ошибка сразу
+	if _, _, err := readIfaceSubnets(both, "/opt/sbin/ip", "eth3"); err == nil {
+		t.Error("eth3 без фолбэка обязан дать ошибку")
+	}
+}
+
 // TestResolveTunSegments_MultiSubnet — два v4-CIDR на интерфейсе (PD/алиас)
 // обе попадают в матрицу (каскад P2: резолв по слайсам, не первая подсеть).
 func TestResolveTunSegments_MultiSubnet(t *testing.T) {
