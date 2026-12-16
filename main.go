@@ -21,6 +21,7 @@ import (
 	"kgate/internal/update"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var cfgPath string
@@ -57,13 +58,12 @@ var manPage []byte
 var templateMarkers = []string{"203.0.113.10"}
 
 // stdinIsTTY reports whether stdin is an interactive terminal (destroy
-// confirmation requires one unless --yes is passed).
+// confirmation requires one unless --yes is passed). term.IsTerminal вместо
+// os.ModeCharDevice (ревью P3-R2, зеркало internal/deploy): /dev/null в cron —
+// ТОЖЕ character device, и деплой по расписанию ошибочно проходил бы
+// tty-гейт destroy-подтверждения.
 func stdinIsTTY() bool {
-	st, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return st.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 func stdoutIsTTY() bool {
@@ -505,7 +505,7 @@ Read-only диагностика: показывает, что реально в
 	deployCmd.Flags().BoolVar(&driftKeepUser, "keep-user", false, "дрейф policy: сохранить ручное состояние (все строки — keep)")
 	deployCmd.Flags().BoolVar(&driftEnforceDeclaration, "enforce-declaration", false, "дрейф policy: вернуть декларацию (все строки — revert)")
 	deployCmd.Flags().BoolVar(&driftAdoptUser, "adopt-user", false, "дрейф policy: усыновить живое в декларацию (все строки — adopt, правка kgate.yaml)")
-	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "не задавать вопросов по дрейфу (keep-user, для скриптов)")
+	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "глушить вопросы дрейфа (дефолт вне tty — keep-user); bulk-флаг --keep-user/--enforce-declaration/--adopt-user при наличии побеждает")
 	root.AddCommand(deployCmd)
 
 	destroy := &cobra.Command{
