@@ -50,7 +50,10 @@ const (
 	// ратифицировал только v6-ULA; точное v4-значение — проба M1 (kgate-011):
 	// смена = один констант, тесты завязаны на поле.
 	tunInetAddress4 = "10.54.1.1/30"
-	tunMTU          = 1500
+	// tunMTU — MTU рендера по умолчанию (= model.TunDefaultMTU; пин на
+	// совпадение — configgen-тест): декларация tun.mtu рендерится из поля,
+	// 0/не задано (легаси) — это значение, поведение байт-в-байт.
+	tunMTU = model.TunDefaultMTU
 
 	// directOutbound — тег direct-outbound скелета (kgate-константа).
 	directOutbound = "direct"
@@ -93,10 +96,11 @@ type tunSegmentInput struct {
 }
 
 // buildTunSingBoxConfig строит конфиг tun-режима из скелета. skel — текущий
-// конфиг на роутере (источник истины по outbounds/dns/rule_set). Без
-// сегментов матрицы (легаси) — skel байт-в-байт, без перекодирования JSON.
-func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) {
-	return buildTunSingBoxConfigFull(skel, segs, nil)
+// конфиг на роутере (источник истины по outbounds/dns/rule_set). mtu —
+// декларация tun.mtu (≤0 = дефолт tunMTU). Без сегментов матрицы (легаси) —
+// skel байт-в-байт, без перекодирования JSON.
+func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput, mtu int) ([]byte, error) {
+	return buildTunSingBoxConfigFull(skel, segs, nil, mtu)
 }
 
 // buildTunSingBoxConfigFull — генерация с dns-блоком из здоровых апстримов
@@ -109,7 +113,7 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput) ([]byte, error) 
 // составе полной перегенерации (apply/tunTick-дрейф матрицы/DHCP); отдельного
 // рестарта движка ради DNS-здоровья нет — 3с-штраф рестарта хуже несвежего
 // dns-блока (решение о применении — tunTick, см. tun_apply.go).
-func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream) ([]byte, error) {
+func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int) ([]byte, error) {
 	if len(segs) == 0 && len(dnsUps) == 0 {
 		return skel, nil // легаси-гарантия: вывод байт-в-байт как сегодня
 	}
@@ -156,7 +160,7 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 	}
 
 	if len(segs) > 0 {
-		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"])
+		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"], mtu)
 		rules, err := rebuildRouteRules(route, segs, tunnelTag)
 		if err != nil {
 			return nil, err
@@ -284,8 +288,13 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
 
 // rebuildInbounds — inbounds tun-режима: убираются redirect-in (:1081) и
 // артефакт прошлого прогона (tun-инбаунд по type); mixed :1080 и прочие
-// инбаунды сохраняются, tun добавляется хвостом.
-func rebuildInbounds(v any) []any {
+// инбаунды сохраняются, tun добавляется хвостом. mtu — декларация tun.mtu
+// (поле 16.12: MTU 9000 — эксперимент на Ultra arm64); ≤0 = дефолт tunMTU —
+// легаси-рендер байт-в-байт как сегодня.
+func rebuildInbounds(v any, mtu int) []any {
+	if mtu <= 0 {
+		mtu = tunMTU
+	}
 	var out []any
 	if arr, ok := v.([]any); ok {
 		for _, in := range arr {
@@ -302,7 +311,7 @@ func rebuildInbounds(v any) []any {
 		"tag":            tunInboundTag,
 		"interface_name": tunIfaceName,
 		"address":        []string{tunInetAddress4, tunInetAddress6}, // sing-box 1.12+: address-список объединяет v4/v6 (легаси inet4/inet6_address удалены 1.12 — M1 field-verified 16.12 на 1.14.4)
-		"mtu":            tunMTU,
+		"mtu":            mtu,
 		"auto_route":     false, // ратифицировано: маршрутизацию v4+v6 ведёт супервизор (ADR-0002 п.5)
 	})
 }

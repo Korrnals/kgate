@@ -817,7 +817,7 @@ func TestConfiggen_PreservesSwitchedServerOnRegeneration(t *testing.T) {
 		CIDR4s: []string{"192.168.1.0/24"},
 		Split:  model.SplitOff, // без geo-правил — rule_set скелета не нужен
 	}}
-	gen, err := buildTunSingBoxConfig([]byte(skel), segs)
+	gen, err := buildTunSingBoxConfig([]byte(skel), segs, model.TunDefaultMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}

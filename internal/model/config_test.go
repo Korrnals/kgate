@@ -718,6 +718,81 @@ func TestTunSectionSleeping(t *testing.T) {
 	}
 }
 
+// --- поле 16.12: tun.mtu (эксперимент MTU 9000, Ultra arm64, 1G-тариф) ----
+
+// Дефолт: 0/не задано = 1500 (поведение байт-в-байт); явное значение парсится
+// из yaml (omitempty: 0 не сериализуется обратно в декларацию).
+func TestTunMTUDefaultAndYAML(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Tun.MTU != TunDefaultMTU {
+		t.Fatalf("дефолт tun.mtu = %d, want %d", c.Tun.MTU, TunDefaultMTU)
+	}
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "tun:\n  segments:\n    - Home\n  mtu: 9000\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Tun.MTU != 9000 {
+		t.Fatalf("tun.mtu из yaml = %d, want 9000", c2.Tun.MTU)
+	}
+	if err := c2.Validate(); err != nil {
+		t.Fatalf("mtu 9000 отклонён полным гейтом: %v", err)
+	}
+}
+
+// Валидация tun.mtu: вне 68..65535 — громкая ошибка, называющая поле
+// (68 — минимальный IP-MTU по RFC 791, 65535 — max IP total length);
+// границы включительно валидны; 0 = «не задано» (дефолт расставит
+// fillDefaults) — не ошибка: Validate зовут и на рукопостроенных структурах.
+func TestTunMTUValidateBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		mtu     int
+		wantErr string
+	}{
+		{"не задано", 0, ""},
+		{"минимальная граница", 68, ""},
+		{"максимальная граница", 65535, ""},
+		{"эксперимент 9000", 9000, ""},
+		{"ниже минимума", 67, "tun.mtu"},
+		{"отрицательный", -1, "tun.mtu"},
+		{"выше максимума", 65536, "tun.mtu"},
+	}
+	for _, tc := range cases {
+		tun := TunConfig{MTU: tc.mtu}
+		err := tun.Validate()
+		if tc.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: mtu %d отклонён: %v", tc.name, tc.mtu, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: mtu %d должен отказать с %q, got %v", tc.name, tc.mtu, tc.wantErr, err)
+		}
+	}
+	// полный гейт (config Validate): Load с mtu ниже минимума валит конфиг
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	body := "tun:\n  segments:\n    - Home\n  mtu: 67\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "tun.mtu") {
+		t.Fatalf("mtu 67 обязан отказать полным гейтом (tun.mtu), got %v", err)
+	}
+}
+
 // --- каскад fix-wave-1: дубликат MAC и kill_switch без segments ------------
 
 // каскад P3: дубликат MAC — форма, которую владелец не декларировал (обе
