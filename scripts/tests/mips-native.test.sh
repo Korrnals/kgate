@@ -177,4 +177,37 @@ fi
 grep -q 'FATAL: ARCH' "$T/arch.log" || fail "build-ipk.sh: нет FATAL на битом ARCH: $(cat "$T/arch.log")"
 ok "build-ipk.sh: VER/ARCH regex-валидация fail-loud"
 
+# ---------- KGATE_INTERNAL_IPK: гейт cred-embedded one-shot (каскад 16.12 G0) ----------
+# Песочница с examples/assets-копиями и маркер-кредом в local/etc: dev-машина с
+# local/etc обязана давать САНИТИЗИРОВАННЫЙ ipk по умолчанию, cred-embedded —
+# только с явным флагом. Маркер — фейковая строка, не реальные креды.
+REPO="$(pwd)"
+SB="$T/sbx"
+mkdir -p "$SB/examples/etc/sing-box" "$SB/local/etc/kgate" "$SB/assets"
+cp examples/S99kgate examples/ndm-commands.sh examples/kgate.yaml.example "$SB/examples/" 2>/dev/null || fail "sandbox: examples-копирование упало"
+[ -f examples/etc/sing-box/config.json ] && cp examples/etc/sing-box/config.json "$SB/examples/etc/sing-box/" || printf '{}\n' > "$SB/examples/etc/sing-box/config.json"
+cp assets/ca-bundle.crt "$SB/assets/"
+printf 'server: KGATE-INTERNAL-TEST-MARKER\n' > "$SB/local/etc/kgate/kgate.yaml"
+# sanitized default: local/etc ЕСТЬ, флага НЕТ → маркер обязан отсутствовать
+( cd "$SB" && IPK_DIR="$T/out-def" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >"$T/def.log" 2>&1 ) \
+  || fail "sanitized ipk (default, sandbox) упал: $(tail -3 "$T/def.log")"
+DEF_YAML=$(tar -xzOf "$T/out-def/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/kgate/kgate.yaml.example)
+echo "$DEF_YAML" | grep -q "KGATE-INTERNAL-TEST-MARKER" && fail "САНТИЗАЦИЯ ПРОРВАНА: маркер-кред в default ipk без KGATE_INTERNAL_IPK"
+ok "KGATE_INTERNAL_IPK: default ipk sanitized (маркер-кред не попал)"
+# internal: флаг ЕСТЬ → маркер обязан присутствовать в staged yaml.example
+( cd "$SB" && IPK_DIR="$T/out-int" KGATE_INTERNAL_IPK=1 bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >/dev/null 2>&1 ) \
+  || fail "internal ipk (KGATE_INTERNAL_IPK=1) упал"
+INT_YAML=$(tar -xzOf "$T/out-int/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/kgate/kgate.yaml.example)
+echo "$INT_YAML" | grep -q "KGATE-INTERNAL-TEST-MARKER" || fail "internal ipk: маркер-кред не дошёл до staged yaml.example"
+ok "KGATE_INTERNAL_IPK=1: cred-embedded one-shot работает"
+# local/etc/sing-box без флага = SANITIZED + громкий WARN (каскад P1: креды не встраиваются НИКОГДА)
+( cd "$SB" && mkdir -p local/etc/sing-box && printf '{"password":"FAKE-CRED-MARKER"}\n' > local/etc/sing-box/config.json && IPK_DIR="$T/out-leak" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >"$T/leak.log" 2>&1 ) \
+  || fail "sanitized-with-local/etc сборка упала: $(tail -2 "$T/leak.log")"
+grep -q "FAKE-CRED-MARKER" "$T/leak.log" && fail "cred-утечка: маркер-кред встроился без флага"
+LEAK_YAML=$(tar -xzOf "$T/out-leak/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/sing-box/config.json.example 2>/dev/null)
+echo "$LEAK_YAML" | grep -q "FAKE-CRED-MARKER" && fail "cred-утечка в config.json.example без флага"
+echo "$LEAK_YAML" | grep -q "HY2_PASSWORD" || fail "sanitized config потерял плейсхолдер HY2_PASSWORD"
+grep -q "WARN: local/etc/sing-box/config.json exists" "$T/leak.log" || fail "нет WARN о санитизации local/etc: $(tail -2 "$T/leak.log")"
+ok "local/etc без флага = sanitized + WARN, креды не утекли"
+
 echo "ALL PASS: mips-native tests"

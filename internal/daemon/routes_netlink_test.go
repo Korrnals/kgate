@@ -7,6 +7,7 @@ package daemon
 // (root + KGATE_NETLINK_LIVE=1), здесь — чистая структура.
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -90,5 +91,28 @@ func TestIsZeroNet(t *testing.T) {
 		if got := isZeroNet(n); got != c.want {
 			t.Fatalf("%s: isZeroNet(%q) = %v, хочу %v", c.name, c.cidr, got, c.want)
 		}
+	}
+}
+
+// TestScanNetlinkAddrs_OverflowBounds — каскад 16.12 P2 (security leg):
+// кривой nlmsg_len (0x7FFFFFFF) в unicast-датаграмме от локального процесса
+// на mipsle (int32) уводил off в отрицательное → паника демона. Обязан
+// вернуть без паники и без событий.
+func TestScanNetlinkAddrs_OverflowBounds(t *testing.T) {
+	ch := make(chan struct{}, 8)
+	buf := make([]byte, 64)
+	binary.LittleEndian.PutUint32(buf[0:4], 0x7FFFFFFF) // кривая «длина»
+	binary.LittleEndian.PutUint16(buf[4:6], unix.RTM_NEWADDR)
+	scanNetlinkAddrs(buf, ch) // без паники
+	if len(ch) != 0 {
+		t.Fatal("кривой datagram не должен генерировать события")
+	}
+	// усечённый хвост: len не кратно align — тоже тихий return
+	buf2 := make([]byte, 24)
+	binary.LittleEndian.PutUint32(buf2[0:4], 24)
+	binary.LittleEndian.PutUint16(buf2[4:6], unix.RTM_NEWADDR)
+	scanNetlinkAddrs(buf2[0:20], ch)
+	if len(ch) != 0 {
+		t.Fatal("усечённый datagram не должен генерировать события")
 	}
 }

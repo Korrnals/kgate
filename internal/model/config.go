@@ -971,6 +971,12 @@ func (c *Config) fillDefaults() {
 	if d.LogMaxMB == 0 {
 		d.LogMaxMB = 50
 	}
+	// Каскад 16.12 P2 (arch leg): порог ≤ keep (10MB) даёт steady-state
+	// «усечение каждый тик» — flash-износ + стол супервизора. Кламп до
+	// 12 (= keep + запас): ниже порог бессмыслен по построению.
+	if d.LogMaxMB > 0 && d.LogMaxMB < 12 {
+		d.LogMaxMB = 12
+	}
 	// ADR-0002 п. 1/6: глобальный v6-mode block = сегодняшнее поведение
 	// байт-в-байт; kill_switch strict = ратифицированный fail-closed; ось
 	// ipv6 сегментов нормализуется в inherit. Оси protocols/split/ru

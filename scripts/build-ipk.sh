@@ -80,13 +80,29 @@ cp examples/S99kgate "$T/data/opt/etc/init.d/S99kgate" && chmod 0755 "$T/data/op
 test -f examples/ndm-commands.sh || { echo "FATAL: examples/ndm-commands.sh missing" >&2; exit 1; }
 [ -s examples/ndm-commands.sh ] || { echo "FATAL: examples/ndm-commands.sh is empty" >&2; exit 1; }
 cp examples/ndm-commands.sh "$T/data/opt/etc/ndm-commands.sh" && chmod 0755 "$T/data/opt/etc/ndm-commands.sh"
-# sing-box config template (sanitized placeholders in a clean checkout)
-if [ -f local/etc/sing-box/config.json ]; then
+# sing-box config template (sanitized placeholders in a clean checkout).
+# local/etc/sing-box/config.json carries REAL tunnel credentials — same gate as
+# kgate.yaml above: it may reach the artifact ONLY with KGATE_INTERNAL_IPK=1
+# (private-feed one-shot); the release train always ships the sanitized example
+# (cascade 16.12 P1: dev-box builds silently embedded live creds).
+if [ "${KGATE_INTERNAL_IPK:-0}" = "1" ] && [ -f local/etc/sing-box/config.json ]; then
   cp local/etc/sing-box/config.json "$T/data/opt/etc/sing-box/config.json.example"
+elif [ -f local/etc/sing-box/config.json ]; then
+  echo "WARN: local/etc/sing-box/config.json exists but KGATE_INTERNAL_IPK=1 is not set — embedding SANITIZED example, real tunnel credentials stay out of the artifact (one-shot: rebuild with the flag)" >&2
+  test -f examples/etc/sing-box/config.json || { echo "FATAL: examples/etc/sing-box/config.json missing" >&2; exit 1; }
+  cp examples/etc/sing-box/config.json "$T/data/opt/etc/sing-box/config.json.example"
 elif [ -f examples/etc/sing-box/config.json ]; then
   cp examples/etc/sing-box/config.json "$T/data/opt/etc/sing-box/config.json.example"
 else
   echo "FATAL: no sing-box config template found (local/etc or examples/etc)" >&2; exit 1
+fi
+# Post-build assert: the sanitized template MUST carry the placeholder — its
+# absence means cred-bearing content leaked into a non-internal artifact.
+if [ "${KGATE_INTERNAL_IPK:-0}" != "1" ]; then
+  grep -q "HY2_PASSWORD" "$T/data/opt/etc/sing-box/config.json.example" || {
+    echo "FATAL: sanitized config.json.example lost the HY2_PASSWORD placeholder — cred leak suspected, refusing to publish" >&2
+    exit 1
+  }
 fi
 # operator/daemon yaml template: real local/etc/kgate/kgate.yaml ONLY with the
 # explicit internal flag (KGATE_INTERNAL_IPK=1): local/etc carries REAL tunnel
@@ -96,9 +112,14 @@ fi
 # generic example (safe default; postinst asks the operator to fill in).
 if [ "${KGATE_INTERNAL_IPK:-0}" = "1" ] && [ -f local/etc/kgate/kgate.yaml ]; then
   cp local/etc/kgate/kgate.yaml "$T/data/opt/etc/kgate/kgate.yaml.example"
-else
+elif [ -f local/etc/kgate/kgate.yaml ]; then
+  echo "WARN: local/etc/kgate/kgate.yaml exists but KGATE_INTERNAL_IPK=1 is not set — embedding SANITIZED example, real tunnel credentials stay out of the artifact (one-shot: rebuild with the flag)" >&2
   test -f examples/kgate.yaml.example || { echo "FATAL: examples/kgate.yaml.example missing" >&2; exit 1; }
   cp examples/kgate.yaml.example "$T/data/opt/etc/kgate/kgate.yaml.example"
+elif [ -f examples/kgate.yaml.example ]; then
+  cp examples/kgate.yaml.example "$T/data/opt/etc/kgate/kgate.yaml.example"
+else
+  echo "FATAL: no kgate.yaml template found (local/etc or examples/etc)" >&2; exit 1
 fi
 # mTLS API certs: shipped REAL only with KGATE_INTERNAL_IPK=1 AND generated in
 # local/etc/kgate (serve needs the ca/client pair at first start; deploy

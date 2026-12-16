@@ -1174,12 +1174,20 @@ func netlinkWatch(events chan<- struct{}) (func(), error) {
 // scanNetlinkAddrs — проходит серию nlmsghdr в datagram'е и на каждый
 // RTM_NEWADDR/RTM_DELADDR шлёт сигнал в events. nlmsghdr в host byte order
 // (little-endian arm64/x86_64 — целевые платформы демона).
+//
+// Границы каскад 16.12 P2 (security leg): длина сообщения — int64 с верхней
+// границей; на 32-битных сборках (mipsle, int32) кривой/усечённый unicast от
+// локального процесса (portid виден в /proc/net/netlink, CAP_NET_ADMIN не
+// нужен) переполнял off в отрицательное → паника демона.
 func scanNetlinkAddrs(buf []byte, events chan<- struct{}) {
 	const nlmsgHdrLen = 16 // unix.NLMSG_HDRLEN
 	for off := 0; off+nlmsgHdrLen <= len(buf); {
-		l := int(binary.LittleEndian.Uint32(buf[off:]))
+		l := int64(binary.LittleEndian.Uint32(buf[off:]))
 		t := binary.LittleEndian.Uint16(buf[off+4:])
-		if l < nlmsgHdrLen || t == unix.NLMSG_ERROR || t == unix.NLMSG_DONE {
+		if l < nlmsgHdrLen || int64(off)+l > int64(len(buf)) {
+			return
+		}
+		if t == unix.NLMSG_ERROR || t == unix.NLMSG_DONE {
 			return
 		}
 		if t == unix.RTM_NEWADDR || t == unix.RTM_DELADDR {
@@ -1188,6 +1196,6 @@ func scanNetlinkAddrs(buf []byte, events chan<- struct{}) {
 			default: // канал полон: тик компенсирует
 			}
 		}
-		off += (l + 3) &^ 3 // NLMSG_ALIGN
+		off += int((l + 3) &^ 3) // NLMSG_ALIGN
 	}
 }
