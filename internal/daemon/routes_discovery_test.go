@@ -1,54 +1,101 @@
 package daemon
 
 // routes_discovery_test — discovery живого состояния для kill-слоя (b)
-// (kgate-014, ADR-0002 п.6b): разбор листинга `ip rule` (марки ndm-политик
-// 100–105), union по семействам, WAN-iface из main default route и
-// fail-closed контракт killInput (пустой discovery → WARN + честная деградация).
+// (kgate-014 → kgate-017): разбор живого rule-листинга через netlink-структуры
+// (марки ndm-политик 100–105), union по семействам, WAN-iface из main default
+// route и fail-closed контракт killInput (пустой discovery → WARN + честная
+// деградация). Фейки дают netlink.Rule/Route — те же структуры, что декодирует
+// прод-discovery (netlinkDiscovery).
 
 import (
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
+
+	"github.com/vishvananda/netlink"
 
 	"kgate/internal/model"
 )
 
-// ndmRuleListing — реалистичный ландшафт `ip rule show` v4: ndm-политики
-// (100–105: hex, hex+mask, decimal, правило без fwmark), мусор за границами
-// диапазона, служебные.
-const ndmRuleListing = `0:	from all lookup local
-90:	from 192.168.50.0/24 lookup 1001
-100:	from all fwmark 0x7000000 lookup 1004
-101:	from all fwmark 0x7100000/0x7f00000 lookup 1005
-102:	from all fwmark 35651584 lookup 1006
-103:	from all iif Bridge2 lookup 1007
-105:	from all fwmark 0x7000000 lookup 1004
-200:	from all fwmark 0xdeadbeef lookup 1999
-32766:	from all lookup main
-32767:	from all lookup default
-`
+// testCIDR — CIDR для фейк-маршрутов (Dst default-маршрута — nil; непустой Dst
+// — «не default»).
+func testCIDR(cidr string) *net.IPNet {
+	_, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	return ipnet
+}
 
-func TestParseNdmMarks(t *testing.T) {
-	marks := parseNdmMarks(ndmRuleListing)
-	want := []string{"0x7000000", "0x7100000/0x7f00000", "35651584"}
-	if len(marks) != len(want) {
-		t.Fatalf("parseNdmMarks = %v, хочу %v", marks, want)
-	}
-	for i, m := range want {
-		if marks[i] != m {
-			t.Errorf("parseNdmMarks[%d] = %q, хочу %q", i, marks[i], m)
-		}
-	}
-	// пустой листинг и мусор — пустой набор, не паника
-	if got := parseNdmMarks(""); len(got) != 0 {
-		t.Errorf("пустой листинг дал %v", got)
-	}
-	if got := parseNdmMarks("ERR(exit status 1): boom"); len(got) != 0 {
-		t.Errorf("ERR-поверхность дала %v", got)
+// fakeDisc — фейк-дискавери: правила семейств + main-таблица + имена линков.
+type fakeDisc struct {
+	r4, r6     []netlink.Rule
+	err4, err6 error
+	main       []netlink.Route
+	mainErr    error
+	names      map[int]string
+}
+
+func (f *fakeDisc) discovery() routeDiscovery {
+	return routeDiscovery{
+		rules: func(fam routeFamily) ([]netlink.Rule, error) {
+			if fam == famV6 {
+				return f.r6, f.err6
+			}
+			return f.r4, f.err4
+		},
+		main: func() ([]netlink.Route, error) { return f.main, f.mainErr },
+		name: func(index int) string { return f.names[index] },
 	}
 }
 
-// TestMarkTokenOK — charset-барьер: в sh-верб проходит только консервативный
-// fwmark-токен (0x-hex / decimal, опционально /mask).
+// TestDiscoverNdmMarks_FieldFact — поле-факт 16.12 (Ultra, kgate-017):
+// ndm-политики держат fwmark 0xffffaaa/0xffffaab/0xffffaac → таблицы
+// 4096/4098/4100; discovery читает марки из структурных полей (hex-рендер),
+// диапазон 100–105, без-fwmark и вне диапазона не дают марок.
+func TestDiscoverNdmMarks_FieldFact(t *testing.T) {
+	mask := uint32(0x7f00000)
+	d := &fakeDisc{
+		r4: []netlink.Rule{
+			{Priority: 100, Mark: 0xffffaaa, Table: 4096},
+			{Priority: 101, Mark: 0xffffaab, Table: 4098},
+			{Priority: 102, Mark: 0xffffaac, Table: 4100},
+			{Priority: 103, Table: 1007},                   // без fwmark — не даёт марки
+			{Priority: 200, Mark: 0xdeadbeef, Table: 1999}, // вне 100–105
+			{Priority: 0, Table: 0},                        // служебное
+		},
+		r6: []netlink.Rule{
+			{Priority: 100, Mark: 0xffffaaa, Table: 4096},              // дубликат v4 — dedupe
+			{Priority: 101, Mark: 0x7100000, Mask: &mask, Table: 1005}, // hex+mask несётся целиком
+		},
+	}
+	marks := discoverNdmMarks(d.discovery())
+	want := "0x7100000/0x7f00000 0xffffaaa 0xffffaab 0xffffaac"
+	if got := strings.Join(marks, " "); got != want {
+		t.Fatalf("discoverNdmMarks = [%s], хочу [%s] (union v4+v6, dedupe, sort, hex-рендер поля)", got, want)
+	}
+}
+
+// TestDiscoverNdmMarks_Degraded — ERR-семейство пропускается, живой листинг
+// даёт валидный набор; оба мертвы → пусто (fail-closed, без выдумок).
+func TestDiscoverNdmMarks_Degraded(t *testing.T) {
+	d := &fakeDisc{
+		err4: errors.New("netlink: no such process"),
+		r6:   []netlink.Rule{{Priority: 102, Mark: 0x7300000, Table: 1007}},
+	}
+	if marks := discoverNdmMarks(d.discovery()); len(marks) != 1 || marks[0] != "0x7300000" {
+		t.Errorf("v4 мёртв: discovery = %v, хочу [0x7300000]", marks)
+	}
+	both := &fakeDisc{err4: errors.New("x"), err6: errors.New("y")}
+	if marks := discoverNdmMarks(both.discovery()); len(marks) != 0 {
+		t.Errorf("оба семейства мертвы: discovery = %v, хочу пусто", marks)
+	}
+}
+
+// TestMarkTokenOK — charset-барьер: в sh-верб iptables проходит только
+// консервативный fwmark-токен (0x-hex / decimal, опционально /mask).
 func TestMarkTokenOK(t *testing.T) {
 	for _, ok := range []string{"0x7000000", "0X7F", "35651584", "0x7100000/0x7f00000", "100/255"} {
 		if !markTokenOK(ok) {
@@ -62,77 +109,59 @@ func TestMarkTokenOK(t *testing.T) {
 	}
 }
 
-// fakeRuleRunner — seam `ip`: v4/v6 листинги и main route по вербу.
-type fakeRuleRunner struct {
-	rules4, rules6, main string
-	verbs                []string
-}
-
-func (f *fakeRuleRunner) run(script string) string {
-	for _, line := range strings.Split(script, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		f.verbs = append(f.verbs, line)
-		switch {
-		case strings.HasSuffix(line, " rule") && !strings.Contains(line, " -6 "):
-			return f.rules4
-		case strings.HasSuffix(line, " rule"):
-			return f.rules6
-		case strings.HasSuffix(line, " route show table main"):
-			return f.main
-		}
-	}
-	return ""
-}
-
-func TestDiscoverNdmMarks(t *testing.T) {
-	f := &fakeRuleRunner{
-		rules4: ndmRuleListing,
-		rules6: "100:\tfrom all fwmark 0x7000000 lookup 1004\n105:\tfrom all fwmark 0x7200000 lookup 1009\n",
-	}
-	marks := discoverNdmMarks(f.run, "/opt/sbin/ip")
-	// union обоих семейств, dedupe (0x7000000 в обоих), sort
-	want := "0x7000000 0x7100000/0x7f00000 0x7200000 35651584"
-	if got := strings.Join(marks, " "); got != want {
-		t.Fatalf("discoverNdmMarks = [%s], хочу [%s]", got, want)
-	}
-	// читаются ОБА семейства
-	if len(f.verbs) != 2 || !strings.Contains(f.verbs[0], " rule") || !strings.Contains(f.verbs[1], " -6 rule") {
-		t.Errorf("discovery прочитало вербы %v — ожидались v4+но-флаг и -6", f.verbs)
-	}
-}
-
-// TestDiscoverNdmMarks_Degraded — ERR-семейство пропускается, живой листинг
-// даёт валидный набор; оба мертвы → пусто (fail-closed, без выдумок).
-func TestDiscoverNdmMarks_Degraded(t *testing.T) {
-	f := &fakeRuleRunner{rules4: "ERR(exit status 1): boom", rules6: "102:\tfrom all fwmark 0x7300000 lookup 1007\n"}
-	if marks := discoverNdmMarks(f.run, "/opt/sbin/ip"); len(marks) != 1 || marks[0] != "0x7300000" {
-		t.Errorf("v4 мёртв: discovery = %v, хочу [0x7300000]", marks)
-	}
-	both := &fakeRuleRunner{rules4: "ERR(1): x", rules6: "ERR(1): y"}
-	if marks := discoverNdmMarks(both.run, "/opt/sbin/ip"); len(marks) != 0 {
-		t.Errorf("оба семейства мертвы: discovery = %v, хочу пусто", marks)
-	}
-}
-
 func TestDiscoverWanIface(t *testing.T) {
 	cases := []struct {
-		name, main, want string
+		name  string
+		main  []netlink.Route
+		names map[int]string
+		want  string
 	}{
-		{"ethernet", "default via 10.10.0.1 dev eth3\n192.168.1.0/24 dev Bridge0 proto kernel\n", "eth3"},
-		{"no-via", "default dev eth3 scope link\n", "eth3"},
-		{"pppoe", "default dev ppp0\n10.10.0.1 dev ppp0 proto kernel scope link src 10.10.0.5\n", "ppp0"},
-		{"no-default", "192.168.1.0/24 dev Bridge0 proto kernel scope link src 192.168.1.1\n", ""},
-		{"err", "ERR(exit status 1): boom", ""},
-		{"empty", "", ""},
+		{"ethernet", []netlink.Route{{LinkIndex: 5, Dst: nil}}, map[int]string{5: "eth3"}, "eth3"},
+		{"pppoe", []netlink.Route{{LinkIndex: 9, Dst: nil}}, map[int]string{9: "ppp0"}, "ppp0"},
+		{"subnet-first", []netlink.Route{
+			{LinkIndex: 2, Dst: testCIDR("192.168.1.0/24")}, // не default
+			{LinkIndex: 5, Dst: nil},
+		}, map[int]string{5: "eth3"}, "eth3"},
+		{"no-default", []netlink.Route{
+			{LinkIndex: 2, Dst: testCIDR("192.168.1.0/24")},
+		}, map[int]string{2: "Bridge0"}, ""},
+		{"no-name", []netlink.Route{{LinkIndex: 77, Dst: nil}}, nil, ""},
 	}
 	for _, tc := range cases {
-		f := &fakeRuleRunner{main: tc.main}
-		if got := discoverWanIface(f.run, "/opt/sbin/ip"); got != tc.want {
+		d := &fakeDisc{main: tc.main, names: tc.names}
+		if got := discoverWanIface(d.discovery()); got != tc.want {
 			t.Errorf("%s: discoverWanIface = %q, хочу %q", tc.name, got, tc.want)
 		}
+	}
+	// нечитаемая main — fail-closed ""
+	d := &fakeDisc{mainErr: errors.New("netlink: refused")}
+	if got := discoverWanIface(d.discovery()); got != "" {
+		t.Errorf("mainErr: discoverWanIface = %q, хочу \"\"", got)
+	}
+}
+
+// TestNetlinkRuleFromLive — строгая реконструкция del-правила из канонического
+// хвоста (фолбэк без payload-идентичности): from/to/fwmark+mask/lookup.
+func TestNetlinkRuleFromLive(t *testing.T) {
+	l := liveRule{fam: famV4, pref: 7900, tail: "from 192.168.1.0/24 to 192.168.1.0/24 lookup main"}
+	nr, err := netlinkRuleFromLive(l)
+	if err != nil {
+		t.Fatalf("netlinkRuleFromLive: %v", err)
+	}
+	if nr.Priority != 7900 || nr.Table != 254 || nr.Src == nil || nr.Dst == nil {
+		t.Errorf("реконструкция %+v — не то", nr)
+	}
+	mask := uint32(0x7f00000)
+	nr, err = netlinkRuleFromLive(liveRule{fam: famV6, pref: 100, tail: fmt.Sprintf("from all fwmark 0x%x/0x%x lookup 1005", 0x7100000, mask)})
+	if err != nil {
+		t.Fatalf("netlinkRuleFromLive(mask): %v", err)
+	}
+	if nr.Mark != 0x7100000 || nr.Mask == nil || *nr.Mask != mask || nr.Table != 1005 {
+		t.Errorf("реконструкция fwmark/mask %+v — не то", nr)
+	}
+	// неизвестный селектор — отказ (del не строится, тик повторит)
+	if _, err := netlinkRuleFromLive(liveRule{fam: famV4, pref: 7900, tail: "from all garbage selector"}); err == nil {
+		t.Error("неизвестный селектор обязан отказывать реконструкцию")
 	}
 }
 
@@ -145,8 +174,8 @@ func TestKillInput_FailClosedWarn(t *testing.T) {
 	d := &Daemon{cfg: &model.Config{}} // ksKillWarned лениво инициализируется
 
 	// 1) оба источника мертвы: WARN ×2, пустой kill-вход
-	bad := &fakeRuleRunner{rules4: "ERR(1): x", rules6: "ERR(1): y", main: ""}
-	kill := d.killInput(logs.add, bad.run)
+	bad := &fakeDisc{err4: errors.New("x"), err6: errors.New("y")}
+	kill := d.killInput(logs.add, bad.discovery())
 	if kill.Wan != "" || len(kill.Marks) != 0 {
 		t.Fatalf("деградация дала kill-вход %+v, хочу пустой", kill)
 	}
@@ -154,22 +183,26 @@ func TestKillInput_FailClosedWarn(t *testing.T) {
 		t.Fatalf("ожидались оба WARN, лог: %v", logs.lines)
 	}
 	// 2) повтор на том же состоянии — log-once, новых строк нет
-	d.killInput(logs.add, bad.run)
+	d.killInput(logs.add, bad.discovery())
 	if logs.count("kill-слой(b)") != 2 {
 		t.Fatalf("log-once нарушен, лог: %v", logs.lines)
 	}
 	// 3) восстановление: марки+WAN доезжают, WARN молчит
-	good := &fakeRuleRunner{rules4: ndmRuleListing, rules6: "100:\tfrom all fwmark 0x7000000 lookup 1004\n",
-		main: "default via 10.10.0.1 dev eth3\n"}
-	kill = d.killInput(logs.add, good.run)
-	if kill.Wan != "eth3" || len(kill.Marks) != 3 {
-		t.Fatalf("восстановление дало %+v, хочу wan=eth3, 3 марки (union v4+v6 с dedupe)", kill)
+	good := &fakeDisc{
+		r4:    []netlink.Rule{{Priority: 100, Mark: 0x7000000, Table: 1004}},
+		r6:    []netlink.Rule{{Priority: 105, Mark: 0x7200000, Table: 1009}},
+		main:  []netlink.Route{{LinkIndex: 5, Dst: nil}},
+		names: map[int]string{5: "eth3"},
+	}
+	kill = d.killInput(logs.add, good.discovery())
+	if kill.Wan != "eth3" || len(kill.Marks) != 2 {
+		t.Fatalf("восстановление дало %+v, хочу wan=eth3, 2 марки (union v4+v6 с dedupe)", kill)
 	}
 	if logs.count("kill-слой(b)") != 2 {
 		t.Fatalf("восстановление зашумело лог: %v", logs.lines)
 	}
 	// 4) рецидив после восстановления — WARN снова (состояние сменилось)
-	d.killInput(logs.add, bad.run)
+	d.killInput(logs.add, bad.discovery())
 	if logs.count("kill-слой(b)") != 4 {
 		t.Fatalf("рецидив не залогирован, лог: %v", logs.lines)
 	}
@@ -184,8 +217,13 @@ func TestKillInput_FailClosedWarn(t *testing.T) {
 func TestKillInput_WanIsTun(t *testing.T) {
 	logs := &logcap{}
 	d := &Daemon{cfg: &model.Config{}}
-	f := &fakeRuleRunner{rules4: "100:\tfrom all fwmark 0x7000000 lookup 1004\n", main: "default dev utkg\n"}
-	kill := d.killInput(logs.add, f.run)
+	d.cfg.Tun.KillSwitch = model.KillSwitchStrict
+	disc := &fakeDisc{
+		r4:    []netlink.Rule{{Priority: 100, Mark: 0x7000000, Table: 1004}},
+		main:  []netlink.Route{{LinkIndex: 7, Dst: nil}},
+		names: map[int]string{7: tunIface},
+	}
+	kill := d.killInput(logs.add, disc.discovery())
 	if kill.Wan != tunIfaceName || len(kill.Marks) != 1 {
 		t.Fatalf("kill-вход %+v — неожиданный", kill)
 	}

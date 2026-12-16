@@ -79,7 +79,7 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	}
 	logs := &logcap{}
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
-	e := &routeEngine{cfg: cfg, ipBin: "/opt/sbin/ip", run: g.run, warned: map[string]bool{}}
+	e := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g.run, warned: map[string]bool{}}
 
 	e.rebuild(logs.add) // downgrade-тик после kill -9 → легаси → S99 start
 
@@ -113,7 +113,7 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	// чистый легаси-хост (призраков нет) — removal не запускается вовсе
 	g2 := &ksGhostTables{}
 	logs2 := &logcap{}
-	e2 := &routeEngine{cfg: cfg, ipBin: "/opt/sbin/ip", run: g2.run, warned: map[string]bool{}}
+	e2 := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g2.run, warned: map[string]bool{}}
 	e2.rebuild(logs2.add)
 	g2.mu.Lock()
 	if g2.removeRuns != 0 {
@@ -148,7 +148,7 @@ func rollbackTestScript(t *testing.T) string {
 	}
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
 	cfg.Daemon.SingBoxConfig = cfgPath
-	s, err := testEngine(cfg, newFakeIP()).rollbackScript()
+	s, err := testEngine(cfg, newFakeTransport()).rollbackScript()
 	if err != nil {
 		t.Fatalf("rollbackScript: %v", err)
 	}
@@ -334,46 +334,67 @@ func TestFilterUDP_Stress200NoLostExchange(t *testing.T) {
 
 // ---- P3-5: SIGTERM × rebuild ----
 
+// slowSubnetsTransport — замедляет ТОЛЬКО первое чтение подсетей (in-flight
+// rebuild висит в discovery, держит e.mu) — kgate-017: seam переехал с run на
+// transport.Subnets.
+type slowSubnetsTransport struct {
+	inner routeTransport
+	mu    sync.Mutex
+	armed bool
+	in    chan struct{}
+	rel   chan struct{}
+}
+
+func (t *slowSubnetsTransport) Subnets(iface string) ([]string, []string, error) {
+	t.mu.Lock()
+	a := t.armed
+	t.armed = false
+	t.mu.Unlock()
+	if a && iface == "Bridge0" {
+		close(t.in)
+		<-t.rel // rebuild держит e.mu, пока не отпустят
+	}
+	return t.inner.Subnets(iface)
+}
+
+func (t *slowSubnetsTransport) ReadLive() (liveSnapshot, error) {
+	return t.inner.ReadLive()
+}
+func (t *slowSubnetsTransport) Apply(ops []routeOp, logger func(string)) (int, bool) {
+	return t.inner.Apply(ops, logger)
+}
+func (t *slowSubnetsTransport) TunPresent() bool { return t.inner.TunPresent() }
+func (t *slowSubnetsTransport) TableNonEmpty(fam routeFamily, table string) bool {
+	return t.inner.TableNonEmpty(fam, table)
+}
+
 // Замедленный rebuild + сигнал: stopping-гейт отменяет apply — финал без
 // правил 7850/7900/8000, мутирующий batch не исполнялся вовсе.
 func TestRouteEngine_SIGTERM_AbortsInflightRebuild(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
-	var (
-		mu    sync.Mutex
-		armed = true // блокируем ТОЛЬКО первое чтение подсетей (in-flight rebuild)
-		in    = make(chan struct{})
-		rel   = make(chan struct{})
-	)
-	slowRun := func(script string) string {
-		if strings.Contains(script, " addr show dev Bridge0") {
-			mu.Lock()
-			a := armed
-			armed = false
-			mu.Unlock()
-			if a {
-				close(in)
-				<-rel // rebuild висит в discovery, держит e.mu
-			}
-		}
-		return f.run(script)
+	slow := &slowSubnetsTransport{
+		inner: f,
+		armed: true, // блокируем ТОЛЬКО первое чтение подсетей (in-flight rebuild)
+		in:    make(chan struct{}),
+		rel:   make(chan struct{}),
 	}
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
 	e := testEngine(cfg, f)
-	e.run = slowRun
+	e.transport = slow
 	logs := &logcap{}
 	e.Start(logs.add, time.Hour) // стартовый rebuild заходит в замедленное чтение
-	<-in
+	<-slow.in
 
 	// сигнал посреди rebuild (gracefulRestore: Stop ДО iptables-restore)
 	go func() {
 		time.Sleep(50 * time.Millisecond) // Stop успевает зайти в mu-ожидание
-		close(rel)
+		close(slow.rel)
 	}()
 	e.Stop() // блокируется до выхода in-flight rebuild
 
-	if got := f.verbCount(); got != 0 {
-		t.Errorf("мутирующих вербов %d после Stop — apply не был отменён", got)
+	if got := f.opCount(); got != 0 {
+		t.Errorf("мутирующих операций %d после Stop — apply не был отменён", got)
 	}
 	for _, pref := range []int{7850, 7900, 8000} {
 		if f.rulePresent(famV4, pref, "") {
@@ -385,8 +406,8 @@ func TestRouteEngine_SIGTERM_AbortsInflightRebuild(t *testing.T) {
 	}
 	// пост-Stop rebuildы невозможны (entry-gate)
 	e.rebuild(logs.add)
-	if got := f.verbCount(); got != 0 {
-		t.Errorf("rebuild после Stop уложил %d вербов", got)
+	if got := f.opCount(); got != 0 {
+		t.Errorf("rebuild после Stop уложил %d операций", got)
 	}
 }
 
@@ -394,7 +415,7 @@ func TestRouteEngine_SIGTERM_AbortsInflightRebuild(t *testing.T) {
 // restore движок в stopping (новые apply невозможны).
 func TestGracefulRestore_StopsRouteEngine(t *testing.T) {
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
-	e := testEngine(cfg, newFakeIP())
+	e := testEngine(cfg, newFakeTransport())
 	e.Start(func(string) {}, time.Hour)
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg)}
 	d.routeEng = e

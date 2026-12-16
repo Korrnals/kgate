@@ -347,17 +347,24 @@ func newRootCmd() *cobra.Command {
 	}
 	routesRollback := &cobra.Command{
 		Use:   "rollback",
-		Short: "откат tun data-path: снять правила/таблицы/kill-цепочки, вернуть легаси DNS и конфиг sing-box",
+		Short: "откат tun data-path: netlink-очистка маршрутов/таблиц + kill-цепочки, легаси DNS и конфиг sing-box",
 		Long: `Откат tun data-path (одна точка отката M1, ADR-0002 п.5-6).
 
-Один прогон скрипта: снять ip-правила 7850/7900/8000 (v4+v6), flush таблиц
-5401-5404, снять KILLSWITCH-цепочки iptables, вернуть легаси sing-box конфиг
-(tun-инбаунд → redirect-in :1081), поднять Proxy0, re-bind VPN-сегментов,
-вернуть deny-форму DNS-цепочки.
+Две части (kgate-017):
+  1) маршруты/таблицы — движковая netlink-очистка (github.com/vishvananda/
+     netlink, без ip-бинаря): снять правила 7850/7900/8000 (v4+v6), flush
+     таблиц 5401-5404. Выполняется ТОЛЬКО при исполнении на роутере (поле
+     16.12: Entware busybox ip table-семантики не имеет — ip-вербы из скрипта
+     убраны вовсе);
+  2) sh-хвост: снять KILLSWITCH-цепочки iptables, вернуть легаси sing-box
+     конфиг (tun-инбаунд → redirect-in :1081), поднять Proxy0, re-bind
+     VPN-сегментов, вернуть deny-форму DNS-цепочки.
 
-ИСПОЛНЯЕТСЯ НА РОУТЕРЕ (ip/ndmc/iptables/sing-box):
+ИСПОЛНЯЕТСЯ НА РОУТЕРЕ (netlink/ndmc/iptables/sing-box):
   на роутере:   kgate routes rollback
-  с ноутбука:   kgate routes rollback --print | ssh router 'sh -s -'`,
+  с ноутбука:   kgate routes rollback --print печатает ТОЛЬКО sh-хвост —
+                маршрутную часть выполняет запуск kgate routes rollback
+                на роутере (например: ssh router /opt/sbin/kgate routes rollback)`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// генерация при нечитаемом роутерном конфиге — громкий отказ
@@ -367,17 +374,27 @@ func newRootCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("rollback: %w", err)
 			}
-			fmt.Print(script)
 			if rollbackPrint {
+				fmt.Print(script)
 				return nil
 			}
-			// router-guard (волна 2 P3): без --print скрипт исполняется
+			// router-guard (волна 2 P3): без --print rollback исполняется
 			// ЛОКАЛЬНО; отсутствие /opt/sbin/iptables = это не роутер (ноутбук)
 			// — громкий отказ вместо прострела ошибок по всем вербам.
 			if _, err := os.Stat(routerIptablesPath); err != nil {
-				return fmt.Errorf("это не роутер (%s отсутствует) — исполнение rollback отклонено; с ноутбука: kgate routes rollback --print | ssh router 'sh -s -'", routerIptablesPath)
+				return fmt.Errorf("это не роутер (%s отсутствует) — исполнение rollback отклонено; с ноутбука: kgate routes rollback --print | ssh router 'sh -s -' (маршрутную часть выполняет kgate на роутере)", routerIptablesPath)
 			}
-			fmt.Println("=== исполнение (/bin/sh на этом хосте) ===")
+			// 1) маршруты/таблицы — движковая netlink-очистка (kgate-017):
+			// отказ = прерывание ДО sh-хвоста (нет частичного отката, где
+			// цепочки переставлены, а правила живы); повтор идемпотентен.
+			fmt.Println("=== маршруты/таблицы: движковая netlink-очистка (kgate-017) ===")
+			n, err := daemon.RouteRollback(load(), func(s string) { fmt.Println(s) })
+			if err != nil {
+				return fmt.Errorf("rollback (netlink-очистка маршрутов): %v — sh-хвост не запускался", err)
+			}
+			fmt.Printf("=== снято артефактов маршрутов: %d ===\n", n)
+			// 2) sh-хвост (iptables/ndmc/sing-box/DNS)
+			fmt.Println("=== хвост (iptables/ndmc/sing-box): исполнение /bin/sh на этом хосте ===")
 			runner := exec.Command("/bin/sh", "-s")
 			runner.Stdin = strings.NewReader(script)
 			runner.Stdout, runner.Stderr = os.Stdout, os.Stderr

@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vishvananda/netlink"
+
 	"kgate/internal/model"
 	"kgate/internal/policy"
 )
@@ -314,6 +316,15 @@ func tunTickIPTablesDaemon(t *testing.T, f *fakeIPTables) (*Daemon, *logcap) {
 		}
 		return "ERR(mock-ip): " + script
 	}
+	// kgate-017: kill-discovery на netlink-структурах — детерминированный
+	// ndm-ландшафт (марка 0x7000000, WAN eth3) без живого netlink.
+	d.discFn = func() routeDiscovery {
+		return (&fakeDisc{
+			r4:    []netlink.Rule{{Priority: 100, Mark: 0x7000000, Table: 1004}},
+			main:  []netlink.Route{{LinkIndex: 5, Dst: nil}},
+			names: map[int]string{5: "eth3"},
+		}).discovery()
+	}
 	d.shRunFn = f.run
 	logs := &logcap{}
 	return d, logs
@@ -408,18 +419,16 @@ func TestKillInput_BackupDisablesLayerB(t *testing.T) {
 func TestKillInput_MarksAlive_WanDead_WarnOnce(t *testing.T) {
 	d := &Daemon{cfg: &model.Config{}}
 	d.cfg.Tun.KillSwitch = model.KillSwitchStrict
-	run := func(script string) string {
-		switch {
-		case strings.HasSuffix(script, " rule"):
-			return "100:\tfrom all fwmark 0x7000000 lookup 1004\n105:\tfrom all fwmark 0x7100000 lookup 1005"
-		case strings.Contains(script, "route show table main"):
-			return "ERR(mock-ip): main пуст"
-		}
-		return ""
-	}
+	// kgate-017: discovery на netlink-структурах — марки живы, main пуста
+	disc := (&fakeDisc{
+		r4: []netlink.Rule{
+			{Priority: 100, Mark: 0x7000000, Table: 1004},
+			{Priority: 105, Mark: 0x7100000, Table: 1005},
+		},
+	}).discovery()
 	logs := &logcap{}
-	d.killInput(logs.add, run)
-	d.killInput(logs.add, run)
+	d.killInput(logs.add, disc)
+	d.killInput(logs.add, disc)
 	if c := logs.count("WAN-интерфейс"); c != 1 {
 		t.Errorf("wan-предупреждений %d, хочу 1 (log-once)", c)
 	}
@@ -431,10 +440,10 @@ func TestKillInput_MarksAlive_WanDead_WarnOnce(t *testing.T) {
 // ---- P1-1: downgrade-путь — тик снимает СВОИ артефакты ----
 
 func TestRouteEngineDowngradeSweep(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	// ndm-ландшафт — НЕ должен быть тронут downgrade'ом
-	f.rules = append(f.rules, ruleRow{famV4, 100, "from all fwmark 0x7000000 lookup 1004"})
+	f.rules = append(f.rules, liveRule{fam: famV4, pref: 100, tail: "from all fwmark 0x7000000 lookup 1004"})
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
 	e.rebuild(logs.add)
@@ -452,7 +461,7 @@ func TestRouteEngineDowngradeSweep(t *testing.T) {
 	if !f.rulePresent(famV4, 100, "fwmark 0x7000000") {
 		t.Error("downgrade тронул ndm-правило чужого приоритета")
 	}
-	for _, tbl := range []string{"|" + tblTunV4, "|" + tblBlockV4, " -6|" + tblTunV6, " -6|" + tblBlockV6} {
+	for _, tbl := range []string{tableKey(famV4, tblTunV4), tableKey(famV4, tblBlockV4), tableKey(famV6, tblTunV6), tableKey(famV6, tblBlockV6)} {
 		if f.table(tbl) != "" {
 			t.Errorf("downgrade не flush'нул таблицу %s", tbl)
 		}
@@ -460,37 +469,37 @@ func TestRouteEngineDowngradeSweep(t *testing.T) {
 	if !logs.has("downgrade") {
 		t.Errorf("нет честного лога downgrade: %v", logs.lines)
 	}
-	n := f.verbCount()
+	n := f.opCount()
 	e.rebuild(logs.add)
-	if f.verbCount() != n {
+	if f.opCount() != n {
 		t.Error("downgrade не идемпотентен (второй проход дал вербы)")
 	}
 }
 
 func TestRouteEngineDowngradeOnStart(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	// артефакты tun-режима от предыдущей жизни конфига
-	f.rules = append(f.rules, ruleRow{famV4, prefTun, "from 10.0.0.0/8 lookup " + tblTunV4})
-	f.tables["|"+tblTunV4] = "default dev " + tunIface
+	f.rules = append(f.rules, liveRule{fam: famV4, pref: prefTun, tail: "from 10.0.0.0/8 lookup " + tblTunV4})
+	f.tables[tableKey(famV4, tblTunV4)] = "default dev " + tunIface
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block), f) // легаси
 	e.Start(logs.add, 30*time.Millisecond)
 	defer e.Stop()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(f.ruleIDs()) == 0 && f.table("|"+tblTunV4) == "" {
+		if len(f.ruleIDs()) == 0 && f.table(tableKey(famV4, tblTunV4)) == "" {
 			return // downgrade по тику сработал
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("downgrade на старте не снял артефакты: правила %v, таблица %q", f.ruleIDs(), f.table("|"+tblTunV4))
+	t.Fatalf("downgrade на старте не снял артефакты: правила %v, таблица %q", f.ruleIDs(), f.table(tableKey(famV4, tblTunV4)))
 }
 
 // ---- R8: netlinkWatch degraded — WARN-once, тикер живёт ----
 
 func TestRouteEngineWatchDegraded(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
@@ -1120,10 +1129,10 @@ func TestDNSDirectIptablesScript_CustomListenPort(t *testing.T) {
 // ---- P2-21: sweep не воспроизводит не-токен хвост живого правила в del-верб ----
 
 func TestRouteEngineSweepTailCharsetBarrier(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	// чужое правило НАШЕМ приоритете с внешне-неконсервативным хвостом
-	f.rules = append(f.rules, ruleRow{famV4, prefTun, "from 10.9.9.0/24 lookup 5401; rm -rf"})
+	f.rules = append(f.rules, liveRule{fam: famV4, pref: prefTun, tail: "from 10.9.9.0/24 lookup 5401; rm -rf"})
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
 	e.rebuild(logs.add)

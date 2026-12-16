@@ -67,6 +67,10 @@ type Daemon struct {
 	// subnetRunFn — seam чтения подсетей интерфейса (readIfaceSubnets):
 	// тестам нужен детерминированный `ip addr show`. nil = прод sh().
 	subnetRunFn func(string) string
+	// discFn — seam kill-discovery (routeDiscovery, kgate-017: netlink вместо
+	// листинга `ip rule`): тестам нужен детерминированный ndm-ландшафт без
+	// живого netlink. nil = прод netlinkDiscovery().
+	discFn func() routeDiscovery
 	// dnsF — dns.aaaa: deny (1.11.0): локальный фильтр AAAA; nil = выключен.
 	// atomic (каскад P2, Code-F2): писатель — тик рестарта фильтра, читатели —
 	// status()/сигнальный обработчик; -race чисто через Load/Store.
