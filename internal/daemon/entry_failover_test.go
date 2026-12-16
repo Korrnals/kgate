@@ -340,6 +340,10 @@ func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 	if !h.logs.has("нет route-pin") {
 		t.Fatalf("нет WARN про пин нового входа (динамическая сверка ставит его на ближайшем тике): %v", h.logs.lines)
 	}
+	// wave-4 п.8: pin adoption-grace — успешный свитч ставит lastSelfToggle
+	if d.lastSelfToggle.IsZero() {
+		t.Fatal("успешный свитч не поставил markSelfToggle — окно adoption-grace (30s) не вооружено")
+	}
 }
 
 func TestEntryFailover_GreenResetsCounter_AwaitGreenLog(t *testing.T) {

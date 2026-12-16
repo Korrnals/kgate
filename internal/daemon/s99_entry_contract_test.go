@@ -47,4 +47,9 @@ func TestEntryFailover_RestartFailure_HonestContract(t *testing.T) {
 	if !d.singboxStartedAt.IsZero() {
 		t.Fatalf("singboxStartedAt обновлён при провале: %v — flapSelfHeal увидит ложный прогрев", d.singboxStartedAt)
 	}
+	// wave-4 п.8: adoption-grace (markSelfToggle) на несостоявшемся свитче не
+	// ставится — чужие тумблер-перевороты в этом окне адоптить нельзя
+	if !d.lastSelfToggle.IsZero() {
+		t.Fatalf("lastSelfToggle обновлён при провале: %v — grace от adoption не должен ставиться", d.lastSelfToggle)
+	}
 }
