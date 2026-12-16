@@ -1,10 +1,11 @@
 package daemon
 
-// Тесты route-engine (kgate-008, ADR-0002 п. 5–6). Ядро ip эмулируется
-// мини-моделью fakeIP: правые части вербов парсятся так же, как их строит
-// engine, состояние (rules/tables/links/addrs) мутуется только реальными
-// мутирующими вербами — идемпотентность, WAN-флап-восстановление и sweep
-// проверяются против ИЗМЕНЯЮЩЕГОСЯ состояния, а не мок-возвратов.
+// Тесты route-engine (kgate-008, kgate-017). Живое состояние эмулирует
+// fakeTransport — реализация interface routeTransport над мини-моделью ядра:
+// состояние (rules/tables/links/addrs) мутуется только реальными операциями
+// плана — идемпотентность, WAN-флап-восстановление и sweep проверяются против
+// ИЗМЕНЯЮЩЕГОСЯ состояния, а не мок-возвратов. Engine-логика (diffOps)
+// транспорт-агностна: те же тесты гоняются и на sh-, и на netlink-транспорте.
 
 import (
 	"encoding/binary"
@@ -47,227 +48,172 @@ func (l *logcap) count(substr string) int {
 
 func (l *logcap) has(substr string) bool { return l.count(substr) > 0 }
 
-// ---- fake ip kernel ----
+// ---- fake transport (мини-модель ядра) ----
 
-type ruleRow struct {
-	fam  routeFamily
-	pref int
-	tail string
+type fakeTransport struct {
+	mu        sync.Mutex        // ядро общее с loop-горутиной движка — доступ только под замком
+	links     map[string]bool   // kernel-имена существующих линков
+	addrs     map[string]string // kernel-имя → многострочный `ip addr show dev` вывод
+	rules     []liveRule        // каноническая валюта: fam|pref|tail
+	tables    map[string]string // tableKey → каноническая сигнатура содержимого
+	ops       []routeOp         // исполненные МУТИРУЮЩИЕ операции (успешные)
+	failApply bool              // инъекция отказа Apply (состояние не меняется)
 }
 
-type fakeIP struct {
-	mu     sync.Mutex // ядро общее с loop-горутиной движка — доступ только под замком
-	ipBin  string
-	links  map[string]bool
-	addrs  map[string]string // iface → многострочный `ip addr show dev` вывод
-	rules  []ruleRow
-	tables map[string]string // "<famFlag>|<table>" → одна строка содержимого
-	verbs  []string          // исполненные МУТИРУЮЩИЕ вербы (без бинаря)
-}
-
-func newFakeIP() *fakeIP {
-	return &fakeIP{
-		ipBin:  "/opt/sbin/ip",
+func newFakeTransport() *fakeTransport {
+	return &fakeTransport{
 		links:  map[string]bool{tunIface: true},
 		addrs:  map[string]string{},
-		rules:  []ruleRow{},
+		rules:  []liveRule{},
 		tables: map[string]string{},
 	}
 }
 
-func (f *fakeIP) run(script string) string {
+func (f *fakeTransport) ReadLive() (liveSnapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []string
-	for _, line := range strings.Split(script, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "while ") {
-			continue
-		}
-		marker := ""
-		if i := strings.Index(line, `|| echo "KGATE_FAIL:`); i >= 0 {
-			rest := line[i+len(`|| echo "KGATE_FAIL:`):]
-			marker = "KGATE_FAIL:" + strings.TrimSuffix(rest, `"`)
-			line = strings.TrimSpace(line[:i])
-		}
-		tokens := strings.Fields(line)
-		if len(tokens) == 0 || tokens[0] != f.ipBin {
-			continue // /bin/ndmc, echo и прочие — не наша эмуляция
-		}
-		res, ok := f.exec(tokens[1:])
-		if !ok {
-			if marker != "" {
-				out = append(out, marker) // отказ верба в батч-скрипте: маркер
-			} else {
-				return "ERR(exit status 1): " + line // одиночный read: ERR-префикс
-			}
-			continue
-		}
-		if res != "" {
-			out = append(out, res)
-		}
+	snap := liveSnapshot{tables: map[string]string{}}
+	snap.rules = append(snap.rules, f.rules...)
+	for k, v := range f.tables {
+		snap.tables[k] = v
 	}
-	return strings.Join(out, "\n")
+	return snap, nil
 }
 
-func (f *fakeIP) exec(tokens []string) (string, bool) {
-	fam := famV4
-	if tokens[0] == "-6" {
-		fam = famV6
-		tokens = tokens[1:]
+// Apply — исполнение операций над моделью. Повторный add идентичного правила —
+// отказ (parity: netlink NLM_F_EXCL → EEXIST, sh-фейк старого пути —
+// "RTNETLINK answers: File exists"); del несуществующего — отказ.
+func (f *fakeTransport) Apply(ops []routeOp, logger func(string)) (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failApply {
+		return len(ops), true
 	}
-	switch tokens[0] {
-	case "link":
-		if len(tokens) < 3 || tokens[1] != "show" {
-			return "", false
+	fail := false
+	for _, op := range ops {
+		if err := f.applyOne(op); err != nil {
+			fail = true
+			logger("routes: fake: отказ операции: " + err.Error())
+			continue
 		}
-		if !f.links[tokens[2]] {
-			return "", false
-		}
-		return "2: " + tokens[2] + ": <POINTOPOINT,UP> mtu 1280", true
-	case "addr":
-		if len(tokens) < 4 || tokens[1] != "show" || tokens[2] != "dev" {
-			return "", false
-		}
-		a, ok := f.addrs[tokens[3]]
-		return a, ok
-	case "rule":
-		return f.execRule(fam, tokens[1:])
-	case "route":
-		return f.execRoute(fam, tokens[1:])
+		f.ops = append(f.ops, op)
 	}
-	return "", false
+	if fail {
+		return len(ops), true
+	}
+	return len(ops), false
 }
 
-func (f *fakeIP) execRule(fam routeFamily, a []string) (string, bool) {
-	switch {
-	case len(a) == 0: // голый листинг
-		var lines []string
+func (f *fakeTransport) applyOne(op routeOp) error {
+	switch op.kind {
+	case opTableReplace:
+		f.tables[tableKey(op.table.fam, op.table.table)] = op.table.signature()
+		return nil
+	case opTableFlush:
+		delete(f.tables, tableKey(op.table.fam, op.table.table))
+		return nil
+	case opRuleAdd:
+		id := op.rule.id()
 		for _, r := range f.rules {
-			if r.fam == fam {
-				lines = append(lines, fmt.Sprintf("%d:\t%s", r.pref, r.tail))
+			if r.id() == id {
+				return fmt.Errorf("rule add %s: file exists", id)
 			}
 		}
-		return strings.Join(lines, "\n"), true
-	case a[0] == "add" && len(a) >= 4 && a[1] == "pref":
-		pref := atoi(a[2])
-		tail := strings.Join(a[3:], " ")
-		for _, r := range f.rules {
-			if r.fam == fam && r.pref == pref && r.tail == tail {
-				return "RTNETLINK answers: File exists", false
-			}
-		}
-		f.rules = append(f.rules, ruleRow{fam, pref, tail})
-		f.verbs = append(f.verbs, "rule add pref "+strconvItoa(pref)+" "+tail)
-		return "", true
-	case a[0] == "del" && len(a) >= 3 && a[1] == "pref":
-		pref := atoi(a[2])
-		tail := strings.Join(a[3:], " ")
+		f.rules = append(f.rules, liveRule{fam: op.rule.fam, pref: op.rule.pref, tail: op.rule.tail()})
+		return nil
+	case opRuleDel:
+		id := op.live.id()
 		for i, r := range f.rules {
-			if r.fam == fam && r.pref == pref && (tail == "" || r.tail == tail) {
+			if r.id() == id {
 				f.rules = append(f.rules[:i], f.rules[i+1:]...)
-				f.verbs = append(f.verbs, "rule del pref "+strconvItoa(pref)+" "+r.tail)
-				return "", true
+				return nil
 			}
 		}
-		return "RTNETLINK answers: No such file or directory", false
+		return fmt.Errorf("rule del %s: no such rule", id)
 	}
-	return "", false
+	return fmt.Errorf("неизвестная операция %d", op.kind)
 }
 
-func (f *fakeIP) execRoute(fam routeFamily, a []string) (string, bool) {
-	key := fam.flag() + "|"
-	switch {
-	case len(a) >= 3 && a[0] == "show" && a[1] == "table":
-		return f.tables[key+a[2]], true
-	case len(a) >= 3 && a[0] == "flush" && a[1] == "table":
-		// flush РАНЬШЕ replace-кейса (фикс-волна: `|| containsFrom(a, "table")`
-		// в replace-кейсе глотал flush — downgrade-тест вскрывал латентный баг)
-		delete(f.tables, key+a[2])
-		f.verbs = append(f.verbs, "route flush table "+a[2])
-		return "", true
-	case len(a) >= 4 && a[0] == "replace" && a[1] == "table" || containsFrom(a, "table"):
-		tbl, ok := tableArg(a)
-		if !ok {
-			return "", false
-		}
-		content := "default dev " + tunIface
-		for i, t := range a {
-			if t == "dev" && i+1 < len(a) {
-				content = "default dev " + a[i+1]
+func (f *fakeTransport) TunPresent() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.links[tunIface]
+}
+
+// Subnets — парсинг addrs через ЕДИНЫЙ источник readIfaceSubnets (тот же
+// парсер, что у sh-транспорта и генератора конфига; мост-fallback BridgeN→brN
+// внутри него).
+func (f *fakeTransport) Subnets(iface string) (v4, v6 []string, err error) {
+	const bin = ipBinDefault
+	run := func(script string) string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if name, ok := strings.CutPrefix(script, bin+" addr show dev "); ok {
+			if a, ok := f.addrs[name]; ok {
+				return a
 			}
+			return "ERR(exit status 1): " + script
 		}
-		if len(a) > 1 && a[1] == "unreachable" {
-			content = "unreachable default"
-		}
-		f.tables[key+tbl] = content
-		f.verbs = append(f.verbs, "route replace table "+tbl+" ("+content+")")
-		return "", true
-	case len(a) >= 3 && a[0] == "flush" && a[1] == "table":
-		delete(f.tables, key+a[2])
-		f.verbs = append(f.verbs, "route flush table "+a[2])
-		return "", true
+		return "ERR(unexpected script): " + script
 	}
-	return "", false
+	return readIfaceSubnets(run, bin, iface)
 }
 
-func containsFrom(a []string, s string) bool {
-	for _, t := range a {
-		if t == s {
+func (f *fakeTransport) TableNonEmpty(fam routeFamily, table string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tables[tableKey(fam, table)] != ""
+}
+
+// table — содержимое таблицы (ключ как в tables: famFlag|table).
+func (f *fakeTransport) table(key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tables[key]
+}
+
+// opCount — сколько мутирующих операций исполнено (под замком: loop-горутина).
+func (f *fakeTransport) opCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.ops)
+}
+
+// hasOpDel — был ли del правила (pref, подстрока хвоста).
+func (f *fakeTransport) hasOpDel(pref int, tailSubstr string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, op := range f.ops {
+		if op.kind == opRuleDel && op.live.pref == pref && strings.Contains(op.live.tail, tailSubstr) {
 			return true
 		}
 	}
 	return false
 }
 
-func tableArg(a []string) (string, bool) {
-	for i, t := range a {
-		if t == "table" && i+1 < len(a) {
-			return a[i+1], true
-		}
-	}
-	return "", false
-}
-
-func atoi(s string) int {
-	n := 0
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return -1
-		}
-		n = n*10 + int(r-'0')
-	}
-	return n
-}
-
-func strconvItoa(n int) string { return fmt.Sprintf("%d", n) }
-
-// table — содержимое таблицы (ключ как в fakeIP.tables: famFlag|table).
-func (f *fakeIP) table(key string) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.tables[key]
-}
-
-// verbCount — сколько мутирующих вербов исполнено (под замком: loop-горутина).
-func (f *fakeIP) verbCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.verbs)
-}
-
 // ruleIDs — снапшот текущих правил (fam|pref|tail).
-func (f *fakeIP) ruleIDs() []string {
+func (f *fakeTransport) ruleIDs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, r := range f.rules {
-		out = append(out, fmt.Sprintf("%d|%d|%s", r.fam, r.pref, r.tail))
+		out = append(out, r.id())
 	}
 	return out
 }
 
-func (f *fakeIP) rulePresent(fam routeFamily, pref int, tailSubstr string) bool {
+// tablesSnapshot — снапшот таблиц под замком (для дамп-сообщений тестов).
+func (f *fakeTransport) tablesSnapshot() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]string, len(f.tables))
+	for k, v := range f.tables {
+		out[k] = v
+	}
+	return out
+}
+
+func (f *fakeTransport) rulePresent(fam routeFamily, pref int, tailSubstr string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, r := range f.rules {
@@ -280,10 +226,10 @@ func (f *fakeIP) rulePresent(fam routeFamily, pref int, tailSubstr string) bool 
 
 // flapWAN — симуляция WAN-флапа: ядро purge'ит OUR правила и таблицы
 // (ndm-правила чужих приоритетов переживают).
-func (f *fakeIP) flapWAN() {
+func (f *fakeTransport) flapWAN() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var kept []ruleRow
+	var kept []liveRule
 	for _, r := range f.rules {
 		if !ourPrefs[r.pref] {
 			kept = append(kept, r)
@@ -307,11 +253,13 @@ func routeTestConfig(t *testing.T, killSwitch, v6Mode string, segments ...string
 	return cfg
 }
 
-func testEngine(cfg *model.Config, f *fakeIP) *routeEngine {
+func testEngine(cfg *model.Config, f *fakeTransport) *routeEngine {
 	return &routeEngine{
-		cfg:     cfg,
-		ipBin:   f.ipBin,
-		run:     f.run,
+		cfg:       cfg,
+		transport: f,
+		// iptables-листинг downgrade-пути: не-роутерная поверхность (без
+		// цепочек) — zero-op
+		run:     func(string) string { return "ERR(exit status 1): iptables: not found" },
 		hotspot: func() ([]routeSegment, error) { return []routeSegment{{Name: "Home", Id: "Bridge0"}}, nil },
 		warned:  map[string]bool{},
 	}
@@ -325,23 +273,23 @@ const testAddrs = `2: Bridge0: <UP> mtu 1500
 
 // ---- tests ----
 
-// Идемпотентность: apply после apply = 0 мутирующих вербов; ndm-правила
-// чужих приоритетов не тронуты; fe80 link-local не попал в вербы.
+// Идемпотентность: apply после apply = 0 операций; ndm-правила чужих
+// приоритетов не тронуты; fe80 link-local не попал в операции.
 func TestRouteEngineIdempotentApply(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	// ndm-ландшафт: fwmark-правила per-device NO-VPN (100–105) + main.
 	f.rules = append(f.rules,
-		ruleRow{famV4, 100, "from all fwmark 0x7000000 lookup 1004"},
-		ruleRow{famV4, 32766, "from all lookup main"},
-		ruleRow{famV6, 32766, "from all lookup main"},
+		liveRule{fam: famV4, pref: 100, tail: "from all fwmark 0x7000000 lookup 1004"},
+		liveRule{fam: famV4, pref: 32766, tail: "from all lookup main"},
+		liveRule{fam: famV6, pref: 32766, tail: "from all lookup main"},
 	)
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
 
 	e.rebuild(logs.add)
-	if f.verbCount() == 0 {
-		t.Fatal("первый apply не дал ни одного верба")
+	if f.opCount() == 0 {
+		t.Fatal("первый apply не дал ни одной операции")
 	}
 	// v4-нога
 	if !f.rulePresent(famV4, prefLAN, "from 192.168.1.0/24 to 192.168.1.0/24 lookup main") {
@@ -363,20 +311,23 @@ func TestRouteEngineIdempotentApply(t *testing.T) {
 	if f.rulePresent(famV6, prefTun, "") {
 		t.Error("v6 7900 (TUN-нога) стоит при ipv6 mode=block — нарушена спящая семантика")
 	}
-	if strings.Contains(strings.Join(f.verbs, "\n"), "fe80:") {
-		t.Error("link-local fe80:: попал в вербы")
+	// link-local отсеян (в правилах нет; таблицы — не от правил)
+	for _, r := range f.ruleIDs() {
+		if strings.Contains(r, "fe80:") {
+			t.Errorf("link-local fe80:: попал в правила: %s", r)
+		}
 	}
 	// таблицы
-	if f.table("|"+tblTunV4) != "default dev "+tunIface {
-		t.Errorf("таблица 5401: %q, хочу default dev utkg", f.table("|"+tblTunV4))
+	if f.table(tableKey(famV4, tblTunV4)) != tunSignature {
+		t.Errorf("таблица 5401: %q, хочу %q", f.table(tableKey(famV4, tblTunV4)), tunSignature)
 	}
-	if f.table("|"+tblBlockV4) != "unreachable default" {
-		t.Errorf("таблица 5402: %q, хочу unreachable default", f.table("|"+tblBlockV4))
+	if f.table(tableKey(famV4, tblBlockV4)) != blockSignature {
+		t.Errorf("таблица 5402: %q, хочу %q", f.table(tableKey(famV4, tblBlockV4)), blockSignature)
 	}
-	if f.table(" -6|"+tblBlockV6) != "unreachable default" {
-		t.Errorf("таблица 5404: %q, хочу unreachable default", f.table(" -6|"+tblBlockV6))
+	if f.table(tableKey(famV6, tblBlockV6)) != blockSignature {
+		t.Errorf("таблица 5404: %q, хочу %q", f.table(tableKey(famV6, tblBlockV6)), blockSignature)
 	}
-	if f.table(" -6|"+tblTunV6) != "" {
+	if f.table(tableKey(famV6, tblTunV6)) != "" {
 		t.Error("таблица 5403 стоит при mode=block — v6-нога не должна ставиться")
 	}
 	// ndm-правила не тронуты
@@ -385,15 +336,15 @@ func TestRouteEngineIdempotentApply(t *testing.T) {
 		t.Error("чужие приоритеты (ndm/main) изменены")
 	}
 
-	// повторный/третий apply = 0 вербов
-	n := f.verbCount()
+	// повторный/третий apply = 0 операций
+	n := f.opCount()
 	e.rebuild(logs.add)
 	e.rebuild(logs.add)
-	if got := f.verbCount() - n; got != 0 {
-		t.Fatalf("повторный apply дал %d вербов, хочу 0 (идемпотентность)", got)
+	if got := f.opCount() - n; got != 0 {
+		t.Fatalf("повторный apply дал %d операций, хочу 0 (идемпотентность)", got)
 	}
-	if logs.has("KGATE_FAIL") || logs.has("отклонена") {
-		t.Errorf("отказы вербов в логах: %v", logs.lines)
+	if logs.has("отказ") || logs.has("отклонена") {
+		t.Errorf("отказы операций в логах: %v", logs.lines)
 	}
 	if logs.count("применено изменений") != 1 {
 		t.Errorf("лог изменений должен быть только на первом apply: %v", logs.lines)
@@ -403,7 +354,7 @@ func TestRouteEngineIdempotentApply(t *testing.T) {
 // kill_switch strict-vs-backup: 8000-правила смотрят в 5402/5404 vs 16387;
 // при смене режима свёрка пере-ткнула правила и вычистила unused-таблицы.
 func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	cfg := routeTestConfig(t, model.KillSwitchBackup, model.IPv6Block, "Home")
@@ -427,12 +378,14 @@ func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
 	if f.rulePresent(famV4, prefBlock, "lookup 5402") {
 		t.Error("backup: v4 8000 смотрит в unreachable-таблицу 5402")
 	}
-	if f.table("|"+tblBlockV4) != "" {
+	if f.table(tableKey(famV4, tblBlockV4)) != "" {
 		t.Error("backup: unreachable-таблица 5402 установлена (должна быть вычищена)")
 	}
 
 	// discovery подтверждает v6-маршрут в 16387 → v6-нога пере-ткнута на ISP
-	f.tables[" -6|"+tblISPBackup] = "default dev eth3"
+	f.mu.Lock()
+	f.tables[tableKey(famV6, tblISPBackup)] = "default dev eth3"
+	f.mu.Unlock()
 	e.rebuild(logs.add)
 	if !f.rulePresent(famV6, prefBlock, "lookup 16387") {
 		t.Error("backup: v6 8000 → 16387 при подтверждённой discovery")
@@ -440,7 +393,9 @@ func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
 	if f.rulePresent(famV6, prefBlock, "lookup 5404") {
 		t.Error("backup: v6 8000 остался на 5404 после подтверждения таблицы")
 	}
-	delete(f.tables, " -6|"+tblISPBackup)
+	f.mu.Lock()
+	delete(f.tables, tableKey(famV6, tblISPBackup))
+	f.mu.Unlock()
 
 	// strict поверх backup: правила пере-ткнуты, backup-таблицы вычищены
 	cfg.Tun.KillSwitch = model.KillSwitchStrict
@@ -451,20 +406,20 @@ func TestRouteEngineKillSwitchStrictVsBackup(t *testing.T) {
 	if f.rulePresent(famV4, prefBlock, "lookup 16387") {
 		t.Error("strict: осталось 8000 → 16387 (устаревшее правило не снято)")
 	}
-	if f.table("|"+tblBlockV4) != "unreachable default" {
+	if f.table(tableKey(famV4, tblBlockV4)) != blockSignature {
 		t.Error("strict: таблица 5402 не установлена")
 	}
-	n := f.verbCount()
+	n := f.opCount()
 	e.rebuild(logs.add)
-	if f.verbCount() != n {
-		t.Errorf("после смены режима повторный apply не идемпотентен: +%d вербов", f.verbCount()-n)
+	if f.opCount() != n {
+		t.Errorf("после смены режима повторный apply не идемпотентен: +%d операций", f.opCount()-n)
 	}
 }
 
 // WAN-флап: ndm/ядро снесло наши правила и таблицы → и netlink-событие, и
 // тик восстанавливают ТОЧНО тот же набор (≤5 с контракт kgate-012).
 func TestRouteEngineWanFlapRestore(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
@@ -486,7 +441,7 @@ func TestRouteEngineWanFlapRestore(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		t.Fatalf("не дождались: %s (правила: %v, таблицы: %v)", what, f.ruleIDs(), f.tables)
+		t.Fatalf("не дождались: %s (правила: %v, таблицы: %v)", what, f.ruleIDs(), f.tablesSnapshot())
 	}
 	snapshot := func() []string { return f.ruleIDs() }
 
@@ -497,7 +452,7 @@ func TestRouteEngineWanFlapRestore(t *testing.T) {
 	f.flapWAN()
 	start := time.Now()
 	eventCh <- struct{}{}
-	waitFor("восстановление по netlink-событию", func() bool { return len(f.ruleIDs()) == len(want) && f.table("|"+tblTunV4) != "" })
+	waitFor("восстановление по netlink-событию", func() bool { return len(f.ruleIDs()) == len(want) && f.table(tableKey(famV4, tblTunV4)) != "" })
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("пересборка заняла %v > 5 c", d)
 	}
@@ -516,22 +471,24 @@ func TestRouteEngineWanFlapRestore(t *testing.T) {
 // Деградация без tun-интерфейса: правила не ставятся, громкий log-once,
 // появление utkg (sing-box поднял tun) → пересборка ставит правила.
 func TestRouteEngineDegradedWithoutTun(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.links = map[string]bool{} // utkg нет
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
 
 	e.rebuild(logs.add)
-	if f.verbCount() != 0 {
-		t.Errorf("деградация: поставлены вербы %v — правила должны отсутствовать", f.verbs)
+	if f.opCount() != 0 {
+		t.Errorf("деградация: исполнены операции %v — правила должны отсутствовать", f.ops)
 	}
 	if !logs.has("utkg отсутствует") {
 		t.Errorf("нет громкого лога деградации: %v", logs.lines)
 	}
 
 	// sing-box поднял tun → восстановление; деградация логируется ОДИН раз
+	f.mu.Lock()
 	f.links[tunIface] = true
+	f.mu.Unlock()
 	e.rebuild(logs.add)
 	if !f.rulePresent(famV4, prefTun, "lookup 5401") {
 		t.Error("после появления utkg правила не поставлены")
@@ -542,16 +499,16 @@ func TestRouteEngineDegradedWithoutTun(t *testing.T) {
 	}
 }
 
-// Легаси-поведение (tun-секция пуста) = полный zero-op: ни одного ip-вызова.
+// Легаси-поведение (tun-секция пуста) = полный zero-op: ни одной операции.
 func TestRouteEngineLegacyZeroOp(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block), f)
 
 	e.rebuild(logs.add)
-	if f.verbCount() != 0 {
-		t.Errorf("легаси: мутирующие вербы %v при пустой tun-секции", f.verbs)
+	if f.opCount() != 0 {
+		t.Errorf("легаси: мутирующие операции %v при пустой tun-секции", f.ops)
 	}
 	e.Start(logs.add, time.Hour)
 	e.rebuild(logs.add)
@@ -562,7 +519,7 @@ func TestRouteEngineLegacyZeroOp(t *testing.T) {
 
 // PD-ротация: префикс GUA сменился → старые v6-правила сняты, новые стоят.
 func TestRouteEnginePDRotation(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Tunnel, "Home"), f)
@@ -571,12 +528,14 @@ func TestRouteEnginePDRotation(t *testing.T) {
 	if !f.rulePresent(famV6, prefTun, "from 2a13:b301:4001:aa10::/64 lookup 5403") {
 		t.Error("tunnel: нет v6 7900 → 5403 (v6-нога)")
 	}
-	if f.table(" -6|"+tblTunV6) != "default dev "+tunIface {
-		t.Errorf("таблица 5403: %q", f.table(" -6|"+tblTunV6))
+	if f.table(tableKey(famV6, tblTunV6)) != tunSignature {
+		t.Errorf("таблица 5403: %q", f.table(tableKey(famV6, tblTunV6)))
 	}
 
 	// PD-ротация: префикс делегирования сменился (NEWADDR)
+	f.mu.Lock()
 	f.addrs["Bridge0"] = strings.Replace(testAddrs, "4001:aa10", "4002:bb20", 1)
+	f.mu.Unlock()
 	e.rebuild(logs.add)
 	if f.rulePresent(famV6, prefTun, "from 2a13:b301:4001:aa10::/64") {
 		t.Error("устаревший префикс не снят (PD-ротация)")
@@ -584,20 +543,21 @@ func TestRouteEnginePDRotation(t *testing.T) {
 	if !f.rulePresent(famV6, prefTun, "from 2a13:b301:4002:bb20::/64 lookup 5403") {
 		t.Error("новый префикс не заведён")
 	}
-	n := f.verbCount()
+	n := f.opCount()
 	e.rebuild(logs.add)
-	if f.verbCount() != n {
+	if f.opCount() != n {
 		t.Error("после ротации повторный apply не идемпотентен")
 	}
 }
 
-// Sweep: чужое правило НАШЕГО приоритета снято, чужие приоритеты целы.
+// Sweep: чужое правило НАШЕГО приоритета снято (del по дословной идентичности),
+// чужие приоритеты целы.
 func TestRouteEngineForeignRuleSweep(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	f.rules = append(f.rules,
-		ruleRow{famV4, 7900, "from 10.0.0.0/24 lookup 1004"},     // чужое на нашем pref
-		ruleRow{famV4, 700, "from all fwmark 0xdead lookup 500"}, // чужой pref — не трогаем
+		liveRule{fam: famV4, pref: 7900, tail: "from 10.0.0.0/24 lookup 1004"},     // чужое на нашем pref
+		liveRule{fam: famV4, pref: 700, tail: "from all fwmark 0xdead lookup 500"}, // чужой pref — не трогаем
 	)
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
@@ -609,15 +569,60 @@ func TestRouteEngineForeignRuleSweep(t *testing.T) {
 	if !f.rulePresent(famV4, 700, "fwmark 0xdead lookup 500") {
 		t.Error("чужой приоритет 700 тронут — sweep должен ограничиваться 7850/7900/8000")
 	}
-	if !logs.has("10.0.0.0/24") == false && !strings.Contains(strings.Join(f.verbs, "\n"), "del pref 7900 from 10.0.0.0/24") {
-		t.Error("del-верб чужого правила не воспроизвёл хвост дословно")
+	if !f.hasOpDel(7900, "from 10.0.0.0/24 lookup 1004") {
+		t.Error("del чужого правила не воспроизвёл хвост дословно (нет операции del 7900 from 10.0.0.0/24 lookup 1004)")
 	}
+}
+
+// Нечитаемое живое состояние: проход ГРОМКО пропущен без ремонтных вербов
+// вслепую (состояние не доверяется), повтор на следующем тике.
+func TestRouteEngineReadLiveErrorSkipsPass(t *testing.T) {
+	f := newFakeTransport()
+	f.addrs["Bridge0"] = testAddrs
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
+
+	// инъекция отказа на чтении: подменяем transport на отказывающий
+	e.transport = &failingReadTransport{inner: f}
+	e.rebuild(logs.add)
+	if f.opCount() != 0 {
+		t.Errorf("при нечитаемом состоянии ушли операции: %v", f.ops)
+	}
+	if !logs.has("живое состояние не читается") {
+		t.Errorf("нет громкого лога пропуска прохода: %v", logs.lines)
+	}
+	// восстановление: warn снят, apply идёт
+	e.transport = f
+	e.rebuild(logs.add)
+	if !f.rulePresent(famV4, prefTun, "lookup 5401") {
+		t.Error("после восстановления состояния правила не поставлены")
+	}
+	if c := logs.count("живое состояние не читается"); c != 1 {
+		t.Errorf("лог отказа чтения шумит: %d раз, хочу log-once", c)
+	}
+}
+
+// failingReadTransport — декоратор с инъекцией отказа ReadLive.
+type failingReadTransport struct{ inner routeTransport }
+
+func (t *failingReadTransport) ReadLive() (liveSnapshot, error) {
+	return liveSnapshot{}, fmt.Errorf("инъекция: netlink socket refused")
+}
+func (t *failingReadTransport) Apply(ops []routeOp, logger func(string)) (int, bool) {
+	return t.inner.Apply(ops, logger)
+}
+func (t *failingReadTransport) TunPresent() bool { return t.inner.TunPresent() }
+func (t *failingReadTransport) Subnets(iface string) ([]string, []string, error) {
+	return t.inner.Subnets(iface)
+}
+func (t *failingReadTransport) TableNonEmpty(fam routeFamily, table string) bool {
+	return t.inner.TableNonEmpty(fam, table)
 }
 
 // Деградация ndmc (hotspot недоступен): desired-state не выдумывается,
 // состояние не трогается, повтор на следующем тике.
 func TestRouteEngineHotspotDown(t *testing.T) {
-	f := newFakeIP()
+	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
 	logs := &logcap{}
 	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
@@ -626,16 +631,31 @@ func TestRouteEngineHotspotDown(t *testing.T) {
 	}
 
 	e.rebuild(logs.add)
-	if f.verbCount() != 0 {
-		t.Errorf("ndmc недоступен, а вербы пошли: %v", f.verbs)
+	if f.opCount() != 0 {
+		t.Errorf("ndmc недоступен, а операции пошли: %v", f.ops)
 	}
 	if !logs.has("desired-state недоступен") {
 		t.Errorf("нет громкого лога: %v", logs.lines)
 	}
 }
 
-// Rollback-скрипт: полный набор вербов (7850/7900/8000 v4+v6, flush 5401-5404,
-// Proxy0 up, re-bind VPN-сегментов, aaaa=deny, intent=up), детерминированный.
+// Мост-fallback подсетей: ndm-ID Bridge0, подсети только на kernel br0 —
+// резолвятся через ndmBridgeKernelName (поле 16.12), правила ставятся.
+func TestRouteEngineBridgeFallbackSubnets(t *testing.T) {
+	f := newFakeTransport()
+	f.addrs["br0"] = testAddrs // kernel-имя; Bridge0 в модели ядра отсутствует
+	logs := &logcap{}
+	e := testEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home"), f)
+
+	e.rebuild(logs.add)
+	if !f.rulePresent(famV4, prefTun, "from 192.168.1.0/24 lookup 5401") {
+		t.Error("подсети br0 не резолвились через мост-fallback (правила 7900 нет)")
+	}
+}
+
+// Rollback-хвост: БЕЗ ip-вербов (маршрутная часть — движковая netlink-очистка,
+// kgate-017), полный набор хвостовых шагов (kill-цепочки, Proxy0 up, re-bind
+// VPN-сегментов, aaaa=deny, intent=up), детерминированный.
 func TestRouteEngineRollbackScript(t *testing.T) {
 	// читаемый tun-конфиг (генерация обязана иметь живой роутерный путь —
 	// волна 2 P2) — общий для happy-path и heredoc-ассертов
@@ -660,23 +680,20 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	cfg.Daemon.SingBoxConfig = cfgPath
 	cfg.Policies.Segments = map[string]string{"Home": policy.PolicyVPN, "Guest": policy.PolicyNoVPN}
 	cfg.Policies.IPv6.Mode = model.IPv6Block
-	e := testEngine(cfg, newFakeIP())
+	e := testEngine(cfg, newFakeTransport())
 
 	s, err := e.rollbackScript()
 	if err != nil {
 		t.Fatalf("rollbackScript: %v", err)
 	}
+	// маршрутной части в скрипте БОЛЬШЕ НЕТ (kgate-017: busybox ip поля без
+	// table-семантики — очистку ведёт движковая netlink-очистка до скрипта)
+	for _, absent := range []string{"rule del pref", "route flush table", " -6 rule", " -6 route"} {
+		if strings.Contains(s, absent) {
+			t.Errorf("rollback-хвост содержит ip-верб %q — маршрутная часть теперь движковая netlink-очистка (kgate-017)", absent)
+		}
+	}
 	for _, want := range []string{
-		"rule del pref 7850",
-		"rule del pref 7900",
-		"rule del pref 8000",
-		"-6 rule del pref 7850",
-		"-6 rule del pref 7900",
-		"-6 rule del pref 8000",
-		"route flush table 5401",
-		"route flush table 5402",
-		"-6 route flush table 5403",
-		"-6 route flush table 5404",
 		// KILLSWITCH-цепочки (каскад P1: переживают смерть демона — явная уборка)
 		"-D FORWARD -j KILLSWITCH4",
 		"-X KILLSWITCH4",
@@ -711,7 +728,7 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	// молчаливый echo «шаг пропущен» в скрипте
 	badCfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block, "Home")
 	badCfg.Daemon.SingBoxConfig = filepath.Join(dir, "no-such.json")
-	sBad, genErr := testEngine(badCfg, newFakeIP()).rollbackScript()
+	sBad, genErr := testEngine(badCfg, newFakeTransport()).rollbackScript()
 	if genErr == nil {
 		t.Errorf("rollback: нечитаемый singbox_config обязан отказывать генерацию (волна 2 P2), скрипт: %.200s", sBad)
 	}
@@ -739,6 +756,56 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	}
 }
 
+// RouteRollback (kgate-017): движковая netlink-очистка снимает правила
+// 7850/7900/8000 (v4+v6) и flush'ит 5401-5404; без артефактов — 0 операций
+// (идемпотентность); при отказах транспорта — error наверх.
+func TestRouteRollbackNetlinkCleanup(t *testing.T) {
+	f := newFakeTransport()
+	f.addrs["Bridge0"] = testAddrs
+	logs := &logcap{}
+	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Tunnel, "Home")
+
+	// скаффолд: tun-эпоха оставила полный набор артефактов
+	e := testEngine(cfg, f)
+	e.rebuild(logs.add)
+	if f.opCount() == 0 {
+		t.Fatal("скаффолд не поставил артефакты")
+	}
+
+	n, err := e.rollbackRoutes(logs.add)
+	if err != nil {
+		t.Fatalf("rollbackRoutes: %v", err)
+	}
+	if n == 0 {
+		t.Error("rollback снял 0 артефактов")
+	}
+	if ids := f.ruleIDs(); len(ids) != 0 {
+		t.Errorf("после rollback остались правила %v", ids)
+	}
+	for _, fam := range []routeFamily{famV4, famV6} {
+		for _, tbl := range ownedTables(fam) {
+			if f.table(tableKey(fam, tbl)) != "" {
+				t.Errorf("таблица %s (%s) не вычищена rollback'ом", tbl, fam.flag())
+			}
+		}
+	}
+	// идемпотентность: повтор — 0 операций, без ошибки
+	n2, err := e.rollbackRoutes(logs.add)
+	if err != nil || n2 != 0 {
+		t.Errorf("повторный rollback: n=%d err=%v, хочу 0/nil (идемпотентность)", n2, err)
+	}
+
+	// отказ транспорта — error наверх, частичного отката нет
+	f2 := newFakeTransport()
+	f2.rules = append(f2.rules, liveRule{fam: famV4, pref: prefTun, tail: "from 192.168.1.0/24 lookup 5401"})
+	f2.tables[tableKey(famV4, tblTunV4)] = tunSignature
+	f2.failApply = true
+	e2 := testEngine(cfg, f2)
+	if _, err := e2.rollbackRoutes(logs.add); err == nil {
+		t.Error("rollback при отказе транспорта обязан ошибаться (нет частичного отката)")
+	}
+}
+
 // scanNetlinkAddrs: из серии nlmsghdr событие дают только NEWADDR/DELADDR.
 func TestScanNetlinkAddrs(t *testing.T) {
 	hdr := func(t uint16, extra int) []byte {
@@ -762,14 +829,33 @@ func TestScanNetlinkAddrs(t *testing.T) {
 	}
 }
 
-// Env-конфигурация пути ip (лаба с mock-ndmc).
-func TestRouteEngineIPBinFromEnv(t *testing.T) {
-	t.Setenv(envIPBin, "/tmp/fake-lab/ip")
-	e := newRouteEngine(routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block), func(string) string { return "" })
-	if e.ipBin != "/tmp/fake-lab/ip" {
-		t.Errorf("ipBin %q, хочу из env %s", e.ipBin, envIPBin)
+// Выбор транспорта (kgate-017): дефолт (и мусор в env) — netlink; ровно "sh" —
+// легаси-транспорт с путём ip из KGATE_DAEMON_IP_BIN (лаба с mock-ip).
+func TestRouteEngineTransportSelection(t *testing.T) {
+	dummy := func(string) string { return "" }
+	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block)
+
+	// дефолт — netlink: поле 16.12 — Entware busybox ip не умеет table-семантику
+	e := newRouteEngine(cfg, dummy)
+	if _, ok := e.transport.(*netlinkTransport); !ok {
+		t.Errorf("дефолтный транспорт %T, хочу *netlinkTransport", e.transport)
 	}
 	if e.run == nil || e.hotspot == nil || e.watchFn == nil {
 		t.Error("прод-конструктор не поставил seams")
+	}
+	// мусор в env — тоже дефолт (транспорт — цельный выбор)
+	t.Setenv(envTransport, "bogus")
+	if _, ok := newRouteEngine(cfg, dummy).transport.(*netlinkTransport); !ok {
+		t.Error(`не-"sh" env должен давать netlink-транспорт`)
+	}
+	// sh — лаба/легаси
+	t.Setenv(envTransport, "sh")
+	t.Setenv(envIPBin, "/tmp/fake-lab/ip")
+	st, ok := newRouteEngine(cfg, dummy).transport.(*shTransport)
+	if !ok {
+		t.Fatalf("KGATE_DAEMON_TRANSPORT=sh не дал sh-транспорт")
+	}
+	if st.ipBin != "/tmp/fake-lab/ip" {
+		t.Errorf("shTransport.ipBin %q, хочу из env %s", st.ipBin, envIPBin)
 	}
 }

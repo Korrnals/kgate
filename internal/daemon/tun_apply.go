@@ -81,7 +81,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход
 	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
 	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
-	kill := d.killInput(logger, d.shRun)
+	kill := d.killInput(logger, d.discFor())
 	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill))
 	d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
 	// сигнатурная сверка на тик (каскад P1, аналог iptablesOK для DNS-цепочек):
@@ -139,17 +139,27 @@ func killChainSignatureOK(out string, kill ksKill) bool {
 }
 
 // killInput — discovery kill-слоя (b) на тик (kgate-014, ADR-0002 п.6b):
-// WAN-интерфейс из main default route + ndm-fwmark из ip rule prio 100–105
-// (оба семейства; routes.go discover*). Контракт fail-closed: пустой/неопознанный
+// WAN-интерфейс из main default route + ndm-fwmark из правил prio 100–105
+// (оба семейства; routes.go discover*, kgate-017: netlink-структуры вместо
+// листинга `ip rule`). Контракт fail-closed: пустой/неопознанный
 // результат НЕ компенсируется догадкой — исключение остаётся пустым (REJECT
 // без mark-матча накроет и per-device NO-VPN), REJECT при неопознанном WAN
 // не ставится вовсе; каждый вырожденный случай громко логируется один раз
 // на состояние (log-once, паттерн pinWarned), восстановление молчит.
-// run — seam: прод — d.shRun, тесты — фейк.
-func (d *Daemon) killInput(logger func(string), run func(string) string) ksKill {
+// discFor — discovery seam по полю (nil = прод netlinkDiscovery(); тесты
+// подменяют discFn детерминированным ndm-ландшафтом без живого netlink).
+func (d *Daemon) discFor() routeDiscovery {
+	if d.discFn != nil {
+		return d.discFn()
+	}
+	return netlinkDiscovery()
+}
+
+// disc — seam: прод — netlinkDiscovery(), тесты — фейки.
+func (d *Daemon) killInput(logger func(string), disc routeDiscovery) ksKill {
 	k := ksKill{
-		Wan:   discoverWanIface(run, ipBinFor()),
-		Marks: discoverNdmMarks(run, ipBinFor()),
+		Wan:   discoverWanIface(disc),
+		Marks: discoverNdmMarks(disc),
 		// каскад P1: kill-направление слоя (b) действует только при strict —
 		// backup это осознанный ISP-fallback (ADR-0002 п.6)
 		Strict: d.cfg.Tun.KillSwitch != model.KillSwitchBackup,
