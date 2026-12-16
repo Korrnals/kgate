@@ -175,7 +175,7 @@ func killSection(e *scriptEmitter, segs []tunSegmentInput, kill ksKill, bin, cha
 // -D+-I FORWARD: clamp обязан увидеть SYN до терминального ACCEPT (иначе
 // MTU-чёрная дыра), лимиты сохраняют DoS-гард и на utkg-путе. Позиция:
 // -D+-I FORWARD 1 — ПЕРЕД ndm-цепочками, детерминированно (паттерн SBREDIRECT).
-func killswitchScript4(segs []tunSegmentInput, kill ksKill) string {
+func killswitchScript4(segs []tunSegmentInput, kill ksKill, hashlimit bool) string {
 	var e scriptEmitter
 	e.raw(`# KILLSWITCH4 (ADR-0002 п.6b/8): supervisor-гард FORWARD для tun-сегментов:
 # DoS-лимиты (п.8) + kill-направление слоя (b) — REJECT WAN-egress при route-drift.`)
@@ -188,15 +188,21 @@ func killswitchScript4(segs []tunSegmentInput, kill ksKill) string {
 	for _, seg := range sortSegments(segs) {
 		for _, c := range seg.CIDR4s {
 			e.raw("# " + seg.Name + " " + c)
-			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
-				" -p icmp --icmp-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
-				" --hashlimit-burst " + ksIcmpBurst +
-				" --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with " + ksRejectICMP)
-			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
-				" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
-				" --hashlimit-burst " + ksConnBurst +
-				" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask +
-				" --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset")
+			if hashlimit {
+				e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
+					" -p icmp --icmp-type echo-request -m hashlimit --hashlimit-above " + ksIcmpRate +
+					" --hashlimit-burst " + ksIcmpBurst +
+					" --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with " + ksRejectICMP)
+				e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
+					" -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " + ksConnRate +
+					" --hashlimit-burst " + ksConnBurst +
+					" --hashlimit-mode srcip --hashlimit-srcip-mask " + ksConnMask +
+					" --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset")
+			} else {
+				// xt_hashlimit недоступен (capability-проба, поле 16.12): честная
+				// деградация — rate-лимиты пропущены, DoS-гард несёт connlimit.
+				e.raw("# rate-limits skipped: xt_hashlimit unavailable (capability probe)")
+			}
 			e.mut("/opt/sbin/iptables -t filter -A " + ksChain4 + " -s " + c +
 				" -p tcp -m connlimit --connlimit-above " + ksConnCap +
 				" --connlimit-mask " + ksConnMask + " -j REJECT --reject-with tcp-reset")

@@ -944,7 +944,7 @@ func TestKillswitchScript4_TwoSubnets(t *testing.T) {
 		CIDR4s: []string{"192.168.1.0/24", "192.168.9.0/24"},
 		IPv6:   model.IPv6Tunnel, Protocols: "all", Split: model.SplitGeo, RU: model.RUDirect,
 	}
-	script := killswitchScript4([]tunSegmentInput{seg}, ksKillInput())
+	script := killswitchScript4([]tunSegmentInput{seg}, ksKillInput(), true)
 	for _, c := range []string{"192.168.1.0/24", "192.168.9.0/24"} {
 		for _, frag := range []string{
 			"-s " + c + " -p icmp",
@@ -967,7 +967,7 @@ func TestKillswitchScript6_PerSrcIPMask128(t *testing.T) {
 			t.Errorf("KILLSWITCH6 без %q (маска 32 на v6 срезала адрес до /32 — весь сегмент один источник)", frag)
 		}
 	}
-	script4 := killswitchScript4(ksSegs(), ksKillInput())
+	script4 := killswitchScript4(ksSegs(), ksKillInput(), true)
 	if !strings.Contains(script4, "--hashlimit-srcip-mask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
 		t.Error("KILLSWITCH4 потерял v4-маски 32")
 	}

@@ -82,7 +82,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
 	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
 	kill := d.killInput(logger, d.discFor())
-	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill))
+	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
 	d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
 	// сигнатурная сверка на тик (каскад P1, аналог iptablesOK для DNS-цепочек):
 	// живые цепочки обязаны содержать гарды на tun-интерфейсе и — при strict с
@@ -91,7 +91,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// следующем тике (состояние не доверяется до зелёной сигнатуры).
 	if !d.killChainsOK(kill) {
 		d.ksWarnOnce(logger, "sig", "tun: сигнатура KILLSWITCH-цепочек не совпала (снесены/неполны) — пере-apply")
-		d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill))
+		d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
 		d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
 		if !d.killChainsOK(kill) {
 			d.ksWarnOnce(logger, "sig2", "tun: сигнатура KILLSWITCH-цепочек НЕ сошлась после пере-apply — повтор на следующем тике (iptables-модули/цепочки проверит проба M1)")
@@ -114,6 +114,26 @@ func (d *Daemon) applyKillChain(logger func(string), chain, script string) {
 		return
 	}
 	d.ksClearWarn("apply:" + chain)
+}
+
+// capHashlimit — capability-проба xt_hashlimit (sync.Once на жизнь процесса):
+// Entware-iptables на Ultra собран без hashlimit (поле 16.12, probe: «No
+// chain/target/match by that name» на -m hashlimit; REJECT/connlimit/TCPMSS
+// живы). false = killswitchScript4 пропускает rate-лимиты icmp/tcp — честная
+// деградация с маркером в скрипте, DoS-гард несёт connlimit.
+func (d *Daemon) capHashlimit(logger func(string)) bool {
+	d.ksHLOnce.Do(func() {
+		probe := "/opt/sbin/iptables -t filter -N KGHLPROBE 2>/dev/null\n" +
+			"/opt/sbin/iptables -t filter -A KGHLPROBE -p tcp -m hashlimit --hashlimit-above 1/second --hashlimit-burst 1 --hashlimit-mode srcip --hashlimit-name kg_hl_probe -j ACCEPT || echo KGATE_FAIL:hl\n" +
+			"/opt/sbin/iptables -t filter -F KGHLPROBE 2>/dev/null\n" +
+			"/opt/sbin/iptables -t filter -X KGHLPROBE 2>/dev/null\n"
+		ok := !iptablesApplyFailed(d.shRun(probe))
+		d.ksHLok.Store(ok)
+		if !ok {
+			logger("tun: xt_hashlimit недоступен в Entware-iptables (probe) — rate-лимиты icmp/tcp деградированы, DoS-гард несёт connlimit (log-once, кэш на жизнь процесса)")
+		}
+	})
+	return d.ksHLok.Load()
 }
 
 // killChainsOK — сигнатурная сверка kill-цепочек на тик (каскад P1): живой

@@ -231,7 +231,7 @@ func TestKillInput_WanIsTun(t *testing.T) {
 		t.Errorf("WARN не назвал причину tun: %v", logs.lines)
 	}
 	// генератор на таком входе REJECT не строит
-	script := killswitchScript4(ksSegs(), kill)
+	script := killswitchScript4(ksSegs(), kill, true)
 	if strings.Contains(script, "--reject-with "+ksRejectHost4) {
 		t.Error("kill-REJECT построен с aim=tun")
 	}

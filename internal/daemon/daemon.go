@@ -90,6 +90,13 @@ type Daemon struct {
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
+	// ksHLOnce/ksHLok — capability-проба xt_hashlimit один раз за жизнь
+	// процесса (поле 16.12, Ultra: Entware-iptables без hashlimit — вербы
+	// rate-лимитов KGATE_FAIL'или весь kill-батч каждый тик, INPUT-accept
+	// тонул в красном батче). false = rate-лимиты icmp/tcp пропускаются,
+	// DoS-гард несёт connlimit (он жив на этом ядре).
+	ksHLOnce sync.Once
+	ksHLok   atomic.Bool
 	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
 	// gracefulRestore зовёт Stop() (stopping-гейт + mu-wait) ДО
 	// iptables-restore — SIGTERM посреди rebuild не укладывает правила после

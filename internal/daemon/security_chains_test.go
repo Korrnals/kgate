@@ -51,7 +51,7 @@ func assertProbeOnlySilencing(t *testing.T, script, label string, allowFlushProb
 }
 
 func TestKillswitchScript4_Content(t *testing.T) {
-	script := killswitchScript4(ksSegs(), ksKillInput())
+	script := killswitchScript4(ksSegs(), ksKillInput(), true)
 	assertProbeOnlySilencing(t, script, "KILLSWITCH4", false)
 
 	for _, frag := range []string{
@@ -156,7 +156,7 @@ func TestKillswitchScript6_FailFastBlock(t *testing.T) {
 func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 	segs := ksSegs()
 	kill := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}, Strict: true}
-	script := killswitchScript4(segs, kill)
+	script := killswitchScript4(segs, kill, true)
 	for _, mark := range []string{"0x7000000", "0x7100000"} {
 		if !strings.Contains(script, "-m mark ! --mark "+mark) {
 			t.Errorf("марка %s не попала в kill-REJECT", mark)
@@ -174,7 +174,7 @@ func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 
 	// пустой discovery: REJECT-вербы БЕЗ mark-матча (перекроют и NO-VPN —
 	// это и есть fail-closed контракт; WARN у вызывающего, killInput-тест)
-	empty := killswitchScript4(segs, ksKill{Wan: "eth3", Strict: true})
+	empty := killswitchScript4(segs, ksKill{Wan: "eth3", Strict: true}, true)
 	if strings.Contains(empty, "-m mark") {
 		t.Error("пустой discovery дал mark-матч — выдуманное значение недопустимо")
 	}
@@ -189,7 +189,7 @@ func TestKillswitchKill_FwmarkExclusion(t *testing.T) {
 func TestKillswitchKill_WanDegraded(t *testing.T) {
 	segs := ksSegs()
 	for _, kill := range []ksKill{{Wan: "", Strict: true}, {Wan: tunIfaceName, Strict: true}, {Wan: "eth 3", Strict: true}} {
-		script := killswitchScript4(segs, kill)
+		script := killswitchScript4(segs, kill, true)
 		if strings.Contains(script, "--reject-with "+ksRejectHost4) {
 			t.Errorf("Wan=%q: kill-REJECT построен при деградированном aim", kill.Wan)
 		}
@@ -201,7 +201,7 @@ func TestKillswitchKill_WanDegraded(t *testing.T) {
 		}
 	}
 	// деградация kill-слоя не задевает лимитные REJECT (DoS-гард цел)
-	script := killswitchScript4(segs, ksKill{Strict: true})
+	script := killswitchScript4(segs, ksKill{Strict: true}, true)
 	if strings.Contains(script, " -o eth3 -j REJECT") {
 		t.Error("деградированный Wan дал REJECT на WAN")
 	}
@@ -215,7 +215,7 @@ func TestKillswitchKill_WanDegraded(t *testing.T) {
 // генераторы вовсе, генератор не выдумывает сегментов).
 func TestKillswitchKill_EmptySegments(t *testing.T) {
 	for _, script := range []string{
-		killswitchScript4(nil, ksKillInput()),
+		killswitchScript4(nil, ksKillInput(), true),
 		killswitchScript6(nil, ksKillInput()),
 	} {
 		if strings.Contains(script, "-o utkg -j ACCEPT") || strings.Contains(script, " -o eth3 -m mark") {
@@ -229,19 +229,19 @@ func TestKillswitchApplyIdempotent(t *testing.T) {
 	// проб делает повторный shell-apply no-op'ом по созданию/позиции.
 	segs := ksSegs()
 	kill := ksKillInput()
-	if s1, s2 := killswitchScript4(segs, kill), killswitchScript4(segs, kill); s1 != s2 {
+	if s1, s2 := killswitchScript4(segs, kill, true), killswitchScript4(segs, kill, true); s1 != s2 {
 		t.Error("KILLSWITCH4: apply×2 дал разные скрипты")
 	}
 	if s1, s2 := killswitchScript6(segs, kill), killswitchScript6(segs, kill); s1 != s2 {
 		t.Error("KILLSWITCH6: apply×2 дал разные скрипты")
 	}
 	// перегенерация на изменённом порядке сегментов — детерминизм по имени
-	if s1, s2 := killswitchScript4([]tunSegmentInput{segs[1], segs[0]}, kill), killswitchScript4(segs, kill); s1 != s2 {
+	if s1, s2 := killswitchScript4([]tunSegmentInput{segs[1], segs[0]}, kill, true), killswitchScript4(segs, kill, true); s1 != s2 {
 		t.Error("порядок сегментов во входе не должен менять скрипт (sortSegments)")
 	}
 	// порядок марок во входе не должен менять скрипт (markExclusion сортирует)
 	rev := ksKill{Wan: "eth3", Marks: []string{"0x7100000", "0x7000000"}, Strict: true}
-	if s1, s2 := killswitchScript4(segs, rev), killswitchScript4(segs, ksKill{Wan: "eth3", Marks: []string{"0x7000000", "0x7100000"}, Strict: true}); s1 != s2 {
+	if s1, s2 := killswitchScript4(segs, rev, true), killswitchScript4(segs, ksKill{Wan: "eth3", Marks: []string{"0x7000000", "0x7100000"}, Strict: true}, true); s1 != s2 {
 		t.Error("порядок марок во входе не должен менять скрипт")
 	}
 	rm := killswitchRemoveScript()
@@ -265,7 +265,7 @@ func TestKillswitchApplyIdempotent(t *testing.T) {
 // семействах, apply×2 байт-в-байт (идемпотентная перезакладка каждый тик),
 // снятие в remove-скрипте (rollback + downgrade).
 func TestKillswitchInputAccept_DataPath(t *testing.T) {
-	s4 := killswitchScript4(ksSegs(), ksKillInput())
+	s4 := killswitchScript4(ksSegs(), ksKillInput(), true)
 	s6 := killswitchScript6(ksSegs(), ksKillInput())
 	for _, tc := range []struct{ label, script, bin string }{
 		{"KILLSWITCH4", s4, "/opt/sbin/iptables"},
@@ -279,7 +279,7 @@ func TestKillswitchInputAccept_DataPath(t *testing.T) {
 	}
 	// apply×2 — байт-в-байт (детерминизм перезакладки, гейт G2)
 	kill := ksKillInput()
-	if s4 != killswitchScript4(ksSegs(), kill) || s6 != killswitchScript6(ksSegs(), kill) {
+	if s4 != killswitchScript4(ksSegs(), kill, true) || s6 != killswitchScript6(ksSegs(), kill) {
 		t.Error("INPUT-accept: apply×2 дал разные скрипты")
 	}
 	// семейства не перепутаны
@@ -310,5 +310,25 @@ func TestAAAAAutoSleepsAsDeny(t *testing.T) {
 	assertProbeOnlySilencing(t, s, "dns-filter-script", false)
 	if !strings.Contains(s, "-I PREROUTING 1 -j SBREDIRECT") {
 		t.Error("deny-форма (auto спит как deny): позиция 1 PREROUTING потеряна")
+	}
+}
+
+// TestKillswitchScript4_HashlimitDegraded — capability-gate xt_hashlimit
+// (поле 16.12: Entware-iptables без hashlimit, KGATE_FAIL на каждый тик):
+// hashlimit=false обязан убрать rate-лимиты icmp/tcp, СОХРАНИТЬ connlimit
+// (носитель DoS-гарда) и оставить маркер деградации для аудита скрипта.
+func TestKillswitchScript4_HashlimitDegraded(t *testing.T) {
+	script := killswitchScript4(ksSegs(), ksKillInput(), false)
+	if strings.Contains(script, "-m hashlimit") {
+		t.Error("hashlimit=false: rate-лимиты обязаны отсутствовать в скрипте")
+	}
+	if !strings.Contains(script, "-m connlimit") {
+		t.Error("hashlimit=false: connlimit (DoS-гард) обязан остаться")
+	}
+	if !strings.Contains(script, "rate-limits skipped") {
+		t.Error("hashlimit=false: маркер деградации обязан присутствовать в скрипте")
+	}
+	if s1, s2 := killswitchScript4(ksSegs(), ksKillInput(), false), killswitchScript4(ksSegs(), ksKillInput(), false); s1 != s2 {
+		t.Error("деградированный скрипт обязан быть детерминированным")
 	}
 }
