@@ -435,16 +435,18 @@ func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
 
 // entryRestartEngine — рестарт движка с новым server (паттерн
 // applyGeneratedConfig: mgr.restart — SIGKILL по pidfile, чистка, спавн;
-// ошибка старта уйдёт в report ensure() следующего тика). singboxStartedAt
-// обновляется: свежий движок + Proxy0 вниз в окне прогрева = flap-ветка
-// flapSelfHeal (ПОДНЯТЬ), а не adoption «веб-тумблера» (поле-приёмка
-// 2026-11-11: старый startedAt прижал бы туннель вниз после нашего свитча).
-// markSelfToggle — 30s grace от adoption на время рестарта.
+// BUG-S99: recycle верифицируется внутри restart — старый pid → новый живой
+// pid, 1 ретрай; неуспех = громкий лог, а не молчаливый расчёт на ensure()
+// следующего тика). singboxStartedAt обновляется: свежий движок + Proxy0
+// вниз в окне прогрева = flap-ветка flapSelfHeal (ПОДНЯТЬ), а не adoption
+// «веб-тумблера» (поле-приёмка 2026-11-11: старый startedAt прижал бы
+// туннель вниз после нашего свитча). markSelfToggle — 30s grace от
+// adoption на время рестарта.
 func (d *Daemon) entryRestartEngine(logger func(string)) {
 	if d.entryRestartFn != nil {
 		d.entryRestartFn() // тесты: spy без реального спавна
-	} else {
-		d.mgr.restart(d.mgr.procs[0])
+	} else if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
+		logger("entry-failover: сервер переключён, но ПЕРЕЗАПУСК ДВИЖКА НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — супервизор подхватит на следующем тике")
 	}
 	d.singboxStartedAt = d.entryNow()
 	d.markSelfToggle()
