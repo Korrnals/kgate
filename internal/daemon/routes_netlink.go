@@ -116,8 +116,8 @@ func (t *netlinkTransport) tableSignature(fam routeFamily, table string) (string
 		return "", fmt.Errorf("листинг таблицы %d (%s): %w", num, strings.TrimSpace(fam.flag()), err)
 	}
 	for _, r := range rs {
-		if r.Dst != nil {
-			continue // ищем default
+		if r.Dst != nil && !isZeroNet(r.Dst) {
+			continue // ищем default; явный zero-dst — тоже default (наш верб)
 		}
 		switch r.Type {
 		case unix.RTN_UNREACHABLE:
@@ -159,7 +159,7 @@ func (t *netlinkTransport) applyOne(op routeOp) error {
 			return err
 		}
 		if op.table.kind == kindBlock {
-			return netlink.RouteReplace(&netlink.Route{Table: num, Type: unix.RTN_UNREACHABLE})
+			return netlink.RouteReplace(blockReplaceRoute(num, op.table.fam))
 		}
 		// Interface lookup на каждый apply: tun может быть пересоздан sing-box
 		// (новый ifindex); отсутствие utkg — отказ операции (правила не стоят
@@ -168,7 +168,7 @@ func (t *netlinkTransport) applyOne(op routeOp) error {
 		if err != nil {
 			return fmt.Errorf("tun %s: %w", tunIface, err)
 		}
-		return netlink.RouteReplace(&netlink.Route{LinkIndex: link.Attrs().Index, Table: num, Type: unix.RTN_UNICAST})
+		return netlink.RouteReplace(tunReplaceRoute(link.Attrs().Index, num, op.table.fam))
 	case opTableFlush:
 		num, err := tableNum(op.table.table)
 		if err != nil {
@@ -201,6 +201,50 @@ func (t *netlinkTransport) applyOne(op routeOp) error {
 		return netlink.RuleDel(nr)
 	}
 	return fmt.Errorf("неизвестная операция %d", op.kind)
+}
+
+// tunReplaceRoute — Route-верб "default dev utkg table N" (tun-таблицы
+// 5401/5403). Dst — ЯВНЫЙ zero-префикс: vishvananda/netlink отклоняет маршрут
+// без Dst/Src/Gw ("either Dst.IP, Src.IP or Gw must be set" — поле 16.12,
+// live), default через dev без шлюза обязан нести 0.0.0.0/0 (v6: ::/0).
+func tunReplaceRoute(index, table int, fam routeFamily) *netlink.Route {
+	return &netlink.Route{
+		LinkIndex: index,
+		Table:     table,
+		Type:      unix.RTN_UNICAST,
+		Dst:       zeroRouteDst(fam),
+	}
+}
+
+// blockReplaceRoute — Route-верб "unreachable default table N" (block-таблицы
+// kill-switch 5402/5404): RTN_UNREACHABLE на весь префикс нулевой длины —
+// тот же zero-dst-контракт, что и у tun-верба.
+func blockReplaceRoute(table int, fam routeFamily) *netlink.Route {
+	return &netlink.Route{
+		Table: table,
+		Type:  unix.RTN_UNREACHABLE,
+		Dst:   zeroRouteDst(fam),
+	}
+}
+
+// zeroRouteDst — zero-префикс default-маршрута по семейству (0.0.0.0/0 | ::/0).
+func zeroRouteDst(fam routeFamily) *net.IPNet {
+	if fam == famV6 {
+		return &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+	}
+	return &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+}
+
+// isZeroNet — dst покрывает всё адресное пространство семейства (default:
+// nil — dump без RTA_DST — либо явный 0.0.0.0/0 | ::/0). Свёрка таблиц
+// (tableSignature) обязана узнавать default в ОБЕИХ формах: наш верб теперь
+// несёт явный zero-dst.
+func isZeroNet(n *net.IPNet) bool {
+	if n == nil {
+		return true
+	}
+	ones, _ := n.Mask.Size()
+	return n.IP.IsUnspecified() && ones == 0
 }
 
 // TunPresent — LinkByName("utkg"); ретрай появления tun — цикл пересборки
