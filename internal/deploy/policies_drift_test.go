@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,6 +247,27 @@ func TestResolveDriftBulkFlags(t *testing.T) {
 
 // ---- promptDecision: построчные ответы ----
 
+// lineCountingReader отдаёт ПО ОДНОМУ байту и считает отданные '\n':
+// bufio.Scanner при поштучном Read физически не может прочитать дальше
+// текущего токена, поэтому счётчик честно измеряет, сколько строк съел
+// promptDecision (ревью P3-3: поле wantN было мёртвым).
+type lineCountingReader struct {
+	rest string
+	nl   int
+}
+
+func (r *lineCountingReader) Read(p []byte) (int, error) {
+	if len(r.rest) == 0 {
+		return 0, io.EOF
+	}
+	p[0] = r.rest[0]
+	if r.rest[0] == '\n' {
+		r.nl++
+	}
+	r.rest = r.rest[1:]
+	return 1, nil
+}
+
 func TestPromptDecisionAnswers(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -262,11 +284,15 @@ func TestPromptDecisionAnswers(t *testing.T) {
 	}
 	for _, c := range cases {
 		r := New(driftConfig(), false)
-		r.SetPolicyStdin(strings.NewReader(c.stdin), true)
+		in := &lineCountingReader{rest: c.stdin}
+		r.SetPolicyStdin(in, true)
 		var got policyDecision
 		captureStdout(t, func() { got = r.promptDecision(driftRows()[0]) })
 		if got != c.want {
 			t.Fatalf("[%s] решение = %v, want %v", c.name, got, c.want)
+		}
+		if in.nl != c.wantN {
+			t.Fatalf("[%s] съедено строк %d, want %d — опрос не остановлен на первом валидном ответе", c.name, in.nl, c.wantN)
 		}
 	}
 }
@@ -525,6 +551,53 @@ func TestDeployResultFeedsK1NextRun(t *testing.T) {
 	}
 }
 
+// Ревью P3-3: deploy.result протухает после keep-прогона — writeDeployResult
+// перезаписывает файл пустым вердиктом ЭТОГО прогона («последнего деплоя»),
+// и следующий прогон не преследует устаревший K1 (строка возвращается в свой
+// U-класс). Заодно: повторный keep-прогон файл не трогает (flash-износ).
+func TestStaleDeployResultClearedAfterKeepRun(t *testing.T) {
+	cfg := driftConfig()
+	m := newPolicyMock()
+	// U1: kgate записал VPN (baseline), руки перекинули на NO-VPN
+	m.runCfg = "ip hotspot\n    host " + fixtureMAC + " policy NO-VPN\n"
+	m.baseline = `{"devices":{"54:ae:bc:9c:de:bf":"VPN"},"segments":{}}`
+	// и протухший deploy.result от старого прогона
+	m.result = `{"rejected":{"dev:54:ae:bc:9c:de:bf":"error[7405602]: argument parse error"}}`
+
+	r := New(cfg, false)
+	r.ssh = m
+	r.SetPolicyStdin(strings.NewReader(""), false) // non-tty: дрейф = keep
+	out1 := captureStdout(t, func() { r.Policies() })
+	if r.failures != 0 {
+		t.Fatalf("первый прогон с отказами:\n%s", out1)
+	}
+	if !strings.Contains(out1, "K1") {
+		t.Fatalf("ключ из deploy.result не показан K1:\n%s", out1)
+	}
+	if m.result != `{"rejected":{}}` {
+		t.Fatalf("keep-прогон не перезаписал deploy.result пустым вердиктом: %q", m.result)
+	}
+
+	// второй прогон: отказов в «последнем деплое» нет — K1 исчез, строка
+	// честно показывается как U1; пустой вердикт не переписывается повторно
+	r2 := New(cfg, false)
+	r2.ssh = m
+	r2.SetPolicyStdin(strings.NewReader(""), false)
+	out2 := captureStdout(t, func() { r2.Policies() })
+	if r2.failures != 0 {
+		t.Fatalf("второй прогон с отказами:\n%s", out2)
+	}
+	if strings.Contains(out2, "K1") || strings.Contains(out2, "отклонён ndm") {
+		t.Fatalf("протухший K1 преследует оператора:\n%s", out2)
+	}
+	if !strings.Contains(out2, "U1 ручное изменение") {
+		t.Fatalf("строка не показана своим U1-классом:\n%s", out2)
+	}
+	if m.result != `{"rejected":{}}` {
+		t.Fatalf("второй прогон перезаписал неизменный deploy.result: %q", m.result)
+	}
+}
+
 // ---- UB: baseline отсутствует → keep по умолчанию, WARN, без перезаписи ----
 
 func TestUnknownBaselineKeepsAndWarns(t *testing.T) {
@@ -591,6 +664,38 @@ func TestNextBaseline(t *testing.T) {
 	}
 	if _, still := out.Segments["Old"]; still {
 		t.Fatalf("выпавший из декларации ключ должен уйти из baseline: %+v", out.Segments)
+	}
+}
+
+// Ревью P3-R3 (stage-level): рукописный mixed-case MAC в baseline-JSON
+// канонизируется при чтении — классификация работает с lower-ключом, а свип
+// после успешного apply записывает файл БЕЗ верхнерегистрового призрака
+// (которого иначе свип не обновлял бы, и он жил бы в baseline вечно).
+func TestMixedCaseBaselineMACNormalized(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.Policies = model.Policies{
+		Devices: []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "NO-VPN"}}, // декларация изменилась
+	}
+	m := newPolicyMock()
+	m.runCfg = "ip hotspot\n    host " + fixtureMAC + " policy VPN\n" // живое = что kgate записало
+	m.baseline = `{"devices":{"54:AE:BC:9C:DE:BF":"VPN"},"segments":{}}`
+
+	r := New(cfg, false)
+	r.ssh = m
+	out := captureStdout(t, func() { r.Policies() })
+	if r.failures != 0 {
+		t.Fatalf("прогон с отказами:\n%s", out)
+	}
+	// классификация увидела lower-двойника: C1 (живое = baseline), тихий apply
+	if !containsCmd(m.verbCalls, "ndmc -c 'ip hotspot host "+fixtureMAC+" policy NO-VPN'") {
+		t.Fatalf("mixed-case baseline не классифицирован C1: %v\n%s", m.verbCalls, out)
+	}
+	// в перезаписанном baseline один lower-ключ, верхний призрак исчез
+	if !strings.Contains(m.baseline, `"54:ae:bc:9c:de:bf":"NO-VPN"`) {
+		t.Fatalf("свип не записал lower-ключ: %s", m.baseline)
+	}
+	if strings.Contains(m.baseline, "54:AE") {
+		t.Fatalf("верхнерегистровый призрак остался в baseline: %s", m.baseline)
 	}
 }
 

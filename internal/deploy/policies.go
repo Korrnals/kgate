@@ -514,9 +514,15 @@ func ndmcSaveFailed(out string) bool {
 	return strings.Contains(o, "system failed") || strings.Contains(o, "error")
 }
 
+// verbReasonLimit — предел причины в рунах (не байтах): байтовая обрезка
+// s[:157] рвала UTF-8-руну посередине (ревью P3-6) — в deploy.result попадал
+// бы невалидный байтовый хвост.
+const verbReasonLimit = 160
+
 // trimVerbReason — вербальная причина отказа для deploy.result/K1: вывод
-// ndmc чистится от ANSI и сжимается до одной строки ограниченной длины —
-// файл читается человеком в дифф-таблице.
+// ndmc чистится от ANSI и сжимается до одной строки ограниченной длины (в
+// рунах; rune-safe обрезка — ревью P3-6) — файл читается человеком в
+// дифф-таблице.
 func trimVerbReason(out string, err error) string {
 	s := strings.Join(strings.Fields(policy.StripANSI(out)), " ")
 	if s == "" && err != nil {
@@ -525,8 +531,8 @@ func trimVerbReason(out string, err error) string {
 	if s == "" {
 		s = "верб отклонён (без вербального вывода)"
 	}
-	if len(s) > 160 {
-		s = s[:157] + "..."
+	if runes := []rune(s); len(runes) > verbReasonLimit {
+		s = string(runes[:verbReasonLimit-3]) + "..."
 	}
 	return s
 }

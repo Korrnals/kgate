@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"kgate/internal/bindings"
 	"kgate/internal/model"
@@ -281,8 +282,12 @@ func TestPoliciesValidate(t *testing.T) {
 		{"bad enum segment", model.Policies{Segments: map[string]string{"Home": "DIRECT"}}, `разрешены VPN|NO-VPN`},
 		{"bad enum device", model.Policies{Devices: []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "vpn"}}}, `разрешены VPN|NO-VPN`},
 		{"bad mac", model.Policies{Devices: []model.DevicePolicy{{MAC: "nope", Policy: "VPN"}}}, "не похож на MAC"},
-		{"empty segment", model.Policies{Segments: map[string]string{"": "VPN"}}, "пустое или содержит"},
-		{"quote in segment", model.Policies{Segments: map[string]string{`Home"; rm -rf /`: "VPN"}}, "пустое или содержит"},
+		{"empty segment", model.Policies{Segments: map[string]string{"": "VPN"}}, "не ndm-токен"},
+		{"quote in segment", model.Policies{Segments: map[string]string{`Home"; rm -rf /`: "VPN"}}, "не ndm-токен"},
+		// ревью P3-R1: единый токен-барьер с baseline — имена вне [A-Za-z0-9_-]
+		// отвергаются на декларации, а не после записи в baseline
+		{"dot in segment", model.Policies{Segments: map[string]string{"Home.wifi": "VPN"}}, "не ndm-токен"},
+		{"cyrillic segment", model.Policies{Segments: map[string]string{"Дом": "VPN"}}, "не ndm-токен"},
 	}
 	for _, c := range cases {
 		err := c.p.Validate()
@@ -295,6 +300,11 @@ func TestPoliciesValidate(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 			t.Fatalf("%s: err = %v, want содержащий %q", c.name, err, c.wantErr)
 		}
+	}
+	// tun.segments — те же имена сегментов, тот же барьер (ревью P3-R1).
+	tun := model.TunConfig{Segments: []string{"Дом"}}
+	if err := tun.Validate(); err == nil || !strings.Contains(err.Error(), "не ndm-токен") {
+		t.Fatalf("tun: кириллическое имя сегмента принято: %v", err)
 	}
 }
 
@@ -397,4 +407,21 @@ func TestTrimVerbReason(t *testing.T) {
 	if got := trimVerbReason(long, nil); len(got) != 160 {
 		t.Fatalf("длинная причина не обрезана: %d", len(got))
 	}
+	// rune-safe обрезка (ревью P3-6): кириллица (2 байта/руна) не рвётся
+	// посередине — результат валидный UTF-8 ровно из 160 рун с хвостом "..."
+	cyr := strings.Repeat("х", 300) // 600 байт, 300 рун
+	got := trimVerbReason(cyr, nil)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != verbReasonLimit || !strings.HasSuffix(got, "...") {
+		t.Fatalf("рун-обрезка сломана: рун %d, валидный UTF-8: %v, хвост %q",
+			utf8.RuneCountInString(got), utf8.ValidString(got), tail(got, 5))
+	}
+}
+
+// tail — последние n рун строки (сообщение об ошибке теста).
+func tail(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[len(r)-n:])
 }
