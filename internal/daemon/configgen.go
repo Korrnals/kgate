@@ -194,18 +194,18 @@ func singboxDNSType(proto string) string {
 }
 
 // dnsTLSBlock — tls-опции dot/doh-сервера: server_name из sni (пусто =
-// host), SPKI-пин владельца → certificate_public_key_pin. insecure всегда
-// false: это ПРОД-конфиг резолвера, не проба (проба в dnsprobe — туда где
-// reachability-семантика).
+// host). SPKI-пин НЕ рендерится: sing-box 1.14.4 (new dns server format)
+// отвергает certificate_public_key_pin в tls-суб-объекте dns.servers
+// (M1 field-verified 16.12 — строгий json decode); защиту даёт
+// CA-chain validation (ТСПУ не имеет валидного серта cloudflare-dns.com).
+// SPKI-пин остаётся в ndm-плече (dns-proxy tls upstream — ndm принял) и в
+// пробах (dnsprobe trust-on-pin). insecure всегда false: ПРОД-конфиг.
 func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 	sn := up.SNI
 	if sn == "" {
 		sn = host
 	}
 	tls := map[string]any{"enabled": true, "insecure": false, "server_name": sn}
-	if up.SPKI != "" {
-		tls["certificate_public_key_pin"] = []string{up.SPKI}
-	}
 	return tls
 }
 

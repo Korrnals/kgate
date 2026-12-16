@@ -92,7 +92,10 @@ func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
 	}
 }
 
-// SPKI-пин владельца попадает в certificate_public_key_pin.
+// SPKI-пин НЕ попадает в sing-box dns-блок: 1.14.4 (new dns server format)
+// отвергает certificate_public_key_pin в tls-суб-объекте (M1 field-verified
+// 16.12 — строгий json decode); защиту даёт CA-chain validation, пин живёт
+// в ndm-плече и пробах.
 func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 	skel := testSkeleton(t)
 	pin := "uU0nuZNNPilLq1R3-BuOoqiSxPvDk2KqEmp6XcXoeD0="
@@ -102,8 +105,11 @@ func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 		t.Fatalf("генерация: %v", err)
 	}
 	servers, _, _ := genDNSView(t, out)
-	if len(servers) != 1 || len(servers[0].TLS.SPKIPins) != 1 || servers[0].TLS.SPKIPins[0] != pin {
-		t.Fatalf("spki pin не попал в tls-блок: %+v", servers)
+	if len(servers) != 1 || len(servers[0].TLS.SPKIPins) != 0 {
+		t.Fatalf("certificate_public_key_pin не должен рендериться (1.14.4 unknown field): %+v", servers)
+	}
+	if !servers[0].TLS.Enabled || servers[0].TLS.Insecure || servers[0].TLS.ServerName != "1.1.1.1" {
+		t.Fatalf("tls-блок потерял server_name/enabled: %+v", servers[0].TLS)
 	}
 }
 
