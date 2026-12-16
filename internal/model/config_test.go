@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"kgate/internal/policy"
 )
 
@@ -492,6 +494,11 @@ func TestStrictSchemaErrors(t *testing.T) {
 		{"cyrillic segment name", "policies:\n  segments:\n    Дом: VPN\n", "validate", "не ndm-токен"},
 		{"object-form dot segment", "policies:\n  segments:\n    Home.v2:\n      policy: VPN\n", "validate", "не ndm-токен"},
 		{"unsafe tun name not token", "tun:\n  segments:\n    - \"Home.v2\"\n", "validate", "не ndm-токен"},
+		// entry_failover (поле 15.12/16.12): charset-барьер токена — шелл-метасимволы
+		// и host:port-формы отвергаются на границе конфига
+		{"shell in entry token", "tun:\n  entry_failover:\n    - \"a$(reboot).x\"\n", "validate", "не IP/hostname-токен"},
+		{"colon in entry token", "tun:\n  entry_failover:\n    - \"1.2.3.4:4443\"\n", "validate", "не IP/hostname-токен"},
+		{"dup entry", "tun:\n  entry_failover:\n    - 1.2.3.4\n    - 1.2.3.4\n", "validate", "дважды"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -773,5 +780,83 @@ func TestValidateUnknownAAAAViaEnv(t *testing.T) {
 		t.Fatal("неизвестный dns.aaaa из env обязан отклонять полный Validate")
 	} else if !strings.Contains(err.Error(), "sometimes") {
 		t.Errorf("ошибка не называет значение: %v", err)
+	}
+}
+
+// ---- tun.entry_failover (поле 15.12/16.12: авто-фейловер hy2-входа) ----
+
+// Токен входа — charset-барьер: IP/hostname-форма, шелл-метасимволы и
+// host:port-формы отвергаются на границе конфига (fail-loud), не на рантайме
+// демона перед правкой живого конфига.
+func TestTunEntryFailover_Declaration(t *testing.T) {
+	body := "tun:\n  entry_failover:\n    - cdn.srwx.app\n    - 45.147.176.185\n"
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("декларация с entry_failover должна разбираться: %v", err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("валидные IP/hostname-токены отвергнуты: %v", err)
+	}
+	want := []string{"cdn.srwx.app", "45.147.176.185"}
+	if len(c.Tun.EntryFailover) != 2 || c.Tun.EntryFailover[0] != want[0] || c.Tun.EntryFailover[1] != want[1] {
+		t.Fatalf("порядок списка (он же приоритет) потерян: %v", c.Tun.EntryFailover)
+	}
+	// round-trip: marshal возвращает то же поле
+	b, err := yaml.Marshal(&c.Tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "entry_failover:") {
+		t.Fatalf("marshal потерял entry_failover: %s", b)
+	}
+}
+
+// Байт-в-байт совместимость: секции tun нет (или пуста) — поле отсутствует и
+// в структуре, и в yaml-рендере; fillDefaults в entry_failover не пишет.
+func TestTunEntryFailover_Absent_IsOffAndOmitted(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Tun.EntryFailover) != 0 {
+		t.Fatalf("легаси-конфиг обязан иметь пустой EntryFailover, получено %v", c.Tun.EntryFailover)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("легаси-конфиг обязан проходить валидацию: %v", err)
+	}
+	b, err := yaml.Marshal(&c.Tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "entry_failover") {
+		t.Fatalf("omitempty нарушен — пустая секция рендерит entry_failover: %s", b)
+	}
+	// и у kill_switch-дефолта поле не появляется (fillDefaults не трогает список)
+	b, err = yaml.Marshal(c.Tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "entry_failover") {
+		t.Fatalf("fillDefaults пишет в entry_failover — байт-в-байт совместимость сломана: %s", b)
+	}
+}
+
+func TestValidEntryToken(t *testing.T) {
+	ok := []string{"cdn.srwx.app", "45.147.176.185", "a.b", "My-Host1.example", "1.2.3.4"}
+	bad := []string{"", ".a", "a.", "-a", "a-", "a..b", "1.2.3.4:4443", "a b",
+		"a;reboot", "a$(x)", "a`x", "a|x", "a\"x", "a\\x", "a'x", "[1::2]", "a\nb"}
+	for _, s := range ok {
+		if !ValidEntryToken(s) {
+			t.Errorf("ValidEntryToken(%q) = false, хочу true", s)
+		}
+	}
+	for _, s := range bad {
+		if ValidEntryToken(s) {
+			t.Errorf("ValidEntryToken(%q) = true, хочу false", s)
+		}
 	}
 }
