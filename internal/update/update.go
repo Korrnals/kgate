@@ -365,14 +365,20 @@ func Run(appVersion string) int {
 	if _, err := os.Stat("/opt/etc/init.d/S99kgate"); err == nil {
 		fmt.Println("перезапускаю S99kgate (туннель поднимется автоматически за ~30-60с)…")
 		// stop+start вместо restart: у S99, установленного старыми версиями kgate,
-		// restart-кейса нет — self-update обязан работать с любым установленным скриптом
+		// restart-кейса нет — self-update обязан работать с любым установленным
+		// скриптом. &&-дисциплина (каскад wave-3 Security N4 + Design F5):
+		// прежняя «;»-цепочка глотала честный rc stop (BUG-S99: stop rc!=0 =
+		// смерть не подтверждена) и рапортовала «обновлено» при старом бинаре.
+		// Провал пишется в kgate-boot.log — stdout detached-процесса после
+		// выхода update никто не читает; success-след ложится в boot.log сам
+		// (verified-литералы start).
 		cmd := exec.Command("/bin/sh", "-c",
-			"/opt/etc/init.d/S99kgate stop; sleep 1; /opt/etc/init.d/S99kgate start")
+			`if /opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; }; then exit 0; else echo "update: перезапуск НЕ ПОДТВЕРЖДЁН (stop/start rc!=0) — обновлённый бинарник НЕ активен, сделай S99kgate restart вручную (детали: kgate-boot.log)" >> /opt/var/log/kgate-boot.log; exit 1; fi`)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
 			fmt.Println("WARN: перезапуск не запущен — сделай вручную:", err)
 		} else {
-			fmt.Println("kgate обновлён, сервис перезапускается.")
+			fmt.Println("kgate обновлён, сервис перезапускается (вердикт перезапуска — в kgate-boot.log).")
 		}
 	} else {
 		fmt.Println("новая версия установлена; перезапусти сервис/процесс вручную (на этом хосте S99kgate нет).")
