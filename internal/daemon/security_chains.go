@@ -63,15 +63,15 @@ import (
 // NDP (icmp6 133–136) link-local и не форвардится, лимит его не задевает
 // по построению.
 const (
-	ksIcmpRate    = "30/second" // flood-вектор echo-request per-srcip
-	ksIcmpBurst   = "10"
-	ksConnRate    = "120/minute" // новых конн на источник (hashlimit)
-	ksConnBurst   = "40"
-	ksConnCap     = "256" // одновременных TCP-конн на источник (connlimit)
-	ksConnMask    = "32"  // per-srcip v4
-	ksConnMask6   = "128" // per-srcip v6 (каскад P2: маска 32 на v6-адресе срезала адрес до /32 — весь сегмент считался одним источником)
-	ksChain4      = "KILLSWITCH4"
-	ksChain6      = "KILLSWITCH6"
+	ksIcmpRate  = "30/second" // flood-вектор echo-request per-srcip
+	ksIcmpBurst = "10"
+	ksConnRate  = "120/minute" // новых конн на источник (hashlimit)
+	ksConnBurst = "40"
+	ksConnCap   = "256" // одновременных TCP-конн на источник (connlimit)
+	ksConnMask  = "32"  // per-srcip v4
+	ksConnMask6 = "128" // per-srcip v6 (каскад P2: маска 32 на v6-адресе срезала адрес до /32 — весь сегмент считался одним источником)
+	ksChain4    = "KILLSWITCH4"
+	ksChain6    = "KILLSWITCH6"
 	// Тело INPUT-accept tun data-path (поле 16.12, M1): без порта — слушатель
 	// system-стека эфемерный; тот же spec служит признаком призрака в
 	// листинге INPUT downgrade-пути (routes.go downgradeKillChains).
