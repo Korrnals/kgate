@@ -13,10 +13,14 @@ kgate update
 бинарника (tmp + rename). На роутере дополнительно перезапускает `S99kgate` —
 туннель опустится на ~30-60 с и поднимется сам (boot_autoup).
 
-## ⬆️ Обновление пакетное (opkg-фид)
+## ⬆️ Обновление пакетное (.ipk из Releases)
+
+Скачайте новый `.ipk` и поставьте его поверх установленной версии:
 
 ```sh
-opkg update && opkg upgrade kgate
+cd /tmp
+wget https://github.com/Korrnals/kgate/releases/download/v<ver>/kgate_<ver>-1_aarch64-3.10.ipk
+opkg install ./kgate_<ver>-1_aarch64-3.10.ipk
 /opt/etc/init.d/S99kgate status
 ```
 

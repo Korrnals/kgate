@@ -52,7 +52,7 @@ kgate deploy             # стек на роутер: бинари, конфи�
 > `~/.local/bin`; `config create` — `~/.kgate/kgate.yaml` и печатает путь.
 
 Пошагово — [docs/admin/install.md](docs/admin/install.md). Другие пути
-(opkg-фид на роутер, из исходников) —
+(вручную из Releases, из исходников) —
 [docs/admin/alternatives-install.md](docs/admin/alternatives-install.md);
 подготовка роутера и носителя — [docs/admin/preparation.md](docs/admin/preparation.md).
 
@@ -72,12 +72,11 @@ docs/
 │   ├── preparation.md               — 🧰 подготовка роутера и носителя Entware
 │   ├── requirements.md              — 📋 требования и совместимость
 │   ├── install.md                   — установка: основной путь (CLI → config create → deploy)
-│   ├── alternatives-install.md      — альтернативы: opkg-фид, вручную, из исходников
+│   ├── alternatives-install.md      — альтернативы: вручную из Releases, из исходников
 │   ├── configuration.md             — kgate.yaml + критичные поля sing-box
 │   ├── segments-and-policies.md     — ⚠️ сегменты ndm: грабли №1
 │   ├── operations.md                — эксплуатация и диагностика
 │   ├── releases.md                  — обновление, откат, верификация артефактов
-│   ├── opkg-feed.md                 — 📦 opkg-фид: подключение и публикация
 │   ├── uninstall.md                 — 🔴 удаление и очищение
 │   └── alternatives-uninstall.md    — удаление без CLI, полное очищение
 │
@@ -175,7 +174,7 @@ make install-cli       # CLI в ~/.local/bin
 ├── main.go                    — единая точка входа (serve + client + deployer)
 ├── scripts/
 │   ├── build-ipk.sh           — сборка самодостаточного Entware .ipk
-│   ├── build-feed.sh          — индекс opkg-фида (Packages / Packages.gz)
+│   ├── build-feed.sh          — индекс пакетов для opkg (Packages / Packages.gz)
 │   └── install.sh             — one-liner установка CLI с ноутбука
 ├── examples/                  — вендоренные материалы для пакета:
 │   ├── S99kgate               — init-скрипт демона

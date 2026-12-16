@@ -1,8 +1,9 @@
 # Администрирование · Альтернативные пути установки
 
 > Основной путь (CLI → `config create` → `deploy`) — в
-> [install.md](install.md). Здесь — opkg-фид, ручная установка из Releases и
-> нюансы каждого пути. База роутера: [preparation.md](preparation.md).
+> [install.md](install.md). Здесь — установка пакета `.ipk` из Releases
+> (или голых бинарей) и из исходников, плюс нюансы каждого пути. База
+> роутера: [preparation.md](preparation.md).
 
 > [!IMPORTANT]
 > Пакет (`.ipk`) ставит **файлы стека**: бинари `kgate` и `sing-box`,
@@ -11,27 +12,7 @@
 > деплойер (`kgate deploy`) либо ручной прогон ndm-скрипта (шаг в путях
 > ниже).
 
-## 🅰 opkg-фид
-
-Всё — на роутере по ssh. Быстро, обновления через `opkg upgrade`.
-
-```sh
-opkg install wget-ssl libustream-ssl uclient-fetch   # SSL-транспорт для opkg (фид по https)
-echo "src/gz kgate https://korrnals.github.io/kgate/" >> /opt/etc/opkg.conf
-opkg update
-opkg install kgate
-```
-
-Пакет самодостаточен: внутри `kgate` + `sing-box` + init-скрипт +
-`ndm-commands.sh` + rulesets. Зависимости (`iptables`, `openssh-server`)
-opkg подтянет автоматически. При первом запуске `postinst` создаст живые
-конфиги из шаблонов `.example` и подскажет следующий шаг.
-
-CLI на ноутбук (управление `kgate status/toggle/…` через mTLS) ставится
-отдельно — тем же однострочником из [install.md](install.md); тумблер
-доступен и из веб-интерфейса роутера, без CLI.
-
-### Настройка после установки (фид)
+## ⚙️ Настройка после установки пакета
 
 1. **sing-box конфиг** — замените плейсхолдеры реальными параметрами вашего
    hysteria2-сервера:
@@ -69,16 +50,24 @@ CLI на ноутбук (управление `kgate status/toggle/…` чере
 
 ### Обновление пакета
 
-```sh
-opkg update && opkg upgrade kgate
-/opt/etc/init.d/S99kgate status
-```
+Скачайте свежий `.ipk` из Releases и поставьте поверх установленной
+версии (`opkg install ./kgate_<ver>-…ipk`), затем проверьте сервис
+(`/opt/etc/init.d/S99kgate status`). Подробности — [releases.md](releases.md).
 
-## 🅱 вручную из GitHub Releases
+CLI на ноутбук (управление `kgate status/toggle/…` через mTLS) ставится
+отдельно — тем же однострочником из [install.md](install.md); тумблер
+доступен и из веб-интерфейса роутера, без CLI.
+
+## 🅰 вручную из GitHub Releases
 
 Репозиторий и релизы публичны — токены не нужны.
 
-### 🅱1 · готовый `.ipk`
+Пакет самодостаточен: внутри `kgate` + `sing-box` + init-скрипт +
+`ndm-commands.sh` + rulesets. Зависимости (`iptables`, `openssh-server`)
+opkg подтянет из репозиториев Entware. При первом запуске `postinst`
+создаст живые конфиги из шаблонов `.example` и подскажет следующий шаг.
+
+### 🅰1 · готовый `.ipk`
 
 С роутера:
 
@@ -96,9 +85,10 @@ scp kgate_1.5.0-1_aarch64-3.10.ipk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 'opkg install /tmp/kgate_1.5.0-1_aarch64-3.10.ipk'
 ```
 
-После установки — те же шаги настройки, что для фида (см. выше).
+После установки — шаги из раздела «Настройка после установки пакета»
+(выше).
 
-### 🅱2 · голые бинари
+### 🅰2 · голые бинари
 
 Когда пакет ставить нельзя — раскладка руками. `kgate` скачивается из
 артефактов релиза, `sing-box` — изнутри того же `.ipk` (архив `data.tar.gz`):
@@ -140,9 +130,10 @@ CA-файл — запасной пул корневых сертификато�
 opkg install wget-ssl libustream-ssl uclient-fetch iptables openssh-server
 ```
 
-После раскладки — те же шаги настройки, что для фида (см. выше).
+После раскладки — шаги из раздела «Настройка после установки пакета»
+(выше).
 
-## 🅲 из исходников (для разработчиков)
+## 🅱 из исходников (для разработчиков)
 
 ```bash
 git clone https://github.com/Korrnals/kgate.git && cd kgate
@@ -152,7 +143,7 @@ make build && ./kgate deploy -c kgate.yaml
 ./kgate verify                                      # всё зелёное — готово
 ```
 
-## 🅳 mipsel legacy (KN-1810 и др. MT7621-поколение) — экспериментально
+## 🅲 mipsel legacy (KN-1810 и др. MT7621-поколение) — экспериментально
 
 Официальная поддержка — только aarch64 (см. [requirements.md](requirements.md));
 ниже — рабочий путь для старого mipsle-железа, обкатанный на KN-1810
@@ -168,7 +159,8 @@ scp dist/kgate_*_mipsel-3.4.ipk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 'opkg install /tmp/kgate_*_mipsel-3.4.ipk'
 ```
 
-Настройка после установки — та же, что для фида (шаги 1–4 выше); ndm-скрипт:
+Настройка после установки — раздел «Настройка после установки пакета»
+(шаги 1–4 выше); ndm-скрипт:
 
 ```sh
 KGATE_SERVER_IP=203.0.113.10 sh /opt/etc/ndm-commands.sh
@@ -176,8 +168,6 @@ KGATE_SERVER_IP=203.0.113.10 sh /opt/etc/ndm-commands.sh
 
 Варианты:
 
-- **opkg-фид для mipsel**: `ARCH_FILTER=mipsel-3.4 scripts/build-feed.sh dist feed-mipsel`
-  — индекс и пакеты публикуются рядом с aarch64-фидом (каталогом);
 - **деплойер**: `scripts/deploy-keenetic.sh` — собирает mipsle-стек
   (kgate на go1.24.13 + движок) и прогоняет штатный CLI-deploy (полный путь,
   включая mTLS-серты и ndm-стадию с верификацией Proxy0);
@@ -197,5 +187,4 @@ standby-дефолт) входят в общий ndm-commands.sh.
 - [install.md](install.md) — основной путь установки
 - [uninstall.md](uninstall.md) — удаление ([альтернативные сценарии](alternatives-uninstall.md))
 - [preparation.md](preparation.md) — подготовка роутера и носителя Entware
-- [opkg-feed.md](opkg-feed.md) — как устроен фид
 - [releases.md](releases.md) — артефакты, подписи, откат

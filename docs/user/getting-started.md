@@ -10,8 +10,9 @@ kgate config create      # конфиг + редактор: host, server_ip, ssh
 kgate deploy
 ```
 
-Пошагово — [install.md](../admin/install.md). Пакетный путь на роутер
-(opkg-фид) — [alternatives-install.md](../admin/alternatives-install.md);
+Пошагово — [install.md](../admin/install.md). Пакетная установка на роутер
+вручную (`.ipk` из Releases) —
+[alternatives-install.md](../admin/alternatives-install.md);
 подготовка роутера — [preparation.md](../admin/preparation.md).
 
 После установки заменить плейсхолдеры (`203.0.113.10`, `hy2.example.com`,
@@ -62,7 +63,7 @@ kgate verify
 
 ## 👉 См. также
 
-- [install.md](../admin/install.md) — установка: фид, вручную или деплойером
+- [install.md](../admin/install.md) — установка: вручную или деплойером
 - [day-to-day.md](day-to-day.md) — повседневное управление
 - [ru-exit.md](ru-exit.md) — режим анонимизации поверх тумблера
 - [glossary.md](../glossary.md) — тумблер, туннель, движок

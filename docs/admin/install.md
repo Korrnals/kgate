@@ -2,7 +2,7 @@
 
 > 🟢 Один рекомендуемый путь из коробки: **CLI на ноутбук → `kgate config
 > create` → `kgate deploy`** — утилита сама поставит весь стек на роутер по
-> ssh. Другие способы (opkg-фид, вручную из Releases) — в
+> ssh. Другие способы (вручную из Releases, из исходников) — в
 > [alternatives-install.md](alternatives-install.md). База роутера:
 > [preparation.md](preparation.md) — Entware в `/opt`, aarch64, ssh.
 
@@ -180,7 +180,7 @@ chmod 0600 /etc/kgate/sing-box/config.json /etc/kgate/server.key /etc/kgate/clie
 
 ## 👉 См. также
 
-- [alternatives-install.md](alternatives-install.md) — opkg-фид, вручную из Releases
+- [alternatives-install.md](alternatives-install.md) — вручную из Releases, из исходников
 - [preparation.md](preparation.md) — подготовка роутера и носителя Entware
 - [configuration.md](configuration.md) — плейсхолдеры, `KGATE_*`, критичные поля sing-box
 - [operations.md](operations.md) — эксплуатация, диагностика boot-лога
