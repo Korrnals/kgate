@@ -153,6 +153,18 @@ type IPv6Policy struct {
 	Mode string `yaml:"mode,omitempty"` // block|tunnel, "" = block (fillDefaults)
 }
 
+// Границы MTU tun-интерфейса (TunConfig.MTU).
+const (
+	// TunDefaultMTU — MTU по умолчанию (= сегодняшнее поведение байт-в-байт).
+	// daemon/configgen.tunMTU обязан совпадать (регресс-пин в configgen-тесте).
+	TunDefaultMTU = 1500
+	// tunMinMTU — минимальный IP-MTU: любой хост обязан принимать IP-пакет
+	// до 68 байт целиком (RFC 791 §3.2).
+	tunMinMTU = 68
+	// tunMaxMTU — максимум поля IP total length (16 бит).
+	tunMaxMTU = 65535
+)
+
 // TunConfig — секция tun (ADR-0002 п. 5–6): спящая семантика — поля парсятся
 // и валидируются, поведение включается слайсом tun data-path (kgate-008/009).
 type TunConfig struct {
@@ -162,6 +174,12 @@ type TunConfig struct {
 	// KillSwitch — поведение при смерти туннеля: strict (fail-closed) | backup
 	// (правило 8000 → ISP-таблица ndm; утечка домашнего IP документируется).
 	KillSwitch string `yaml:"kill_switch,omitempty"`
+	// MTU — MTU tun-интерфейса utkg, байт. 0/не задано = TunDefaultMTU 1500
+	// (fillDefaults — поведение байт-в-байт). Поле 16.12 (Ultra arm64,
+	// подготовка 1G-тарифа): MTU 9000 — меньше пакетов → меньше per-packet
+	// overhead на ARM; едит через configgen (ручная правка живого config.json
+	// откатывается демоном-регенератором за секунды). Диапазон — Validate.
+	MTU int `yaml:"mtu,omitempty"`
 }
 
 // Policies — секция policies в kgate.yaml. Ключ сегмента — ndm-имя интерфейса
@@ -477,7 +495,9 @@ func (p *Policies) Validate() error {
 	return nil
 }
 
-// Validate проверяет секцию tun: enum kill_switch и имена сегментов — тем же
+// Validate проверяет секцию tun: enum kill_switch, диапазон mtu (68..65535;
+// 0 = «не задано» — дефолт расставит fillDefaults, поэтому допустим и здесь:
+// метод зовут и на рукопостроенных структурах) и имена сегментов — тем же
 // ndm-токен-барьером, что и policies.segments (единый барьер, ревью P3-R1) —
 // без дубликатов.
 func (t *TunConfig) Validate() error {
@@ -485,6 +505,9 @@ func (t *TunConfig) Validate() error {
 	case "", KillSwitchStrict, KillSwitchBackup:
 	default:
 		return fmt.Errorf("tun.kill_switch: %q — разрешены strict|backup", t.KillSwitch)
+	}
+	if t.MTU != 0 && (t.MTU < tunMinMTU || t.MTU > tunMaxMTU) {
+		return fmt.Errorf("tun.mtu: %d — вне %d..%d (68 — минимальный IP-MTU по RFC 791; 0/не задано = дефолт %d)", t.MTU, tunMinMTU, tunMaxMTU, TunDefaultMTU)
 	}
 	seen := map[string]bool{}
 	for i, seg := range t.Segments {
@@ -994,6 +1017,9 @@ func (c *Config) fillDefaults() {
 	}
 	if c.Tun.KillSwitch == "" {
 		c.Tun.KillSwitch = KillSwitchStrict
+	}
+	if c.Tun.MTU == 0 {
+		c.Tun.MTU = TunDefaultMTU
 	}
 }
 

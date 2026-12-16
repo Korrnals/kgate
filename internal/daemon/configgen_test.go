@@ -100,7 +100,7 @@ func ruleIndex(v tunConfigView, match func(tunRule) bool) int {
 
 func TestBuildTunConfig_LegacyByteForByte(t *testing.T) {
 	skel := testSkeleton(t)
-	out, err := buildTunSingBoxConfig(skel, nil)
+	out, err := buildTunSingBoxConfig(skel, nil, tunMTU)
 	if err != nil {
 		t.Fatalf("легаси-путь вернул ошибку: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestBuildTunConfig_LegacyByteForByte(t *testing.T) {
 }
 
 func TestBuildTunConfig_TunSkeleton(t *testing.T) {
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestBuildTunConfig_TunSkeleton(t *testing.T) {
 				t.Error("auto_route = true — ратифицировано false (ADR-0002 п.5)")
 			}
 			if in.MTU != tunMTU {
-				t.Errorf("mtu = %d, хочу %d", in.MTU, tunMTU)
+				t.Errorf("mtu = %d, хочу %d (дефолт рендера при tunMTU)", in.MTU, tunMTU)
 			}
 			if len(in.Address) != 2 || in.Address[0] != tunInetAddress4 || in.Address[1] != "fd5a:1f:5401::1/126" {
 				t.Errorf("address = %v, хочу [%s fd5a:1f:5401::1/126] (ULA ратифицирован)", in.Address, tunInetAddress4)
@@ -166,10 +166,51 @@ func TestBuildTunConfig_TunSkeleton(t *testing.T) {
 	}
 }
 
+// --- поле 16.12: tun.mtu — рендер из декларации (эксперимент 9000) --------
+
+// tunMTUOf — MTU tun-инбаунда сгенерированного конфига.
+func tunMTUOf(t *testing.T, out []byte) int {
+	t.Helper()
+	v := unmarshalGen(t, out)
+	for _, in := range v.Inbounds {
+		if in.Type == "tun" {
+			return in.MTU
+		}
+	}
+	t.Fatal("tun-инбаунд не сгенерирован")
+	return 0
+}
+
+func TestBuildTunConfig_MTUFromDeclaration(t *testing.T) {
+	seg := []tunSegmentInput{baseSeg()}
+	// явная декларация 9000 (эксперимент Ultra arm64) рендерится в инбаунд
+	out, err := buildTunSingBoxConfig(testSkeleton(t), seg, 9000)
+	if err != nil {
+		t.Fatalf("генерация mtu 9000: %v", err)
+	}
+	if got := tunMTUOf(t, out); got != 9000 {
+		t.Errorf("mtu = %d, хочу 9000 (декларация tun.mtu)", got)
+	}
+	// 0 (легаси: поле не задано/пусто после fillDefaults) → дефолт 1500,
+	// поведение байт-в-байт как сегодня
+	out, err = buildTunSingBoxConfig(testSkeleton(t), seg, 0)
+	if err != nil {
+		t.Fatalf("генерация mtu 0: %v", err)
+	}
+	if got := tunMTUOf(t, out); got != tunMTU {
+		t.Errorf("mtu = %d, хочу дефолт %d (легаси байт-в-байт)", got, tunMTU)
+	}
+	// дрифт-пин: константа рендера = константа модели (двойной источник
+	// истины дефолта 1500 — расхождение = тихая смена поведения)
+	if tunMTU != model.TunDefaultMTU {
+		t.Errorf("tunMTU(рендер) = %d ≠ model.TunDefaultMTU = %d", tunMTU, model.TunDefaultMTU)
+	}
+}
+
 func TestBuildTunConfig_TCPSegmentNetworkRules(t *testing.T) {
 	seg := baseSeg()
 	seg.Protocols = model.ProtocolsTCP // split geo, ru direct — дефолт
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -223,7 +264,7 @@ func TestBuildTunConfig_TCPSegmentNetworkRules(t *testing.T) {
 func TestBuildTunConfig_RUTunnelNoGeoRulesForRU(t *testing.T) {
 	seg := baseSeg()
 	seg.RU = model.RUTunnel
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -250,7 +291,7 @@ func TestBuildTunConfig_SplitOffNoGeoRules(t *testing.T) {
 	seg := baseSeg()
 	seg.Split = model.SplitOff
 	seg.Protocols = model.ProtocolsTCP
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -282,7 +323,7 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 		MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.1.50",
 		Protocols: "all", Split: "geo", RU: model.RUTunnel, // оверрайд: RU-узел через туннель
 	}}
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -304,12 +345,12 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 
 func TestBuildTunConfig_IdempotentRebuild(t *testing.T) {
 	segs := []tunSegmentInput{baseSeg()}
-	gen1, err := buildTunSingBoxConfig(testSkeleton(t), segs)
+	gen1, err := buildTunSingBoxConfig(testSkeleton(t), segs, tunMTU)
 	if err != nil {
 		t.Fatalf("первая генерация: %v", err)
 	}
 	// пересборка ИЗ сгенерированного (тик за тиком на живом роутере)
-	gen2, err := buildTunSingBoxConfig(gen1, segs)
+	gen2, err := buildTunSingBoxConfig(gen1, segs, tunMTU)
 	if err != nil {
 		t.Fatalf("перегенерация из сгенерированного: %v", err)
 	}
@@ -319,12 +360,12 @@ func TestBuildTunConfig_IdempotentRebuild(t *testing.T) {
 }
 
 func TestBuildTunConfig_FailClosed(t *testing.T) {
-	if _, err := buildTunSingBoxConfig([]byte("{broken"), []tunSegmentInput{baseSeg()}); err == nil {
+	if _, err := buildTunSingBoxConfig([]byte("{broken"), []tunSegmentInput{baseSeg()}, tunMTU); err == nil {
 		t.Error("битый скелет обязан дать ошибку")
 	}
 	bad := map[string]any{"route": map[string]any{}}
 	b, _ := json.Marshal(bad)
-	if _, err := buildTunSingBoxConfig(b, []tunSegmentInput{baseSeg()}); err == nil {
+	if _, err := buildTunSingBoxConfig(b, []tunSegmentInput{baseSeg()}, tunMTU); err == nil {
 		t.Error("скелет без rule_set обязан дать ошибку (geo-правила не собираются)")
 	}
 	seg := baseSeg()
@@ -336,14 +377,14 @@ func TestBuildTunConfig_FailClosed(t *testing.T) {
 	})
 	// скелет с ПОЛНЫМ набором rule_set: ошибка обязана прийти именно от
 	// пустой подсети, а не от отсутствующего тега
-	if _, err := buildTunSingBoxConfig(b2, []tunSegmentInput{seg}); err == nil {
+	if _, err := buildTunSingBoxConfig(b2, []tunSegmentInput{seg}, tunMTU); err == nil {
 		t.Error("сегмент без v4-подсети обязан дать ошибку (fail-closed)")
 	} else if !strings.Contains(err.Error(), "без v4-подсети") {
 		t.Errorf("ошибка не называет причину (v4-подсеть): %v", err)
 	}
 	seg2 := baseSeg()
 	seg2.Iface = ""
-	if _, err := buildTunSingBoxConfig(b2, []tunSegmentInput{seg2}); err == nil {
+	if _, err := buildTunSingBoxConfig(b2, []tunSegmentInput{seg2}, tunMTU); err == nil {
 		t.Error("сегмент без ndm-id моста обязан дать ошибку (v6 fail-fast не строится)")
 	} else if !strings.Contains(err.Error(), "моста") {
 		t.Errorf("ошибка не называет причину (мост): %v", err)
@@ -574,7 +615,7 @@ func TestResolveTunSegments_MultiSubnet(t *testing.T) {
 	if len(segs) != 1 || len(segs[0].CIDR4s) != 2 {
 		t.Fatalf("CIDR4s = %v, хочу обе подсети", segs[0].CIDR4s)
 	}
-	out, err := buildTunSingBoxConfig(testSkeleton(t), segs)
+	out, err := buildTunSingBoxConfig(testSkeleton(t), segs, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -612,7 +653,7 @@ func TestApplyGeneratedConfig_SwapAndRestart(t *testing.T) {
 	d, cfgPath := tunApplyDaemon(t, "/bin/true") // check-проба: exit 0
 	var lines []string
 	cur, _ := os.ReadFile(cfgPath)
-	gen, err := buildTunSingBoxConfig(cur, []tunSegmentInput{baseSeg()})
+	gen, err := buildTunSingBoxConfig(cur, []tunSegmentInput{baseSeg()}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
