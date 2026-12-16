@@ -213,7 +213,7 @@ func TestEntryProbeEndpoints_FailoverToSecondBind(t *testing.T) {
 // Тик-уровень: LAN-bind жив, локальный мёртв — ни одной ложной деградации
 // за 5 пробных шагов, свитчей нет (инфра-классификация P2 + перебор P1).
 func TestEntryFailover_SecondBindAlive_NoFalseDegradation(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := dead.URL
 	dead.Close()
@@ -318,7 +318,7 @@ func TestEntryProbeEndpoints_ReFallbackWhenCachedDies(t *testing.T) {
 // ---- state machine: порог, круг, cooldown, stick-to-working ----
 
 func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	d.pins = map[string]string{} // сверка пинов уже шла (syncServerPin), пина нет
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	for i := 0; i < 2; i++ { // две неудачи — порога нет
@@ -331,10 +331,10 @@ func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 	if *h.restarts != 1 {
 		t.Fatalf("после 3 неудач хочу 1 рестарт, есть %d", *h.restarts)
 	}
-	if got := entryServer(t, h.cfgPath); got != "45.147.176.185" {
-		t.Fatalf("server после свитча = %q, хочу 45.147.176.185", got)
+	if got := entryServer(t, h.cfgPath); got != "198.51.100.10" {
+		t.Fatalf("server после свитча = %q, хочу 198.51.100.10", got)
 	}
-	if !h.logs.has("деградировал (3 таймаутов)") || !h.logs.has("переключаю на 45.147.176.185") {
+	if !h.logs.has("деградировал (3 таймаутов)") || !h.logs.has("переключаю на 198.51.100.10") {
 		t.Fatalf("нет громкого лога деградации/свитча: %v", h.logs.lines)
 	}
 	if !h.logs.has("нет route-pin") {
@@ -343,7 +343,7 @@ func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 }
 
 func TestEntryFailover_GreenResetsCounter_AwaitGreenLog(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	fail := true
 	scriptProbe(d, func() (int, []byte, error) {
 		if fail {
@@ -374,11 +374,11 @@ func TestEntryFailover_GreenResetsCounter_AwaitGreenLog(t *testing.T) {
 }
 
 func TestEntryFailover_CooldownGate(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185", "203.0.113.10")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10", "203.0.113.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
-	h.step(d) // fails=3 → свитч на 45.147.176.185
+	h.step(d) // fails=3 → свитч на 198.51.100.10
 	if *h.restarts != 1 {
 		t.Fatalf("хочу 1 рестарт, есть %d", *h.restarts)
 	}
@@ -402,22 +402,22 @@ func TestEntryFailover_CooldownGate(t *testing.T) {
 }
 
 func TestEntryFailover_CircularRotation_Wraps(t *testing.T) {
-	d, h := entryFODriver(t, "203.0.113.10", "176.109.101.84", "45.147.176.185", "203.0.113.10")
+	d, h := entryFODriver(t, "203.0.113.10", "203.0.113.20", "198.51.100.10", "203.0.113.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d)
 	h.step(d)
 	h.step(d) // 203.0.113.10 (позиция 2) → next = (2+1)%3 = 0 — обертка круга
-	if got := entryServer(t, h.cfgPath); got != "176.109.101.84" {
-		t.Fatalf("server = %q, хочу 176.109.101.84 (обертка круга)", got)
+	if got := entryServer(t, h.cfgPath); got != "203.0.113.20" {
+		t.Fatalf("server = %q, хочу 203.0.113.20 (обертка круга)", got)
 	}
 }
 
 func TestEntryFailover_StickToWorking_NoAutoReturn(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d)
 	h.step(d)
-	h.step(d) // свитч на 45.147.176.185
+	h.step(d) // свитч на 198.51.100.10
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	for i := 0; i < 20; i++ { // новый вход живёт — сколько угодно тиков
 		h.step(d)
@@ -425,7 +425,7 @@ func TestEntryFailover_StickToWorking_NoAutoReturn(t *testing.T) {
 	if *h.restarts != 1 {
 		t.Fatalf("stick-to-working нарушен: рестартов %d (авто-возврата на первый нет)", *h.restarts)
 	}
-	if got := entryServer(t, h.cfgPath); got != "45.147.176.185" {
+	if got := entryServer(t, h.cfgPath); got != "198.51.100.10" {
 		t.Fatalf("server откатился на %q — авто-возврат запрещён осознанно", got)
 	}
 }
@@ -453,7 +453,7 @@ func TestEntryFailover_InfraFailures_FreezeCounter_WarnOnce(t *testing.T) {
 	}
 	for _, tc := range infraCases {
 		t.Run(tc.name, func(t *testing.T) {
-			d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+			d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 			scriptProbe(d, tc.out)
 			for i := 0; i < 4; i++ {
 				h.step(d)
@@ -474,7 +474,7 @@ func TestEntryFailover_InfraFailures_FreezeCounter_WarnOnce(t *testing.T) {
 // Заморозка ≠ сброс и ≠ инкремент: fail,fail,infra,fail — свитч ровно на
 // четвёртом шаге (reset сделал бы его 5-м несостоявшимся, ++ — на инфра-шаге).
 func TestEntryFailover_InfraFreeze_NotResetNotIncrement(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	infra := false
 	scriptProbe(d, func() (int, []byte, error) {
 		if infra {
@@ -502,7 +502,7 @@ func TestEntryFailover_InfraFreeze_NotResetNotIncrement(t *testing.T) {
 // Зелёная проба пере-вооружает инфра-WARN: следующий инфра-эпизод WARN-ит
 // заново (log-once — per эпизод, не per жизнь процесса).
 func TestEntryFailover_InfraWarn_ReArmsAfterGreen(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	infra := false
 	scriptProbe(d, func() (int, []byte, error) {
 		if infra {
@@ -529,7 +529,7 @@ func TestEntryFailover_InfraWarn_ReArmsAfterGreen(t *testing.T) {
 // ---- гейты: выключенная фича, движок, intent, деплой, неопознанный вход ----
 
 func TestEntryFailover_EmptyList_ZeroActivity(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84") // список пуст — фича выключена
+	d, h := entryFODriver(t, "203.0.113.20") // список пуст — фича выключена
 	before, err := os.ReadFile(h.cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +550,7 @@ func TestEntryFailover_EmptyList_ZeroActivity(t *testing.T) {
 }
 
 func TestEntryFailover_SingleEntry_InertWarn(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "cdn.srwx.app")
+	d, h := entryFODriver(t, "203.0.113.20", "cdn.srwx.app")
 	h.step(d)
 	if *h.probeN != 0 || *h.restarts != 0 {
 		t.Fatal("один вход = фича инертна")
@@ -566,7 +566,7 @@ func TestEntryFailover_SingleEntry_InertWarn(t *testing.T) {
 }
 
 func TestEntryFailover_EngineDead_NoProbe(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	d.entryAliveFn = func() bool { return false } // движок мёртв целиком — зона супервизора
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	for i := 0; i < 10; i++ {
@@ -578,7 +578,7 @@ func TestEntryFailover_EngineDead_NoProbe(t *testing.T) {
 }
 
 func TestEntryFailover_IntentDown_ResetsCounter(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
@@ -599,7 +599,7 @@ func TestEntryFailover_IntentDown_ResetsCounter(t *testing.T) {
 }
 
 func TestEntryFailover_CurrentNotInList_InertWarn(t *testing.T) {
-	d, h := entryFODriver(t, "198.51.100.7", "cdn.srwx.app", "45.147.176.185")
+	d, h := entryFODriver(t, "198.51.100.7", "cdn.srwx.app", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	h.step(d)
 	if *h.probeN != 0 {
@@ -611,9 +611,9 @@ func TestEntryFailover_CurrentNotInList_InertWarn(t *testing.T) {
 }
 
 func TestEntryFailover_NoHy2Outbound_Warn(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	// подписочный merge: hy2-out переименован — outbound не опознан
-	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub-proxy","server":"176.109.101.84","server_port":443}],"route":{"final":"sub-proxy"}}`
+	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub-proxy","server":"203.0.113.20","server_port":443}],"route":{"final":"sub-proxy"}}`
 	if err := os.WriteFile(h.cfgPath, []byte(skel), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -632,14 +632,14 @@ func TestEntryFailover_NoHy2Outbound_Warn(t *testing.T) {
 func TestEntryRewrite_TokenLevelAndBytePreserving(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	orig := "{\n  \"outbounds\": [\n    {\"type\": \"hysteria2\", \"tag\": \"hy2-out\", \"server\": \"176.109.101.84\", \"server_port\": 443, \"password\": \"field-password\"},\n    {\"type\": \"direct\", \"tag\": \"direct\"}\n  ]\n}\n"
+	orig := "{\n  \"outbounds\": [\n    {\"type\": \"hysteria2\", \"tag\": \"hy2-out\", \"server\": \"203.0.113.20\", \"server_port\": 443, \"password\": \"field-password\"},\n    {\"type\": \"direct\", \"tag\": \"direct\"}\n  ]\n}\n"
 	if err := os.WriteFile(path, []byte(orig), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &model.Config{}
 	cfg.Daemon.SingBoxConfig = path
 	d := &Daemon{cfg: cfg}
-	n, err := d.entryRewriteServer("176.109.101.84", "45.147.176.185")
+	n, err := d.entryRewriteServer("203.0.113.20", "198.51.100.10")
 	if err != nil {
 		t.Fatalf("правка не удалась: %v", err)
 	}
@@ -650,7 +650,7 @@ func TestEntryRewrite_TokenLevelAndBytePreserving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.Replace(orig, `"server": "176.109.101.84"`, `"server": "45.147.176.185"`, 1)
+	want := strings.Replace(orig, `"server": "203.0.113.20"`, `"server": "198.51.100.10"`, 1)
 	if string(b) != want {
 		t.Fatalf("правка не точечная:\n got: %s\nwant: %s", b, want)
 	}
@@ -665,19 +665,19 @@ func TestEntryRewrite_TokenLevelAndBytePreserving(t *testing.T) {
 func TestEntryRewrite_HandSpacedForm_Matches(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	orig := "{\"outbounds\":[{\"type\":\"hysteria2\",\"tag\":\"hy2-out\",\"server\":\"176.109.101.84\",\"server_port\":443}]}\n"
+	orig := "{\"outbounds\":[{\"type\":\"hysteria2\",\"tag\":\"hy2-out\",\"server\":\"203.0.113.20\",\"server_port\":443}]}\n"
 	if err := os.WriteFile(path, []byte(orig), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &model.Config{}
 	cfg.Daemon.SingBoxConfig = path
 	d := &Daemon{cfg: cfg}
-	n, err := d.entryRewriteServer("176.109.101.84", "45.147.176.185")
+	n, err := d.entryRewriteServer("203.0.113.20", "198.51.100.10")
 	if err != nil || n != 1 {
 		t.Fatalf("рукописный spacing должен матчиться: n=%d err=%v", n, err)
 	}
 	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), `"server": "45.147.176.185"`) {
+	if !strings.Contains(string(b), `"server": "198.51.100.10"`) {
 		t.Fatalf("замена не canonical-формой: %s", b)
 	}
 }
@@ -685,14 +685,14 @@ func TestEntryRewrite_HandSpacedForm_Matches(t *testing.T) {
 func TestEntryRewrite_MultipleOutboundsSameServer_AllSwitched(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	orig := "{\n  \"outbounds\": [\n    {\"type\": \"hysteria2\", \"tag\": \"hy2-out\", \"server\": \"176.109.101.84\"},\n    {\"type\": \"hysteria2\", \"tag\": \"sub-a\", \"server\": \"176.109.101.84\"}\n  ]\n}\n"
+	orig := "{\n  \"outbounds\": [\n    {\"type\": \"hysteria2\", \"tag\": \"hy2-out\", \"server\": \"203.0.113.20\"},\n    {\"type\": \"hysteria2\", \"tag\": \"sub-a\", \"server\": \"203.0.113.20\"}\n  ]\n}\n"
 	if err := os.WriteFile(path, []byte(orig), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &model.Config{}
 	cfg.Daemon.SingBoxConfig = path
 	d := &Daemon{cfg: cfg}
-	n, err := d.entryRewriteServer("176.109.101.84", "45.147.176.185")
+	n, err := d.entryRewriteServer("203.0.113.20", "198.51.100.10")
 	if err != nil || n != 2 {
 		t.Fatalf("оба outbound'а на мёртвом входе обязаны переключиться: n=%d err=%v", n, err)
 	}
@@ -709,7 +709,7 @@ func TestEntryRewrite_FailLoud_NoToken_NoCharset(t *testing.T) {
 	cfg.Daemon.SingBoxConfig = path
 	d := &Daemon{cfg: cfg}
 	// (1) токена нет — fail-loud, файл не тронут
-	if _, err := d.entryRewriteServer("999.999.999.999", "45.147.176.185"); err == nil {
+	if _, err := d.entryRewriteServer("999.999.999.999", "198.51.100.10"); err == nil {
 		t.Fatal("отсутствие токена обязано дать ошибку")
 	}
 	b1, _ := os.ReadFile(path)
@@ -720,7 +720,7 @@ func TestEntryRewrite_FailLoud_NoToken_NoCharset(t *testing.T) {
 	if _, err := d.entryRewriteServer("10.0.0.1", `x"; evil`); err == nil {
 		t.Fatal("charset-барьер обязан отвергнуть токен next с кавычкой")
 	}
-	if _, err := d.entryRewriteServer(`10.0.0.1"`, "45.147.176.185"); err == nil {
+	if _, err := d.entryRewriteServer(`10.0.0.1"`, "198.51.100.10"); err == nil {
 		t.Fatal("charset-барьер обязан отвергнуть токен old с кавычкой")
 	}
 	b2, _ := os.ReadFile(path)
@@ -735,7 +735,7 @@ func TestEntryRewrite_FailLoud_NoToken_NoCharset(t *testing.T) {
 // ---- пин-покрытие (WARN, не трогая пины syncServerPin) ----
 
 func TestEntryFailover_PinCoverageWarn(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	// (1) пинов ещё нет (syncServerPin не начинал сверку) — проверка молчит
 	h.step(d)
@@ -755,7 +755,7 @@ func TestEntryFailover_PinCoverageWarn(t *testing.T) {
 		t.Fatal("WARN про пин не log-once")
 	}
 	// (3) пин появился — WARN замолкает
-	d.pins["176.109.101.84"] = "176.109.101.84"
+	d.pins["203.0.113.20"] = "203.0.113.20"
 	d.entryFOState().started = false
 	h.step(d)
 	if h.logs.count("нет route-pin") != n {
@@ -772,7 +772,7 @@ func TestEntryFailover_PinCoverageWarn(t *testing.T) {
 // ---- деплой-гейт: окно деплоя сбрасывает счётчик (рестарты легитимны) ----
 
 func TestEntryFailover_DeployWindow_ResetsCounter(t *testing.T) {
-	d, h := entryFODriver(t, "176.109.101.84", "176.109.101.84", "45.147.176.185")
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
 	h.step(d) // fails=1
 	h.step(d) // fails=2
@@ -806,7 +806,7 @@ func TestConfiggen_PreservesSwitchedServerOnRegeneration(t *testing.T) {
 	skel := `{
   "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 1080}],
   "outbounds": [
-    {"type": "hysteria2", "tag": "hy2-out", "server": "45.147.176.185", "server_port": 443, "password": "field-password"},
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443, "password": "field-password"},
     {"type": "direct", "tag": "direct"}
   ],
   "route": {"final": "hy2-out", "rules": [{"action": "sniff"}]}
@@ -844,7 +844,7 @@ func TestConfiggen_PreservesSwitchedServerOnRegeneration(t *testing.T) {
 	if hy2 == nil {
 		t.Fatal("hy2-out потерян при регенерации")
 	}
-	if hy2.Server != "45.147.176.185" {
+	if hy2.Server != "198.51.100.10" {
 		t.Fatalf("регенерация ОТКАТИЛА server свитча на %q — фейловер не переживёт tunTick", hy2.Server)
 	}
 	if hy2.Password != "field-password" {

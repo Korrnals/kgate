@@ -864,7 +864,7 @@ func TestValidateUnknownAAAAViaEnv(t *testing.T) {
 // host:port-формы отвергаются на границе конфига (fail-loud), не на рантайме
 // демона перед правкой живого конфига.
 func TestTunEntryFailover_Declaration(t *testing.T) {
-	body := "tun:\n  entry_failover:\n    - cdn.srwx.app\n    - 45.147.176.185\n"
+	body := "tun:\n  entry_failover:\n    - cdn.srwx.app\n    - 198.51.100.10\n"
 	path := filepath.Join(t.TempDir(), "kgate.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -876,7 +876,7 @@ func TestTunEntryFailover_Declaration(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("валидные IP/hostname-токены отвергнуты: %v", err)
 	}
-	want := []string{"cdn.srwx.app", "45.147.176.185"}
+	want := []string{"cdn.srwx.app", "198.51.100.10"}
 	if len(c.Tun.EntryFailover) != 2 || c.Tun.EntryFailover[0] != want[0] || c.Tun.EntryFailover[1] != want[1] {
 		t.Fatalf("порядок списка (он же приоритет) потерян: %v", c.Tun.EntryFailover)
 	}
@@ -921,7 +921,7 @@ func TestTunEntryFailover_Absent_IsOffAndOmitted(t *testing.T) {
 }
 
 func TestValidEntryToken(t *testing.T) {
-	ok := []string{"cdn.srwx.app", "45.147.176.185", "a.b", "My-Host1.example", "1.2.3.4"}
+	ok := []string{"cdn.srwx.app", "198.51.100.10", "a.b", "My-Host1.example", "1.2.3.4"}
 	bad := []string{"", ".a", "a.", "-a", "a-", "a..b", "1.2.3.4:4443", "a b",
 		"a;reboot", "a$(x)", "a`x", "a|x", "a\"x", "a\\x", "a'x", "[1::2]", "a\nb"}
 	for _, s := range ok {
