@@ -407,6 +407,9 @@ func (m *procManager) aliveRead(p *proc) bool {
 }
 
 func (m *procManager) start(p *proc) error {
+	if spawnHook != nil {
+		spawnHook() // seam тестов (BUG-S99 wave-2): счётчик спавнов restart-цикла
+	}
 	logf, err := os.OpenFile(p.logfile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return err

@@ -219,14 +219,26 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		logger("entry-failover: ОШИБКА правки конфига — свитч не выполнен, повтор на следующей пробе: " + err.Error())
 		return
 	}
-	d.entryRestartEngine(logger)
+	if err := d.entryRestartEngine(logger); err != nil {
+		// честный вердикт «НЕ ПОДТВЕРЖДЁН» уже залогирован entryRestartEngine;
+		// свитч НЕ фиксируется: lastSwitch/fails/awaitGreen не тронуты —
+		// cooldown не израсходован на несостоявшийся свитч, проба повторится
+		// по своему циклу
+		return
+	}
+	// recycle подтверждён: свежий движок + Proxy0 вниз в окне прогрева =
+	// flap-ветка flapSelfHeal (ПОДНЯТЬ), а не adoption «веб-тумблера»
+	// (поле-приёмка 2026-11-11: старый startedAt прижал бы туннель вниз после
+	// нашего свитча); markSelfToggle — 30s grace от adoption на время рестарта
+	d.singboxStartedAt = d.entryNow()
+	d.markSelfToggle()
 	fo.lastSwitch = d.entryNow()
 	fo.fails = 0
 	fo.awaitGreen = true
 	fo.clearWarn("degraded")
 	fo.clearWarn("cooldown")
 	d.entryPinCoverage(logger, next) // WARN если пина на новый вход нет (syncServerPin запинит на ближайшем тике)
-	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен, зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
+	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
 }
 
 // entryFOState — ленивая инициализация состояния (без локов: обращения
@@ -435,21 +447,28 @@ func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
 
 // entryRestartEngine — рестарт движка с новым server (паттерн
 // applyGeneratedConfig: mgr.restart — SIGKILL по pidfile, чистка, спавн;
-// BUG-S99: recycle верифицируется внутри restart — старый pid → новый живой
-// pid, 1 ретрай; неуспех = громкий лог, а не молчаливый расчёт на ensure()
-// следующего тика). singboxStartedAt обновляется: свежий движок + Proxy0
-// вниз в окне прогрева = flap-ветка flapSelfHeal (ПОДНЯТЬ), а не adoption
-// «веб-тумблера» (поле-приёмка 2026-11-11: старый startedAt прижал бы
-// туннель вниз после нашего свитча). markSelfToggle — 30s grace от
-// adoption на время рестарта.
-func (d *Daemon) entryRestartEngine(logger func(string)) {
+// BUG-S99 wave-2: recycle верифицируется внутри restart — старый pid →
+// новый живой pid, 1 ретрай; неуспех = error вызывающему + громкий лог
+// ЗДЕСЬ, а не молчаливый расчёт на ensure() следующего тика).
+// singboxStartedAt/markSelfToggle обновляет ВЫЗЫВАЮЩИЙ и только при успехе
+// (cascade wave-2 P2: при провале startedAt остаётся от предыдущего спавна).
+// Хрупкость контракта startedAt при отложенном ensure (каскад P3-заметка):
+// если рестарт провалился, ensure() следующего тика поднимает движок ПОЗЖЕ —
+// до того тика startedAt ссылается на старый (уже мёртвый) спавн, и
+// flapSelfHeal может увидеть «старый startedAt + Proxy0 вниз» и поднять
+// Proxy0 раньше реального движка. markSelfToggle на провале НАМЕРЕННО не
+// ставится: свитча не было — чужие тумблер-перевороты в это окно адоптить
+// нельзя (grace 30s существует только вокруг реального рестарта).
+func (d *Daemon) entryRestartEngine(logger func(string)) error {
 	if d.entryRestartFn != nil {
 		d.entryRestartFn() // тесты: spy без реального спавна
-	} else if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
-		logger("entry-failover: сервер переключён, но ПЕРЕЗАПУСК ДВИЖКА НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — супервизор подхватит на следующем тике")
+		return nil
 	}
-	d.singboxStartedAt = d.entryNow()
-	d.markSelfToggle()
+	if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
+		logger("entry-failover: сервер переключён в конфиге, но ПЕРЕЗАПУСК ДВИЖКА НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — свитч не фиксируется, проба повторится")
+		return err
+	}
+	return nil
 }
 
 // entryPinCoverage — WARN, если на вход нет route-pin (не трогая пины — их
