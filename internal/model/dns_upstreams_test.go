@@ -108,7 +108,7 @@ func TestDNSUpstreamVerbs(t *testing.T) {
 			"dot:1.1.1.1:853", "dns-proxy tls upstream 1.1.1.1 853", "no dns-proxy tls upstream 1.1.1.1 853"},
 		{DNSUpstream{Server: "1.1.1.1", Proto: DNSProtoDOT, Port: 8853, SNI: "dns.google", SPKI: "aaaa", On: "eth3"},
 			"dot:1.1.1.1:8853",
-			"dns-proxy tls upstream 1.1.1.1 8853 sni dns.google spki aaaa on eth3",
+			"dns-proxy tls upstream 1.1.1.1 8853 sni dns.google spki aaaa",
 			"no dns-proxy tls upstream 1.1.1.1 8853"},
 		{DNSUpstream{Server: "https://dns.google/dns-query", Proto: DNSProtoDOH},
 			"doh:https://dns.google/dns-query",
@@ -116,7 +116,7 @@ func TestDNSUpstreamVerbs(t *testing.T) {
 			"no dns-proxy https upstream https://dns.google/dns-query"},
 		{DNSUpstream{Server: "https://dns.google/dns-query", Proto: DNSProtoDOH, Format: "dnsm", On: "eth3"},
 			"doh:https://dns.google/dns-query",
-			"dns-proxy https upstream https://dns.google/dns-query format dnsm on eth3",
+			"dns-proxy https upstream https://dns.google/dns-query format dnsm",
 			"no dns-proxy https upstream https://dns.google/dns-query"},
 	}
 	for i, c := range cases {
@@ -128,6 +128,32 @@ func TestDNSUpstreamVerbs(t *testing.T) {
 		}
 		if c.up.RemoveVerb() != c.noverb {
 			t.Fatalf("[%d] RemoveVerb: got %q want %q", i, c.up.RemoveVerb(), c.noverb)
+		}
+	}
+}
+
+// Поле-факт 16.12 (живой ndm 5.01.C): глобальный `dns-proxy tls/https
+// upstream` ключ `on <iface>` НЕ принимает (`… spki X on eth3` = argument
+// parse error[7405602]; тот же верб без on = success, проба пошаговая).
+// AddVerb обязан рендерить глобальные вербы БЕЗ on-клаузы; поле On
+// декларации остаётся probe-hint-ом (см. DNSUpstream).
+func TestDNSUpstreamVerbsOnNotRendered(t *testing.T) {
+	cases := []struct {
+		name string
+		up   DNSUpstream
+	}{
+		{"dot", DNSUpstream{Server: "1.1.1.1", Proto: DNSProtoDOT,
+			SNI: "cloudflare-dns.com", SPKI: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", On: "eth3"}},
+		{"doh", DNSUpstream{Server: "https://cloudflare-dns.com/dns-query",
+			Proto: DNSProtoDOH, SNI: "cloudflare-dns.com", On: "eth3"}},
+	}
+	for _, c := range cases {
+		v := c.up.AddVerb()
+		if strings.Contains(v, " on ") {
+			t.Fatalf("%s: глобальный верб с on-клаузой ndm 5.01.C отвергает: %q", c.name, v)
+		}
+		if c.up.On != "eth3" {
+			t.Fatalf("%s: поле On декларации не должно затираться генератором", c.name)
 		}
 	}
 }

@@ -6,8 +6,12 @@
 //
 // Семейства вербов (truth table kgate-015, CLI 5.0 Ultra разд. 3.23.9–3.23.13):
 //   - udp: `ip name-server <ip>`;
-//   - dot: `dns-proxy tls upstream <addr> <port> [sni …] [spki …] [on …]`;
+//   - dot: `dns-proxy tls upstream <addr> <port> [sni …] [spki …]`;
 //   - doh: `dns-proxy https upstream <url> [format …] …`.
+//
+// Ключ `on <iface>` в глобальные tls/https upstream НЕ рендерится: ndm
+// 5.01.C отвергает форму (argument parse error[7405602], поле 16.12);
+// поле On декларации парсится как probe-hint (см. model.DNSUpstream).
 //
 // Стадия ставит декларацию ДО первого раунда монитора (daemon стартует в
 // стадии services): декларативная база в ndm раньше autonomous remediation.

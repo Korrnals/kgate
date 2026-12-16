@@ -73,7 +73,9 @@ func TestDNSUpstreamsPlan_AllMissing(t *testing.T) {
 	plan := DNSUpstreamsPlan("", upstreamsFixture())
 	cmds := dnsVerbsCmds(plan)
 	want := []string{
-		"dns-proxy tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= on eth3",
+		// поле-факт 16.12: on у глобального tls upstream ndm 5.01.C отвергает —
+		// верб без on-клаузы, поле On декларации остаётся probe-hint-ом
+		"dns-proxy tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 		"dns-proxy https upstream https://dns.google/dns-query",
 		"ip name-server 77.88.8.8",
 	}
