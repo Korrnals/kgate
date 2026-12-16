@@ -1,0 +1,156 @@
+package bindings
+
+import (
+	"bytes"
+	"testing"
+)
+
+// Round-trip baseline: парс → рендер байт-в-байт (детерминизм — основа
+// дисциплины «запись только при изменении», flash-износ).
+func TestBaselineRoundTrip(t *testing.T) {
+	b := NewBaseline()
+	b.Set(DeviceKey(macA), "NO-VPN")
+	b.Set(SegmentKey(segA), "VPN")
+	data, err := b.JSON()
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	parsed, err := ParseBaseline(data)
+	if err != nil {
+		t.Fatalf("ParseBaseline: %v", err)
+	}
+	again, _ := parsed.JSON()
+	if !bytes.Equal(data, again) {
+		t.Fatalf("рендер недетерминирован:\n%s\n%s", data, again)
+	}
+	// отсортированные ключи в байтах (обнаруживается глазами в diff'е файла)
+	if !bytes.Contains(data, []byte(`"devices":{"`)) {
+		t.Fatalf("неожиданная форма JSON: %s", data)
+	}
+}
+
+// Set с Ø удаляет ключ: baseline хранит только фактические привязки.
+func TestBaselineSetDelete(t *testing.T) {
+	b := NewBaseline()
+	b.Set(DeviceKey(macA), "VPN")
+	b.Set(DeviceKey(macA), "") // unbind
+	if !b.Empty() {
+		t.Fatalf("Ø-запись не удалена: %v", b.Devices)
+	}
+	b.Set(SegmentKey(segA), "NO-VPN")
+	if b.Empty() || b.Segments[segA] != "NO-VPN" {
+		t.Fatalf("сегментная запись потеряна: %v", b.Segments)
+	}
+}
+
+// Snapshot: раздельные карты → префиксные ключи.
+func TestBaselineSnapshot(t *testing.T) {
+	b := NewBaseline()
+	b.Devices[macA] = "NO-VPN"
+	b.Segments[segA] = "VPN"
+	s := b.Snapshot()
+	if s[DeviceKey(macA)] != "NO-VPN" || s[SegmentKey(segA)] != "VPN" {
+		t.Fatalf("снимок baseline сломан: %v", s)
+	}
+	if len(s) != 2 {
+		t.Fatalf("лишние ключи в снимке: %v", s)
+	}
+}
+
+// Пустой/отсутствующий вход — легитимный «файла нет», без ошибки.
+func TestParseBaseline_Empty(t *testing.T) {
+	for _, in := range [][]byte{nil, []byte("")} {
+		b, err := ParseBaseline(in)
+		if err != nil {
+			t.Fatalf("пустой baseline не должен быть ошибкой: %v", err)
+		}
+		if !b.Empty() {
+			t.Fatalf("пустой baseline должен быть Empty: %v", b)
+		}
+	}
+}
+
+// Битый baseline — громкая ошибка: потребитель обязан перейти в «B неизвестен».
+func TestParseBaseline_Corrupt(t *testing.T) {
+	for _, in := range []string{
+		"{not json",
+		`{"devices":{"aa:bb:cc:dd:ee:ff":"MUSIC"}}`, // мусорное значение политики
+		`{"segments":{"Home":"none"}}`,              // none не живёт в baseline
+		`{"devices":{"":"VPN"}}`,                    // пустой MAC
+		`{"segments":{"":"VPN"}}`,                   // пустое имя сегмента
+	} {
+		if _, err := ParseBaseline([]byte(in)); err == nil {
+			t.Fatalf("битый baseline %q принят без ошибки", in)
+		}
+	}
+}
+
+// Round-trip deploy.result + сравнение Equal (дисциплина записи).
+func TestDeployResultRoundTrip(t *testing.T) {
+	dr := NewDeployResult()
+	dr.Rejected[DeviceKey(macA)] = "error[7405602]: argument parse error"
+	dr.Rejected[SegmentKey(segA)] = "system failed"
+	data, err := dr.JSON()
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	parsed, err := ParseDeployResult(data)
+	if err != nil {
+		t.Fatalf("ParseDeployResult: %v", err)
+	}
+	if !dr.Equal(parsed) || !parsed.Equal(dr) {
+		t.Fatalf("Equal сломано: %v vs %v", dr, parsed)
+	}
+	again, _ := parsed.JSON()
+	if !bytes.Equal(data, again) {
+		t.Fatalf("рендер недетерминирован:\n%s\n%s", data, again)
+	}
+	if parsed.Rejected[DeviceKey(macA)] != "error[7405602]: argument parse error" {
+		t.Fatalf("причина потери: %v", parsed.Rejected)
+	}
+}
+
+// Пустой deploy.result — прошлый прогон без отказов (или файла нет).
+func TestParseDeployResult_Empty(t *testing.T) {
+	dr, err := ParseDeployResult(nil)
+	if err != nil || len(dr.Rejected) != 0 {
+		t.Fatalf("пустой deploy.result: %v %v", dr, err)
+	}
+}
+
+// Битый deploy.result: мусор JSON / ключи без префиксов / MAC не по форме —
+// ошибка (потребитель: WARN, K1 не учитывает).
+func TestParseDeployResult_Corrupt(t *testing.T) {
+	for _, in := range []string{
+		"no json here",
+		`{"rejected":{"Home":"error[7405600]"}}`,          // ключ без префикса
+		`{"rejected":{"dev:not-a-mac":"error[7405600]"}}`, // MAC не по форме
+		`{"rejected":{"dev:":"error[7405600]"}}`,          // пустое значение ключа
+	} {
+		if _, err := ParseDeployResult([]byte(in)); err == nil {
+			t.Fatalf("битый deploy.result %q принят без ошибки", in)
+		}
+	}
+}
+
+// Equal на разных объёмах и причинах.
+func TestDeployResultEqual(t *testing.T) {
+	a := NewDeployResult()
+	a.Rejected[DeviceKey(macA)] = "x"
+	b := NewDeployResult()
+	if a.Equal(b) {
+		t.Fatal("разные объёмы не должны быть Equal")
+	}
+	b.Rejected[DeviceKey(macA)] = "y"
+	if a.Equal(b) {
+		t.Fatal("разные причины не должны быть Equal")
+	}
+	b.Rejected[DeviceKey(macA)] = "x"
+	if !a.Equal(b) {
+		t.Fatal("одинаковое содержимое должно быть Equal")
+	}
+	b.Rejected[SegmentKey(segA)] = "z"
+	if a.Equal(b) {
+		t.Fatal("лишний ключ не должен быть Equal")
+	}
+}
