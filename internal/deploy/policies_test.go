@@ -1,9 +1,11 @@
 package deploy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"kgate/internal/bindings"
 	"kgate/internal/model"
 	"kgate/internal/policy"
 )
@@ -20,6 +22,7 @@ const fixtureRunCfg = `ip hotspot
     host 34:f3:9a:b5:13:19 policy NO-VPN
 `
 const fixturePolicies = "name: VPN\nname: NO-VPN\n"
+const fixtureMAC = "54:ae:bc:9c:de:bf"
 
 func declarated() model.Policies {
 	return model.Policies{
@@ -28,6 +31,13 @@ func declarated() model.Policies {
 			{MAC: "54:AE:BC:9C:DE:BF", Policy: "NO-VPN"},
 		},
 	}
+}
+
+// classifyPlan — тестовый шов полной цепочки S2: снимки → классификация →
+// план (та же пара функций, что крутит стадия).
+func classifyPlan(d, b, l bindings.Snapshot, baselineKnown bool, rejected map[bindings.Key]string, ipPolicy string) []policyVerb {
+	rows := bindings.Classify(bindings.Snapshots{D: d, B: b, L: l, BaselineKnown: baselineKnown}, rejected)
+	return buildPolicyPlan(rows, ipPolicy)
 }
 
 func verbsCmds(plan []policyVerb) []string {
@@ -47,55 +57,81 @@ func containsCmd(cmds []string, want string) bool {
 	return false
 }
 
-// Полное схождение: уже созданные политики + совпадающие привязки = пустая
-// дельта (no-op при повторном apply, ndmc-записей нет).
+// fixtureBaseline — baseline «что kgate само записало»: прошлый успешный
+// apply СТАРОЙ декларации (только управляемые ключи; host 34:f3… в fixture
+// live написан руками — в baseline не входит, в дельта-тестах он U3 вне плана).
+func fixtureBaseline() bindings.Snapshot {
+	return bindings.Snapshot{
+		bindings.SegmentKey("Home"):    "VPN",
+		bindings.SegmentKey("Bridge2"): "NO-VPN",
+		bindings.DeviceKey(fixtureMAC): "NO-VPN",
+	}
+}
+
+// Полное схождение: живое = декларация = baseline — пустой план (no-op при
+// повторном apply, ndmc-записей нет; ручная привязка 34:f3… = U3, не верб).
 func TestPolicyPlanConvergedIsNoop(t *testing.T) {
-	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, declarated())
+	d := bindings.DeclaredSnapshot(declarated())
+	plan := classifyPlan(d, fixtureBaseline(), bindings.LiveSnapshot(fixtureRunCfg), true, nil, fixturePolicies)
 	if len(plan) != 0 {
 		t.Fatalf("ожидался пустой план (no-op), получили: %v", verbsCmds(plan))
 	}
 }
 
-// Дельта: расхождение ровно по одной device-привязке — единственный верб.
+// Декларационная дельта (C1): живое = baseline (kgate сам записал), декларация
+// изменилась — ровно один device-верб, MAC нормализован в lower.
 func TestPolicyPlanDeviceDelta(t *testing.T) {
-	want := declarated()
-	want.Devices[0].Policy = "VPN"
-	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, want)
+	d := bindings.DeclaredSnapshot(declarated())
+	d[bindings.DeviceKey(fixtureMAC)] = "VPN"
+	plan := classifyPlan(d, fixtureBaseline(), bindings.LiveSnapshot(fixtureRunCfg), true, nil, fixturePolicies)
 	cmds := verbsCmds(plan)
 	if len(cmds) != 1 {
 		t.Fatalf("ожидался ровно 1 верб, получили %d: %v", len(cmds), cmds)
 	}
-	if want_ := "ip hotspot host 54:ae:bc:9c:de:bf policy VPN"; cmds[0] != want_ {
-		t.Fatalf("верб = %q, want %q (MAC нормализован в lower)", cmds[0], want_)
+	if want := "ip hotspot host " + fixtureMAC + " policy VPN"; cmds[0] != want {
+		t.Fatalf("верб = %q, want %q", cmds[0], want)
 	}
 }
 
-// Дельта: сегмент без привязки — один segment-верб; access-policy
+// Декларационная дельта по сегменту: один segment-верб; access-policy
 // (`policy Bridge1 permit`) не считается segment-привязкой.
 func TestPolicyPlanSegmentDelta(t *testing.T) {
-	want := declarated()
-	want.Segments["Bridge1"] = "NO-VPN"
-	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, want)
+	d := bindings.DeclaredSnapshot(declarated())
+	d[bindings.SegmentKey("Bridge1")] = "NO-VPN"
+	plan := classifyPlan(d, fixtureBaseline(), bindings.LiveSnapshot(fixtureRunCfg), true, nil, fixturePolicies)
 	cmds := verbsCmds(plan)
 	if len(cmds) != 1 || cmds[0] != "ip hotspot policy Bridge1 NO-VPN" {
 		t.Fatalf("ожидался единственный верб для Bridge1, получили: %v", cmds)
 	}
 }
 
-// Дельта: перевернутая сегментная привязка (VPN вместо NO-VPN) — override-верб.
+// Override-дельта сегмента (VPN вместо NO-VPN при живом NO-VPN) — один верб.
 func TestPolicyPlanSegmentOverride(t *testing.T) {
-	want := declarated()
-	want.Segments["Bridge2"] = "VPN"
-	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, want)
+	d := bindings.DeclaredSnapshot(declarated())
+	d[bindings.SegmentKey("Bridge2")] = "VPN"
+	plan := classifyPlan(d, fixtureBaseline(), bindings.LiveSnapshot(fixtureRunCfg), true, nil, fixturePolicies)
 	if cmds := verbsCmds(plan); len(cmds) != 1 || cmds[0] != "ip hotspot policy Bridge2 VPN" {
 		t.Fatalf("ожидался override-верб Bridge2→VPN, получили: %v", cmds)
 	}
 }
 
+// U1 (руки) в план НЕ попадает: решение оператора, не тихая дельта. Это и
+// есть замена старого молчаливого ревертирования.
+func TestPolicyPlanManualDriftNotInPlan(t *testing.T) {
+	d := bindings.DeclaredSnapshot(declarated())
+	l := bindings.LiveSnapshot(fixtureRunCfg)
+	l[bindings.DeviceKey(fixtureMAC)] = "VPN" // руки перекинули NO-VPN → VPN
+	plan := classifyPlan(d, fixtureBaseline(), l, true, nil, fixturePolicies)
+	if len(plan) != 0 {
+		t.Fatalf("ручной дрейф не должен быть в тихом плане: %v", verbsCmds(plan))
+	}
+}
+
 // Гарантия существования: на чистом роутере (пустой show ip policy) план
-// несёт полные рецепты создания обеих политик + все привязки.
+// несёт полные рецепты создания обеих политик + все привязки (свежий деплой
+// = C1-строки, тихий apply).
 func TestPolicyPlanCreatesMissingPolicies(t *testing.T) {
-	plan := PolicyPlan("", "", declarated())
+	plan := classifyPlan(bindings.DeclaredSnapshot(declarated()), bindings.Snapshot{}, bindings.Snapshot{}, true, nil, "")
 	cmds := verbsCmds(plan)
 	for _, want := range []string{
 		"ip policy VPN",
@@ -104,7 +140,7 @@ func TestPolicyPlanCreatesMissingPolicies(t *testing.T) {
 		"ip policy NO-VPN permit global ISP",
 		"ip hotspot policy Home VPN",
 		"ip hotspot policy Bridge2 NO-VPN",
-		"ip hotspot host 54:ae:bc:9c:de:bf policy NO-VPN",
+		"ip hotspot host " + fixtureMAC + " policy NO-VPN",
 	} {
 		if !containsCmd(cmds, want) {
 			t.Fatalf("в плане нет верба %q; план: %v", want, cmds)
@@ -112,61 +148,115 @@ func TestPolicyPlanCreatesMissingPolicies(t *testing.T) {
 	}
 }
 
-// Детерминизм: сегменты обходятся по отсортированным ключам.
+// Детерминизм: план (рецепты + привязки по отсортированным ключам).
 func TestPolicyPlanDeterministicOrder(t *testing.T) {
-	want := declarated()
-	want.Segments["Bridge1"] = "VPN"
-	want.Segments["Bridge3"] = "VPN"
-	a := verbsCmds(PolicyPlan("", "", want))
-	b := verbsCmds(PolicyPlan("", "", want))
-	if strings.Join(a, "|") != strings.Join(b, "|") {
+	d := bindings.DeclaredSnapshot(declarated())
+	d[bindings.SegmentKey("Bridge1")] = "VPN"
+	d[bindings.SegmentKey("Bridge3")] = "VPN"
+	build := func() string {
+		return strings.Join(verbsCmds(classifyPlan(d, bindings.Snapshot{}, bindings.Snapshot{}, true, nil, "")), "|")
+	}
+	a, b := build(), build()
+	if a != b {
 		t.Fatalf("план недетерминирован:\n%v\n%v", a, b)
 	}
-	if !strings.HasPrefix(strings.Join(a, "|"), "ip policy") {
+	if !strings.HasPrefix(a, "ip policy") {
 		t.Fatalf("ожидаем рецепты создания политик первыми: %v", a)
+	}
+}
+
+// Сентинел "none" — CLI/API-снятие привязки, НЕ ndm-политика: C1-план даёт
+// префикс no-форму (полевой контракт parse error[7405602] — значение в
+// no-вербе запрещено).
+func TestPolicyPlanNoneSegmentNoVerb(t *testing.T) {
+	want := model.Policies{
+		Segments: map[string]string{"Home": "none", "Bridge2": "NO-VPN"},
+		Devices:  []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "none"}},
+	}
+	d := bindings.DeclaredSnapshot(want)
+	b := bindings.LiveSnapshot(fixtureRunCfg)
+	plan := classifyPlan(d, bindings.LiveSnapshot(fixtureRunCfg), b, true, nil, fixturePolicies)
+	cmds := verbsCmds(plan)
+	if !containsCmd(cmds, "no ip hotspot policy Home") {
+		t.Errorf("сегмент none: хочу no-форму, план: %v", cmds)
+	}
+	if !containsCmd(cmds, "no ip hotspot host "+fixtureMAC+" policy") {
+		t.Errorf("device none: хочу no-форму, план: %v", cmds)
+	}
+	for _, c := range cmds {
+		if strings.HasSuffix(c, " none") {
+			t.Errorf("план содержит value-форму с none (ndm parse error): %q", c)
+		}
 	}
 }
 
 // Парсер segment-привязок: ndm-имя берётся как есть (Home — ndm-имя, не
 // «Bridge0», не description «WLAN»; bug 3de63d9e не участвует).
 func TestSegmentBindings(t *testing.T) {
-	got := segmentBindings(fixtureRunCfg)
+	got := policy.ParseSegmentBindings(fixtureRunCfg)
 	want := map[string]string{"Home": "VPN", "Bridge2": "NO-VPN"}
 	if len(got) != len(want) {
-		t.Fatalf("segmentBindings = %v, want %v", got, want)
+		t.Fatalf("ParseSegmentBindings = %v, want %v", got, want)
 	}
 	for k, v := range want {
 		if got[k] != v {
-			t.Fatalf("segmentBindings[%q] = %q, want %q", k, got[k], v)
+			t.Fatalf("ParseSegmentBindings[%q] = %q, want %q", k, got[k], v)
 		}
 	}
 }
 
-// Разделение двух show за один ssh-заход.
-func TestSplitShows(t *testing.T) {
-	rc, pol, err := splitShows("ip hotspot\n    policy Home VPN\n=== kgate-show-split ===\nname: VPN\n")
+// Разделение четырёх секций за один ssh-заход (маркеры в порядке).
+func TestSplitPolicyState(t *testing.T) {
+	out := fmt.Sprintf("rc-body\n%s\npolicy-body\n%s\nbaseline-body\n%s\nresult-body\n",
+		showSeparator, baselineSeparator, resultSeparator)
+	rc, ip, base, res, err := splitPolicyState(out)
 	if err != nil {
-		t.Fatalf("splitShows: %v", err)
+		t.Fatalf("splitPolicyState: %v", err)
 	}
-	if !strings.Contains(rc, "policy Home VPN") || !strings.Contains(pol, "name: VPN") {
-		t.Fatalf("splitShows потерял содержимое: rc=%q pol=%q", rc, pol)
+	if !strings.Contains(rc, "rc-body") || !strings.Contains(ip, "policy-body") ||
+		!strings.Contains(base, "baseline-body") || !strings.Contains(res, "result-body") {
+		t.Fatalf("splitPolicyState потерял секции: rc=%q ip=%q base=%q res=%q", rc, ip, base, res)
 	}
-	if _, _, err := splitShows("no marker here"); err == nil {
-		t.Fatal("ожидалась ошибка на выводе без маркера")
+	if _, _, _, _, err := splitPolicyState("no markers here"); err == nil {
+		t.Fatal("ожидалась ошибка на выводе без маркеров")
+	}
+	if _, _, _, _, err := splitPolicyState(resultSeparator + baselineSeparator + showSeparator); err == nil {
+		t.Fatal("ожидалась ошибка на перепутанном порядке маркеров")
 	}
 }
 
-// Destroy: скрипт снятия декларативных привязок — по вербу на привязку.
+// Destroy: скрипт снятия привязок kgate — D∪B (ключ baseline без декларации
+// тоже отвязывается: иначе он блокирует `no ip policy`).
 func TestPoliciesUnbindScript(t *testing.T) {
-	s := policiesUnbindScript(declarated())
+	b := bindings.NewBaseline()
+	b.Devices["aa:bb:cc:dd:ee:ff"] = "VPN"
+	b.Segments["Guest"] = "NO-VPN"
+	s := policiesUnbindScript(declarated(), b)
 	for _, want := range []string{
 		"ndmc -c \"no ip hotspot policy Bridge2\"",
 		"ndmc -c \"no ip hotspot policy Home\"",
-		"ndmc -c \"no ip hotspot host 54:ae:bc:9c:de:bf policy\"",
+		"ndmc -c \"no ip hotspot policy Guest\"", // только из baseline
+		"ndmc -c \"no ip hotspot host " + fixtureMAC + " policy\"",
+		"ndmc -c \"no ip hotspot host aa:bb:cc:dd:ee:ff policy\"", // только из baseline
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("в скрипте нет %q; скрипт:\n%s", want, s)
 		}
+	}
+}
+
+// Destroy-скрипт: токены, не прошедшие ndm-валидацию, в вербы не попадают
+// (baseline мог быть испорчен из-под рук — fail-safe против инъекции).
+func TestPoliciesUnbindScriptSkipsInvalidTokens(t *testing.T) {
+	b := bindings.NewBaseline()
+	b.Devices["not-a-mac"] = "VPN"
+	b.Segments[`Bad"; rm -rf /`] = "NO-VPN"
+	s := policiesUnbindScript(model.Policies{}, b)
+	if strings.Contains(s, "not-a-mac") || strings.Contains(s, "rm -rf") {
+		t.Fatalf("мусорные токены попали в вербы:\n%s", s)
+	}
+	if !strings.Contains(s, "declarative bindings unbound") {
+		t.Fatalf("маркер окончания скрипта потерян:\n%s", s)
 	}
 }
 
@@ -215,18 +305,18 @@ func TestPolicyNameMapping(t *testing.T) {
 	}
 }
 
-// Truth table 08.11: `\x1b[K` prefixes must not blind splitShows/парсеры —
+// Truth table 08.11: `\x1b[K` prefixes must not blind split/парсеры —
 // иначе план считает всё расходящимся и пере-применяет вербы + лишний save.
-func TestSplitShowsStripANSI(t *testing.T) {
-	out := "\x1b[Kip hotspot\x1b[K\n\x1b[K    policy Home VPN\x1b[K\n=== kgate-show-split ===\nname: VPN\n"
-	rc, pol, err := splitShows(out)
+func TestSplitPolicyStateStripANSI(t *testing.T) {
+	out := "\x1b[Kip hotspot\x1b[K\n\x1b[K    policy Home VPN\x1b[K\n" + showSeparator + "\nname: VPN\n" + baselineSeparator + "\n" + resultSeparator + "\n"
+	rc, pol, _, _, err := splitPolicyState(out)
 	if err != nil {
-		t.Fatalf("splitShows: %v", err)
+		t.Fatalf("splitPolicyState: %v", err)
 	}
-	if got := segmentBindings(rc); got["Home"] != "VPN" {
-		t.Errorf("segmentBindings after ANSI strip: %v", got)
+	if got := policy.ParseSegmentBindings(rc); got["Home"] != "VPN" {
+		t.Errorf("ParseSegmentBindings after ANSI strip: %v", got)
 	}
-	if pol != "\nname: VPN\n" {
+	if !strings.Contains(pol, "name: VPN") {
 		t.Errorf("ipPolicy: %q", pol)
 	}
 }
@@ -249,7 +339,7 @@ func TestPoliciesUnbindScriptTrueForms(t *testing.T) {
 	var p model.Policies
 	p.Segments = map[string]string{"Home": "VPN"}
 	p.Devices = []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF"}}
-	got := policiesUnbindScript(p)
+	got := policiesUnbindScript(p, bindings.NewBaseline())
 	for _, want := range []string{
 		`ndmc -c "no ip hotspot policy Home"`,
 		`ndmc -c "no ip hotspot host 54:ae:bc:9c:de:bf policy"`,
@@ -279,53 +369,32 @@ func TestPolicyObjectRE_TableFormat(t *testing.T) {
 }
 
 // PTY-сессии рендерят CRLF; StripANSI обязан снять \r до парсинга.
-func TestSegmentBindings_CRLF(t *testing.T) {
+func TestLiveSnapshot_CRLF(t *testing.T) {
 	raw := "ip hotspot\r\n    \x1b[Kpolicy Home VPN\r\n    policy Bridge2 NO-VPN\r\n    host aa:bb:cc:dd:ee:ff policy VPN\r\n"
 	clean := policy.StripANSI(raw)
-	got := segmentBindings(clean)
-	if got["Home"] != "VPN" || got["Bridge2"] != "NO-VPN" {
-		t.Fatalf("CRLF-парсинг сегментов сломан: %v", got)
+	s := bindings.LiveSnapshot(clean)
+	if s[bindings.SegmentKey("Home")] != "VPN" || s[bindings.SegmentKey("Bridge2")] != "NO-VPN" {
+		t.Fatalf("CRLF-парсинг сегментов сломан: %v", s)
 	}
-	bindings := policy.ParseHotspotBindings(clean)
-	if bindings["aa:bb:cc:dd:ee:ff"] != "VPN" {
-		t.Fatalf("CRLF-парсинг host-привязок сломан: %v", bindings)
-	}
-}
-
-// Порядок splitShows: running-config ДО маркера, show ip policy — после.
-func TestSplitShows_Order(t *testing.T) {
-	out := "ip hotspot\n    policy Home VPN\n=== kgate-show-split ===\npolicy, name = VPN\n"
-	rc, ip, err := splitShows(out)
-	if err != nil {
-		t.Fatalf("split: %v", err)
-	}
-	if !strings.Contains(rc, "policy Home VPN") {
-		t.Fatalf("runCfg не содержит running-config: %q", rc)
-	}
-	if !strings.Contains(ip, "policy, name = VPN") {
-		t.Fatalf("ipPolicy не содержит таблицу политик: %q", ip)
+	if s[bindings.DeviceKey("aa:bb:cc:dd:ee:ff")] != "VPN" {
+		t.Fatalf("CRLF-парсинг host-привязок сломан: %v", s)
 	}
 }
 
-// каскад P2 (Design): pol == "none" — CLI-сентинел снятия привязки, НЕ
-// ndm-политика: план обязан давать префикс no-форму, не `ip hotspot policy
-// Home none` (ndm parse error).
-func TestPolicyPlanNoneSegmentNoVerb(t *testing.T) {
-	want := model.Policies{
-		Segments: map[string]string{"Home": "none", "Bridge2": "NO-VPN"},
-		Devices:  []model.DevicePolicy{{MAC: "54:AE:BC:9C:DE:BF", Policy: "none"}},
+// trimVerbReason: ANSI/переводы строк вычищаются, длина ограничена.
+func TestTrimVerbReason(t *testing.T) {
+	s := trimVerbReason("\x1b[Kerror[7405602]:  argument\r\nparse   error\n", nil)
+	if s != "error[7405602]: argument parse error" {
+		t.Fatalf("trimVerbReason = %q", s)
 	}
-	plan := PolicyPlan(fixtureRunCfg, fixturePolicies, want)
-	cmds := verbsCmds(plan)
-	if !containsCmd(cmds, "no ip hotspot policy Home") {
-		t.Errorf("сегмент none: хочу no-форму, план: %v", cmds)
+	if got := trimVerbReason("", fmt.Errorf("dial failed")); !strings.Contains(got, "ssh: dial failed") {
+		t.Fatalf("ssh-ошибка потеряна: %q", got)
 	}
-	if !containsCmd(cmds, "no ip hotspot host 54:ae:bc:9c:de:bf policy") {
-		t.Errorf("device none: хочу no-форму, план: %v", cmds)
+	if got := trimVerbReason("", nil); got == "" {
+		t.Fatal("пустая причина недопустима — K1 без объяснения")
 	}
-	for _, c := range cmds {
-		if strings.HasSuffix(c, " none") {
-			t.Errorf("план содержит value-форму с none (ndm parse error): %q", c)
-		}
+	long := strings.Repeat("x", 300)
+	if got := trimVerbReason(long, nil); len(got) != 160 {
+		t.Fatalf("длинная причина не обрезана: %d", len(got))
 	}
 }

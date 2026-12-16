@@ -1,7 +1,8 @@
-// Declarative hotspot policies (1.8.0): секция policies в kgate.yaml
-// применяется стадией Policies() ПОСЛЕ ndm-стадии (там ndm-commands.sh
-// создаёт политики VPN/NO-VPN) и снимается destroy'ом ДО удаления политик
-// (ndm отказывается удалять `no ip policy`, пока остаются привязки).
+// Declarative hotspot policies (1.8.0 → policy-drift-diff): секция policies
+// в kgate.yaml применяется стадией Policies() ПОСЛЕ ndm-стадии (там
+// ndm-commands.sh создаёт политики VPN/NO-VPN) и снимается destroy'ом ДО
+// удаления политик (ndm отказывается удалять `no ip policy`, пока остаются
+// привязки).
 //
 // Правила (живьём проверено, нарушения = инцидент):
 //   - ключи policies.segments — ndm-имена интерфейсов РОВНО как в
@@ -10,8 +11,16 @@
 //     ndm-имя резолвится в пустоту); применяется напрямую;
 //   - источник истины по привязкам — running-config (`show ip hotspot` на
 //     KeeneticOS 4.x рендерит policy: пустым), тот же, что у демона;
-//   - идемпотентность: привязка, уже совпадающая с декларацией, НЕ порождает
-//     ndmc-записи (no-op при повторном apply — flash не изнашивается).
+//   - дрейф (спека policy-drift-diff): три снимка per-ключ (D декларация,
+//     B baseline /opt/etc/kgate/policy-baseline.json, L live) классифицируются
+//     ЧИСТОЙ функцией internal/bindings.Classify; декларационные дельты (C1)
+//     применяются тихо, живое состояние, написанное НЕ kgate (U1/U2/U3/U4)
+//     или отклонённое ndm (K1), — только по явному решению оператора
+//     (дифф-таблица + [k/r/a]; НИКОГДА не перезаписывать молча);
+//   - baseline записывается ТОЛЬКО после успешного apply (пост-чтение
+//     running-config) и только при изменении содержимого (flash-износ);
+//   - идемпотентность: привязка, уже совпадающая с декларацией (C0), не
+//     порождает ndmc-записей (no-op при повторном apply).
 package deploy
 
 import (
@@ -20,6 +29,7 @@ import (
 	"sort"
 	"strings"
 
+	"kgate/internal/bindings"
 	"kgate/internal/model"
 	"kgate/internal/policy"
 )
@@ -28,6 +38,10 @@ import (
 type policyVerb struct {
 	label string
 	cmd   string
+	// key — ключ привязки для записи отказов в deploy.result (класс K1 на
+	// следующем прогоне); "" у рецептов создания политик — их отказ в K1 не
+	// пишется (политики — IaC-страховка, не привязка).
+	key bindings.Key
 }
 
 // segment-привязки парсятся в internal/policy.ParseSegmentBindings — тот же
@@ -47,12 +61,6 @@ var policyObjectRE = func(name string) *regexp.Regexp {
 	return regexp.MustCompile(`(?m)(^|[ \t])policy,[ \t]*name[ \t]*=[ \t]*` + q + `([ \t]?,|$)|(^|[ \t])name:[ \t]*` + q + `([ \t]|$)|(^|[ \t])policy[ \t]+` + q + `([ \t]|$)`)
 }
 
-// segmentBindings парсит running-config в map(ndm-имя → политика) —
-// делегат policy.ParseSegmentBindings (kgate-001: единый парсер).
-func segmentBindings(runCfg string) map[string]string {
-	return policy.ParseSegmentBindings(runCfg)
-}
-
 // createRecipe — вербы полного создания ndm-политики (зеркало
 // ndm-commands.sh: описание для дропдауна веб-морды + permit/no permit
 // рецепт policy-v2: туннель = permit Proxy0, эскейп = permit ISP).
@@ -60,108 +68,159 @@ func createRecipe(name string) []policyVerb {
 	switch name {
 	case policy.PolicyVPN:
 		return []policyVerb{
-			{"создание политики VPN", "ip policy VPN"},
-			{"описание политики VPN", `ip policy VPN description "Туннель - весь трафик идет через VPN"`},
-			{"permit Proxy0 (VPN)", "ip policy VPN permit global Proxy0"},
-			{"no permit ISP (VPN)", "ip policy VPN no permit global ISP"},
+			{"создание политики VPN", "ip policy VPN", ""},
+			{"описание политики VPN", `ip policy VPN description "Туннель - весь трафик идет через VPN"`, ""},
+			{"permit Proxy0 (VPN)", "ip policy VPN permit global Proxy0", ""},
+			{"no permit ISP (VPN)", "ip policy VPN no permit global ISP", ""},
 		}
 	case policy.PolicyNoVPN:
 		return []policyVerb{
-			{"создание политики NO-VPN", "ip policy NO-VPN"},
-			{"описание политики NO-VPN", `ip policy NO-VPN description "Напрямую - весь трафик идет через провайдера, минуя VPN"`},
-			{"permit ISP (NO-VPN)", "ip policy NO-VPN permit global ISP"},
-			{"no permit Proxy0 (NO-VPN)", "ip policy NO-VPN no permit global Proxy0"},
+			{"создание политики NO-VPN", "ip policy NO-VPN", ""},
+			{"описание политики NO-VPN", `ip policy NO-VPN description "Напрямую - весь трафик идет через провайдера, минуя VPN"`, ""},
+			{"permit ISP (NO-VPN)", "ip policy NO-VPN permit global ISP", ""},
+			{"no permit Proxy0 (NO-VPN)", "ip policy NO-VPN no permit global Proxy0", ""},
 		}
 	}
 	return nil
 }
 
-// PolicyPlan возвращает дельту: только те ndmc-вербы, которых не хватает для
-// схождения живого состояния с декларацией. Сегменты обходятся по
-// отсортированным ключам — план детерминирован (одинаковый конфиг = одинаковый
-// план, тестируемость и честный diff в логе). Уже совпадающие привязки и
-// существующие политики вербов не порождают.
-func PolicyPlan(runCfg, ipPolicy string, want model.Policies) []policyVerb {
+// bindVerb — ndm-верб привязки ключа к значению декларации: Ø (и "none")
+// → no-форма снятия БЕЗ значения (полевой контракт truth table 08.11:
+// значение в no-вербе = argument parse error[7405602]; формы зеркалят
+// policy.BindDeviceCmd/BindSegmentCmd демона).
+func bindVerb(k bindings.Key, target string) (policyVerb, error) {
+	if k.IsDevice() {
+		cmd, err := policy.BindDeviceCmd(k.Raw(), target)
+		if err != nil {
+			return policyVerb{}, err
+		}
+		return policyVerb{key: k, label: fmt.Sprintf("устройство %s → %s", k.Raw(), displayPolicy(target)), cmd: cmd}, nil
+	}
+	cmd, err := policy.BindSegmentCmd(k.Raw(), target)
+	if err != nil {
+		return policyVerb{}, err
+	}
+	return policyVerb{key: k, label: fmt.Sprintf("сегмент %s → %s", k.Raw(), displayPolicy(target)), cmd: cmd}, nil
+}
+
+// displayPolicy — значение для подписи верба: Ø = «нет привязки».
+func displayPolicy(v string) string {
+	if v == "" {
+		return "нет привязки"
+	}
+	return v
+}
+
+// buildPolicyPlan — вербы плана: рецепты существования политик (штатно их
+// создаёт ndm-commands.sh ndm-стадии; рецепты здесь — IaC-страховка) +
+// C1-строки ПЕРЕСЧИТАННОЙ классификации (декларационная дельта, тихий apply).
+// U/K/UB-строки сюда не попадают: их решает оператор, revert-решения
+// добавляются в план отдельным хвостом стадии (см. Policies).
+func buildPolicyPlan(rows []bindings.Row, ipPolicy string) []policyVerb {
 	var plan []policyVerb
-	// 1. гарантия существования политик VPN/NO-VPN (штатно их создаёт
-	// ndm-commands.sh ndm-стадии; рецепты здесь — IaC-страховка)
 	for _, name := range []string{policy.PolicyVPN, policy.PolicyNoVPN} {
 		if !policyObjectRE(name).MatchString(ipPolicy) {
 			plan = append(plan, createRecipe(name)...)
 		}
 	}
-	// 2. сегментные привязки (детерминированный порядок)
-	segs := make([]string, 0, len(want.Segments))
-	for seg := range want.Segments {
-		segs = append(segs, seg)
-	}
-	sort.Strings(segs)
-	current := segmentBindings(runCfg)
-	for _, seg := range segs {
-		pol := want.Segments[seg]
-		if current[seg] == pol {
-			continue // уже сходится — ndmc-записи не будет
-		}
-		// "none" — CLI/API-сентинел Снятия привязки, НЕ ndm-политика: верб —
-		// префикс no-форма (каскад P2: `ip hotspot policy Home none` — ndm
-		// parse error; форма зеркалит policy.BindSegmentCmd демона).
-		bind := pol
-		if bind == policy.PolicyNone {
-			bind = ""
-		}
-		cmd, err := policy.BindSegmentCmd(seg, bind)
-		if err != nil {
-			continue // валидация токена — не должен срабатывать на конфиге, прошедшем Validate; невалидный сегмент в план не попадает
-		}
-		plan = append(plan, policyVerb{
-			label: fmt.Sprintf("сегмент %s → %s", seg, pol),
-			cmd:   cmd,
-		})
-	}
-	// 3. device-привязки (ParseHotspotBindings нормализует MAC в lower)
-	bindings := policy.ParseHotspotBindings(runCfg)
-	for _, d := range want.Devices {
-		mac := strings.ToLower(strings.TrimSpace(d.MAC))
-		if bindings[mac] == d.Policy {
+	for _, row := range rows {
+		if row.Class != bindings.ClassC1 {
 			continue
 		}
-		// "none" → no-форма (см. сегментные привязки выше, каскад P2)
-		bind := d.Policy
-		if bind == policy.PolicyNone {
-			bind = ""
-		}
-		cmd, err := policy.BindDeviceCmd(mac, bind)
+		v, err := bindVerb(row.Key, bindings.NormalizePolicy(row.D))
 		if err != nil {
-			continue // невалидный MAC в план не попадает (Validate конфига его уже отфильтровал)
+			// валидация токена верба: декларация прошла Policies.Validate —
+			// сюда не доходим; битый токен в план не тащим (fail-safe против
+			// мусора в ndmc-командах)
+			continue
 		}
-		plan = append(plan, policyVerb{
-			label: fmt.Sprintf("устройство %s → %s", mac, d.Policy),
-			cmd:   cmd,
-		})
+		plan = append(plan, v)
 	}
+	sortPolicyPlan(plan)
 	return plan
 }
 
-// showSeparator — маркер разделения двух show-выводов за один ssh-заход
-// (дельта считается в Go: та же функция, что покрыта тестами).
-const showSeparator = "=== kgate-show-split ==="
-
-// splitShows режет вывод `rc; sep; pol` на running-config и show ip policy.
-func splitShows(out string) (runCfg, ipPolicy string, err error) {
-	// ANSI-муусор: ndmc рендерит \x1b[K-префиксы на строках — без strip оба
-	// парсера слепы и план считает ВСЁ расходящимся (пере-apply + лишний save).
-	out = policy.StripANSI(out)
-	i := strings.Index(out, showSeparator)
-	if i < 0 {
-		return "", "", fmt.Errorf("вывод ssh без маркера %q — транспорт или ndmc сломаны", showSeparator)
-	}
-	return out[:i], out[i+len(showSeparator):], nil
+// sortPolicyPlan — детерминизм плана: рецепты первыми, привязки по ключу
+// (одинаковый конфиг = одинаковый план, честный diff в логе).
+func sortPolicyPlan(plan []policyVerb) {
+	sort.SliceStable(plan, func(i, j int) bool {
+		ri, rj := plan[i].key == "", plan[j].key == ""
+		if ri != rj {
+			return ri
+		}
+		if ri && rj {
+			return false
+		}
+		return plan[i].key < plan[j].key
+	})
 }
 
-// Policies — декларативная стадия: считает дельту по живому состоянию и
-// исполняет ТОЛЬКО недостающие вербы, затем один save (если было что писать).
+// Разделители секций одного ssh-захода чтения состояния (дельта считается
+// в Go: та же функция, что покрыта тестами). Маркеры гарантируют непустой
+// вывод для ретрая readState даже когда baseline/deploy.result отсутствуют.
+const (
+	showSeparator     = "=== kgate-show-split ==="
+	baselineSeparator = "=== kgate-baseline-split ==="
+	resultSeparator   = "=== kgate-deployresult-split ==="
+)
+
+// baselinePath / resultPath — файлы на роутере (спека policy-drift-diff):
+// baseline — «что kgate сам записал», deploy.result — отказы ndm последнего
+// деплоя (класс K1).
+const (
+	baselinePath = "/opt/etc/kgate/policy-baseline.json"
+	resultPath   = "/opt/etc/kgate/deploy.result"
+)
+
+// policyStateScript — один заход: running-config, show ip policy, baseline,
+// deploy.result. Отсутствующие файлы дают пустые секции (2>/dev/null) —
+// «baseline неизвестен» — легитимное состояние первого деплоя, не провал.
+func policyStateScript() string {
+	return `ndmc -c "show running-config"; printf '%s\n' "` + showSeparator + `"; ndmc -c "show ip policy"; printf '%s\n' "` + baselineSeparator + `"; cat ` + baselinePath + ` 2>/dev/null; printf '%s\n' "` + resultSeparator + `"; cat ` + resultPath + ` 2>/dev/null`
+}
+
+// splitPolicyState режет вывод на четыре секции. ANSI-муусор вычищается
+// первым: ndmc рендерит \x1b[K-префиксы на строках — без strip оба парсера
+// слепы и план считает ВСЁ расходящимся (пере-apply + лишний save).
+func splitPolicyState(out string) (runCfg, ipPolicy, baselineRaw, resultRaw string, err error) {
+	out = policy.StripANSI(out)
+	i1 := strings.Index(out, showSeparator)
+	i2 := strings.Index(out, baselineSeparator)
+	i3 := strings.Index(out, resultSeparator)
+	if i1 < 0 || i2 < 0 || i3 < 0 || !(i1 < i2 && i2 < i3) {
+		return "", "", "", "", fmt.Errorf("вывод ssh без маркеров секций %q/%q/%q — транспорт или ndmc сломаны", showSeparator, baselineSeparator, resultSeparator)
+	}
+	// JSON-секции тримятся: отсутствующий файл даёт ПУСТУЮ секцию (между
+	// маркерами только \n) — это «файла нет», а не битый JSON
+	return out[:i1],
+		strings.TrimSpace(out[i1+len(showSeparator) : i2]),
+		strings.TrimSpace(out[i2+len(baselineSeparator) : i3]),
+		strings.TrimSpace(out[i3+len(resultSeparator):]),
+		nil
+}
+
+// readPolicyState — чтение живого состояния + baseline + deploy.result через
+// общий ретрай-хелпер (readState): 3 попытки, бэкофф 2s/4s, пустой вывод =
+// провал попытки (полевой кейс 2026-11-12).
+func (r *Runner) readPolicyState() (rc, ipPolicy, baselineRaw, resultRaw string, ok bool) {
+	out, good := r.readState(policyStateScript())
+	if !good {
+		return "", "", "", "", false
+	}
+	rc, ipPolicy, baselineRaw, resultRaw, err := splitPolicyState(out)
+	if err != nil {
+		return "", "", "", "", false
+	}
+	return rc, ipPolicy, baselineRaw, resultRaw, true
+}
+
+// Policies — декларативная стадия с классификацией дрейфа: читает live +
+// baseline + deploy.result, классифицирует (bindings.DeclaredSnapshot /
+// bindings.LiveSnapshot), дрейф-строки решает оператор ДО ndmc-вербов,
+// исполняет план (декларационные дельты + revert-решения), один save, запись
+// baseline (успешный apply) и deploy.result (вердикт этого прогона).
 func (r *Runner) Policies() {
-	fmt.Println("→ deploy: hotspot policies (declarative)")
+	fmt.Println("→ deploy: hotspot policies (declarative, drift-aware)")
 	if err := r.c.Policies.Validate(); err != nil {
 		r.fatal("конфиг policies: " + err.Error())
 	}
@@ -174,44 +233,208 @@ func (r *Runner) Policies() {
 			r.mark(true), len(r.c.Policies.Segments), len(r.c.Policies.Devices))
 		return
 	}
-	// чтение живого состояния через общий ретрай-хелпер (readState): 3 попытки,
-	// бэкофф 2s/4s, пустой вывод = провал попытки (полевой кейс 2026-11-12).
-	runCfg, ipPolicy := "", ""
-	if out, ok := r.readState(`ndmc -c "show running-config"; printf '%s\n' "` + showSeparator + `"; ndmc -c "show ip policy"`); ok {
-		var err error
-		runCfg, ipPolicy, err = splitShows(out)
-		if err != nil {
-			runCfg, ipPolicy = "", ""
-		}
-	}
-	if runCfg == "" && ipPolicy == "" {
+	rc, ipPolicy, baselineRaw, resultRaw := "", "", "", ""
+	if rc, ipPolicy, baselineRaw, resultRaw, _ = r.readPolicyState(); rc == "" && ipPolicy == "" {
 		r.failures++
-		fmt.Printf("  %s чтение живого состояния (show running-config / show ip policy): не удалось за 2 попытки — транспорт или ndmc перегружены\n", r.mark(false))
+		fmt.Printf("  %s чтение живого состояния (running-config, baseline, deploy.result): не удалось за 3 попытки — транспорт или ndmc перегружены\n", r.mark(false))
 		return
 	}
-	plan := PolicyPlan(runCfg, ipPolicy, r.c.Policies)
+
+	baseline, baselineErr := bindings.ParseBaseline([]byte(baselineRaw))
+	baselineKnown := baselineErr == nil && strings.TrimSpace(baselineRaw) != ""
+	if !baselineKnown {
+		reason := "файл отсутствует (первый деплой?)"
+		if baselineErr != nil {
+			reason = baselineErr.Error()
+		}
+		fmt.Printf("  %s baseline (%s) неизвестен: %s — по расходящимся строкам решения = keep по умолчанию\n", r.warnMark(), baselinePath, reason)
+	}
+	prevResult, resultErr := bindings.ParseDeployResult([]byte(resultRaw))
+	if resultErr != nil {
+		fmt.Printf("  %s deploy.result (%s) не читается: %v — класс K1 не учитывается в этом прогоне\n", r.warnMark(), resultPath, resultErr)
+	}
+
+	// 1. классификация дрейфа и решения оператора ДО ndmc-вербов
+	live := bindings.LiveSnapshot(rc)
+	rows := bindings.Classify(bindings.Snapshots{
+		D: bindings.DeclaredSnapshot(r.c.Policies),
+		B: baseline.Snapshot(),
+		L: live,
+		// битый baseline = «B неизвестен» (спека): не выдумывать B
+		BaselineKnown: baselineKnown,
+	}, prevResult.Rejected)
+	drift := bindings.DecisionRows(rows)
+	decisions := map[bindings.Key]policyDecision{}
+	adoptUpdates := map[bindings.Key]string{}
+	if len(drift) > 0 {
+		printDriftTable(drift)
+		decisions = r.resolveDrift(drift)
+		updates, err := r.applyAdoptions(drift, decisions, live)
+		if err != nil {
+			r.failures++
+			fmt.Printf("  %s adopt не удался: %v — стадия остановлена (полусысновлённой декларации не будет)\n", r.mark(false), err)
+			return
+		}
+		adoptUpdates = updates
+	}
+
+	// 2. пересчёт плана в том же прогоне: ин-мемори декларация уже с
+	// adopt-правками (adopt-строки стали C0), C1-строки — тихая
+	// декларационная дельта; revert-решения добавляются хвостом (их класс
+	// остаётся U — декларацию оператор не менял)
+	rows2 := bindings.Classify(bindings.Snapshots{
+		D:             bindings.DeclaredSnapshot(r.c.Policies),
+		B:             baseline.Snapshot(),
+		L:             live,
+		BaselineKnown: baselineKnown,
+	}, prevResult.Rejected)
+	plan := buildPolicyPlan(rows2, ipPolicy)
+	for _, row := range drift {
+		if decisions[row.Key] != decisionRevert {
+			continue
+		}
+		v, err := bindVerb(row.Key, bindings.NormalizePolicy(row.D))
+		if err != nil {
+			// тот же fail-safe, что в buildPolicyPlan: валидацию декларация
+			// прошла, невалидный токен в ndmc не уходит
+			continue
+		}
+		plan = append(plan, v)
+	}
+	sortPolicyPlan(plan)
+
+	// 3. apply-цикл: только вербы плана, отказы — в deploy.result (K1)
 	if len(plan) == 0 {
-		fmt.Printf("  %s состояние сходится — ndmc-записей не было (no-op, flash не тронут)\n", r.mark(true))
+		if len(adoptUpdates) > 0 {
+			// adopt без вербов: живое не менялось — пост-чтение не нужно,
+			// B' = baseline с adopt-обновлениями (Ø усыновления U4 удаляет ключ)
+			b2 := baselineCopy(baseline, baselineKnown)
+			for k, v := range adoptUpdates {
+				b2.Set(k, v)
+			}
+			r.writeBaselineIfChanged(b2, baselineRaw)
+		} else if len(drift) > 0 {
+			fmt.Printf("  %s дрейф сохранён по решениям оператора (keep) — живое состояние не тронуто\n", r.mark(true))
+		} else {
+			fmt.Printf("  %s состояние сходится — ndmc-записей не было (no-op, flash не тронут)\n", r.mark(true))
+		}
+		r.writeDeployResult(bindings.NewDeployResult(), prevResult, resultRaw, resultErr != nil)
 		return
 	}
+
+	before := r.failures
 	applied := 0
+	rejectedNow := bindings.NewDeployResult()
 	for _, v := range plan {
 		out, err := r.ssh.run(`ndmc -c '` + v.cmd + `'`)
 		if err != nil || ndmcVerbFailed(out) {
 			r.failures++
 			fmt.Printf("  %s %s: верб отклонён ndm (rc/verbal): %v %q\n", r.mark(false), v.label, err, strings.TrimSpace(out))
+			if v.key != "" {
+				rejectedNow.Rejected[v.key] = trimVerbReason(out, err)
+			}
 			continue
 		}
 		applied++
 		fmt.Printf("  %s %s\n", r.mark(true), v.label)
 	}
-	if applied == 0 {
-		return // все вербы провалились — save бессмысленен
+	if applied > 0 {
+		if out, err := r.ssh.run(`ndmc -c "system configuration save"`); err != nil || ndmcSaveFailed(out) {
+			r.failures++
+			fmt.Printf("  %s system configuration save — привязки НЕ зафиксированы (воскреснут при ребуте)\n", r.mark(false))
+		}
 	}
-	if out, err := r.ssh.run(`ndmc -c "system configuration save"`); err != nil || ndmcSaveFailed(out) {
+	// 4. baseline — ТОЛЬКО после успешного apply (спека): пост-чтение
+	// running-config как источник B', запись при изменении (flash-износ).
+	// Частичный отказ (failures вырос) — baseline не пишем: успешно
+	// применённые ключи перепроверятся следующим деплоем (сходятся с
+	// декларацией = C0), отказавшие попадут в K1.
+	if r.failures != before {
+		fmt.Printf("  %s применение с отказами — baseline не записан (успешные ключи перепроверятся следующим деплоем)\n", r.warnMark())
+	} else if applied > 0 {
+		post, ok := r.readState(`ndmc -c "show running-config"`)
+		if !ok {
+			fmt.Printf("  %s пост-чтение running-config не удалось — baseline не записан (следующий деплой перепроверит дрейф)\n", r.warnMark())
+		} else {
+			b2 := nextBaseline(baselineCopy(baseline, baselineKnown), bindings.DeclaredSnapshot(r.c.Policies), bindings.LiveSnapshot(policy.StripANSI(post)))
+			r.writeBaselineIfChanged(b2, baselineRaw)
+		}
+	}
+	r.writeDeployResult(rejectedNow, prevResult, resultRaw, resultErr != nil)
+}
+
+// baselineCopy — стартовое B' = известный baseline (иначе пустой: битый
+// baseline не наследуется — «B неизвестен» означает писать с нуля).
+func baselineCopy(b bindings.Baseline, known bool) bindings.Baseline {
+	out := bindings.NewBaseline()
+	if !known {
+		return out
+	}
+	for mac, pol := range b.Devices {
+		out.Devices[mac] = pol
+	}
+	for seg, pol := range b.Segments {
+		out.Segments[seg] = pol
+	}
+	return out
+}
+
+// nextBaseline — B' после успешного apply: по управляемым ключам
+// (декларация ∪ прежний baseline) берётся ФАКТИЧЕСКОЕ состояние пост-чтения
+// (ndm мог «принять» верб с отклонением — baseline отражает реальность, а
+// не намерение; расхождение следующий деплой перепримет как C1 тихо).
+func nextBaseline(b bindings.Baseline, decl, postLive bindings.Snapshot) bindings.Baseline {
+	managed := map[bindings.Key]bool{}
+	for k := range decl {
+		managed[k] = true
+	}
+	for k := range b.Snapshot() {
+		managed[k] = true
+	}
+	for k := range managed {
+		b.Set(k, postLive[k])
+	}
+	return b
+}
+
+// writeBaselineIfChanged — запись baseline только при изменении содержимого
+// (flash-износ: Keenetic пишет в один NAND; идемпотентный повторный деплой
+// файла не трогает).
+func (r *Runner) writeBaselineIfChanged(b bindings.Baseline, oldRaw string) {
+	data, err := b.JSON()
+	if err != nil {
 		r.failures++
-		fmt.Printf("  %s system configuration save — привязки НЕ зафиксированы (воскреснут при ребуте)\n", r.mark(false))
+		fmt.Printf("  %s рендер baseline: %v — baseline не записан\n", r.mark(false), err)
+		return
 	}
+	if strings.TrimSpace(oldRaw) == strings.TrimSpace(string(data)) {
+		fmt.Printf("  %s baseline без изменений (flash не тронут)\n", r.mark(true))
+		return
+	}
+	r.upload(data, `mkdir -p /opt/etc/kgate && cat > `+baselinePath, "запись policy-baseline.json (что kgate само записало)")
+}
+
+// writeDeployResult — вердикт ЭТОГО прогона («deploy.result последнего
+// деплоя»): отказы перезаписываются, прошлые протухают; запись только при
+// изменении содержимого (flash-износ). Файл не создаётся на чистом роутере
+// без отказов (нечего фиксировать); битый прошлый файл форсирует запись
+// (иначе битость жила бы вечно).
+func (r *Runner) writeDeployResult(dr bindings.DeployResult, prev bindings.DeployResult, oldRaw string, prevCorrupt bool) {
+	data, err := dr.JSON()
+	if err != nil {
+		r.failures++
+		fmt.Printf("  %s рендер deploy.result: %v — не записан\n", r.mark(false), err)
+		return
+	}
+	if !prevCorrupt {
+		if strings.TrimSpace(oldRaw) == strings.TrimSpace(string(data)) {
+			return // содержимое то же — файл не трогаем
+		}
+		if strings.TrimSpace(oldRaw) == "" && len(dr.Rejected) == 0 {
+			return // файла нет и отказов нет — нечего создавать (flash не трогаем)
+		}
+	}
+	r.upload(data, `mkdir -p /opt/etc/kgate && cat > `+resultPath, "запись deploy.result (отказы ndm последнего деплоя)")
 }
 
 // ndmcVerbFailed — вербальная поверхность отказа: ndmc в tty отдаёт rc=0
@@ -229,25 +452,93 @@ func ndmcSaveFailed(out string) bool {
 	return strings.Contains(o, "system failed") || strings.Contains(o, "error")
 }
 
-// policiesUnbindScript рендерит destroy-скрипт: снимает РОВНО декларированные
-// привязки (`no policy` верб безопасен и на несуществующей привязке), чтобы
-// удаление политик не блокировалось и re-apply после destroy восстанавливал
-// заявленное состояние с нуля.
-func policiesUnbindScript(p model.Policies) string {
-	var b strings.Builder
-	segs := make([]string, 0, len(p.Segments))
+// trimVerbReason — вербальная причина отказа для deploy.result/K1: вывод
+// ndmc чистится от ANSI и сжимается до одной строки ограниченной длины —
+// файл читается человеком в дифф-таблице.
+func trimVerbReason(out string, err error) string {
+	s := strings.Join(strings.Fields(policy.StripANSI(out)), " ")
+	if s == "" && err != nil {
+		s = "ssh: " + err.Error()
+	}
+	if s == "" {
+		s = "верб отклонён (без вербального вывода)"
+	}
+	if len(s) > 160 {
+		s = s[:157] + "..."
+	}
+	return s
+}
+
+// ---- destroy ----
+
+// fetchBaselineForDestroy — baseline читается ДО rm -rf /opt/etc/kgate (шаг
+// удаления файлов идёт позже): kgate управляет ключами D∪B — отвязать только
+// декларацию мало: ключ, выпавший из декларации, но живущий в baseline,
+// остался бы привязан и заблокировал бы `no ip policy` (ndm отказывает, пока
+// на политике привязки) — destroy краснел бы и требовал рук. Ошибка чтения
+// не фейлит destroy: декларированные ключи отвяжутся, остаток видит
+// cleanliness-гейт (fail-loud на шаге контроля).
+func (r *Runner) fetchBaselineForDestroy() bindings.Baseline {
+	out, err := r.ssh.run(`cat ` + baselinePath + ` 2>/dev/null || true`)
+	if err != nil {
+		fmt.Printf("  %s baseline не читается (%v) — отвязываются только декларированные ключи\n", r.warnMark(), err)
+		return bindings.NewBaseline()
+	}
+	b, perr := bindings.ParseBaseline([]byte(policy.StripANSI(out)))
+	if perr != nil {
+		fmt.Printf("  %s baseline битый (%v) — отвязываются только декларированные ключи\n", r.warnMark(), perr)
+		return bindings.NewBaseline()
+	}
+	return b
+}
+
+// policiesUnbindScript рендерит destroy-скрипт: снимает ВСЕ ключи под
+// управлением kgate (декларация ∪ baseline; `no policy` верб безопасен и на
+// несуществующей привязке), чтобы удаление политик не блокировалось и
+// re-apply после destroy восстанавливало заявленное состояние с нуля.
+// Токены, не прошедшие ndm-валидацию, пропускаются: в baseline они могут
+// попасть только из-под чужих рук, а невалидный токен в ndmc-вербе —
+// parse error или инъекция (fail-safe против мусора).
+func policiesUnbindScript(p model.Policies, b bindings.Baseline) string {
+	var build strings.Builder
+	segs := map[string]bool{}
 	for seg := range p.Segments {
-		segs = append(segs, seg)
+		segs[seg] = true
 	}
-	sort.Strings(segs)
-	for _, seg := range segs {
-		fmt.Fprintf(&b, "ndmc -c \"no ip hotspot policy %s\"\n", seg) // truth table 08.11: prefix no-form, значение в no-вербе = parse error
+	for seg := range b.Segments {
+		segs[seg] = true
 	}
+	macs := map[string]bool{}
 	for _, d := range p.Devices {
-		fmt.Fprintf(&b, "ndmc -c \"no ip hotspot host %s policy\"\n", strings.ToLower(strings.TrimSpace(d.MAC)))
+		macs[strings.ToLower(strings.TrimSpace(d.MAC))] = true
 	}
-	b.WriteString("echo \"declarative bindings unbound\"\n")
-	return b.String()
+	for mac := range b.Devices {
+		macs[strings.ToLower(strings.TrimSpace(mac))] = true
+	}
+	for _, seg := range sortedKeys(segs) {
+		if !policy.ValidPolicyName(seg) {
+			continue // сегмент не ndm-токен — в верб не попадает (инъекция/parse error)
+		}
+		fmt.Fprintf(&build, "ndmc -c \"no ip hotspot policy %s\"\n", seg) // truth table 08.11: prefix no-form, значение в no-вербе = parse error
+	}
+	for _, mac := range sortedKeys(macs) {
+		if !policy.ValidMAC(mac) {
+			continue // MAC не по форме — в верб не попадает
+		}
+		fmt.Fprintf(&build, "ndmc -c \"no ip hotspot host %s policy\"\n", mac)
+	}
+	build.WriteString("echo \"declarative bindings unbound\"\n")
+	return build.String()
+}
+
+// sortedKeys — отсортированные ключи set'а (детерминизм destroy-скрипта).
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // policiesDeclared — есть ли хоть одна декларативная привязка.

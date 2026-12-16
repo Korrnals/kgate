@@ -4,6 +4,8 @@
 package deploy
 
 import (
+	"bufio"
+	"io"
 	"net"
 	"path/filepath"
 
@@ -43,10 +45,26 @@ type Runner struct {
 	color    bool
 	ssh      transport
 	failures int
+
+	// policy-drift-diff (S2): разрешение дрейф-строк стадии Policies.
+	// resolution — bulk-решение из CLI-флагов (0 = интерактивно); autoYes —
+	// --yes (скрипт, вопросы невозможны → keep-user); stdin/stdinTTY/
+	// stdinScanner — источник построчных ответов (тестовый шов SetPolicyStdin);
+	// cfgPath — путь kgate.yaml на ноутбуке (adopt-правка через yaml.Node).
+	resolution   PolicyResolution
+	autoYes      bool
+	stdin        io.Reader
+	stdinTTY     bool
+	stdinScanner *bufio.Scanner
+	cfgPath      string
 }
 
 func New(c *model.Config, dry bool) *Runner {
-	return &Runner{c: c, dry: dry, color: useColor(), ssh: newSSHRunner(c)}
+	// stdinTTY детектится один раз при конструкторе: разрушать интерактивный
+	// режим посреди деплоя нельзя, а переключать stdin в процессе — тоже
+	st, err := os.Stdin.Stat()
+	tty := err == nil && st.Mode()&os.ModeCharDevice != 0
+	return &Runner{c: c, dry: dry, color: useColor(), ssh: newSSHRunner(c), stdin: os.Stdin, stdinTTY: tty}
 }
 
 // Failures returns the number of failed steps so far.
@@ -525,9 +543,11 @@ echo "pins removed"`
 	}
 	// декларативные привязки снимаются ДО удаления политик: ndm отказывается
 	// удалять `no ip policy`, пока на политике остаются привязки (сегментные
-	// или device-); `no policy` верб безопасен и при отсутствии привязки
+	// или device-); `no policy` верб безопасен и при отсутствии привязки;
+	// снимается D∪B (policy-drift-diff): ключ, выпавший из декларации, но
+	// живущий в baseline, иначе заблокировал бы удаление политик
 	if policiesDeclared(r.c.Policies) {
-		r.step("снятие декларированных policies-привязок (сегменты, устройства)", policiesUnbindScript(r.c.Policies))
+		r.step("снятие policies-привязок kgate (декларация ∪ baseline)", policiesUnbindScript(r.c.Policies, r.fetchBaselineForDestroy()))
 	}
 	// policy-v2: VPN/NO-VPN + legacy-эскейпы v1 (установка до миграции ещё
 	// держит их; сносим в любом случае — destroy должен чистить обе эпохи)
