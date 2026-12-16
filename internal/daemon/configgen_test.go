@@ -44,8 +44,7 @@ type tunConfigView struct {
 		Listen        string   `json:"listen"`
 		ListenPort    int      `json:"listen_port"`
 		InterfaceName string   `json:"interface_name"`
-		Inet4Address  []string `json:"inet4_address"`
-		Inet6Address  []string `json:"inet6_address"`
+		Address        []string `json:"address"`
 		MTU           int      `json:"mtu"`
 		AutoRoute     bool     `json:"auto_route"`
 	} `json:"inbounds"`
@@ -134,11 +133,8 @@ func TestBuildTunConfig_TunSkeleton(t *testing.T) {
 			if in.MTU != tunMTU {
 				t.Errorf("mtu = %d, хочу %d", in.MTU, tunMTU)
 			}
-			if len(in.Inet4Address) != 1 || in.Inet4Address[0] != tunInetAddress4 {
-				t.Errorf("inet4_address = %v, хочу [%s]", in.Inet4Address, tunInetAddress4)
-			}
-			if len(in.Inet6Address) != 1 || in.Inet6Address[0] != "fd5a:1f:5401::1/126" {
-				t.Errorf("inet6_address = %v, хочу [fd5a:1f:5401::1/126] (ULA ратифицирован)", in.Inet6Address)
+			if len(in.Address) != 2 || in.Address[0] != tunInetAddress4 || in.Address[1] != "fd5a:1f:5401::1/126" {
+				t.Errorf("address = %v, хочу [%s fd5a:1f:5401::1/126] (ULA ратифицирован)", in.Address, tunInetAddress4)
 			}
 		case redirectInboundType:
 			sawRedirect = true
