@@ -27,6 +27,10 @@ M1-нормализация (полевые блокеры Ultra-деплоя) +
   kernel br-mapping fallback).
 - **dns-proxy tls/https verb: убрана on-клауза** — глобальный tls upstream
   не поддерживает on, parse error[7405602] подтверждён в поле 16.12.
+- **configgen: tun inbound — единый `address`-список вместо легаси
+  `inet4_address`/`inet6_address`** — поля удалены в sing-box 1.12, на
+  роутере 1.14.4 check валит «legacy tun address fields are deprecated»
+  (M1 field-verified); активация tun разблокирована.
 - **sing-box dns tls-блок: убран `certificate_public_key_pin`** — строгий
   декод 1.14.4 его отвергает (field-verified на M1); защиту несёт
   CA-chain валидация, SPKI-пин живёт в ndm-плече и пробах.
