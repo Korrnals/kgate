@@ -1,82 +1,88 @@
-# kgate v1.13.0 — mipsel legacy as a first-class platform (kgate-016)
+# kgate v1.13.1 — M1 field fixes (DNS path hardening + cascade waves)
 
-This release promotes the mipsel line (KN-1810 and the MT7621 generation)
-from "bare binary, advance manually" to a full platform path: a native
-pinned sing-box engine, an Entware-correct package, its own opkg feed
-channel, and the KN-1810 field lessons baked into the shared stack so a
-fresh deploy never hits them again. The aarch64 path is unchanged — the
-package control file is byte-identical to the pre-change output.
+This release makes the official package match what the Ultra M1 deploy
+already runs: the router has been living on 1.13.0 + local arm64 fixes —
+this train documents and normalizes that state. The headline: the
+«3-second DNS» family is cured — the AAAA filter's empty NOERROR now
+echoes the question section, so real clients stop discarding the answer
+and retransmitting 3×1s (tcpdump-verified: 3.00s → 0.06–0.36s). Tun
+activation is unblocked (Bridge0 → br0 resolver fallback), and the dns
+verb surface is now accepted by ndm without the unsupported `on` clause.
 
-## Highlights
+## Fixed — M1 field blockers (Ultra live-deploy)
 
-- **Native sing-box-mipsle (live)** — the pinned official
-  `sing-box-1.14.4-linux-mipsle-softfloat` release is downloaded with
-  sha256 cross-checked against the GitHub API digest and a real download
-  (`sha256sum -c` is a fail-closed gate). Overrides: a field-proven engine
-  in `build/sing-box-mipsle.local` takes priority; `SB_SRC=<dir>` is an
-  explicit offline source-build fallback (no QUIC) — the checksum pin is
-  never bypassed. The old "no prebuilt mipsle binaries exist" belief was
-  corrected on 2026-12-15.
-- **Parameterized ipk build** — `build-ipk.sh` takes the opkg architecture
-  as an argument: the default `aarch64-3.10` output is byte-identical to
-  the previous releases, the mipsel legacy token is `mipsel-3.4` (verified
-  against the bin.entware.net Packages index). A new final step reads the
-  control file BACK from the built .ipk and asserts
-  Package/Architecture/Version/Depends/postinst-x — a malformed package
-  can no longer leave the build.
-- **opkg feed index fix + mipsel feed channel** — the old `ar p` readback
-  silently produced EMPTY Package/Version fields in the feed index for
-  tar.gz ipks (opkg would refuse them: "file format not recognized"); the
-  index builder now reads tar-first with an ar fallback and fails loud on
-  an unreadable control. The mipsel channel is served next to the aarch64
-  feed (`https://korrnals.github.io/kgate/feed-mipsel/`).
-- **KN-1810 field lessons encoded (live, 2026-12-05 install)** — route
-  pins go through the default-route gateway (the on-link form blackholed
-  the pinned node behind NAT'd uplinks), Proxy0 is raised BEFORE policy
-  permits are applied (policies built while Proxy0 was down left VPN
-  devices blackholed), a standby default route `0.0.0.0/0 Proxy0`
-  (priority 1200) with an inverted final assert, the dead external DNS pin
-  dropped (ТСПУ cuts external UDP:53), and `route.auto_detect_interface=false`
-  in the sing-box template (the ndm network monitor cannot resolve the
-  default interface — vless dials died with EHOSTUNREACH; system routing
-  works).
-- **Legacy install pointers** — `install.sh` explains the mipsel path on
-  legacy architectures instead of a bare unsupported-arch die; the
-  mipsel-legacy section lives in docs/admin/alternatives-install.md with
-  the ipk/feeder/deployer routes and the differences vs aarch64.
+- **dns.aaaa: the empty NOERROR echoes the question section** — real
+  clients discarded QDCOUNT=0 responses and retransmitted 3×1s; field
+  tcpdump proof; the «3s DNS» family is cured (3.00s → 0.06–0.36s).
+- **Subnet resolver Bridge0 → br0 fallback** — tun activation was
+  blocked on the Keenetic bridge convention; ndm subnets now resolve via
+  the kernel br-mapping fallback.
+- **dns-proxy tls/https verb: the `on` clause is dropped** — the global
+  tls upstream does not support it; parse error[7405602] field-verified
+  on 16.12.
+- **sing-box dns tls block: `certificate_public_key_pin` dropped** — the
+  strict 1.14.4 decoder rejects it (field-verified on M1); protection is
+  carried by CA-chain validation, the SPKI pin lives in the ndm shoulder
+  and probes.
+- **DoT/DoH probe chain-validation / spki gate** — probes without an
+  `spki` pin validate the TLS chain: a self-signed/spoofed (MITM)
+  certificate no longer passes — the shoulder honestly degrades instead
+  of reporting «healthy» through someone else's certificate. Unpinned
+  shoulders stay probe-only: no ndm verbs touch the running config; the
+  management path is to declare a pin.
 
-## Security
+## Fixed — cascade-2 fix waves (w1/w2/w4)
 
-The toolchain/dependency bump (stdlib go1.27.5, x/crypto v0.48.0 within
-the mipsle field-pin constraint) and the accepted-findings manifest
-(revisit 2027-03-15) shipped in v1.12.0 — see the v1.12.0 release notes;
-nothing is duplicated here.
+- **deploy: declarative `dns.upstreams` bind-stage** — the 1.12.0
+  declaration now actually lands in the running config: a structural twin
+  of dns.hosts (live-config diff by canonical IDs, only missing bind
+  verbs, one save, deterministic ordering; syntax-class error[7405602]
+  fails loud through the failures counter). Runs in the ndm stage after
+  DNSHosts and before the daemon starts — the declarative base exists
+  ahead of the first autonomous remediation round.
+- **deploy: proxy0 presence-gate before standby verify**; cleanup verbs
+  upgraded, fail-loud gateway and feed gates; `test-scripts` joined the
+  verify chain.
+- **daemon: spki-gate remediation** (dot/doh shoulders without a pin are
+  probe-only and never removed), **ndn probe degraded status** (two
+  consecutive failures report `ndnproxy dead` with a WARN log),
+  portless dns-proxy tls parses to the RFC 7858 default 853,
+  rebuildDNSBlock merge semantics (only servers+final are replaced, other
+  dns keys survive).
+- **dnsprobe: full chain validation without a pin, DoH redirects
+  forbidden.**
+- **model: `dns.health.probe_interval` below 5s is rejected** (probe
+  rounds wear out ndmc/pty and race remediation against itself).
+- **daemon: the poison-flag race is eliminated** — alive is split into a
+  pure aliveRead (status path) and a mutating ensure wrapper (wave-4 P3);
+  removals-by-managed surface, poisoned log-once and a WARN marker
+  (wave-2 micro-fixes).
+- **docs: honest DNS-upstreams documentation, the status.dns dictionary,
+  drift-reconciliation caveat in dns.md.**
 
 ## Verified
 
-All 10 packages green and `make test-scripts` ALL PASS on the bumped
-toolchain (go1.27.5); the aarch64 ipk control is byte-identical to the
-pre-change output; the mipsel-3.4 control differs only in Architecture;
-S99kgate/ndm-commands.sh inside the package match examples/; the
-kgate-015 dns-upstreams block is asserted intact in ndm-commands.sh,
-the sing-box template and deploy.go. The release-runner pod canary for
-the AppArmor fix: 3/3 PASS (kill_rc=0, reap ≤1ms).
+All 10 packages green and test-scripts ALL PASS on the bumped toolchain
+(the 47aec63 gate run); the M1 deploy on Ultra validated the fixes in the
+field: «3s DNS» cured (0.06–0.36s response times), tun activation
+unblocked, the regenerated dns verbs accepted by ndm.
 
-This is build-level verification on the pinned toolchains only, not a
-field verification: the mipsle pin go1.24.13 is **FIELD-TEST REQUIRED**
-on KN-1810 (kernel 4.9-ndm-5) — until the M1 field run, mipsle
-artifacts stay out of production (see Compatibility above;
-docs/admin/requirements.md, docs/admin/alternatives-install.md).
+This is build-level verification on the pinned toolchains plus the Ultra
+(aarch64) field evidence: the mipsle pin go1.24.13 remains
+**FIELD-TEST REQUIRED** on KN-1810 (kernel 4.9-ndm-5) — until the KN-1810
+field run, mipsle artifacts stay out of production (see Compatibility).
 
 ## Compatibility
 
-Dormant-free release: no new config surface, no behavioral change on
-aarch64. The mipsle toolchain pin moved go1.23.4 → go1.24.13 and is
-**FIELD-TEST REQUIRED** on KN-1810 (kernel 4.9-ndm-5): go1.24 in the field
-is untested — until the M1 field run, mipsle artifacts are not to be used
-in production; if go1.24 freezes, the fallback is a documented
+Patch-level: no new config surface, no breaking changes. Two stricter
+validations of already-declared surfaces: `dns.health.probe_interval`
+floors at 5s (loud rejection at load time) and DoT/DoH probes without an
+spki pin validate the TLS chain (honest degradation at runtime). The
+mipsle toolchain pin stays go1.24.13, **FIELD-TEST REQUIRED** on KN-1810
+(kernel 4.9-ndm-5): until the KN-1810 field run, mipsle artifacts are not
+to be used in production; if go1.24 freezes, the fallback is a documented
 known-limitation (LAN-only posture), decision at M1. QUIC-based protocols
 (hysteria2/tuic) remain unsupported on 32-bit mips — keep
 `subscription.drop_protocols: ["hysteria2","tuic"]`. Rollback as usual:
-`git checkout v1.12.0 && make build && ./kgate deploy`, or install the
+`git checkout v1.13.0 && make build && ./kgate deploy`, or install the
 previous release package.

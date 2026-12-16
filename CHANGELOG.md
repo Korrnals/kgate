@@ -6,7 +6,72 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Пусто — волна собрана в [1.13.0].
+Пусто — волна собрана в [1.13.1].
+
+## [1.13.1] - 2026-12-16
+
+M1-нормализация (полевые блокеры Ultra-деплоя) + волны фиксов каскада-2
+(w1/w2/w4). Роутер Ultra уже живёт на 1.13.0+фиксах (локальная arm64-
+сборка) — поезд делает это состояние официальным.
+
+### Fixed
+
+#### Полевые блокеры M1 (Ultra live-deploy)
+
+- **dns.aaaa: пустой NOERROR теперь эхом несёт секцию вопроса** — реальный
+  клиент отбрасывал ответ с QDCOUNT=0 и ретрансмитил трижды по 1s;
+  поле-доказательство tcpdump, семейство «3s DNS» вылечено (замеры
+  3.00s → 0.06–0.36s).
+- **subnet resolver: fallback Bridge0 → br0** — tun-активация
+  блокировалась на bridge-конвенции Keenetic (ndm-субнет резолвится через
+  kernel br-mapping fallback).
+- **dns-proxy tls/https verb: убрана on-клауза** — глобальный tls upstream
+  не поддерживает on, parse error[7405602] подтверждён в поле 16.12.
+- **sing-box dns tls-блок: убран `certificate_public_key_pin`** — строгий
+  декод 1.14.4 его отвергает (field-verified на M1); защиту несёт
+  CA-chain валидация, SPKI-пин живёт в ndm-плече и пробах.
+- **Chain-validation/spki-гейт проб DoT/DoH** — пробы dot/doh без
+  `spki`-пина валидируют цепочку TLS: на самоподписанном/подменённом
+  (MITM) сертификате проба больше не проходит — плечо честно деградирует,
+  а не показывает «healthy» через чужой сертификат. Плечо без пина
+  остаётся probe-only: ndm-вербов к нему нет ни на постановку, ни на
+  снятие (running-config автономно не мутируется); управление —
+  задекларировать пин.
+
+#### Каскад-2, волна 1: DNS-upstreams, деплой, скрипты
+
+- **deploy: declarative dns.upstreams bind-stage** — декларация 1.12.0
+  теперь реально попадает в running-config: структурный двойник dns.hosts
+  (диф live-конфига против декларации по каноническим ID, исполняются
+  только недостающие bind-глаголы, один save, детерминированный порядок;
+  синтакс-класс error[7405602] — fail-loud через failures-счётчик).
+  Стадия в ndm после DNSHosts и до старта демона — декларативная база
+  существует до первой автономной ремедиации.
+- **deploy: proxy0 presence-gate до standby-verify**.
+- **daemon: spki-gate ремедиация** — dot/doh плечи без spki-пина
+  исключаются из ndm-глаголов (probe-only): MITM-пир с легальным
+  сертификатом не попадает в роутер-конфиг автономным решением;
+  исключённые плечи и не удаляются (desired = полный здоровый набор).
+- **daemon: ndn-проба** — двойной подряд провал сообщает degraded
+  (ndnproxy dead) с WARN-логом, снимается успехом; parseDNSUpstreamIDs:
+  portless dns-proxy tls парсится в RFC 7858 дефолт 853; rebuildDNSBlock:
+  merge-семантика — заменяются только servers+final, прочие dns-ключи
+  выживают.
+- **dnsprobe: полная chain-валидация без пина, DoH-redirect'ы запрещены**.
+- **model: dns.health.probe_interval ниже 5s отвергается** — раунды проб
+  изнашивают ndmc/pty и гоняют ремедиацию против самой себя.
+- **scripts: cleanup-глаголы апгрейда, fail-loud gateway и feed-гейты;
+  make: test-scripts включены в verify-цепочку.**
+- **docs: честные DNS-upstreams-доки, словарь status.dns, комментарии
+  зеркалят ensure+restart-коллеров, dns.md drift-reconciliation caveat.**
+
+#### Каскад-2, волны 2 и 4: гонки и surface
+
+- **daemon: poison-race устранён** — alive разделён на чистый aliveRead
+  (status-путь) и мутирующую ensure-обёртку: флаг poison больше не гоняется
+  между status-чтением и ensure (wave-4 P3).
+- **daemon/deploy: removals-by-managed surface, poisoned log-once,
+  WARN-маркер** (wave-2 micro-fixes).
 
 ## [1.13.0] - 2026-12-15
 
@@ -83,15 +148,6 @@ control-readback, отдельный mipsel-фид и поле-уроки KN-181
 - deploy NDM-стадия: старый шаг «un-route stale 0/0 Proxy0» удалён и
   инвертирован в presence-гейт.
 - `mergemd/` dev-инструмент закоммичен.
-
-#### Chain-validation/spki-гейт проб DoT/DoH (каскад-2)
-
-- Пробы dot/doh без `spki`-пина валидируют цепочку TLS: на
-  самоподписанном/подменённом (MITM) сертификате проба больше не
-  проходит — плечо честно деградирует, а не показывает «healthy» через
-  чужой сертификат. Плечо без пина остаётся probe-only: ndm-вербов к
-  нему нет ни на постановку, ни на снятие (running-config автономно не
-  мутируется); управление — задекларировать пин.
 
 ## [1.12.0] - 2026-12-15
 
