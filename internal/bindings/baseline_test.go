@@ -88,6 +88,29 @@ func TestParseBaseline_Corrupt(t *testing.T) {
 	}
 }
 
+// Ревью P3-R3: рукописный mixed-case MAC канонизируется в lower ПРИ ЧТЕНИИ.
+// Без канонизации baselineCopy+Set записали бы рядом lower-двойника, которого
+// свип не обновляет, — верхнерегистровый призрак жил бы в файле вечно.
+func TestParseBaselineCanonicalizesMACCase(t *testing.T) {
+	b, err := ParseBaseline([]byte(`{"devices":{"54:AE:BC:9C:DE:BF":"VPN"},"segments":{}}`))
+	if err != nil {
+		t.Fatalf("mixed-case MAC обязан читаться (ValidMAC регистр-нечувствителен): %v", err)
+	}
+	if b.Devices[macA] != "VPN" || len(b.Devices) != 1 {
+		t.Fatalf("ключ не канонизирован в lower: %v", b.Devices)
+	}
+	// классификация: снимок несёт тот же lower-ключ
+	s := b.Snapshot()
+	if s[DeviceKey(macA)] != "VPN" || len(s) != 1 {
+		t.Fatalf("снимок после канонизации сломан: %v", s)
+	}
+	// свип: Set поверх канонизированного baseline НЕ плодит двойника
+	b.Set(DeviceKey("54:AE:BC:9C:DE:BF"), "NO-VPN")
+	if len(b.Devices) != 1 || b.Devices[macA] != "NO-VPN" {
+		t.Fatalf("Set создал дубликат ключа: %v", b.Devices)
+	}
+}
+
 // Round-trip deploy.result + сравнение Equal (дисциплина записи).
 func TestDeployResultRoundTrip(t *testing.T) {
 	dr := NewDeployResult()

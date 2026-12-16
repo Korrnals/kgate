@@ -85,6 +85,14 @@ func (b Baseline) Set(k Key, policy string) {
 // отсутствием «известности» потребитель. Битый JSON или мусорные значения —
 // ошибка: потребитель обязан трактовать её как «B неизвестен» + WARN, а не
 // выдумывать B (fail-loud).
+//
+// MAC-ключи канонизируются (lower) В ТОЧКЕ ЧТЕНИЯ тем же DeviceKey, которым
+// пишут Set/свип/классификация (ревью P3-R3): рукописный «54:AE:…» прошёл бы
+// Key.Validate (ValidMAC регистр-нечувствителен) и осел в карте сырым —
+// baselineCopy+Set записали бы рядом lower-двойника, которого свип не
+// обновляет, и верхнерегистровый призрак жил бы в файле вечно. Канонизация
+// здесь делает baseline в памяти каноничным для всех потребителей; файл
+// перепишется один раз (следующий успешный apply, дисциплина «при изменении»).
 func ParseBaseline(data []byte) (Baseline, error) {
 	b := NewBaseline()
 	if len(data) == 0 {
@@ -93,17 +101,21 @@ func ParseBaseline(data []byte) (Baseline, error) {
 	if err := json.Unmarshal(data, &b); err != nil {
 		return NewBaseline(), fmt.Errorf("baseline: %w", err)
 	}
+	devices := make(map[string]string, len(b.Devices))
 	for mac, pol := range b.Devices {
 		// форма ключа валидируется тем же Key.Validate, что и deploy.result
 		// (ревью P2-2): MAC не по форме — это битые данные, а не «нет записи»;
 		// потребитель трактовал бы такой baseline как достоверный
-		if err := DeviceKey(mac).Validate(); err != nil {
+		k := DeviceKey(mac)
+		if err := k.Validate(); err != nil {
 			return NewBaseline(), fmt.Errorf("baseline: devices: %w", err)
 		}
 		if !validBindingValue(pol) {
 			return NewBaseline(), fmt.Errorf("baseline: devices[%q]: политика %q — разрешены VPN|NO-VPN", mac, pol)
 		}
+		devices[k.Raw()] = pol // lower-канон — см. мотивацию в шапке функции
 	}
+	b.Devices = devices
 	for seg, pol := range b.Segments {
 		if err := SegmentKey(seg).Validate(); err != nil {
 			return NewBaseline(), fmt.Errorf("baseline: segments: %w", err)
