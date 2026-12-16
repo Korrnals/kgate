@@ -107,7 +107,10 @@ func qName(msg []byte) string {
 }
 
 // probeFilter — одна клиентская проба через фильтр: отправка, чтение,
-// латентность и имя вопроса в ответе.
+// латентность и имя вопроса в ответе. Валидация СТРОГАЯ (как реальный
+// клиент, tcpdump-трасса 16.12): ответ без эхированной question-секции
+// (QDCOUNT != QDCOUNT запроса) — «нет ответа»: прод-форма 1.11.0 с
+// QDCOUNT=0 именно так и наказывалась ретрансмитами 3×1s.
 func probeFilter(t *testing.T, filterPort int, tid uint16, name string, qtype uint16, deadline time.Duration) (time.Duration, string) {
 	t.Helper()
 	c, err := net.DialTimeout("udp", fmt.Sprintf("127.0.0.1:%d", filterPort), deadline)
@@ -133,6 +136,9 @@ func probeFilter(t *testing.T, filterPort int, tid uint16, name string, qtype ui
 	}
 	if binary.BigEndian.Uint16(resp[2:4])&0x8000 == 0 {
 		return lat, "QR не выставлен — это не ответ"
+	}
+	if n < 12 || binary.BigEndian.Uint16(resp[4:6]) != binary.BigEndian.Uint16(q[4:6]) {
+		return lat, "question-секция не эхирована (QDCOUNT=0) — реальный клиент отбросит ответ"
 	}
 	return lat, qName(resp)
 }
@@ -174,7 +180,8 @@ func TestDNSFilter_NoLatencyPenalty_Sequental(t *testing.T) {
 // ОДИНАКОВЫМ tid со всех клиентских сокетов и уникальными именами: класс
 // «потеря/перепутывание ответа демуксом» (sequential/неатомарная регистрация
 // tid в прод-бинарнике 1.11.0) обязан быть закрыт — каждый клиент получает
-// ответ на СВОЙ вопрос за bounded время.
+// ответ на СВОЙ вопрос за bounded время. Ноги смешанные AAAA/A («коллизия»
+// реального резолва), каждая — через строгий клиент-пир (QDCOUNT обязателен).
 func TestDNSFilter_CollisionBurst_NoLostOrCrossDelivery(t *testing.T) {
 	_, port := startReproFilter(t)
 	const n = 24
@@ -186,9 +193,13 @@ func TestDNSFilter_CollisionBurst_NoLostOrCrossDelivery(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			name := fmt.Sprintf("burst%d.health.kgate.local", i)
-			lat, got := probeFilter(t, port, 0xBEEF, name, 1, 3*time.Second)
+			qtype := uint16(1)
+			if i%2 == 0 {
+				qtype = 28 // AAAA — локальный пустой NOERROR
+			}
+			lat, got := probeFilter(t, port, 0xBEEF, name, qtype, 3*time.Second)
 			if got != name {
-				errs <- fmt.Sprintf("клиент %d: ответ не на свой вопрос (got %q, lat %v)", i, got, lat)
+				errs <- fmt.Sprintf("клиент %d (qtype %d): ответ не на свой вопрос (got %q, lat %v)", i, qtype, got, lat)
 				return
 			}
 			if lat > 2500*time.Millisecond {
@@ -206,15 +217,15 @@ func TestDNSFilter_CollisionBurst_NoLostOrCrossDelivery(t *testing.T) {
 	}
 }
 
-// TestDNSFilter_AAAAInstant — AAAA фильтруется мгновенно (база: штраф мог
-// бы прятаться и тут).
+// TestDNSFilter_AAAAInstant — AAAA фильтруется мгновенно и УЗНАВАЕМО для
+// реального клиента: question-секция эхирована (строгий peer в probeFilter),
+// имя вопроса в ответе совпадает с отправленным. Толерантность «got может
+// быть пустым» удалена вместе с дефектом QDCOUNT=0 (поле 16.12).
 func TestDNSFilter_AAAAInstant(t *testing.T) {
 	_, port := startReproFilter(t)
 	lat, got := probeFilter(t, port, 0x0AAA, "aaaa.health.kgate.local", 28, 1*time.Second)
-	// AAAA-ответ — пустой NOERROR без секции вопроса: qName пуст; важна
-	// латентность и QR/tid (проверены в probeFilter)
-	if got != "" && got != "aaaa.health.kgate.local" {
-		t.Fatalf("AAAA: неожиданное имя вопроса в ответе %q", got)
+	if got != "aaaa.health.kgate.local" {
+		t.Fatalf("AAAA: question-секция не эхирована (got %q) — реальный клиент ретрансмитил бы 3×1s", got)
 	}
 	if lat > 300*time.Millisecond {
 		t.Fatalf("AAAA занял %v (порог 0.3s) — фильтр не отвечает мгновенно", lat)
