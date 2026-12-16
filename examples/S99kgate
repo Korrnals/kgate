@@ -1,25 +1,120 @@
 #!/bin/sh
 # {kgate} демон-супервизор VPN-стека (замена S99sing-box/watchdog/boot-autoup)
+# BUG-S99 (поле 16.12.2026): restart отрабатывал как NO-OP — «kgate stopped /
+# kgate daemon started» rc=0 при живых процессах. Причины: start рапортовал
+# успех безусловно (фоновый запуск `&` — смерть демона невидима, rc=0),
+# stop не проверял смерть процесса (kill/killall с 2>/dev/null, rm pidfile
+# безусловен), restart = фиксированные sleep 1 — гонка с graceful-шатдауном
+# демона (tickMu-ожидание, наблюдаемо >=2-3с). Теперь каждый шаг верифицируется,
+# неуспех = rc!=0 и честное сообщение. busybox-sh (Entware): без bashism'ов,
+# без `local`, только /proc, pidof, grep -a (лог содержит ANSI-байты).
 DAEMON=/opt/sbin/kgate
 CFG=/opt/etc/kgate/kgate.yaml
 PIDFILE=/opt/var/run/kgate.pid
+LOG=/opt/var/log/kgate.log
+BOOTLOG=/opt/var/log/kgate-boot.log
+MARKER="dns-health: монитор стартовал"
+# фолбэк-маркер: печатается ВЕЗДЕ (daemon.go Run — «supervisor: принял стек»),
+# основной маркер печатается только при dns-manage (dnsHealthStart ранний-выход
+# при !DNS.Managed() — нет апстримов = нет монитора = нет строки)
+MARKER_FB="supervisor: принял стек"
+START_TIMEOUT=30  # сек: ждать живой pid + свежий boot-маркер после старта
+STOP_TIMEOUT=15   # сек: ждать смерть демона после SIGTERM (graceful может занимать >=2-3с)
+
+# proc_alive PID — жив = /proc/<pid> есть и не зомби (зомби сидит в /proc,
+# но не работает — считать мёртвым, иначе stop-верификация висит на мёртвом).
+proc_alive() {
+  [ -n "$1" ] || return 1
+  [ -d "/proc/$1" ] || return 1
+  if grep -qs '^State:.*Z' "/proc/$1/status" 2>/dev/null; then return 1; fi
+  return 0
+}
+
+# marker_count STR — сколько раз boot-строка STR уже в kgate.log.
+# grep -c сам печатает 0 при отсутствии совпадений (exit 1 — глушим отдельно),
+# пустой вывод (нет файла/ошибка) нормализуем к 0.
+marker_count() {
+  n=$(grep -ac "$1" "$LOG" 2>/dev/null)
+  [ -n "$n" ] || n=0
+  echo "$n"
+}
+
+# boot_marker_grew BASE1 BASE2 — свежий бут: основной маркер ИЛИ фолбэк
+# вырос относительно баз, снятых до запуска (append-only лог — счётчики
+# монотонны; рост = строка именно от ЭТОГО запуска).
+boot_marker_grew() {
+  [ "$(marker_count "$MARKER")" -gt "$1" ] && return 0
+  [ "$(marker_count "$MARKER_FB")" -gt "$2" ] && return 0
+  return 1
+}
+
+# stack_dead — ни одного живого (не-зомби) процесса kgate.
+stack_dead() {
+  for p in $(pidof kgate 2>/dev/null); do
+    if proc_alive "$p"; then return 1; fi
+  done
+  return 0
+}
+
 case "$1" in
   start)
-    if [ -f $PIDFILE ] && [ -d /proc/$(cat $PIDFILE) ]; then echo "kgate already running"; exit 0; fi
+    if [ -f $PIDFILE ] && proc_alive "$(cat $PIDFILE 2>/dev/null)"; then echo "kgate already running"; exit 0; fi
     # stray sweep: a stale pidfile can leave an orphan daemon double-supervising
     # the stack (two relays/APIs fighting over the same ports)
     killall kgate 2>/dev/null
     sleep 1
-    $DAEMON serve -c $CFG >> /opt/var/log/kgate-boot.log 2>&1 &
-    echo $! > $PIDFILE
-    echo "kgate daemon started"
+    $DAEMON serve -c $CFG >> $BOOTLOG 2>&1 &
+    NEWPID=$!
+    echo $NEWPID > $PIDFILE
+    # BUG-S99: верификация старта — «kgate daemon started» печатается ТОЛЬКО
+    # когда новый демон (а) жив по /proc и (б) оставил СВЕЖУЮ boot-строку
+    # в kgate.log (счётчик «монитор стартовал»/«принял стек» вырос — строка
+    # именно от этого запуска). Смерть pid'а до маркера = немедленный честный
+    # отказ, а не 30с ожидания.
+    BASE1=$(marker_count "$MARKER")
+    BASE2=$(marker_count "$MARKER_FB")
+    i=0
+    while [ $i -lt $START_TIMEOUT ]; do
+      if ! proc_alive "$NEWPID"; then
+        rm -f $PIDFILE
+        echo "kgate start FAILED (no recycle: pid $NEWPID умер через ${i}s — детали в $BOOTLOG)" >&2
+        exit 1
+      fi
+      if boot_marker_grew "$BASE1" "$BASE2"; then
+        echo "kgate daemon started (verified: pid $NEWPID, boot-marker +1)"
+        exit 0
+      fi
+      sleep 1
+      i=$((i+1))
+    done
+    rm -f $PIDFILE
+    # зависший (поднялся, но не забутмаркился за 30с) supervisor опаснее
+    # честного отказа — снимаем, оставляем чистое состояние
+    killall kgate 2>/dev/null
+    echo "kgate start FAILED (no recycle: pid $NEWPID жив, но boot-маркер не появился за ${START_TIMEOUT}s — процесс снят)" >&2
+    exit 1
     ;;
   stop)
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1
-    [ -f $PIDFILE ] && kill $(cat $PIDFILE) 2>/dev/null; rm -f $PIDFILE
+    OLDPID=""
+    [ -f $PIDFILE ] && OLDPID=$(cat $PIDFILE 2>/dev/null)
+    [ -n "$OLDPID" ] && kill $OLDPID 2>/dev/null
     killall kgate 2>/dev/null
+    rm -f $PIDFILE
+    # BUG-S99: verify-dead — SIGTERM демона обрабатывается graceful-хендлером
+    # (ожидание текущего тика под tickMu, наблюдаемо >=2-3с), поэтому смерть
+    # ЖДЁМ, а не предполагаем; с 5-й секунды эскалация до SIGKILL (semantics
+    # deploy: killall -9 — у движка нет graceful-требований, но supervisor
+    # сначала честно даёт ему восстановить direct-DNAT).
+    i=0
+    while [ $i -lt $STOP_TIMEOUT ]; do
+      if stack_dead; then break; fi
+      sleep 1
+      i=$((i+1))
+      if [ $i -eq 5 ]; then killall -9 kgate 2>/dev/null; fi
+    done
     # aaaa-filter safety net (1.11.0): the daemon's SIGTERM handler restores
     # the direct form itself, but a kill -9 / crash leaves the deny-mode
     # artifacts (REDIRECT chain, position 1, OUTPUT loopback rule) pointed at
@@ -45,12 +140,23 @@ case "$1" in
     /opt/sbin/iptables -t nat -D OUTPUT -p udp -d 127.0.0.1 --dport 53 ! --sport 5398 -j REDIRECT --to-ports ${LISTEN_PORT} 2>/dev/null
     /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null
     /opt/sbin/iptables -t nat -A PREROUTING -j SBREDIRECT 2>/dev/null
-    echo "kgate stopped" ;;
+    if ! stack_dead; then
+      echo "kgate stop FAILED (процесс не умер за ${STOP_TIMEOUT}s: $(pidof kgate 2>/dev/null))" >&2
+      exit 1
+    fi
+    echo "kgate stopped (verified dead)" ;;
   status)
-    [ -f $PIDFILE ] && [ -d /proc/$(cat $PIDFILE) ] && echo running || echo stopped ;;
+    if [ -f $PIDFILE ] && proc_alive "$(cat $PIDFILE 2>/dev/null)"; then
+      echo "running"
+    else
+      echo "stopped"
+    fi ;;
   restart)
-    "$0" stop
+    # BUG-S99: каждый шаг верифицируется в своей ветке; провал stop = провал
+    # рестарта (не стартуем второй демон поверх живого).
+    "$0" stop || { echo "kgate restart FAILED (stop не подтвердил смерть)" >&2; exit 1; }
     sleep 1
-    "$0" start ;;
+    "$0" start || { echo "kgate restart FAILED (start не подтвердил recycle)" >&2; exit 1; }
+    ;;
   *) echo "usage: $0 {start|stop|restart|status}" ;;
 esac
