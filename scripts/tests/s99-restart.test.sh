@@ -69,7 +69,8 @@ grep -q 'tail -c +$((SIZE0+1))' "$S99" \
 grep -q "case \"\$OLDPID\" in ''|\*\[!0-9\]\*)" "$S99" \
   || fail "нет валидации OLDPID (kill по содержимому pidfile)"
 grep -q 'acquire_lock' "$S99" || fail "нет guard от параллельных инвокаций"
-grep -q 'KGATE_LOCK_HELD=1' "$S99" || fail "нет реентрантности lock для restart"
+grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
+  || fail "нет реентрантности lock для restart (--inner, не env)"
 # pidfile снимается только после вердикта (QA): в stop нет rm до verify-цикла
 grep -q 'rm -f \$PIDFILE' "$S99" || fail "нет вычистки pidfile"
 # безусловного рапорта успеха больше нет
@@ -83,10 +84,20 @@ cp /bin/sh "$T/kgate"
 chmod +x "$T/kgate"
 : > "$T/cfg"
 
-write_serve() { # $1 = тело serve-скрипта (исполняется sh-копией под именем kgate)
+# boot-маркеры пишут САМИ serve-скрипты (каскад wave-3 Quality P3-1 + QA P3-1:
+# причинность — строка появляется изнутри бута фейк-демона, а не абсолютной
+# осью харнеса; каждый exec демона сам кладёт свой маркер в своё окно).
+# bg_line остаётся только для ПОСТОРОННИХ писателей (шум, усечение).
+write_serve() { # $1 = маркер-строка; $2 = задержка маркера после exec (сек)
+  printf '#!/bin/sh\nsleep %s\necho "%s" >> "%s"\nsleep 60\n' "${2:-0.5}" "$1" "$T/boot.log" > "$T/serve"
+}
+write_serve_plain() { # $1 = тело без маркера (die/no-marker сценарии)
   printf '#!/bin/sh\n%s\n' "$1" > "$T/serve"
 }
-bg_line() { # $1 = delay; $2 = строка в boot.log (эмуляция boot-строки демона)
+write_serve_hang() { # $1 = маркер; $2 = задержка; TERM-игнор (эскалация c10)
+  printf '#!/bin/sh\ntrap "" TERM\nsleep %s\necho "%s" >> "%s"\nsleep 60\n' "${2:-0.5}" "$1" "$T/boot.log" > "$T/serve"
+}
+bg_line() { # $1 = delay; $2 = строка в boot.log (ПОСТОРОННИЙ писатель: шум)
   ( sleep "$1"; printf '%s\n' "$2" >> "$T/boot.log" ) &
   FAKE_PIDS="$FAKE_PIDS $!"
 }
@@ -130,12 +141,11 @@ clean_state() { # граница сценариев: гасим демона/с�
 }
 
 # --- c1: start verified (живой pid с comm=kgate + маркер в приросте) ---
-# ТАЙМИНГ эмуляций: скрипт снимает базу SIZE0 после внутреннего killall+sleep 1
-# (~1.05s) — boot-строки пишем ЗА 1.4s (на роутере маркер ложится после SIZE0
-# по построению: демон ещё не exec'd, когда база снята)
-write_serve 'sleep 60'
+# ТАЙМИНГ: маркер пишется serve-скриптом через +0.5s ПОСЛЕ exec демона
+# (~1.55s абс.) — база SIZE0 снимается раньше (~1.05s), на роутере то же
+# по построению (демон ещё не exec'd, когда снята база)
+write_serve "$M1"
 mk_sandbox
-bg_line 1.5 "$M1"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c1: честный старт должен дать rc=0, получили $RC: $OUT"
 echo "$OUT" | grep -q "verified: pid" || fail "c1: нет верифицированного рапорта: $OUT"
@@ -160,7 +170,7 @@ ok "c1c: status = running (rc=0)"
 # --- c2: демон умер мгновенно → быстрый честный отказ ---
 kill "$PID1" 2>/dev/null || true
 rm -f "$T/kgate.pid"
-write_serve 'exit 7'
+write_serve_plain 'exit 7'
 mk_sandbox
 START=$(date +%s)
 OUT=$(run start) && RC=0 || RC=$?
@@ -173,7 +183,7 @@ echo "$OUT" | grep -q "умер" || fail "c2: вердикт без причин
 ok "c2: мгновенная смерть → rc!=0 за ${ELAPSED}s, pidfile вычищен"
 
 # --- c3: жив, но маркера нет → отказ по таймауту (сироты чистим) ---
-write_serve 'sleep 60'
+write_serve_plain 'sleep 60'
 mk_sandbox
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -ne 0 ] || fail "c3: живой pid без boot-маркера должен дать rc!=0"
@@ -184,9 +194,8 @@ pkill -9 -f '^sleep 60$' 2>/dev/null || true  # сирота serve-скрипт�
 ok "c3: жив без маркера → честный отказ по таймауту (процесс снят)"
 
 # --- c4: stop verified dead (pidfile-kill по живому comm=kgate) ---
-write_serve 'sleep 60'
+write_serve "$M1"
 mk_sandbox
-bg_line 1.5 "$M1"
 OUT=$(run start) || fail "c4: первичный старт: $OUT"
 PID_A=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
 FAKE_PIDS="$FAKE_PIDS $PID_A"
@@ -198,10 +207,9 @@ pidof kgate >/dev/null 2>&1 && fail "c4: pidof kgate видит процесс �
 ok "c4: stop верифицирован (pidfile вычищен, pidof пуст)"
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
-write_serve 'sleep 60'
+# каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
+write_serve "$M1"
 mk_sandbox
-bg_line 1.5 "$M1"    # бут демона #1
-bg_line 4.3 "$M1"    # бут демона #2 (после stop, в окне start рестарта)
 OUT=$(run start) || fail "c5: первичный старт: $OUT"
 PID_A=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
 FAKE_PIDS="$FAKE_PIDS $PID_A"
@@ -218,9 +226,7 @@ ok "c5: restart e2e верифицирован (pid $PID_A → $PID_B, boot-ст
 
 # --- c6: фолбэк-маркер «принял стек» (конфиг без dns-manage) ---
 clean_state   # c5 оставил живого демона (PID_B)
-write_serve 'sleep 60'
-mk_sandbox
-bg_line 1.5 "$M2"   # ТОЛЬКО фолбэк-строка, основного маркера нет
+write_serve "$M2"   # ТОЛЬКО фолбэк-строка, основного маркера нет
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c6: фолбэк-маркер должен подтверждать старт: $OUT"
 echo "$OUT" | grep -q "verified: pid" || fail "c6: нет верифицированного рапорта: $OUT"
@@ -228,32 +234,44 @@ ok "c6: фолбэк-ветка «принял стек» → start verified"
 
 # --- c7: шум в tail после базы не ломает верификацию (tail-окно P1) ---
 clean_state   # c6 оставил живого демона
-write_serve 'sleep 60'
+write_serve "$M1"
 mk_sandbox
-( sleep 1.2; echo "noise A" >> "$T/boot.log"; echo "noise B" >> "$T/boot.log" ) &
-FAKE_PIDS="$FAKE_PIDS $!"
-bg_line 1.6 "$M1"
+bg_line 1.2 "noise A"
+bg_line 1.2 "noise B"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c7: шум между базой и маркером не должен ломать старт: $OUT"
 ok "c7: tail-окно — шум после SIZE0 не мешает верификации"
 
 # --- c8: усечение boot.log посреди окна → re-baseline (детерминированно):
 clean_state   # c7 оставил живого демона
-# база = 40Б прекуза; усечение на 1.3s (CUR 40→0 < SIZE0 → SIZE0=0 на пике #2);
-# маркер на 2.5s попадает УЖЕ после re-baseline → найден в приросте
-write_serve 'sleep 60'
+# база = 40Б прекуза; усечение на 1.2s видится пиком #2 (2.05s: CUR 0<SIZE0 →
+# SIZE0=0); маркер serve-скрипта УМЫШЛЕННО поздний (+1.5s после exec ≈ 2.55s)
+# — попадает УЖЕ после re-baseline → найден в приросте
+write_serve "$M1" 1.5
 mk_sandbox
 printf 'old boot line 1\nold boot line 2\n' > "$T/boot.log"
-( sleep 1.3; : > "$T/boot.log" ) &
+( sleep 1.2; : > "$T/boot.log" ) &
 FAKE_PIDS="$FAKE_PIDS $!"
-bg_line 2.5 "$M1"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c8: усечение boot.log посреди окна не должно валить старт: $OUT"
 ok "c8: усечение boot.log посреди окна → re-baseline, старт верифицирован"
 
-# --- c9: валидация OLDPID — kill по мусору pidfile не выполняется ---
+# --- c8b: кап boot.log (>8MB, каскад wave-3 QA P2-1) — стрим до хвоста 8MB
+# до снятия SIZE0, старт верифицируется по приросту; «30s» не ломается
+# полными чтениями на больших логах
+clean_state   # c8 оставил живого демона
+write_serve "$M1"
+mk_sandbox
+head -c 9437184 /dev/zero | tr '\0' 'x' > "$T/boot.log"   # 9MB мусора
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c8b: старт с >8MB boot.log должен пройти: $OUT"
+CSZ=$(wc -c < "$T/boot.log")
+[ "$((CSZ + 0))" -le 8388700 ] || fail "c8b: boot.log не подрезан капом ($CSZ байт)"
+ok "c8b: кап boot.log — 9MB → хвост 8MB (${CSZ} байт), старт верифицирован"
+
+# --- c9: валидация OLDPID — kill по мусорному/чужому pidfile не выполняется ---
 pkill -9 -x kgate 2>/dev/null || true
-write_serve 'sleep 60'
+write_serve_plain 'sleep 60'
 mk_sandbox
 sleep 30 & SENT=$!
 FAKE_PIDS="$FAKE_PIDS $SENT"
@@ -265,13 +283,21 @@ for GARBAGE in "-1" "1abc2"; do
 done
 ok "c9: OLDPID «-1»/мусор — kill отменён, посторонний процесс выжил"
 
+# --- c9b: comm-валидация (каскад wave-3 QA P2-2): ЖИВОЙ ЧУЖОЙ процесс в
+# pidfile (пост-ребут переиспользование) — его настоящий pid, proc_alive его
+# пропустил бы; comm ≠ kgate → сигнал не доставляется, sentinel выживает
+echo "$SENT" > "$T/kgate.pid"
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c9b: stop должен пройти (живых kgate нет): $OUT"
+kill -0 "$SENT" 2>/dev/null || fail "c9b: sentinel ($SENT) получил SIGTERM — comm-валидация OLDPID не сработала"
+ok "c9b: живой чужой pid в pidfile — comm-гвард, sentinel выжил"
+
 # --- c10: SIGKILL-эскалация с движком (TERM-игнорирующий супервизор) ---
 if ! command -v pkill >/dev/null 2>&1; then
   echo "ok: c10 пропущен по окружению (нет pkill для shim killall — фиделити поле-деплой)"
 else
-  write_serve 'trap "" TERM; sleep 30'   # супервизор игнорирует SIGTERM
+  write_serve_hang "$M1"   # супервизор игнорирует SIGTERM, маркер — изнутри бута
   mk_sandbox
-  bg_line 1.5 "$M1"
   OUT=$(run start) || fail "c10: первичный старт: $OUT"
   PID_A=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
   FAKE_PIDS="$FAKE_PIDS $PID_A"
@@ -294,7 +320,8 @@ else
     ok "c10: эскалация на 12-й сек сняла супервизор+движок (${ELAPSED}s, rc=0)"
   else
     echo "$OUT" | grep -q "stop FAILED" || fail "c10: неуспех эскалации обязан быть честным FAILED: $OUT"
-    ok "c10: эскалация не сработала в окружении — честный FAILED (живые перечислены)"
+    [ -f "$T/kgate.pid" ] || fail "c10: FAILED должен СОХРАНИТЬ pidfile (rm только после вердикта — живой процесс без pidfile = status врёт)"
+    ok "c10: эскалация не сработала в окружении — честный FAILED, pidfile сохранён (живые перечислены)"
   fi
 fi
 
