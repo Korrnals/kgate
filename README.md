@@ -94,7 +94,8 @@ docs/
 │   ├── endpoints-ruexit.md          — 🔵 ruexit (RU-exit)
 │   └── endpoints-logs-reboot.md     — 🟢 logs · 🔴 reboot
 │
-└── 📖 glossary.md                   — глоссарий терминов
+├── 📖 glossary.md                   — глоссарий терминов
+└── 🌐 v6-enablement.md              — IPv6 на WAN: включение (мануал владельца)
 ```
 
 | Хочу… | Открой |
@@ -106,6 +107,7 @@ docs/
 | настроить конфиги | [admin/configuration](docs/admin/configuration.md) |
 | разобраться, «почему трафик прямой» | [admin/segments-and-policies](docs/admin/segments-and-policies.md) |
 | включить RU-анонимизацию | [user/ru-exit](docs/user/ru-exit.md) |
+| включить IPv6 на WAN (мануал владельца) | [v6-enablement](docs/v6-enablement.md) |
 | интегрироваться по API | [api/authentication](docs/api/authentication.md) → [карта эндпоинтов](docs/api/endpoints.md) |
 | свериться с терминами | [glossary](docs/glossary.md) |
 | удалить всё | [admin/uninstall](docs/admin/uninstall.md) |
