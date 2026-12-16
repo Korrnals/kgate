@@ -1,88 +1,101 @@
-# kgate v1.13.1 — M1 field fixes (DNS path hardening + cascade waves)
+# kgate v1.14.0 — policy drift-diff, netlink route-engine, M1 field hygiene
 
-This release makes the official package match what the Ultra M1 deploy
-already runs: the router has been living on 1.13.0 + local arm64 fixes —
-this train documents and normalizes that state. The headline: the
-«3-second DNS» family is cured — the AAAA filter's empty NOERROR now
-echoes the question section, so real clients stop discarding the answer
-and retransmitting 3×1s (tcpdump-verified: 3.00s → 0.06–0.36s). Tun
-activation is unblocked (Bridge0 → br0 resolver fallback), and the dns
-verb surface is now accepted by ndm without the unsupported `on` clause.
+Per-device policy bindings become first-class: `kgate deploy` now performs
+a three-way reconciliation (declaration ↔ baseline ↔ live ndm bindings) and
+resolves every drifted row explicitly — keep a manual web-UI edit as-is,
+revert to the declaration, or adopt the live state into kgate.yaml. The
+route-engine moves off busybox `ip` onto Go netlink (kgate-017) after
+busybox table semantics proved dead in the field, and the M1 deploy gets
+its hygiene wave: INPUT accept for the tun data-path, a hashlimit
+capability gate, daemon log rotation with a quiet relay log sampler,
+netlink diagnostics tools (routedump, ruleadd), and a cred-gated one-shot
+ipk packaging path for the private feed — the public release train stays
+sanitized by construction.
 
-## Fixed — M1 field blockers (Ultra live-deploy)
+## Added
 
-- **dns.aaaa: the empty NOERROR echoes the question section** — real
-  clients discarded QDCOUNT=0 responses and retransmitted 3×1s; field
-  tcpdump proof; the «3s DNS» family is cured (3.00s → 0.06–0.36s).
-- **Subnet resolver Bridge0 → br0 fallback** — tun activation was
-  blocked on the Keenetic bridge convention; ndm subnets now resolve via
-  the kernel br-mapping fallback.
-- **dns-proxy tls/https verb: the `on` clause is dropped** — the global
-  tls upstream does not support it; parse error[7405602] field-verified
-  on 16.12.
-- **sing-box dns tls block: `certificate_public_key_pin` dropped** — the
-  strict 1.14.4 decoder rejects it (field-verified on M1); protection is
-  carried by CA-chain validation, the SPKI pin lives in the ndm shoulder
-  and probes.
-- **DoT/DoH probe chain-validation / spki gate** — probes without an
-  `spki` pin validate the TLS chain: a self-signed/spoofed (MITM)
-  certificate no longer passes — the shoulder honestly degrades instead
-  of reporting «healthy» through someone else's certificate. Unpinned
-  shoulders stay probe-only: no ndm verbs touch the running config; the
-  management path is to declare a pin.
+### Policy drift-diff at deploy
 
-## Fixed — cascade-2 fix waves (w1/w2/w4)
+- **Three-way drift model** — declaration (kgate.yaml) ↔ baseline (what
+  kgate wrote at the last successful deploy) ↔ live ndm bindings; a pure
+  classifier labels every row; baseline and deploy-result are persisted
+  as JSON for post-deploy analysis.
+- **Drift-aware Policies stage** — `kgate deploy` shows a diff table with
+  the BASELINE column and per-row resolution: **keep** (manual edit
+  stays), **revert** (back to the declaration), **adopt** (admit the live
+  state into kgate.yaml). Bulk flags `--keep-user` /
+  `--enforce-declaration` / `--adopt-user` resolve all rows at once;
+  outside a terminal (script/cron) the default is keep-user; `--yes`
+  silences prompts, and an explicit bulk flag outranks `--yes`. Manual
+  edits made in the web UI are not a malfunction — they are owner
+  decisions to keep, revert or adopt.
+- **Review-wave hardening**: keep survives the baseline sweep, revert
+  failures are loud, device MAC keys canonicalize to lowercase at
+  baseline parse (hand-written mixed-case keys no longer leave an
+  un-swept duplicate), segment names enforce the ndm token charset, verb
+  reason truncation is rune-safe (UTF-8), tty detection goes through
+  x/term.
 
-- **deploy: declarative `dns.upstreams` bind-stage** — the 1.12.0
-  declaration now actually lands in the running config: a structural twin
-  of dns.hosts (live-config diff by canonical IDs, only missing bind
-  verbs, one save, deterministic ordering; syntax-class error[7405602]
-  fails loud through the failures counter). Runs in the ndm stage after
-  DNSHosts and before the daemon starts — the declarative base exists
-  ahead of the first autonomous remediation round.
-- **deploy: proxy0 presence-gate before standby verify**; cleanup verbs
-  upgraded, fail-loud gateway and feed gates; `test-scripts` joined the
-  verify chain.
-- **daemon: spki-gate remediation** (dot/doh shoulders without a pin are
-  probe-only and never removed), **ndn probe degraded status** (two
-  consecutive failures report `ndnproxy dead` with a WARN log),
-  portless dns-proxy tls parses to the RFC 7858 default 853,
-  rebuildDNSBlock merge semantics (only servers+final are replaced, other
-  dns keys survive).
-- **dnsprobe: full chain validation without a pin, DoH redirects
-  forbidden.**
-- **model: `dns.health.probe_interval` below 5s is rejected** (probe
-  rounds wear out ndmc/pty and race remediation against itself).
-- **daemon: the poison-flag race is eliminated** — alive is split into a
-  pure aliveRead (status path) and a mutating ensure wrapper (wave-4 P3);
-  removals-by-managed surface, poisoned log-once and a WARN marker
-  (wave-2 micro-fixes).
-- **docs: honest DNS-upstreams documentation, the status.dns dictionary,
-  drift-reconciliation caveat in dns.md.**
+### Route-engine on netlink (kgate-017)
+
+- **Route verbs migrate to vishvananda/netlink** — busybox `ip` table
+  semantics are dead in the field (M1: empty `ip rule` / `ip route` on
+  the 4.9-ndm-5 kernel); route verbs now go through netlink directly.
+- **Explicit zero-dst on default/unreachable verbs** — netlink rejects
+  Dst-less routes (M1 field fix).
+- **routedump and ruleadd** — netlink field diagnostics commands.
+
+### Data-path and field hygiene (M1)
+
+- **INPUT accept for the tun data-path** — the system-stack local
+  listener requires it; the M1 root cause is fixed.
+- **hashlimit capability gate** — Entware iptables without xt_hashlimit
+  failed the DoS batch KGATE_FAIL every tick; without the module the
+  connlimit match carries the DoS guard.
+- **Daemon log rotation** — `daemon.log_max_mb` (default 50 MB; over the
+  threshold the log is truncated to its last 10 MB; a negative value
+  disables rotation) plus a 1/100 relay log sampler: per-connection
+  relay lines grew kgate.log to 466 MB in a month.
+
+### Packaging
+
+- **One-shot ipk for the private feed** — a cred-embedded build (live
+  configs + mTLS certificates) is assembled by hand behind an explicit
+  build gate; without the gate the build embeds sanitized templates with
+  a WARN and a post-build placeholder assert — the public release train
+  never carries real credentials (the v1.3.1 lesson).
+
+## Fixed
+
+- **netlink scan bounds** — an out-of-bounds scan in the netlink read
+  path could panic the mipsle build (security cascade wave).
+- **`daemon.log_max_mb` clamps at ≥ 12** — a threshold below the 10 MB
+  keep-tail would truncate every tick (flash wear); clamped to 12.
+- **destroy tty gate via term.IsTerminal** — ModeCharDevice treated
+  /dev/null as a terminal too, so a cron-run destroy asked for
+  confirmation; `--yes` help names the bulk-flag precedence.
 
 ## Verified
 
-All 10 packages green and test-scripts ALL PASS on the bumped toolchain
-(the 47aec63 gate run); the M1 deploy on Ultra validated the fixes in the
-field: «3s DNS» cured (0.06–0.36s response times), tun activation
-unblocked, the regenerated dns verbs accepted by ndm.
-
-This is build-level verification on the pinned toolchains plus the Ultra
-(aarch64) field evidence: the mipsle pin go1.24.13 remains
-**FIELD-TEST REQUIRED** on KN-1810 (kernel 4.9-ndm-5) — until the KN-1810
-field run, mipsle artifacts stay out of production (see Compatibility).
+The final security cascade (Security / Architecture / QA + Docs legs)
+landed on main (5211c0a) with its verdicts applied: the mipsle panic
+bound fixed, the ipk cred-gate covered by G0 tests with WARN sanitize
+semantics, the log threshold clamp, and the operations.md drift-diff
+docs. The release conveyor runs the repo verify chain (go build +
+shell tests, including the ipk control/cred-gate asserts) and the
+goreleaser build gate (`make verify` + sanitized `payload-release` +
+ipk before-hooks) on the release tag; the sanitized ipk is post-checked
+for the placeholder marker and the release artifacts are grepped clean
+of real credentials before publication.
 
 ## Compatibility
 
-Patch-level: no new config surface, no breaking changes. Two stricter
-validations of already-declared surfaces: `dns.health.probe_interval`
-floors at 5s (loud rejection at load time) and DoT/DoH probes without an
-spki pin validate the TLS chain (honest degradation at runtime). The
-mipsle toolchain pin stays go1.24.13, **FIELD-TEST REQUIRED** on KN-1810
-(kernel 4.9-ndm-5): until the KN-1810 field run, mipsle artifacts are not
-to be used in production; if go1.24 freezes, the fallback is a documented
-known-limitation (LAN-only posture), decision at M1. QUIC-based protocols
-(hysteria2/tuic) remain unsupported on 32-bit mips — keep
-`subscription.drop_protocols: ["hysteria2","tuic"]`. Rollback as usual:
-`git checkout v1.13.0 && make build && ./kgate deploy`, or install the
-previous release package.
+MINOR, additive: the drift flags on `kgate deploy` are all optional —
+without them a terminal gets per-row prompts and a non-tty run keeps
+user edits (scripts keep working unchanged); `--yes` alone silences
+prompts. Log rotation is on by default (`daemon.log_max_mb: 50`); set
+`-1` to disable, values below 12 clamp to 12 (steady-state truncation
+every tick would wear the flash). The route-engine transport change
+affects the supervisor's route verbs only; the advertised ndm surface is
+unchanged. Rollback as usual: `git checkout v1.13.1 && make build &&
+./kgate deploy`, or install the previous release package.

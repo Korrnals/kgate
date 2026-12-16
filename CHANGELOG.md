@@ -6,7 +6,79 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Пусто — волна собрана в [1.13.1].
+Пусто — волна собрана в [1.14.0].
+
+## [1.14.0] - 2026-12-16
+
+MINOR-волна: per-device policy-привязки становятся первоклассными —
+трёхсторонний drift-diff при деплое (декларация ↔ baseline ↔ живые
+ndm-биндинги, keep/revert/adopt); route-engine переходит с busybox `ip`
+на netlink-транспорт (kgate-017); гигиена поля M1: INPUT-accept для tun
+data-path, hashlimit capability-gate, ротация лога демона, netlink-инструменты
+диагностики; упаковка: one-shot ipk для приватного фида за явным cred-гейтом
+(релизный поезд — всегда санитизированный).
+
+### Added
+
+#### Policy drift-diff при деплое (policy-drift-diff)
+
+- **Модель дрейфа: трёхсторонняя свёртка** — декларация (kgate.yaml) ↔
+  baseline (что kgate записала при прошлом успешном деплое) ↔ живые
+  ndm-биндинги; чистый классификатор помечает каждую строку; baseline и
+  deploy-result сохраняются JSON-ом для разбора после деплоя.
+- **Drift-aware стадия Policies**: `kgate deploy` показывает дифф-таблицу
+  с колонкой BASELINE и разрешает каждую строку: **keep** — ручная правка,
+  остаётся как есть; **revert** — вернуть декларацию; **adopt** — усыновить
+  живое в kgate.yaml. Bulk-флаги `--keep-user` / `--enforce-declaration` /
+  `--adopt-user` решают все строки разом; вне терминала (скрипт/cron) —
+  автоматически keep-user; `--yes` глушит вопросы, заданный bulk-флаг
+  старше `--yes`. Ручные правки владельца в веб-морде — это НЕ
+  неисправность, а решение владельца: keep / revert / adopt.
+- **Ревью-волна**: keep переживает baseline-sweep, revert-отказы громкие,
+  MAC-ключи канонизируются в lowercase при парсе baseline (смешанный
+  регистр больше не оставляет непроветрённый дубль), имена сегментов —
+  ndm-токены (тот же charset-барьер, что у baseline и глаголов), обрезка
+  reason-вербов rune-safe (UTF-8), tty-детект через x/term.
+
+#### Route-engine: netlink-транспорт (kgate-017)
+
+- **route-engine переведён с busybox `ip` на vishvananda/netlink** —
+  table-семантика busybox `ip` мертва в поле (M1: пустые `ip rule` /
+  `ip route` на ядре 4.9-ndm-5); вербы маршрутов идут напрямую через
+  netlink.
+- **Явный zero-dst на default/unreachable вербах** — netlink отвергает
+  маршруты без Dst (поле M1).
+- **routedump / ruleadd** — netlink-инструменты полевой диагностики.
+
+#### Data-path и гигиена поля (M1)
+
+- **INPUT accept для tun data-path** — локальный слушатель system-stack
+  требует INPUT-accept; root-cause фикс M1.
+- **hashlimit capability-gate** — Entware iptables без xt_hashlimit
+  валил DoS-батч KGATE_FAIL каждый тик; при отсутствии модуля DoS-гард
+  несёт connlimit.
+- **Ротация лога демона** — `daemon.log_max_mb` (дефолт 50 МБ; превышение
+  порога → усечение до последних 10 МБ; <0 = ротация отключена) плюс
+  relay-сэмплер 1/100: per-connection строки релея разогнали kgate.log до
+  466 МБ за месяц.
+
+#### Packaging
+
+- **one-shot ipk для приватного фида** — cred-embedded сборка (живые
+  конфиги + mTLS-сертификаты) собирается вручную владельцем за явным
+  сборочным гейтом; без гейта сборка embed-ит санитизированные шаблоны с
+  WARN и пост-ассертом плейсхолдера — релизный поезд всегда санитизирован
+  by construction (урок v1.3.1).
+
+### Fixed
+
+- **netlink scan bounds** — выход за границы скана в netlink-чтении мог
+  паниковать mipsle-сборку (волна Security-каскада).
+- **`daemon.log_max_mb` кламп ≥ 12** — порог ниже keep-лимита (10 МБ) дал
+  бы steady-state «усечение каждый тик» (flash-износ); кламп до 12.
+- **destroy tty-gate через term.IsTerminal** — ModeCharDevice считал
+  терминалом и /dev/null (cron-запуск destroy требовал подтверждение);
+  help `--yes` называет приоритет bulk-флагов.
 
 ## [1.13.1] - 2026-12-16
 

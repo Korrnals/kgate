@@ -1,5 +1,5 @@
 .\" kgate(1) man page — rendered by `kgate man` or `man ./kgate.1`
-.TH KGATE 1 "December 2026" "kgate 1.12.0" "User Commands"
+.TH KGATE 1 "December 2026" "kgate 1.14.0" "User Commands"
 .SH NAME
 kgate \- единая утилита управления VPN\-стеком на роутерах Netcraze/Keenetic:
 демон\-супервизор на роутере + mTLS\-клиент + деплойер
@@ -42,6 +42,19 @@ preflight, files, migrate, config, ndm, services).
 Опции: \fB\-\-only\fR \fIall|files|config|ndm|services\fR,
 \fB\-\-dry\-run\fR (план без изменений).
 Обратная операция — \fBdestroy\fR.
+.br
+Дрейф policy\-привязок: перед стадией ndm \fBdeploy\fR сверяет декларацию
+(kgate.yaml) с baseline (что kgate записала при прошлом успешном деплое)
+и живыми ndm\-биндингами; расхождения показываются таблицей с колонкой
+BASELINE и классом строки: \fBkeep\fR — ручная правка, остаётся как есть;
+\fBrevert\fR — вернуть декларацию; \fBadopt\fR — усыновить живое в
+kgate.yaml. Флаги \fB\-\-keep\-user\fR / \fB\-\-enforce\-declaration\fR /
+\fB\-\-adopt\-user\fR решают все строки разом; без флагов в терминале —
+вопрос по каждой строке, вне терминала (скрипт/cron) — автоматически
+keep\-user. \fB\-\-yes\fR глушит вопросы дрейфа; заданный bulk\-флаг
+старше \fB\-\-yes\fR. Ручные правки в веб\-морде — это НЕ неисправность
+(класс keep); полный разбор — docs/admin/operations.md, раздел
+«Политики: ручные биндинги при деплое (drift\-diff)».
 .TP
 .B destroy
 снять стек с роутера — полностью, без rudimentов: остановить сервис,
