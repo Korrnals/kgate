@@ -1,0 +1,418 @@
+package daemon
+
+// entry_failover — автоматический фейловер hy2-ВХОДА туннеля (поле 15.12 и
+// 16.12: первый вход cdn.srwx.app=176.109.101.84, vm-cloud, ПОВТОРНО флапал по
+// UDP; ручное переключение на резерв 45.147.176.185 — beget, SNI/сертификат те
+// же, route-pin'ы на месте — работало оба раза). Владелец запросил ПОСТОЯННОЕ
+// количественное решение в демоне.
+//
+// Механика (согласована с владельцем):
+//
+//	probe    — HTTP GET на clash API sing-box …/proxies/hy2-out/delay
+//	           ({"delay":N} = жив; {"message":…}/таймаут/ошибка = мёртв);
+//	порог    — 3 неудачные пробы ПОДРЯД (интервал проб ~30s) = деградация
+//	           подтверждена количественно, не по единичному флапу;
+//	свитч    — точечная правка живого конфига: "server": "<old>" → "<next>"
+//	           (next = следующий по кругу из tun.entry_failover, порядок =
+//	           приоритет) + рестарт sing-box (паттерн applyGeneratedConfig:
+//	           mgr.restart, supervisor подхватит);
+//	cooldown — 60s между свитчами (гейт от дребезга);
+//	stick    — пробуется ТОЛЬКО текущий вход; авто-возврата на первый НЕТ
+//	           (осознано: вход с хвостом отказов не подхватывается молча;
+//	           возврат — владельцем вручную или при следующем деплое:
+//	           конфигген переносит server из живого конфига, свитч переживает
+//	           регенерацию — cur-preserve, тест configgen preservation).
+//
+// Границы ответственности (задокументировано в отчёте среза): проба идёт
+// через живой clash-порт движка — если sing-box мёртв ЦЕЛИКОМ, фейловер
+// молчит: это зона супервизора (mgr.ensure), не фейловера. Пины endpoint'ов
+// ведёт syncServerPin (динамическая сверка по живому конфигу — после свитча
+// новый вход сам попадает в want на ближайшем тике); здесь — только WARN,
+// если пина на вход нет (петля-окно ≤1 тик).
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"kgate/internal/model"
+)
+
+// Ратифицированные параметры фейловера (согласованы с владельцем, поле
+// 15.12/16.12). Меняются только через владельца — тесты завязаны на значения.
+const (
+	// entryProbeOutbound — outbound-тег туннеля в sing-box конфиге (статичный
+	// скелет deploy; подписочный merge переименовывает — тогда WARN, см.
+	// entryCurrentServer).
+	entryProbeOutbound = "hy2-out"
+	// entryProbeBase — clash API sing-box: локальный контроллер-порт движка.
+	entryProbeBase = "http://127.0.0.1:9090"
+	// entryProbeQueryTimeoutMS — query-параметр timeout (мс) самой пробы
+	// sing-box'а: движение Generate 204 через hy2-out с этим потолком.
+	entryProbeQueryTimeoutMS = 5000
+	// entryProbeTimeout — HTTP-таймаут клиента демона: чуть больше query
+	// timeout, чтобы ответ {"message":…} (отказ пробы) успел приехать и
+	// трактоваться как «мёртв» ДАННЫМИ ответа, а не голым сетевым таймаутом.
+	entryProbeTimeout = 6 * time.Second
+	// entryProbeEveryTicks — проба каждые 2 супервизорных тика (~30s при
+	// дефолтном тике 15s). Единый тик-цикл с остальным self-heal — никакой
+	// своей горутины и своей гонки с tickMu.
+	entryProbeEveryTicks = 2
+	// entryFailThreshold — деградация подтверждена после 3 неудачных проб
+	// ПОДРЯД (~90s устойчивого отказа): единичный флап UDP фейловер не трогает.
+	entryFailThreshold = 3
+	// entrySwitchCooldown — минимальная пауза между свитчами: гейт от дребезга
+	// (деградация обоих входов не должна молотить рестартами каждую минуту).
+	entrySwitchCooldown = 60 * time.Second
+)
+
+// entryFOState — состояние фейловера (одна на жизнь процесса; обращения —
+// только из tunTick, т.е. сериализованы tickMu / стартовой фазой Run).
+type entryFOState struct {
+	tickCount  int             // тик-счётчик: проба на каждом entryProbeEveryTicks-м тике
+	fails      int             // подряд неудачных проб ТЕКУЩЕГО входа
+	lastSwitch time.Time       // момент последнего свитча (cooldown-гейт)
+	awaitGreen bool            // свитч был: ждём первую зелёную пробу нового входа («поднялся, hy2 OK»)
+	started    bool            // стартовая проверка пинов выполнена (один раз)
+	warned     map[string]bool // log-once per состояние (паттерн pinWarned)
+}
+
+func (s *entryFOState) warnOnce(logger func(string), key, msg string) {
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+	if s.warned[key] {
+		return
+	}
+	s.warned[key] = true
+	logger(msg)
+}
+
+func (s *entryFOState) clearWarn(key string) { delete(s.warned, key) }
+
+// ---- сеамы (nil = прод; тестам нужны детерминированные проба/время/рестарт) ----
+
+// entryProbeGetFn — HTTP GET пробы; nil = прод net/http.
+type entryProbeGetFn func(url string, timeout time.Duration) ([]byte, error)
+
+// entryFailoverTick — вызов из tunTick КАЖДЫЙ супервизорный тик (до легаси-
+// early-return: hy2-вход общий для tun- и fallback-режимов). Внутри — тик-
+// счётчик, гейты и state machine. Пустой список = ноль активности
+// (байт-в-байт совместимость: ни пробы, ни лога, ни IO).
+func (d *Daemon) entryFailoverTick(logger func(string)) {
+	entries := d.cfg.Tun.EntryFailover
+	if len(entries) == 0 {
+		return // фича выключена декларацией — поведение как до среза
+	}
+	fo := d.entryFOState()
+	fo.tickCount++
+	if len(entries) < 2 {
+		// один вход в списке: круговое переключение вырождено (свитч сам в себя
+		// = рестарт на каждого деградацию) — фича инертна, владелец предупреждён
+		fo.warnOnce(logger, "single", "entry-failover: в tun.entry_failover один вход — переключаться некуда, фича не активна (перечисли оба входа)")
+		return
+	}
+	if fo.tickCount < entryProbeEveryTicks {
+		return // проба не на каждый тик (~30s, тик ~15s)
+	}
+	fo.tickCount = 0
+	if d.cfgWarn {
+		return // конфиг-шаблон с плейсхолдерами — нечего пробовать
+	}
+	if d.intentDown() {
+		fo.fails = 0 // владелец выключил туннель: мониторинг спит, счётчик в ноль
+		return
+	}
+	if d.deployInFlight() {
+		fo.fails = 0 // деплой-окно: рестарты движка легитимны — пробы лгут, счётчик в ноль
+		return
+	}
+	if !d.entryEngineAlive() {
+		// движок мёртв ЦЕЛИКОМ — зона супервизора (mgr.ensure с backoff);
+		// фейловер пробует через clash-порт мёртвого движка и только надёргал бы
+		// деградаций и свитчей на живом-собственной-спасалке процессе
+		return
+	}
+	cur := d.entryCurrentServer()
+	if cur == "" {
+		fo.warnOnce(logger, "cur", "entry-failover: в живом конфиге нет outbound "+entryProbeOutbound+" с server — текущий вход не опознан, фейловер молчит (подписочный merge переименовал тег?)")
+		return
+	}
+	pos := -1
+	for i, e := range entries {
+		if e == cur {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		fo.warnOnce(logger, "notinlist:"+cur, "entry-failover: текущий server "+cur+" вне tun.entry_failover — приоритет не определён, переключение не делаю (перечисли текущий вход в списке)")
+		return
+	}
+	if !fo.started {
+		fo.started = true
+		d.entryPinCoverage(logger, cur) // стартовая проверка: пин на текущий вход есть? (WARN если нет)
+	}
+
+	ok, why := d.entryProbe()
+	if ok {
+		if fo.fails > 0 {
+			fo.fails = 0 // зелёная проба обнуляет счётчик: порог только ПОДРЯД
+			fo.clearWarn("degraded")
+		}
+		fo.clearWarn("cooldown")
+		if fo.awaitGreen {
+			fo.awaitGreen = false
+			logger("entry-failover: вход " + cur + " поднялся, hy2 OK (" + why + ")")
+		}
+		return
+	}
+	fo.fails++
+	if fo.fails < entryFailThreshold {
+		return // количественный порог не набран — единичные флапы молчат
+	}
+	fo.warnOnce(logger, "degraded", "entry-failover: вход "+cur+" деградировал ("+fmt.Sprint(fo.fails)+" таймаутов подряд: "+why+")")
+	if since := d.entryNow().Sub(fo.lastSwitch); !fo.lastSwitch.IsZero() && since < entrySwitchCooldown {
+		fo.warnOnce(logger, "cooldown", "entry-failover: деградация на "+cur+", но cooldown "+entrySwitchCooldown.String()+" не истёк (прошло "+since.Round(time.Second).String()+") — свитч отложен")
+		return
+	}
+	next := entries[(pos+1)%len(entries)]
+	logger("entry-failover: вход " + cur + " деградировал (" + fmt.Sprint(fo.fails) + " таймаутов) → переключаю на " + next)
+	n, err := d.entryRewriteServer(cur, next)
+	if err != nil {
+		// fail-loud: живой конфиг не тронут, счётчик держит порог — повтор
+		// попытки на следующей пробе (lastSwitch не выставлен, cooldown не пахнет)
+		logger("entry-failover: ОШИБКА правки конфига — свитч не выполнен, повтор на следующей пробе: " + err.Error())
+		return
+	}
+	d.entryRestartEngine(logger)
+	fo.lastSwitch = d.entryNow()
+	fo.fails = 0
+	fo.awaitGreen = true
+	fo.clearWarn("degraded")
+	fo.clearWarn("cooldown")
+	d.entryPinCoverage(logger, next) // WARN если пина на новый вход нет (syncServerPin запинит на ближайшем тике)
+	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен, зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
+}
+
+// entryFOState — ленивая инициализация состояния (без локов: обращения
+// сериализованы — tunTick идёт под tickMu и из стартовой фазы Run).
+func (d *Daemon) entryFOState() *entryFOState {
+	if d.entryFO == nil {
+		d.entryFO = &entryFOState{}
+	}
+	return d.entryFO
+}
+
+// entryNow — время через seam (cooldown-тесты: nil = time.Now).
+func (d *Daemon) entryNow() time.Time {
+	if d.entryNowFn != nil {
+		return d.entryNowFn()
+	}
+	return time.Now()
+}
+
+// entryEngineAlive — гейт «движок жив»: живой sing-box обязателен и для
+// пробы (clash-порт), и для смысла свитча. Собственный seam (не
+// singboxAliveFn — у того другой контракт: proc-скан для adoption).
+func (d *Daemon) entryEngineAlive() bool {
+	if d.entryAliveFn != nil {
+		return d.entryAliveFn()
+	}
+	return d.mgr.aliveRead(d.mgr.procs[0]) // не-мутирующая: safe под tickMu
+}
+
+// entryProbe — одна проба текущего входа через clash API:
+// GET {base}/proxies/hy2-out/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204.
+// Ответ {"delay":N} = жив; {"message":…} (clash отдаёт отказ пробы), таймаут
+// клиента или транспортная ошибка = мёртв. Возвращает (alive, «почему» для
+// лога — delay или причина отказа).
+func (d *Daemon) entryProbe() (bool, string) {
+	base := entryProbeBase
+	if d.entryProbeBase != "" {
+		base = d.entryProbeBase // тесты: httptest-сервер clash API
+	}
+	timeout := entryProbeTimeout
+	if d.entryProbeTimeout > 0 {
+		timeout = d.entryProbeTimeout // тесты: короткий таймаут
+	}
+	target := base + "/proxies/" + entryProbeOutbound + "/delay?timeout=" +
+		fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
+	get := d.entryProbeGet
+	if get == nil {
+		get = func(u string, t time.Duration) ([]byte, error) {
+			client := &http.Client{Timeout: t}
+			resp, err := client.Get(u)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			body, err := readAllLimited(resp.Body, 4096)
+			if err != nil {
+				return nil, err
+			}
+			return body, nil
+		}
+	}
+	b, err := get(target, timeout)
+	if err != nil {
+		return false, "probe: " + err.Error()
+	}
+	var r struct {
+		Delay   int    `json:"delay"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(b, &r) != nil {
+		return false, "probe: не-JSON ответ: " + truncateForLog(string(b))
+	}
+	if r.Delay > 0 {
+		return true, "delay=" + fmt.Sprint(r.Delay) + "ms"
+	}
+	if r.Message != "" {
+		return false, "probe: " + r.Message
+	}
+	return false, "probe: пустой ответ без delay: " + truncateForLog(string(b))
+}
+
+// readAllLimited — тело ответа пробы: потолок 4KB (clash отвечает строкой
+// {"delay":N} или {"message":"…"}); ограничение — чужой порт не утащит память.
+func readAllLimited(rc io.Reader, limit int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(rc, limit))
+}
+
+// truncateForLog — хвост чужого ответа для лога (одна строка, ≤120 символов).
+func truncateForLog(s string) string {
+	s = strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
+	if len(s) > 120 {
+		s = s[:117] + "..."
+	}
+	return s
+}
+
+// entryCurrentServer — текущий server туннельного outbound (entryProbeOutbound)
+// из ЖИВОГО конфига (источник истины после возможного свитча и деплоя).
+// Пусто = outbound не опознан (вызывающий WARN-ит и молчит).
+func (d *Daemon) entryCurrentServer() string {
+	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
+	if err != nil {
+		return ""
+	}
+	var sb struct {
+		Outbounds []struct {
+			Tag    string `json:"tag"`
+			Server string `json:"server"`
+		} `json:"outbounds"`
+	}
+	if json.Unmarshal(b, &sb) != nil {
+		return ""
+	}
+	for _, ob := range sb.Outbounds {
+		if ob.Tag == entryProbeOutbound {
+			return ob.Server
+		}
+	}
+	return ""
+}
+
+// entryRewriteServer — точечная правка живого конфига: token "server": "<old>"
+// → "<next>" (SED-семантика ПО ТОКЕНУ, не перегенерация: пароли/порядок/формат
+// байт-в-байт остаются). JSON-безопасность: оба значения — из списка
+// tun.entry_failover / живого конфига, charset-барьер model.ValidEntryToken
+// ПЕРЕД любым IO (defense-in-depth: список мог прийти мимо Load→Validate);
+// форма токена с ключом и кавычками не матчит server_port/server_name.
+// Запись атомарна: .new (0600, каскад P3) + rename — пол-записи в живом
+// конфиге недостижимо. Возвращает число замен (включая подписочные outbounds
+// с тем же server — они указывают на тот же мёртвый вход и переключаются с ним).
+func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
+	if !model.ValidEntryToken(old) || !model.ValidEntryToken(next) {
+		return 0, fmt.Errorf("charset-барьер: server %q/%q — не IP/hostname-токен, правка живого конфига отменена", old, next)
+	}
+	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
+	if err != nil {
+		return 0, fmt.Errorf("живой конфиг %s: %w", d.cfg.Daemon.SingBoxConfig, err)
+	}
+	re, err := regexp.Compile(`"server"\s*:\s*"` + regexp.QuoteMeta(old) + `"`)
+	if err != nil {
+		return 0, err // недостижимо при валидном токене (QuoteMeta), но не молчим
+	}
+	n := len(re.FindAll(b, -1))
+	if n == 0 {
+		return 0, fmt.Errorf("в живом конфиге нет токена \"server\": %q — форма конфига не распознана, правка отменена (fail-loud)", old)
+	}
+	nb := re.ReplaceAll(b, []byte(`"server": "`+next+`"`))
+	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
+	if err := os.WriteFile(tmp, nb, 0600); err != nil {
+		return 0, fmt.Errorf("запись %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
+		os.Remove(tmp)
+		return 0, fmt.Errorf("подмена конфига: %w", err)
+	}
+	return n, nil
+}
+
+// entryRestartEngine — рестарт движка с новым server (паттерн
+// applyGeneratedConfig: mgr.restart — SIGKILL по pidfile, чистка, спавн;
+// ошибка старта уйдёт в report ensure() следующего тика). singboxStartedAt
+// обновляется: свежий движок + Proxy0 вниз в окне прогрева = flap-ветка
+// flapSelfHeal (ПОДНЯТЬ), а не adoption «веб-тумблера» (поле-приёмка
+// 2026-11-11: старый startedAt прижал бы туннель вниз после нашего свитча).
+// markSelfToggle — 30s grace от adoption на время рестарта.
+func (d *Daemon) entryRestartEngine(logger func(string)) {
+	if d.entryRestartFn != nil {
+		d.entryRestartFn() // тесты: spy без реального спавна
+	} else {
+		d.mgr.restart(d.mgr.procs[0])
+	}
+	d.singboxStartedAt = d.entryNow()
+	d.markSelfToggle()
+}
+
+// entryPinCoverage — WARN, если на вход нет route-pin (не трогая пины — их
+// ведёт syncServerPin). Динамическая сверка syncServerPin ставит пины только
+// endpoint'ам ЖИВОГО конфига: вход из списка failover'а до свитча пина не
+// имеет (норма); ПОСЛЕ свитча он попадает в конфиг и запинивается на ближайшем
+// тике (≤15s) — окно без пина, где петля теоретически возможна, держится на
+// WARN + следующем тике. Домен резолвится тем же resolveFn (DNS-over-TCP),
+// что и сверке пинов — единый взгляд на «какие v4 у входа».
+func (d *Daemon) entryPinCoverage(logger func(string), entry string) {
+	fo := d.entryFOState()
+	if d.pins == nil {
+		return // сверка пинов ещё не начиналась — «нет пина» было бы ложным WARN
+	}
+	var v4s []string
+	if ip := net.ParseIP(entry); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			v4s = []string{v4.String()}
+		}
+	} else {
+		ips, err := d.resolveFn(entry)
+		if err != nil {
+			fo.warnOnce(logger, "pinresolve:"+entry, "entry-failover: пин входа "+entry+" не проверяется (DNS: "+err.Error()+") — syncServerPin держит сверку сам")
+			return
+		}
+		for _, ip := range ips {
+			if v4 := ip.To4(); v4 != nil {
+				v4s = append(v4s, v4.String())
+			}
+		}
+	}
+	if len(v4s) == 0 {
+		fo.warnOnce(logger, "pinnov4:"+entry, "entry-failover: у входа "+entry+" нет v4 — пин не проверяется")
+		return
+	}
+	for _, v4 := range v4s {
+		if _, ok := d.pins[v4]; !ok {
+			fo.warnOnce(logger, "pin:"+entry, "entry-failover: WARN на вход "+entry+" ("+v4+") нет route-pin — syncServerPin запинит на ближайшем тике (до 15s); до петли-окна следит он же")
+			return
+		}
+	}
+	fo.clearWarn("pin:" + entry)
+}

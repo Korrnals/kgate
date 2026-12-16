@@ -32,6 +32,10 @@ func tunDnsOnlyDiff(gen, genBase, cur []byte) bool {
 // tunTick — один проход reconciler'а tun-режима. Вызывается на старте демона
 // (до ensure — конфиг готов ДО спавна движка) и каждый супервизорный тик.
 func (d *Daemon) tunTick(logger func(string)) {
+	// entry-failover hy2-входа (поле 15.12/16.12) — ДО легаси-early-return:
+	// hy2-вход общий для tun- и fallback-режимов, фейловер не привязан к
+	// tun-секции. Пустой tun.entry_failover = ноль активности внутри.
+	d.entryFailoverTick(logger)
 	if len(d.cfg.Tun.Segments) == 0 {
 		return // легаси: tun data-path выключен декларацией (downgrade — route-engine)
 	}
