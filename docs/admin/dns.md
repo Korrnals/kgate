@@ -117,8 +117,14 @@ upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `
 | proto | add | remove |
 |---|---|---|
 | udp | `ip name-server <ip>` | `no ip name-server <ip>` |
-| dot | `dns-proxy tls upstream <addr> <port> [sni] [spki] [on]` | `no dns-proxy tls upstream <addr> <port>` |
-| doh | `dns-proxy https upstream <url> [format] [sni] [spki] [on]` | `no dns-proxy https upstream <url>` |
+| dot | `dns-proxy tls upstream <addr> <port> [sni] [spki]` | `no dns-proxy tls upstream <addr> <port>` |
+| doh | `dns-proxy https upstream <url> [format] [sni] [spki]` | `no dns-proxy https upstream <url>` |
+
+Ключ `on <iface>` в глобальные `dns-proxy tls/https upstream` НЕ
+рендерится: живой ndm 5.01.C отвергает такую форму (argument parse
+error[7405602]; тот же верб без on принимается — полевая проба 16.12).
+Поле `on:` в декларации парсится и валидируется как probe-hint (интент
+привязки плеча), в верб не идёт.
 
 ### Runtime-only: flash не сохраняется
 

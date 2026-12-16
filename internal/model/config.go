@@ -621,10 +621,17 @@ const dnsDotDefaultPort = 853
 //
 //	udp: server = IPv4-литерал — верб `ip name-server <ip>`;
 //	dot: server = адрес (IPv4 или fqdn), port (дефолт 853), опционально
-//	     sni/spki/on — верб `dns-proxy tls upstream <addr> <port> [sni <fqdn>]
-//	     [spki <hash>] [on <iface>]`;
-//	doh: server = https://URL, опционально format/sni/spki/on — верб
+//	     sni/spki — верб `dns-proxy tls upstream <addr> <port> [sni <fqdn>]
+//	     [spki <hash>]`;
+//	doh: server = https://URL, опционально format/sni/spki — верб
 //	     `dns-proxy https upstream <url> [format dnsm|json]`.
+//
+// Поле On (`on <iface>`) парсится и валидируется, но В ВЕРБ НЕ РЕНДЕРИТСЯ:
+// глобальный `dns-proxy tls/https upstream` ключ on НЕ поддерживается —
+// живой ndm 5.01.C, поле 16.12 (`… sni X spki Y on eth3` = argument parse
+// error[7405602]; тот же верб без on = success, проба пошаговая). Поле
+// остаётся в декларации как probe-hint (интент привязки плеча) и задел на
+// per-interface синтаксис будущих ndm.
 //
 // Priority — больший раньше в списке healthy-апстримов (порядок `ip
 // name-server` и тегов dns-блока sing-box); по умолчанию 0.
@@ -635,7 +642,7 @@ type DNSUpstream struct {
 	Port     int    `yaml:"port,omitempty"`     // dot: порт TLS (дефолт 853)
 	SNI      string `yaml:"sni,omitempty"`      // dot/doh: ServerName TLS
 	SPKI     string `yaml:"spki,omitempty"`     // dot/doh: пин SPKI (base64 SHA-256)
-	On       string `yaml:"on,omitempty"`       // привязка к интерфейсу (ключ on <iface>, напр. eth3)
+	On       string `yaml:"on,omitempty"`       // probe-hint: в верб НЕ рендерится (ndm 5.01.C отвергает on у глобального tls/https upstream — поле 16.12)
 	Format   string `yaml:"format,omitempty"`   // doh: dnsm | json
 }
 
@@ -663,7 +670,9 @@ func (u DNSUpstream) ID() string {
 // AddVerb — ndm-верб постановки записи (truth table kgate-015: CLI 5.0
 // Ultra, разд. 3.23.9–3.23.13 для dns-proxy; `ip name-server <ip>` —
 // задокументированная udp-форма, живёт с первой версии deploy).
-// Ключи рендерятся в порядке мануала: addr/url, port, format, sni, spki, on.
+// Ключи рендерятся в порядке мануала: addr/url, port, format, sni, spki.
+// on НЕ рендерится — ndm 5.01.C отвергает on у глобального tls/https
+// upstream (поле-факт в DNSUpstream); поле On декларации — probe-hint.
 func (u DNSUpstream) AddVerb() string {
 	switch u.Proto {
 	case DNSProtoDOT:
@@ -673,9 +682,6 @@ func (u DNSUpstream) AddVerb() string {
 		}
 		if u.SPKI != "" {
 			v += " spki " + u.SPKI
-		}
-		if u.On != "" {
-			v += " on " + u.On
 		}
 		return v
 	case DNSProtoDOH:
@@ -688,9 +694,6 @@ func (u DNSUpstream) AddVerb() string {
 		}
 		if u.SPKI != "" {
 			v += " spki " + u.SPKI
-		}
-		if u.On != "" {
-			v += " on " + u.On
 		}
 		return v
 	default:
