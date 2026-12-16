@@ -32,6 +32,10 @@ func tunDnsOnlyDiff(gen, genBase, cur []byte) bool {
 // tunTick — один проход reconciler'а tun-режима. Вызывается на старте демона
 // (до ensure — конфиг готов ДО спавна движка) и каждый супервизорный тик.
 func (d *Daemon) tunTick(logger func(string)) {
+	// entry-failover hy2-входа (поле 15.12/16.12) — ДО легаси-early-return:
+	// hy2-вход общий для tun- и fallback-режимов, фейловер не привязан к
+	// tun-секции. Пустой tun.entry_failover = ноль активности внутри.
+	d.entryFailoverTick(logger)
 	if len(d.cfg.Tun.Segments) == 0 {
 		return // легаси: tun data-path выключен декларацией (downgrade — route-engine)
 	}
@@ -58,7 +62,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
 	// последний живой блок продолжает работать).
 	dnsUps := d.healthyDNSUpstreams()
-	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps)
+	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU)
 	if err != nil {
 		logger("tun: генерация конфига не удалась: " + err.Error() + " — файл не пишу")
 		return
@@ -68,7 +72,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 		// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
 		// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
 		// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
-		genBase, berr := buildTunSingBoxConfig(cur, segs)
+		genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
 		if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
 			d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 		} else {
@@ -101,6 +105,11 @@ func (d *Daemon) tunTick(logger func(string)) {
 	} else {
 		d.ksClearWarn("sig")
 	}
+	// sysctl-персистентность (поле 16.12): ядра буферы ≥16MB для окон
+	// QUIC/hy2 на пути 76мс RTT — reboot сбрасывает ручные правки /proc,
+	// демон переживает их. Идемпотентно: read-before-write, значения УЖЕ
+	// ≥ целевых не понижаются; отказ верба — KGATE_FAIL, log-once.
+	d.applySysctls(logger, d.shRun)
 }
 
 // applyKillChain — прогон kill-скрипта: ERR-префикс sh ИЛИ маркер KGATE_FAIL

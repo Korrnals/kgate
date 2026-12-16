@@ -902,7 +902,7 @@ func TestBuildTunConfig_GeoRuleSetsOnlyForGeoGranules(t *testing.T) {
 		IPv6: model.IPv6Tunnel, Protocols: "all",
 		Split: model.SplitOff, RU: model.RUDirect, // split:off — geo-правил нет
 	}
-	out, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("split:off гранула не должна требовать geo rule_set: %v", err)
 	}
@@ -914,7 +914,7 @@ func TestBuildTunConfig_GeoRuleSetsOnlyForGeoGranules(t *testing.T) {
 	}
 	// geo-гранула на том же скелете — честный fail-closed
 	seg.Split = model.SplitGeo
-	if _, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg}); err == nil {
+	if _, err := buildTunSingBoxConfig(noGeo, []tunSegmentInput{seg}, tunMTU); err == nil {
 		t.Error("geo-гранула без rule_set обязана дать ошибку (sing-box упал бы на старте)")
 	}
 }
@@ -927,7 +927,7 @@ func TestBuildTunConfig_TunInetAddressCollision(t *testing.T) {
 		CIDR4s: []string{"10.54.1.0/24"}, // пересекает 10.54.1.1/30 (tun v4)
 		IPv6:   model.IPv6Tunnel, Protocols: "all", Split: model.SplitOff, RU: model.RUDirect,
 	}
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
 	if err == nil {
 		t.Fatalf("коллизия tun v4-ноги с подсетью сегмента обязана быть fail-closed, получили конфиг %d байт", len(out))
 	}
@@ -1095,7 +1095,7 @@ func TestGoldenConfig_RealSingBoxCheck(t *testing.T) {
 	if bin == "" {
 		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
 	}
-	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()})
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()}, tunMTU)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}

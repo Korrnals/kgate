@@ -668,7 +668,7 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	tunCfg, err := buildTunSingBoxConfig(skel, []tunSegmentInput{{
 		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
 		IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct",
-	}})
+	}}, tunMTU)
 	if err != nil {
 		t.Fatalf("tun-конфиг: %v", err)
 	}

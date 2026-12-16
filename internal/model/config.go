@@ -153,6 +153,18 @@ type IPv6Policy struct {
 	Mode string `yaml:"mode,omitempty"` // block|tunnel, "" = block (fillDefaults)
 }
 
+// Границы MTU tun-интерфейса (TunConfig.MTU).
+const (
+	// TunDefaultMTU — MTU по умолчанию (= сегодняшнее поведение байт-в-байт).
+	// daemon/configgen.tunMTU обязан совпадать (регресс-пин в configgen-тесте).
+	TunDefaultMTU = 1500
+	// tunMinMTU — минимальный IP-MTU: любой хост обязан принимать IP-пакет
+	// до 68 байт целиком (RFC 791 §3.2).
+	tunMinMTU = 68
+	// tunMaxMTU — максимум поля IP total length (16 бит).
+	tunMaxMTU = 65535
+)
+
 // TunConfig — секция tun (ADR-0002 п. 5–6): спящая семантика — поля парсятся
 // и валидируются, поведение включается слайсом tun data-path (kgate-008/009).
 type TunConfig struct {
@@ -162,6 +174,21 @@ type TunConfig struct {
 	// KillSwitch — поведение при смерти туннеля: strict (fail-closed) | backup
 	// (правило 8000 → ISP-таблица ndm; утечка домашнего IP документируется).
 	KillSwitch string `yaml:"kill_switch,omitempty"`
+	// MTU — MTU tun-интерфейса utkg, байт. 0/не задано = TunDefaultMTU 1500
+	// (fillDefaults — поведение байт-в-байт). Поле 16.12 (Ultra arm64,
+	// подготовка 1G-тарифа): MTU 9000 — меньше пакетов → меньше per-packet
+	// overhead на ARM; едит через configgen (ручная правка живого config.json
+	// откатывается демоном-регенератором за секунды). Диапазон — Validate.
+	MTU int `yaml:"mtu,omitempty"`
+	// EntryFailover — приоритетный список hy2-входов для авто-фейловера демона
+	// (поле 15.12/16.12: вход cdn.srwx.app=176.109.101.84 флапал по UDP два дня
+	// подряд, ручное переключение на 45.147.176.185 работало). Порядок =
+	// приоритет; демон пробует ТЕКУЩИЙ вход (clash API hy2-out delay) и при
+	// 3 неудачах подряд переписывает server в живом конфиге на следующий по
+	// кругу. Пусто/нет поля = фича выключена (байт-в-байт совместимость —
+	// fillDefaults сюда не пишет). Авто-возврата на первый вход НЕТ
+	// (осознано): вход с хвостом отказов не подхватывается молча.
+	EntryFailover []string `yaml:"entry_failover,omitempty"`
 }
 
 // Policies — секция policies в kgate.yaml. Ключ сегмента — ndm-имя интерфейса
@@ -477,14 +504,38 @@ func (p *Policies) Validate() error {
 	return nil
 }
 
-// Validate проверяет секцию tun: enum kill_switch и имена сегментов — тем же
+// entryFailoverTokenRE — charset-барьер токена входа failover'а: IPv4-литерал
+// или hostname — метки [A-Za-z0-9] без краевых дефисов, разделённые одиночными
+// точками; одиночная метка (голый hostname) допустима. Пустой/краевые дефисы/
+// двойные точки отсечены формой; КАЖДЫЙ шелл-метасимвол (кавычки, $, ;, |,
+// backslash, двоеточие host:port-форм) отсечён самим charset'ом — токен
+// встраивается в точечную правку живого JSON-конфига sing-box
+// (daemon/entry_failover.go), никакого шелла и экранирования в пути.
+var entryFailoverTokenRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+
+// ValidEntryToken — единый барьер токена входа failover'а: и валидация
+// декларации (TunConfig.Validate), и повторная defense-in-depth проверка
+// демона перед правкой живого конфига (список мог приойти мимо Load→Validate).
+// 253 — RFC-потолок имени хоста.
+func ValidEntryToken(s string) bool {
+	return s != "" && len(s) <= 253 && entryFailoverTokenRE.MatchString(s)
+}
+
+// Validate проверяет секцию tun: enum kill_switch, диапазон mtu (68..65535;
+// 0 = «не задано» — дефолт расставит fillDefaults, поэтому допустим и здесь:
+// метод зовут и на рукопостроенных структурах) и имена сегментов — тем же
 // ndm-токен-барьером, что и policies.segments (единый барьер, ревью P3-R1) —
-// без дубликатов.
+// без дубликатов; entry_failover — charset-барьером ValidEntryToken (поле
+// 15.12/16.12), тоже без дубликатов (два одинаковых входа = недекларированная
+// неоднозначность кругового порядка).
 func (t *TunConfig) Validate() error {
 	switch t.KillSwitch {
 	case "", KillSwitchStrict, KillSwitchBackup:
 	default:
 		return fmt.Errorf("tun.kill_switch: %q — разрешены strict|backup", t.KillSwitch)
+	}
+	if t.MTU != 0 && (t.MTU < tunMinMTU || t.MTU > tunMaxMTU) {
+		return fmt.Errorf("tun.mtu: %d — вне %d..%d (68 — минимальный IP-MTU по RFC 791; 0/не задано = дефолт %d)", t.MTU, tunMinMTU, tunMaxMTU, TunDefaultMTU)
 	}
 	seen := map[string]bool{}
 	for i, seg := range t.Segments {
@@ -495,6 +546,16 @@ func (t *TunConfig) Validate() error {
 			return fmt.Errorf("tun.segments[%d]: сегмент %q указан дважды", i, seg)
 		}
 		seen[seg] = true
+	}
+	seenEntry := map[string]bool{}
+	for i, e := range t.EntryFailover {
+		if !ValidEntryToken(e) {
+			return fmt.Errorf("tun.entry_failover[%d]: %q — не IP/hostname-токен (буквы/цифры/./-, без шелл-символов и host:port)", i, e)
+		}
+		if seenEntry[e] {
+			return fmt.Errorf("tun.entry_failover[%d]: вход %q указан дважды — порядок списка и есть приоритет", i, e)
+		}
+		seenEntry[e] = true
 	}
 	return nil
 }
@@ -994,6 +1055,9 @@ func (c *Config) fillDefaults() {
 	}
 	if c.Tun.KillSwitch == "" {
 		c.Tun.KillSwitch = KillSwitchStrict
+	}
+	if c.Tun.MTU == 0 {
+		c.Tun.MTU = TunDefaultMTU
 	}
 }
 

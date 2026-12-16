@@ -115,6 +115,19 @@ type Daemon struct {
 	// remediation ndm-вербов. nil = секция dns.upstreams пуста (легаси,
 	// unmanaged — поведение байт-в-байт).
 	dnsH *dnsHealthMonitor
+	// entryFO — состояние фейловера hy2-входа (поле 15.12/16.12,
+	// entry_failover.go). nil = ещё не было непустого tun.entry_failover —
+	// ленивая инициализация в entryFailoverTick (байт-в-байт: пустой список =
+	// ни состояния, ни активности).
+	entryFO *entryFOState
+	// Сеамы фейловера (nil = прод; тесты подменяют пробу/время/рестарт/живость
+	// — детерминированная state machine без реального HTTP и спавна):
+	entryProbeBases   []string         // базы clash API для перебора (nil/пусто = прод d.clashEndpoints(): 127.0.0.1 + 192.168.1.1)
+	entryProbeTimeout time.Duration    // HTTP-таймаут пробы (0 = прод 6s)
+	entryProbeGet     entryProbeGetFn  // HTTP GET пробы (nil = прод net/http)
+	entryNowFn        func() time.Time // часы (nil = time.Now) — cooldown-тесты
+	entryRestartFn    func()           // рестарт движка (nil = прод mgr.restart) — spy
+	entryAliveFn      func() bool      // «движок жив» (nil = прод mgr.aliveRead)
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
