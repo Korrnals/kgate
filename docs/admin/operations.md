@@ -254,3 +254,16 @@ hostname (имена бывают неуникальны). Привязки пе
 - [api/endpoints-policy.md](../api/endpoints-policy.md) — привязки политик через mTLS API
 - [api/endpoints-status-verify.md](../api/endpoints-status-verify.md) — то же через mTLS API
 - [releases.md](releases.md) — если неисправность пережила обновление
+
+## Транспортный fallback (reality-out)
+
+hy2 = QUIC/UDP: тотальный UDP-блок на пути (ТСПУ-класс или отказ UDP-транзита
+NAT-аплинка) делает все hy2-входы непроходимыми. Второй уровень: оператор
+добавляет в sing-box конфиг аутбаунд `reality-out` (vless+REALITY, TCP/443,
+маскарад под обычный TLS; параметры — с сервера: uuid, public_key, short_id,
+server_name) рядом с `hy2-out`. Демон автоопределяет его (проба 404 = фича off,
+молчание) и держит автоматически: hy2-вход деградировал (порог 3 + cooldown) и
+reality-out жив → правила перепонтируются на reality-out с recycle-рестартом;
+3 зелёных пробы hy2 подряд → автоматический возврат на hy2. Состояние
+переживает рестарты (детект по живому конфигу). Верификация: `curl
+http://192.168.1.1:9090/proxies/reality-out/delay?...` — delay = фича armed.

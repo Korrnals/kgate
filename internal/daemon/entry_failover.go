@@ -86,6 +86,10 @@ type entryFOState struct {
 	started    bool            // стартовая проверка пинов выполнена (один раз)
 	probeEP    string          // закешированный отвечающий bind clash API ("" = нет — перебор с начала списка)
 	warned     map[string]bool // log-once per состояние (паттерн pinWarned)
+	// Fallback-слой (entry_fallback.go): активный транспорт правил + возврат.
+	fallbackMode   string // hy2 | reality — куда указывают правила (детект на бут)
+	fallbackUsable bool   // reality-out настроен (false после первого 404 пробы)
+	hy2Green       int    // зелёных проб hy2 подряд в reality-режиме (возврат по streak)
 }
 
 func (s *entryFOState) warnOnce(logger func(string), key, msg string) {
@@ -114,8 +118,8 @@ type entryProbeVerdict int
 
 const (
 	entryProbeAlive entryProbeVerdict = iota // 200 + {"delay":N} — вход жив
-	entryProbeDead                           // 200 + probe-protocol отказ: {"message":…}, не-JSON, без delay — считается в порог
-	entryProbeInfra                          // транспортный отказ всех bind'ов или не-200 — аномалия канала, счётчик ЗАМОРОЖЕН
+	entryProbeDead                           // 200-тело с отказом, не-JSON, пусто — И не-200 503/504 (отказ delay-теста, поле 17.12) — считается в порог
+	entryProbeInfra                          // транспортный отказ всех bind'ов, 401/404 — аномалия канала, счётчик ЗАМОРОЖЕН
 )
 
 // entryFailoverTick — вызов из tunTick КАЖДЫЙ супервизорный тик (до легаси-
@@ -199,6 +203,21 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.awaitGreen = false
 			logger("entry-failover: вход " + cur + " поднялся, hy2 OK (" + why + ")")
 		}
+		// Fallback-возврат (поле 17.12): в reality-режиме зелёная проба hy2
+		// подтверждает выздоровление UDP-пути — после стаба возвращаем транспорт.
+		if fo.fallbackMode == fallbackModeReality {
+			fo.hy2Green++
+			if fo.hy2Green >= fallbackRecoverStreak {
+				if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err != nil {
+					fo.hy2Green = 0 // повтор на следующих зелёных
+				} else {
+					fo.hy2Green = 0
+					fo.fallbackMode = fallbackModeHy2
+					fo.clearWarn("reality-active")
+					logger("entry-failover: hy2 восстановлен (" + why + ") — возврат с reality-fallback на основной транспорт")
+				}
+			}
+		}
 		return
 	}
 	fo.fails++ // entryProbeDead: probe-protocol отказ (данные 200-ответа) — считается в порог
@@ -209,6 +228,33 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	if since := d.entryNow().Sub(fo.lastSwitch); !fo.lastSwitch.IsZero() && since < entrySwitchCooldown {
 		fo.warnOnce(logger, "cooldown", "entry-failover: деградация на "+cur+", но cooldown "+entrySwitchCooldown.String()+" не истёк (прошло "+since.Round(time.Second).String()+") — свитч отложен")
 		return
+	}
+	// Fallback-уровень (поле 17.12): полный UDP-блок делает кольцо впустую —
+	// сначала reality-TCP; кольцо — только если и он мёртв.
+	if fo.fallbackMode == fallbackModeReality {
+		// кольцо приостановлено в reality-режиме: возврат на hy2 — только
+		// через зелёные пробы (Alive-ветка)
+		fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2)")
+		fo.fails = 0
+		return
+	}
+	if fo.fallbackUsable {
+		if fv, fwhy := d.fallbackProbe(fo); fv == fallbackAlive {
+			switchErr := d.fallbackTransportSwitch(logger, fallbackModeReality)
+			if switchErr == nil {
+				fo.fallbackMode = fallbackModeReality
+				fo.fails = 0
+				fo.clearWarn("degraded")
+				fo.awaitGreen = false
+				logger("entry-failover: hy2-вход деградировал (" + why + ") → reality-TCP жив (" + fwhy + ") — правила перепонтированы, транспорт переключён")
+				return
+			}
+			fo.warnOnce(logger, "fbfail", "entry-failover: переключение на reality не удалось ("+switchErr.Error()+") — обычный кольцевой свитч")
+		} else if fv == fallbackOff {
+			fo.fallbackUsable = false // outbound не настроен — фича off навсегда (до рестарта процесса)
+		} else {
+			fo.warnOnce(logger, "fbdead", "entry-failover: reality-fallback не проходим ("+fwhy+") — обычный кольцевой свитч")
+		}
 	}
 	next := entries[(pos+1)%len(entries)]
 	logger("entry-failover: вход " + cur + " деградировал (" + fmt.Sprint(fo.fails) + " таймаутов) → переключаю на " + next)
@@ -245,7 +291,10 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 // сериализованы — tunTick идёт под tickMu и из стартовой фазы Run).
 func (d *Daemon) entryFOState() *entryFOState {
 	if d.entryFO == nil {
-		d.entryFO = &entryFOState{}
+		d.entryFO = &entryFOState{
+			fallbackMode:   d.fallbackDetectMode(),
+			fallbackUsable: true, // оптимистично: первый 404 пробы = фича off навсегда
+		}
 	}
 	return d.entryFO
 }
@@ -289,8 +338,13 @@ func (d *Daemon) entryProbeEndpointList() []string {
 // при смерти всех bind'ов кеш сбрасывается (review P1). Ответ 200:
 // {"delay":N} = жив (entryProbeAlive); {"message":…}/не-JSON/пустой =
 // probe-protocol отказ (entryProbeDead — считается в порог). Транспортный
-// отказ ВСЕХ bind'ов или не-200 (401 — secret на clash_api, 404 — выключена)
-// = инфра-аномалия канала (entryProbeInfra — счётчик заморожен; review P2).
+// отказ ВСЕХ bind'ов (транспорт), 401 (secret на clash_api) / 404 (выключена)
+// = инфра-аномалия канала (entryProbeInfra — счётчик заморожен). 503/504 от
+// ответившего канала = отказ delay-теста = СМЕРТЬ ВХОДА (entryProbeDead):
+// поле 2026-12-17 (полный блэкаут VPN) — sing-box отвечает 503 «error in the
+// delay test» / 504 «Timeout» на мёртвом входе, прежняя классификация «не-200
+// = инфра» замораживала failover навсегда (review P2 отменён полевыми
+// доказательствами: tcpdump показал смерть входа при живом канале).
 // Возвращает (вердикт, «почему» для лога — delay или причина отказа).
 func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
 	eps := d.entryProbeEndpointList()
@@ -339,9 +393,21 @@ func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
 			continue // этот bind недостижим — пробуем следующий (re-fallback)
 		}
 		fo.probeEP = ep // bind ответил — кешируем (даже при не-200: канал жив, не-200 решается WARN'ом)
+		if status == http.StatusUnauthorized || status == http.StatusNotFound {
+			// 401 — на clash_api добавили secret, 404 — выключили: канал
+			// сконфигурирован против нас — данных о входе нет (review P2).
+			return entryProbeInfra, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
+		}
+		if status == http.StatusGatewayTimeout || status == http.StatusServiceUnavailable {
+			// 504 («Timeout») / 503 («error in the delay test») — задокументиро-
+			// ванные отказы delay-теста sing-box: тест дозвонился до правила и
+			// не дождался входа — канал жив, смерть входа доказана (поле
+			// 2026-12-17 — счётчик тикает, порог 3 + кольцо, как для 200-тела).
+			return entryProbeDead, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
+		}
 		if status != http.StatusOK {
-			// не-200: API недоступен НАШИМ запросам — данных о входе нет
-			// (не transport и не probe-protocol, отдельный класс, review P2)
+			// неизвестные не-200 — консервативная заморозка (семантика
+			// неизвестна; известные случаи: 502-класс инфры, см. HTTPShapes)
 			return entryProbeInfra, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
 		}
 		var r struct {
