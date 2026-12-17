@@ -172,11 +172,8 @@ func TestFallback_RingSuspendedInRealityMode(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		h.step(d)
 	}
-	// в reality-режиме hy2 продолжает умирать: кольцо не должно молотить
-	// server-переписывания (возврат только через зелёные)
-	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
-		return http.StatusGatewayTimeout, []byte(`{"message":"Timeout"}`), nil
-	})
+	// в reality-режиме hy2 продолжает умирать (reality жив): кольцо не должно
+	// молотить server-переписывания (возврат только через зелёные)
 	h.advance(d, 5*time.Minute)
 	for i := 0; i < 6; i++ {
 		h.step(d)
@@ -186,6 +183,9 @@ func TestFallback_RingSuspendedInRealityMode(t *testing.T) {
 	}
 	if !h.logs.has("кольцо приостановлено") {
 		t.Fatal("нет лога приостановки кольца")
+	}
+	if d.entryFOState().fallbackMode != fallbackModeReality {
+		t.Fatalf("mode = %s, хочу reality (reality жив — режим держится)", d.entryFOState().fallbackMode)
 	}
 }
 
