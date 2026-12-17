@@ -371,18 +371,20 @@ func Run(appVersion string) int {
 		// &&-дисциплина (каскад wave-3 Security N4 + Design F5): прежняя
 		// «;»-цепочка глотала честный rc stop (BUG-S99: stop rc!=0 = смерть не
 		// подтверждена) и рапортовала «обновлено» при старом бинаре.
-		// exec-редирект (wave-4 п.4b): весь вывод цепочки — stop-детали,
-		// verified-литералы S99 и провал — в kgate-boot.log; без него stdout
-		// detached-процесса после выхода update уходил в никуда, и сообщение
-		// обещало «детали», которых там не было. Success-след = boot-маркеры
-		// демона + verified-литералы start, оба в boot.log.
-		// sleep 1 перед stop (wave-4 п.4c, Design): updater сам comm=kgate —
-		// killall в stop сразил бы его до выхода (rc=143 без указателя);
-		// секунда даёт updater'у допечатать и выйти.
-		// Ghost-fd (wave-5 п.4, Security+Design): вердикт-echo открывает
-		// boot.log ЯВНЫМ `>>` — inherited exec-fd после возможного капа
-		// (tmp+mv в start) указывает на старый каталог-entry, вердикт улетел
-		// бы в несуществующий inode.
+		// exec-редирект (каскад BUG-S99): вывод цепочки по умолчанию уходит
+		// в boot.log — но у него честная асимметрия: boot-маркеры демона и
+		// verdict-echo открывают файл ЯВНЫМ `>>` (актуальный файл всегда),
+		// а success-литералы start едут по exec-fd — при (кап boot.log ∧
+		// успешный старт) exec-fd указывает на осироченный инод и
+		// success-литерал теряется (маркер демона при этом в актуальном
+		// файле — успех верифицируется им, см. ghost-fd ниже).
+		// sleep 1 перед stop (Design): updater сам comm=kgate — killall в
+		// stop сразил бы его до выхода (rc=143 без указателя); секунда даёт
+		// updater'у допечатать и выйти.
+		// Ghost-fd (Security+Design): verdict-echo открывает boot.log ЯВНЫМ
+		// `>>` — inherited exec-fd после возможного капа (tmp+mv в start)
+		// указывает на старый каталог-entry, вердикт улетел бы в
+		// несуществующий inode.
 		cmd := exec.Command("/bin/sh", "-c",
 			`exec >> /opt/var/log/kgate-boot.log 2>&1
 sleep 1
