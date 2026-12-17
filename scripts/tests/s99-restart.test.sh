@@ -28,6 +28,12 @@
 #     ИТОГО 22 исполняемых кейса (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
+# КОНВЕНЦИЯ ЗЕЛЁНОГО ЛОГА: в зелёном прогоне НЕТ ни одной FAIL-строки;
+# expected-fail инверта s8 (подложенный живой pid обязан ронять guard) уходит
+# в stderr-файлы $T/s8-*.err (ассертятся самим кейсом и удаляются purge'ем)
+# и в лог НЕ попадает; bash-нотисы «Killed …» о снятых фикстурах — норма;
+# гейт прогона = rc==0 и строка «ВСЕ ТЕСТЫ S99kgate ПРОШЛИ».
+#
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
 # (путей /opt/sbin нет) — их канон покрыт TestS99SafetyHook.
 set -euo pipefail
@@ -77,6 +83,9 @@ purge_tmp() {
   rm -rf "$T"
 }
 trap 'drain_pids; purge_tmp' EXIT
+trap 'drain_pids; purge_tmp; trap - INT; kill -INT $$' INT
+trap 'drain_pids; purge_tmp; trap - TERM; kill -TERM $$' TERM
+trap 'drain_pids; purge_tmp; trap - HUP; kill -HUP $$' HUP
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "ok: $*"; }
 S99=examples/S99kgate
@@ -117,10 +126,13 @@ grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail
 # порядок финальной секции харнеса: snapshot -> drain -> self-check -> purge
 # (каскад wave-7 п.2b: rm до self-check делал guard вакуумным)
 SELF_H="$0"
-L1=$(grep -n 'order:1 snapshot' "$SELF_H" | cut -d: -f1 | head -1)
-L2=$(grep -n 'order:2 drain' "$SELF_H" | cut -d: -f1 | head -1)
-L3=$(grep -n 'order:3 self-check' "$SELF_H" | cut -d: -f1 | head -1)
-L4=$(grep -n 'order:4 purge' "$SELF_H" | cut -d: -f1 | head -1)
+# пины по ЯКОРЯМ ВЫЗОВОВ (строка вызова начинается с имени функции):
+# определения «name() {» и вызовы s8 с отступом не матчатся; маркерные
+# комментарии order:N остаются чистой документацией и в пины не входят
+L1=$(grep -n '^snapshot_pids$' "$SELF_H" | cut -d: -f1 | head -1 || true)
+L2=$(grep -n '^drain_pids$' "$SELF_H" | cut -d: -f1 | head -1 || true)
+L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H" | cut -d: -f1 | head -1 || true)
+L4=$(grep -n '^purge_tmp$' "$SELF_H" | cut -d: -f1 | head -1 || true)
 [ -n "$L1" ] && [ -n "$L2" ] && [ -n "$L3" ] && [ -n "$L4" ]   && [ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ]   || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
 grep -q 'random/boot_id' "$S99" || fail "нет boot_id в identity lock (класс «тот же pid+starttime после ребута»)" 
 grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
@@ -544,9 +556,17 @@ fi
 
 # self-check: после дренажа не должно остаться НИ ОДНОГО отслеженного sleep
 # (рассинхрон writer/дренаж ловим навсегда, а не по утечкам на машине).
+# ГАРД АУДИРУЕТ LEDGER (снапшот pid-листов), НЕ РЕАЛЬНОСТЬ: дети, не
+# записанные writer'ом, невидимы — писатели только через шаблоны
+# write_serve/TRACK (каскад BUG-S99: граница ledger).
 # Читает СНАПШОТ pid-листов (снят до дренажа); зомби = мёртв (State:Z, по
 # образцу proc_alive S99); репент-окно ограничено 3с — иначе ложный RED.
 self_check_no_tracked_sleep() {
+  # поведенческий пин порядка (каскад BUG-S99 wave-8 п.1a): purge ДО проверки
+  # удаляет снапшоты — guard честно красит вместо вакуумного прохода
+  [ -f "$T/serve.pids.snap" ] && [ -f "$T/engine.pids.snap" ] ||     fail "self-check после purge — порядок нарушен (снапшоты pid-листов отсутствуют)"
+  # EXPECTED-FAIL-префикс: s8 подкладывает живой pid и ЖДЁТ этого вердикта
+  SPFX="${SELF_CHECK_FAIL_PREFIX:-FAIL}"
   waited=0
   while :; do
     ALIVE=""
@@ -567,25 +587,41 @@ self_check_no_tracked_sleep() {
     waited=$((waited + 1))
   done
   if [ -n "$ALIVE" ]; then
-    echo "FAIL: self-check — выжили отслеженные sleep:$ALIVE (рассинхрон writer/дренажа)" >&2
+    echo "$SPFX: self-check — выжили отслеженные sleep:$ALIVE (рассинхрон writer/дренажа)" >&2
     exit 1
   fi
 }
 
-# --- s8 (инвертированный self-тест, каскад wave-7 п.2a): ЖИВОЙ pid в
-# СНАПШОТЕ pid-листа → self_check обязан уронить прогон (exit 1).
-# Дренаж в кейс не вызывается (он честно убил бы подложенный pid — и проверка
-# стала бы вакуумной); subject — сам guard против снапшота. Трио в ПОДСЕЛЛЕ —
-# exit 1 читается как rc, харнес продолжается.
+# --- s8 (инвертированный self-тест): ЖИВОЙ pid в СНАПШОТЕ pid-листа →
+# self_check обязан уронить прогон (exit 1). Дренаж в кейс не вызывается
+# (он честно убил бы подложенный pid — и проверка стала бы вакуумной);
+# subject — сам guard против снапшота. Обе ноги (serve + engine — утечка
+# волны-6 была в engine.pids) в ПОДСЕЛЛАХ: exit 1 читается как rc, stderr
+# подселла — в файл (ассертим ПРИЧИНУ: литерал «self-check — выжили» + вхождение
+# подложенного pid, а не любой rc!=0); префикс EXPECTED-FAIL — конвенция шапки.
 sleep 30 & F8=$!
 FAKE_PIDS="$FAKE_PIDS $F8"
-( snapshot_pids
-  echo "$F8" >> "$T/serve.pids.snap"   # живой «выживший» в снапшоте
+( export SELF_CHECK_FAIL_PREFIX="EXPECTED-FAIL"
+  snapshot_pids
+  echo "$F8" >> "$T/serve.pids.snap"   # живой «выживший» в serve-снапшоте
   self_check_no_tracked_sleep          # обязан exit 1
-) && RC8=0 || RC8=$?
-[ "$RC8" -ne 0 ] || fail "s8: живой sleep в снапшоте должен ронять self-check (вакуумный guard)"
-ok "s8: инвертированный self-тест — живой pid в снапшоте → exit 1"
-kill -9 "$F8" 2>/dev/null || true
+) 2> "$T/s8-serve.err" && RC8=0 || RC8=$?
+[ "$RC8" -ne 0 ] || fail "s8: живой sleep в serve-снапшоте должен ронять self-check (вакуумный guard)"
+grep -q "self-check — выжили" "$T/s8-serve.err" || fail "s8: stderr без причины провала: $(cat "$T/s8-serve.err")"
+grep -q "$F8" "$T/s8-serve.err" || fail "s8: в вердикте нет подложенного pid $F8"
+
+sleep 30 & F8E=$!
+FAKE_PIDS="$FAKE_PIDS $F8E"
+( export SELF_CHECK_FAIL_PREFIX="EXPECTED-FAIL"
+  snapshot_pids
+  echo "$F8E" >> "$T/engine.pids.snap" # симметричная engine-нога (утечка волны-6 была здесь)
+  self_check_no_tracked_sleep          # обязан exit 1
+) 2> "$T/s8-engine.err" && RC8E=0 || RC8E=$?
+[ "$RC8E" -ne 0 ] || fail "s8e: живой sleep в engine-снапшоте должен ронять self-check"
+grep -q "self-check — выжили" "$T/s8-engine.err" || fail "s8e: stderr без причины провала: $(cat "$T/s8-engine.err")"
+grep -q "$F8E" "$T/s8-engine.err" || fail "s8e: в вердикте нет подложенного pid $F8E"
+ok "s8: инверт обеих ног — живой pid в снапшоте → exit 1, причина и pid в stderr"
+kill -9 "$F8" "$F8E" 2>/dev/null || true
 
 # порядок финальной секции пинен маркерами (каскад wave-7 п.2b):
 # snapshot -> drain -> self-check -> purge (никогда не rm ДО проверки)
