@@ -62,12 +62,23 @@ ndmc -c "no ip route 77.88.8.8 ISP" 2>/dev/null
 # распарсить шлюз НЕ удалось → fail-loud — тихий фолбэк GW="ISP" молча
 # воспроизводил on-link-дефект (EHOSTUNREACH в NAT-домах).
 GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{for(i=2;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' | head -1)
-if [ -z "$GW" ]; then
-	echo "FATAL: шлюз дефолтного маршрута не распознан (show ip route без IPv4 next-hop при активном ISP) — пин $SERVER_IP НЕ ставится; проверь вывод: ndmc -c \"show ip route\"" >&2
-	exit 1
+DEFIF=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{print $NF; exit}' | head -1)
+# Поле 2026-12-17 (полный блэкаут VPN): gateway-less point-to-point дефолт
+# (t2s0 NAT-аплинк) больше не FATAL — пин = path-оптимизация (антипетля
+# держится bind_interface direct-аутбаунда и socks5-upstream Proxy0, IP-петля
+# в модели policy-v2 недостижима). Dev-форма корректна ТОЛЬКО для
+# point-to-point сессий (нет ARP); Ethernet-сетям она запрещена
+# (EHOSTUNREACH, поле 2026-12-05) — потому не фолбэк на ISP, а WARN.
+if [ -n "$GW" ]; then
+	ndmc -c "no ip route $SERVER_IP $GW" 2>/dev/null
+	ndmc -c "ip route $SERVER_IP $GW"
+elif printf '%s' "$DEFIF" | grep -qE '^(ppp|t2s|tun|wg)'; then
+	echo "WARN: дефолт без next-hop ($DEFIF, point-to-point) — пин $SERVER_IP dev-формой" >&2
+	ndmc -c "no ip route $SERVER_IP $DEFIF" 2>/dev/null
+	ndmc -c "ip route $SERVER_IP $DEFIF"
+else
+	echo "WARN: шлюз дефолтного маршрута не распознан (show ip route) — пин $SERVER_IP НЕ ставится (некритично, apply продолжается)" >&2
 fi
-ndmc -c "no ip route $SERVER_IP $GW" 2>/dev/null
-ndmc -c "ip route $SERVER_IP $GW"
 
 # (Пин 77.88.8.8 и `ip name-server 77.88.8.8` убраны: ТСПУ-провайдеры
 # блокируют внешний UDP:53 — цель недостижима, а ndm всё равно помечает

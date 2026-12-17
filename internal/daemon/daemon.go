@@ -777,6 +777,15 @@ func (d *Daemon) serverHosts() []string {
 	}
 	seen := map[string]bool{}
 	hosts := []string{}
+	// Кольцо entry-failover целиком (поле 2026-12-17: пин покрывал только
+	// ТЕКУЩИЙ вход — кольцевые входы теряли пин, и после свитча новый вход
+	// до 15s ходил без route-pin; в t2s0-домах UDP в это окно мёртв).
+	for _, e := range d.cfg.Tun.EntryFailover {
+		if !seen[e] {
+			seen[e] = true
+			hosts = append(hosts, e)
+		}
+	}
 	for _, ob := range sb.Outbounds {
 		if ob.Server == "" || ob.Type == "direct" {
 			continue

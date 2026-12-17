@@ -112,8 +112,15 @@ grep -q '^ndmc -c "no ip route $SERVER_IP ISP"' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: нет cleanup легаси on-link пина \$SERVER_IP перед GW-формой (каскад-2 P2)"
 grep -q '^ndmc -c "no ip route 77.88.8.8 ISP"' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: нет cleanup легаси пина 77.88.8.8 перед GW-формой (каскад-2 P2)"
-grep -q 'FATAL: шлюз дефолтного маршрута не распознан' examples/ndm-commands.sh \
-  || fail "ndm-commands.sh: нет fail-loud на нераспознанный шлюз дефолтного маршрута (каскад-2 P3)"
+# Поле 17.12 (полный блэкаут VPN): gateway-less point-to-point дефолт (t2s0)
+# больше не FATAL — apply умирал, пины не восстанавливались. Новый контракт:
+# dev-форма для ppp/t2s/tun/wg + WARN, иначе WARN; apply продолжается.
+grep -qE '^[[:space:]]*echo "WARN: дефолт без next-hop' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: нет dev-формы пина для gateway-less point-to-point (поле 17.12)"
+grep -qE 'WARN: шлюз дефолтного маршрута не распознан' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: нет WARN-ветки нераспознанного шлюза (поле 17.12)"
+grep -qE '^[[:space:]]*exit 1' examples/ndm-commands.sh \
+  && fail "ndm-commands.sh: остался exit 1 в pin-секции (поле 17.12: apply не блокируется пином)"
 grep -q 'proxy0Missing' internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-гейта Proxy0 (каскад-2 P1: verify standby только при существующем Proxy0)"
 grep -q 'InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin' internal/dnsprobe/dnsprobe.go \
