@@ -4,7 +4,7 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.15.1] - 2026-12-17
 
 ### Fixed
 
