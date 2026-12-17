@@ -126,7 +126,7 @@ type Daemon struct {
 	entryProbeTimeout time.Duration    // HTTP-таймаут пробы (0 = прод 6s)
 	entryProbeGet     entryProbeGetFn  // HTTP GET пробы (nil = прод net/http)
 	entryNowFn        func() time.Time // часы (nil = time.Now) — cooldown-тесты
-	entryRestartFn    func()           // рестарт движка (nil = прод mgr.restart) — spy
+	entryRestartFn    func() error     // рестарт движка (nil = прод mgr.restart) — spy; error = честный провал recycle (BUG-S99 wave-3)
 	entryAliveFn      func() bool      // «движок жив» (nil = прод mgr.aliveRead)
 }
 
@@ -407,6 +407,9 @@ func (m *procManager) aliveRead(p *proc) bool {
 }
 
 func (m *procManager) start(p *proc) error {
+	if spawnHook != nil {
+		spawnHook() // seam тестов (BUG-S99 wave-2): счётчик спавнов restart-цикла
+	}
 	logf, err := os.OpenFile(p.logfile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return err

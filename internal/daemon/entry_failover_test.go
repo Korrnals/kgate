@@ -67,7 +67,7 @@ func entryFODriver(t *testing.T, liveServer string, entries ...string) (*Daemon,
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), intentPath: filepath.Join(dir, "intent")}
 	d.entryAliveFn = func() bool { return true }
 	restarts := 0
-	d.entryRestartFn = func() { restarts++ }
+	d.entryRestartFn = func() error { restarts++; return nil }
 	h := &entryFOHarness{
 		logs:     &logcap{},
 		restarts: &restarts,
@@ -339,6 +339,10 @@ func TestEntryFailover_ThresholdSwitchesAndLogs(t *testing.T) {
 	}
 	if !h.logs.has("нет route-pin") {
 		t.Fatalf("нет WARN про пин нового входа (динамическая сверка ставит его на ближайшем тике): %v", h.logs.lines)
+	}
+	// wave-4 п.8: pin adoption-grace — успешный свитч ставит lastSelfToggle
+	if d.lastSelfToggle.IsZero() {
+		t.Fatal("успешный свитч не поставил markSelfToggle — окно adoption-grace (30s) не вооружено")
 	}
 }
 

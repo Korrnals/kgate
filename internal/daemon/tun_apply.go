@@ -14,7 +14,9 @@ package daemon
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -254,23 +256,108 @@ func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 		logger("tun: подмена конфига не удалась: " + err.Error())
 		return
 	}
-	d.mgr.restart(d.mgr.procs[0])
-	logger("tun: конфиг sing-box пересобран (инбаунды/route-матрица) — движок перезапущен")
+	// BUG-S99: вердикт честный — recycle верифицирован внутри restart
+	// (старый pid → новый живой pid, 1 ретрай), а не «перезапущен» на веру.
+	if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
+		logger("tun: конфиг sing-box пересобран, но ПЕРЕЗАПУСК НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — супервизор повторит на следующем тике")
+		return
+	}
+	logger("tun: конфиг sing-box пересобран (инбаунды/route-матрица) — движок перезапущен (recycle подтверждён)")
+}
+
+// recycleStability — окно наблюдения за новым движком после спавна (BUG-S99):
+// процесс, не закрывший exitCh за окно, считается поднятым. var — seam тестов
+// (тесты ужимают окно; прод 2s — «пережил спавн», config уже прошёл check).
+var recycleStability = 2 * time.Second
+
+// readPidfile — pid из pidfile или 0 при ЛЮБОЙ неудаче (нет файла, мусор,
+// обрыв записи, гонка rm извне). var — seam тестов (форс ветки newPID ==
+// oldPID без надежды на переиспользование pid в тестовой среде).
+// spawnHook — seam счётчика спавнов (тест «ровно 2 попытки» ретрай-цикла).
+var spawnHook func()
+
+var readPidfile = func(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// killOwner — SIGKILL владельцу pidfile со сверкой comm (cascade wave-2 P3):
+// pidfile — данные, не истина; после ребута/переиспользования pid он может
+// указывать на ЧУЖОЙ процесс — kill без сверки = снятие произвольного процесса
+// от root. comm нечитаем = процесса уже нет (kill будет ESRCH — безобиден).
+// Не-ESRCH ошибка доставки возвращается: процесс мог выжить, спавн поверх =
+// два движка на один конфиг и порт.
+func (m *procManager) killOwner(p *proc, pid int) error {
+	if comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm"); err == nil {
+		if name := strings.TrimSpace(string(comm)); name != filepath.Base(p.bin) {
+			return fmt.Errorf("pidfile %s указывает на чужой процесс (comm=%q, ожидался %q) — kill отменён", p.pidfile, name, filepath.Base(p.bin))
+		}
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		return fmt.Errorf("kill %d (%s): %v — процесс НЕ подтверждённо снят", pid, p.name, err)
+	}
+	return nil
 }
 
 // restart перезапускает процесс по pidfile: SIGKILL (семантика killAll —
 // у sing-box нет graceful-требований, deploy использует killall -9), чистка
-// pidfile и спавн заново. Ошибка старта возвращается в report ensure() на
-// следующем тике.
-func (m *procManager) restart(p *proc) {
-	if m.alive(p) {
-		if b, err := os.ReadFile(p.pidfile); err == nil {
-			if pid, e := strconv.Atoi(strings.TrimSpace(string(b))); e == nil && pid > 0 && pid != os.Getpid() {
-				syscall.Kill(pid, syscall.SIGKILL)
-			}
+// pidfile и спавн заново. BUG-S99 (поле 16.12.2026: S99-рестарт отработал
+// как NO-OP): спавн больше не «выстрелил и забыл» — фиксируется старый pid,
+// после спавна верифицируется recycle (новый pid отличен от старого и
+// пережил stability-окно без выхода); при неуспехе — ОДИН ретрай, честная
+// ошибка возвращается вызывающему. Раньше ошибка старта глоталась (_ =
+// m.start), а вызывающий логировал «движок перезапущен» безусловно.
+// Вызывается под tickMu — суммарное окно ожиданий ограничено (~7s худший
+// случай на постоянный отказ), тик растягивается осознанно.
+func (m *procManager) restart(p *proc) error {
+	oldPID := readPidfile(p.pidfile)
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt > 1 {
+			time.Sleep(time.Second) // пауза перед ретраем (долив листенеров)
 		}
-		time.Sleep(time.Second) // движок должен успеть закрыть листенеры
+		if m.alive(p) {
+			if pid := readPidfile(p.pidfile); pid > 0 && pid != os.Getpid() {
+				if err := m.killOwner(p, pid); err != nil {
+					lastErr = err
+					continue // спавн поверх неубитого процесса = два движка
+				}
+			}
+			time.Sleep(time.Second) // движок должен успеть закрыть листенеры
+		}
+		os.Remove(p.pidfile)
+		if err := m.start(p); err != nil {
+			lastErr = fmt.Errorf("спавн %s не удался: %w", p.name, err)
+			continue
+		}
+		newPID := readPidfile(p.pidfile)
+		if newPID <= 0 {
+			// defensive: pidfile только что записан start(); пусто = внешняя
+			// гонка rm (чужой процесс/скрипт чистит /opt/var/run)
+			lastErr = fmt.Errorf("pidfile %s после спавна пуст/нечитаем (внешняя гонка rm?)", p.pidfile)
+			continue
+		}
+		if oldPID > 0 && newPID == oldPID {
+			lastErr = fmt.Errorf("recycle не подтверждён: pid %d не сменился", newPID)
+			continue
+		}
+		// stability-окно: exitCh закрылся = новый движок умер сразу после
+		// спавна (порт занят, скрытый дефект конфига) — ретрай, а не тихий
+		// «перезапущен» в расчете на ensure() следующего тика.
+		select {
+		case <-p.exitCh:
+			lastErr = fmt.Errorf("новый %s (pid %d) умер сразу после спавна", p.name, newPID)
+			continue
+		case <-time.After(recycleStability):
+			return nil
+		}
 	}
-	os.Remove(p.pidfile)
-	_ = m.start(p)
+	return lastErr
 }

@@ -365,14 +365,37 @@ func Run(appVersion string) int {
 	if _, err := os.Stat("/opt/etc/init.d/S99kgate"); err == nil {
 		fmt.Println("перезапускаю S99kgate (туннель поднимется автоматически за ~30-60с)…")
 		// stop+start вместо restart: у S99, установленного старыми версиями kgate,
-		// restart-кейса нет — self-update обязан работать с любым установленным скриптом
+		// restart-кейса нет — self-update обязан работать с любым установленным
+		// скриптом (и совет при провале такой же: stop && start, НЕ restart —
+		// на legacy-S99 restart = usage с rc=0, тихий NO-OP).
+		// &&-дисциплина: прежняя
+		// «;»-цепочка глотала честный rc stop (BUG-S99: stop rc!=0 = смерть не
+		// подтверждена) и рапортовала «обновлено» при старом бинаре.
+		// exec-редирект (каскад BUG-S99): вывод цепочки по умолчанию уходит
+		// в boot.log — но у него честная асимметрия: boot-маркеры демона и
+		// verdict-echo открывают файл ЯВНЫМ `>>` (актуальный файл всегда),
+		// а success-литералы start едут по exec-fd — при (кап boot.log ∧
+		// успешный старт) exec-fd указывает на осироченный инод и
+		// success-литерал теряется (маркер демона при этом в актуальном
+		// файле — успех верифицируется им, см. ghost-fd ниже).
+		// sleep 1 перед stop (Design): updater сам comm=kgate — killall в
+		// stop сразил бы его до выхода (rc=143 без указателя); секунда даёт
+		// updater'у допечатать и выйти.
+		// Ghost-fd (Security+Design): verdict-echo открывает boot.log ЯВНЫМ
+		// `>>` — inherited exec-fd после возможного капа (tmp+mv в start)
+		// остаётся на осироченном (отвязанном от пути) иноде — вердикт улетел
+		// бы в невидимый инод.
 		cmd := exec.Command("/bin/sh", "-c",
-			"/opt/etc/init.d/S99kgate stop; sleep 1; /opt/etc/init.d/S99kgate start")
+			`exec >> /opt/var/log/kgate-boot.log 2>&1
+sleep 1
+if /opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; }; then exit 0; fi
+echo "update: перезапуск НЕ ПОДТВЕРЖДЁН (stop/start rc!=0) — обновлённый бинарник НЕ активен, сделай вручную: S99kgate stop && S99kgate start" >> /opt/var/log/kgate-boot.log
+exit 1`)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
 			fmt.Println("WARN: перезапуск не запущен — сделай вручную:", err)
 		} else {
-			fmt.Println("kgate обновлён, сервис перезапускается.")
+			fmt.Println("kgate обновлён, сервис перезапускается (вердикт перезапуска — в kgate-boot.log).")
 		}
 	} else {
 		fmt.Println("новая версия установлена; перезапусти сервис/процесс вручную (на этом хосте S99kgate нет).")

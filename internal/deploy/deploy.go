@@ -436,8 +436,14 @@ func (r *Runner) PushConfig(merged []byte) error {
 mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo swapped`); err != nil {
 		return err
 	}
-	// 4. restart
-	return r.stepErr("рестарт sing-box (S99kgate)", `/opt/etc/init.d/S99kgate stop >/dev/null 2>&1; sleep 1; /opt/etc/init.d/S99kgate start; sleep 4; /opt/etc/init.d/S99kgate status`)
+	// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя
+	// `stop >/dev/null 2>&1; sleep 1; start; sleep 4; status` глотала честный
+	// rc stop (BUG-S99: stop теперь может rc!=0 при непотверждённой смерти).
+	// НЕ restart-кейс: у S99, развёрнутого старыми версиями kgate, его нет —
+	// usage-строка с rc=0 была бы тихим NO-OP (та же причина, что в Services).
+	// stop/start — верифицирующие ветки S99 (BUG-S99): rc!=0 = recycle не
+	// подтверждён; финальный status (rc=1 при stopped) — второй честный гейт.
+	return r.stepErr("рестарт sing-box (S99kgate)", `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; } && /opt/etc/init.d/S99kgate status`)
 }
 
 // Destroy undoes the deploy (the mechanical part — confirmation happens in
