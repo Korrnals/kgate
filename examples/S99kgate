@@ -183,7 +183,10 @@ INNER=0
 case "$1" in
   start)
     acquire_lock
-    if [ -f $PIDFILE ] && proc_alive "$(cat $PIDFILE 2>/dev/null)"; then echo "kgate already running"; exit 0; fi
+    # comm-гвард (P3 quality-ревью 17.12): переиспользованный pid чужого
+    # процесса не даёт ложное «already running» (симметрично comm-гварде stop)
+    if [ -f $PIDFILE ] && proc_alive "$(cat $PIDFILE 2>/dev/null)" \
+       && grep -qs '^kgate$' "/proc/$(cat $PIDFILE 2>/dev/null)/comm"; then echo "kgate already running"; exit 0; fi
     # stray sweep: a stale pidfile can leave an orphan daemon double-supervising
     # the stack (two relays/APIs fighting over the same ports)
     killall kgate 2>/dev/null

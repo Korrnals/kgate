@@ -49,6 +49,8 @@ ndmc -c "interface Proxy0 proxy connect via ISP"
 # дефолтного маршрута.
 SERVER_IP="${KGATE_SERVER_IP:?KGATE_SERVER_IP is not set}"
 
+# PIN-SECTION-BEGIN (границы для тестового гварда exit-1: scripts/tests/mips-native.test.sh)
+
 # --- cleanup легаси on-link пинов (каскад-2, Security P2-3) ---
 # Старые версии kgate ставили пин формой `ip route <ip> ISP` (on-link), и пин
 # 77.88.8.8 осел в конфигах до 1.5. On-link пины ПЕРЕЖИВАЮТ апгрейд-деплой
@@ -62,7 +64,11 @@ ndmc -c "no ip route 77.88.8.8 ISP" 2>/dev/null
 # распарсить шлюз НЕ удалось → fail-loud — тихий фолбэк GW="ISP" молча
 # воспроизводил on-link-дефект (EHOSTUNREACH в NAT-домах).
 GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{for(i=2;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' | head -1)
-DEFIF=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '{print $NF; exit}' | head -1)
+# DEFIF-SCAN-FIELDS (QA-ревью 17.12): слепая `print $NF` при колонках
+# F/Metric забирала МЕТРИКУ → DEFIF не матчился → пин молча не ставился.
+# Интерфейс WAN-дефолта ищем сканом полей строк 0/0 (tun-строка отсекается
+# по Proxy0; p2p-дефолты t2s0/ppp остаются валидными для dev-формы пина).
+DEFIF=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0" | awk '$0 !~ /Proxy0/ {for (i = 2; i <= NF; i++) if ($i ~ /^(ISP|ppp|pppoe|PPPoE|t2s|wg|eth[0-9]|Eth[0-9]|usb|Usb|wan|Wan)/) {print $i; exit}}' | head -1)
 # Поле 2026-12-17 (полный блэкаут VPN): gateway-less point-to-point дефолт
 # (t2s0 NAT-аплинк) больше не FATAL — пин = path-оптимизация (антипетля
 # держится bind_interface direct-аутбаунда и socks5-upstream Proxy0, IP-петля
@@ -79,6 +85,8 @@ elif printf '%s' "$DEFIF" | grep -qE '^(ppp|t2s|tun|wg)'; then
 else
 	echo "WARN: шлюз дефолтного маршрута не распознан (show ip route) — пин $SERVER_IP НЕ ставится (некритично, apply продолжается)" >&2
 fi
+
+# PIN-SECTION-END
 
 # (Пин 77.88.8.8 и `ip name-server 77.88.8.8` убраны: ТСПУ-провайдеры
 # блокируют внешний UDP:53 — цель недостижима, а ndm всё равно помечает

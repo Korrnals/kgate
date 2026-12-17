@@ -41,6 +41,9 @@ build/sing-box:
 	  tar -xzf build/sb.tgz -C build --strip-components=1 --wildcards '*/sing-box' && \
 	  rm -f build/sb.tgz; fi
 	@chmod +x build/sing-box
+	@od -A n -t u1 -j 4 -N 2 build/sing-box | grep -qE '^ *(2 +)' \
+	  && od -A n -t u1 -j 18 -N 2 build/sing-box | grep -qE '^ *183' \
+	  || { echo "FATAL: build/sing-box не aarch64-ELF (INC-1712-гейт: в aarch64-пакет 17.12 уехал mipsle — инцидент с сетью)"; exit 1; }
 	@if [ -n "$(UPX)" ]; then $(UPX) -q --best build/sing-box && echo "sing-box: upx-сжат"; else echo "sing-box: upx не найден — без сжатия"; fi
 
 # ВНИМАНИЕ: payload (включая ndm-commands.sh) ВШИВАЕТСЯ в бинарь при сборке.
@@ -159,6 +162,9 @@ build/sing-box-mipsle:
 	  mv -f build/sing-box-mipsle.tmp build/sing-box-mipsle && rm -f build/sb-mipsle.tgz && \
 	  echo "sing-box-mipsle: v$(SB_MIPSLE_VER) linux-mipsle-softfloat (sha256 ok)"; fi
 	@chmod +x build/sing-box-mipsle
+	@od -A n -t u1 -j 4 -N 2 build/sing-box-mipsle | grep -qE '^ *(1 +)' \
+	  && od -A n -t u1 -j 18 -N 2 build/sing-box-mipsle | grep -qE '^ *8' \
+	  || { echo "FATAL: build/sing-box-mipsle не mipsle-ELF (INC-1712-гейт)"; exit 1; }
 
 payload-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@$(MAKE) --no-print-directory payload-mipsel-common ETC_DIR=$(ETC_DIR)
@@ -167,12 +173,16 @@ payload-mipsel-common:
 	@cp -f examples/S99kgate examples/ndm-commands.sh build/
 	@cp -f build/kgate-mipsle build/kgate-arm64
 	@cp -f build/sing-box-mipsle build/sing-box
+	# INC-1712-гигиена: mipsle-бинарь занимает СЛОТ build/sing-box (имя члена
+	# payload-тарa) — после упаковки слот немедленно возвращается arm64, чтобы
+	# следующий `make ipk` не упаковал mipsle в aarch64-пакет (инцидент 17.12)
 	@mkdir -p build/root/opt/etc/sing-box/rulesets build/root/opt/etc/ssh
 	@cp -f $(ETC_DIR)/sing-box/config.json build/root/opt/etc/sing-box/config.json
 	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ 2>/dev/null || true
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
 	@tar -czf internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
+	@if [ -f build/sing-box.local ]; then cp -f build/sing-box.local build/sing-box; echo "payload-mipsel: слот build/sing-box восстановлен в arm64 (INC-1712-гигиена)"; else rm -f build/sing-box; echo "WARN: build/sing-box.local нет — слот build/sing-box удалён; \`make ipk\` перекачает arm64 заново"; fi
 	@ls -la internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
 # деплойер для ноутбука (amd64) с ВШИТЫМ mipsle-payload: пушится в ветку,
