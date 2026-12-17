@@ -271,6 +271,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		case fallbackAlive:
 			fo.realityRed = 0
 			fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2 ПОДРЯД или "+fmt.Sprint(entryFailThreshold)+" красным reality)")
+			fo.clearWarn("reality-infra") // канал наблюдения ответил — инфра-WARN пере-вооружается
 			fo.fails = 0
 			fo.hy2Green = 0
 		case fallbackOff:
@@ -290,6 +291,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				fo.fails = 0
 				fo.hy2Green = 0
 				fo.clearWarn("reality-active")
+				fo.clearWarn("fb-off-desync") // P3 quality-ревью: повторный десинк в жизни процесса молчать не должен
 				logger("entry-failover: десинхрон устранён — транспорт возвращён на hy2-кольцо")
 				return
 			}
@@ -304,10 +306,11 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		case fallbackInfra:
 			// P2 (ревью 17.12, Design+Quality независимо): отказ канала
 			// наблюдения ≠ смерть reality — та же доктрина, что на hy2-стороне
-			// (entryProbeInfra → заморозка). Счётчик НЕ тикает и НЕ сбрасывается:
-			// накопленный красный streak сохраняется, порог считается только по Dead.
-			fo.warnOnce(logger, "reality-infra", "entry-failover: канал наблюдения не ответил ("+fwhy+") — счётчик reality заморожен")
-			fo.fails = 0
+			// (entryProbeInfra → заморозка). НИ ОДИН счётчик не тикает и не
+			// сбрасывается: realityRed и fails сохраняют накопленное (P3
+			// quality-ревью: сброс fails = ~90 с повторного набора порога на
+			// каждый инфра-эпизод), порог двигает только Dead.
+			fo.warnOnce(logger, "reality-infra", "entry-failover: канал наблюдения не ответил ("+fwhy+") — счётчики заморожены")
 			fo.hy2Green = 0
 		case fallbackDead:
 			fo.realityRed++
@@ -342,6 +345,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				d.singboxStartedAt = d.entryNow()
 				d.markSelfToggle()
 				fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
+				fo.clearWarn("fb-infra")     // P3 quality-ревью: инфра-канал восстановился — WARN пере-вооружается
 				fo.fallbackMode = fallbackModeReality
 				fo.fails = 0
 				fo.clearWarn("degraded")
@@ -361,10 +365,9 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.latchDead = 0
 		} else if fv == fallbackInfra {
 			// P3 (ревью 17.12, QA): инфра-отказ канала наблюдения ≠ смерть
-			// reality — кольцевой свитч не расходуем (перепроба на следующем
-			// тике), счётчики не тикают
+			// reality — кольцевой свитч не расходуем (порог уже набран:
+			// fails СОХРАНЯЕТСЯ — перепроба на следующем тике, P3 quality-ревью)
 			fo.warnOnce(logger, "fb-infra", "entry-failover: канал наблюдения не ответил ("+fwhy+") — свитч отложен до следующего тика")
-			fo.fails = 0
 			fo.hy2Green = 0
 			return
 		} else {

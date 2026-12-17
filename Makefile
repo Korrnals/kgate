@@ -183,6 +183,7 @@ payload-mipsel-common:
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
 	@tar -czf internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
 	@if [ -f build/sing-box.local ]; then cp -f build/sing-box.local build/sing-box; echo "payload-mipsel: слот build/sing-box восстановлен в arm64 (INC-1712-гигиена)"; else rm -f build/sing-box; echo "WARN: build/sing-box.local нет — слот build/sing-box удалён; \`make ipk\` перекачает arm64 заново"; fi
+	@rm -f build/kgate-arm64 && echo "payload-mipsel: слот build/kgate-arm64 очищен (mipsle-бинарь не должен переживать до следующей arm64-сборки, P3 quality-ревью 17.12)"
 	@ls -la internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
 # деплойер для ноутбука (amd64) с ВШИТЫМ mipsle-payload: пушится в ветку,

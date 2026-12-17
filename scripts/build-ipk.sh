@@ -37,23 +37,23 @@ elf_arch() { # $1 = бинарь → печатает "класс:machine_hi:mac
   m2=$(od -A n -t u1 -j 19 -N 1 "$1" | tr -d ' ')
   echo "${c}:${m1}:${m2}"
 }
-expect_arch() { # $1 = ARCH, $5 = файл, $6 = роль (2-4 не используются — читаемость вызова)
+expect_arch() { # $1 = ARCH, $2 = файл, $3 = роль
   local want=""
   case "$1" in
     aarch64-3.10) want="2:183:0" ;;
     mipsel-3.4)   want="1:8:0"   ;;
     *) echo "FATAL: ARCH \"$1\" вне whitelist {aarch64-3.10, mipsel-3.4} — INC-1712-гейт не сможет проверить архитектуру бинарей." >&2; exit 1 ;;
   esac
-  local got; got=$(elf_arch "$5")
+  local got; got=$(elf_arch "$2")
   [[ "$got" == "$want" ]] || {
-    echo "FATAL: $6 ($5) не той архитектуры для $ARCH — got ELF($got), want $want. INC-1712-гейт: упаковка прервана." >&2
+    echo "FATAL: $3 ($2) не той архитектуры для $ARCH — got ELF($got), want $want. INC-1712-гейт: упаковка прервана." >&2
     exit 1
   }
 }
 [ -f "$KGATE_BIN" ] || { echo "FATAL: kgate-бинарь не найден: $KGATE_BIN" >&2; exit 1; }
 [ -f "$SB" ]        || { echo "FATAL: sing-box-бинарь не найден: $SB" >&2; exit 1; }
-expect_arch "$ARCH" 2 183 0 "$KGATE_BIN" "kgate"
-expect_arch "$ARCH" 2 183 0 "$SB" "sing-box"
+expect_arch "$ARCH" "$KGATE_BIN" "kgate"
+expect_arch "$ARCH" "$SB" "sing-box"
 
 PKG="${OUT_DIR}/kgate_${VER}-1_${ARCH}.ipk"
 

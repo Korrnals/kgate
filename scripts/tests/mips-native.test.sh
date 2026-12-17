@@ -139,11 +139,11 @@ grep -q 'DEFIF-SCAN-FIELDS' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: DEFIF-парсер не на скане полей (QA-ревью 17.12: \$NF брал метрику, пин молча не ставился)"
 grep '^DEFIF=' examples/ndm-commands.sh | grep -q 'Proxy0' \
   || fail "ndm-commands.sh: DEFIF-парсер не отсекает tun-строку по Proxy0"
-# функциональная проба парсера на фикстурах вывода ndmc (копия DEFIF-
-# однострочника; рассинхрон с боевым ловится маркером DEFIF-SCAN-FIELDS)
-parse_defif() {
-  awk '$0 !~ /Proxy0/ {for (i = 2; i <= NF; i++) if ($i ~ /^(ISP|ppp|pppoe|PPPoE|t2s|wg|eth[0-9]|Eth[0-9]|usb|Usb|wan|Wan)/) {print $i; exit}}'
-}
+# функциональная проба парсера гонит БОЕВОЙ awk из ndm-commands.sh (P3
+# quality-ревью 17.12: копия однострочника не ловит дрейф тела)
+DEFIF_AWK=$(sed -n "s/^DEFIF=.*| awk '//p" examples/ndm-commands.sh | sed "s/' | head -1)\$//")
+[ -n "$DEFIF_AWK" ] || fail "ndm-commands.sh: не извлёк DEFIF-awk (изменилась структура строки — синхронизируй тест)"
+parse_defif() { awk "$DEFIF_AWK"; }
 got=$(printf '0.0.0.0/0\t0.0.0.0\tProxy0\tU\t1000\n0.0.0.0/0\t91.238.91.1\tISP\tU\t1000\n' | parse_defif)
 [ "$got" = "ISP" ] || fail "DEFIF-парсер: WAN-дефолт не распознан (got: '$got', хочу ISP)"
 got=$(printf '0.0.0.0/0\t0.0.0.0\tt2s0\tU\t1000\n' | parse_defif)

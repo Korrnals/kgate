@@ -68,7 +68,7 @@ GW=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0 .*ISP" | awk '
 # F/Metric забирала МЕТРИКУ → DEFIF не матчился → пин молча не ставился.
 # Интерфейс WAN-дефолта ищем сканом полей строк 0/0 (tun-строка отсекается
 # по Proxy0; p2p-дефолты t2s0/ppp остаются валидными для dev-формы пина).
-DEFIF=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0" | awk '$0 !~ /Proxy0/ {for (i = 2; i <= NF; i++) if ($i ~ /^(ISP|ppp|pppoe|PPPoE|t2s|wg|eth[0-9]|Eth[0-9]|usb|Usb|wan|Wan)/) {print $i; exit}}' | head -1)
+DEFIF=$(ndmc -c "show ip route" 2>/dev/null | grep -E "^0\.0\.0\.0/0" | awk '$0 !~ /Proxy0/ {for (i = 2; i <= NF; i++) if ($i ~ /^(ISP|ppp[0-9]*|pppoe[0-9]*|PPPoE[0-9]*|t2s[0-9]*|wg[0-9]*|eth[0-9]+|Eth[0-9]+|usb[0-9]*|Usb[0-9]*|wan[0-9]*|Wan[0-9]*)$/) {print $i; exit}}' | head -1)
 # Поле 2026-12-17 (полный блэкаут VPN): gateway-less point-to-point дефолт
 # (t2s0 NAT-аплинк) больше не FATAL — пин = path-оптимизация (антипетля
 # держится bind_interface direct-аутбаунда и socks5-upstream Proxy0, IP-петля

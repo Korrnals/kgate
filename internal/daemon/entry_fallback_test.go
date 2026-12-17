@@ -570,6 +570,9 @@ func TestFallback_InfraFreezesRealityRed(t *testing.T) {
 	if d.entryFOState().fallbackMode != fallbackModeReality {
 		t.Fatalf("mode = %s, хочу reality (инфра-пробы не считаются в смерть)", d.entryFOState().fallbackMode)
 	}
+	if got := d.entryFOState().realityRed; got != 0 {
+		t.Fatalf("realityRed = %d, хочу 0 (прямой ассерт заморозки, P3 quality-ревью 17.12)", got)
+	}
 	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got == 0 {
 		t.Fatal("правила ушли с reality на инфра-пробах — заморозка не работает")
 	}
