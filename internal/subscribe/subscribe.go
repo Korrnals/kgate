@@ -12,6 +12,7 @@ import (
 	"net/http"
 	urlpkg "net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -461,6 +462,167 @@ func Merge(skeleton []byte, nodes []Node) ([]byte, error) {
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	return out, err
 }
+
+// ---- passthrough операторских аутбаундов (design-P2 ревью 17.12, backlog
+// V1161; WARN 1.16.1 о стирании заменён полной передачей) ----
+
+// PassthroughResult — отчёт о передаче операторских аутбаундов: CLI печатает
+// его при apply/деплое — ни один операторский артефакт не проходит молча.
+type PassthroughResult struct {
+	Kept    []string // теги операторских аутбаундов, переживших merge
+	Detours []string // теги аутбаундов, у которых снесён висячий detour
+}
+
+// ownedTags — множество kgate-владельческих тегов: скелетные константы
+// (статичный туннельный hy2-out, селектор sub-proxy, direct) + теги узлов
+// ПРОШЛОЙ подписки (prevNodes — состояние subscribe.json). Всё остальное в
+// outbounds живого конфига роутера — операторское (источник истины по
+// outbounds — текущий конфиг на роутере, см. шапку internal/daemon/configgen.go)
+// и обязано переживать subscribe add/update/apply и деплой подписочного дома.
+func ownedTags(prevNodes []string) map[string]bool {
+	owned := map[string]bool{legacyTag: true, selectorTag: true, directTag: true}
+	for _, tg := range prevNodes {
+		owned[tg] = true
+	}
+	return owned
+}
+
+// Passthrough переносит операторские аутбаунды из живого конфига роутера
+// (live) в merged-конфиг подписки: каждый outbound, чей тег не kgate-owned,
+// дописывается к outbounds как есть — ручной reality-out переживает
+// subscribe add/update/apply и деплой подписочного дома.
+//
+// Правила отказа/валидации (никаких тихих перезаписей и тихих выкидываний):
+//   - коллизия тега операторского аутбаунда с тегом merged-конфига (узлы
+//     свежей подписки/скелетные) — fail-loud: оператор переименует аутбаунд;
+//   - outbound живого конфига без тега — fail-loud (владение не
+//     классифицировать);
+//   - висячий detour операторского аутбаунда (ссылка на тег, не переживший
+//     merge) сносится по образцу parseSingboxJSON — ссылка на убывший тег
+//     валит старт sing-box; факт сноса попадает в отчёт;
+//   - дубли тегов в живом конфиге — fail-loud (живой движок такого не
+//     допускает; дубль — признак мусорного/чужого файла).
+//
+// Ссылки НА операторские аутбаунды не ломаются: detour на другой
+// операторский аутбаунд переживает merge. Правила маршрутизации kgate не
+// трогаются (узлы подписки = пул выходов, requirements.md). live пуст
+// (чистый роутер, subscribe до deploy) — merged без изменений.
+func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughResult, error) {
+	var res PassthroughResult
+	if len(live) == 0 {
+		return merged, res, nil
+	}
+	var liveCfg struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(live, &liveCfg); err != nil {
+		return nil, res, fmt.Errorf("живой конфиг роутера: %w", err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(merged, &cfg); err != nil {
+		return nil, res, fmt.Errorf("merged конфиг подписки: %w", err)
+	}
+	obs, _ := cfg["outbounds"].([]any)
+	mergedTags := map[string]bool{} // узлы свежей подписки + скелетные в merged
+	for _, o := range obs {
+		om, _ := o.(map[string]any)
+		if tg, _ := om["tag"].(string); tg != "" {
+			mergedTags[tg] = true
+		}
+	}
+	owned := ownedTags(prevNodes)
+	var extras []map[string]any
+	seen := map[string]bool{}
+	for _, om := range liveCfg.Outbounds {
+		tg, _ := om["tag"].(string)
+		if tg == "" {
+			return nil, res, fmt.Errorf("живой конфиг роутера: outbound без тега — владение не классифицировать (fail-loud), apply отменён")
+		}
+		if owned[tg] {
+			continue // kgate-owned артефакт прошлой жизни конфига
+		}
+		if mergedTags[tg] {
+			return nil, res, fmt.Errorf("коллизия тега: операторский аутбаунд %q живого конфига совпадает с тегом merged-конфига (узел свежей подписки или скелетный) — переименуйте аутбаунд и повторите (тихие перезаписи запрещены)", tg)
+		}
+		if seen[tg] {
+			return nil, res, fmt.Errorf("живой конфиг роутера: дубль тега %q — файл не похож на валидный конфиг движка (fail-loud)", tg)
+		}
+		seen[tg] = true
+		extras = append(extras, om)
+	}
+	// detour-валидация ПОСЛЕ сбора всех операторских тегов: цепочка
+	// операторских аутбаундов (detour на свой же) переживает merge
+	surviving := map[string]bool{}
+	for tg := range mergedTags {
+		surviving[tg] = true
+	}
+	for _, om := range extras {
+		tg, _ := om["tag"].(string)
+		surviving[tg] = true
+	}
+	for _, om := range extras {
+		tg, _ := om["tag"].(string)
+		if dv, ok := om["detour"].(string); ok && dv != "" && !surviving[dv] {
+			delete(om, "detour")
+			res.Detours = append(res.Detours, tg)
+		}
+		res.Kept = append(res.Kept, tg)
+		obs = append(obs, om)
+	}
+	cfg["outbounds"] = obs
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	return out, res, err
+}
+
+// MergeLive — Merge + passthrough операторских аутбаундов живого конфига
+// роутера: путь subscribe add/update/apply. prevNodes — теги узлов прошлой
+// подписки (состояние subscribe.json) — они заменяются свежим парсом, а не
+// считаются операторскими. live пуст (чистый роутер) — поведение Merge.
+func MergeLive(live, skeleton []byte, nodes []Node, prevNodes []string) ([]byte, PassthroughResult, error) {
+	merged, err := Merge(skeleton, nodes)
+	if err != nil {
+		return nil, PassthroughResult{}, err
+	}
+	return Passthrough(live, merged, prevNodes)
+}
+
+// ---- состояние подписки (~/subscribe.json) ----
+
+// StatePath — путь состояния подписки (~/subscribe.json): единственный
+// источник имени файла (CLI пишет, deploy Files() и passthrough читают).
+func StatePath() string {
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, "subscribe.json")
+}
+
+// stateNodeTagsAt — теги узлов из файла состояния по пути p. Нет файла —
+// (nil, nil) (подписка не добавлялась); нечитаемый/битый — ошибка: без
+// владельческого списка прошлые узлы подписки выглядят операторскими, и
+// passthrough врёт (wave-1 MINOR-3: битое состояние — не «не настроена»).
+// Нестроковый элемент в nodes — тоже ошибка (тихий пропуск исказил бы
+// владельческий список).
+func stateNodeTagsAt(p string) ([]string, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st struct {
+		Nodes []string `json:"nodes"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("файл состояния %s не читается как JSON — разберитесь вручную или удалите его: %w", p, err)
+	}
+	return st.Nodes, nil
+}
+
+// StateNodeTags — теги узлов АКТИВНОЙ подписки из локального состояния
+// (~/subscribe.json): kgate-owned список для passthrough (design-P2 17.12).
+// Канонический читатель состояния — и путь apply (main), и деплой подписочного
+// дома (deploy Files) используют только его.
+func StateNodeTags() ([]string, error) { return stateNodeTagsAt(StatePath()) }
 
 func atoi(s string, def int) int {
 	// порт сингбокса — 1..65535; вне диапазона (кривой фид с :99999) считается

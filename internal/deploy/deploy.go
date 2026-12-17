@@ -19,6 +19,7 @@ import (
 	"kgate/internal/certs"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/subscribe"
 
 	"golang.org/x/term"
 )
@@ -212,14 +213,38 @@ func (r *Runner) Files() {
 	// из TMPDIR убран — при чужом TMPDIR он подкладывал мусор в конфиг.
 	h, _ := os.UserHomeDir()
 	subConfig := filepath.Join(h, "subscribe-config.json")
-	_, subStatErr := os.Stat(filepath.Join(h, "subscribe.json"))
+	_, subStatErr := os.Stat(subscribe.StatePath()) // имя файла состояния — один источник (subscribe.StatePath)
 	if subStatErr == nil {
 		if b, err := os.ReadFile(subConfig); err == nil && len(b) > 2 && json.Valid(b) {
-			// P2 (design-ревью 17.12): замена конфига целиком стирает ручной
-			// reality-fallback (перепонтированный final / reality-out) —
-			// предупреждаем громко, чтобы оператор переприменил фолбэк после
-			// apply (см. docs/admin/operations.md, «Транспортный fallback»).
-			r.step("проверка ручного reality-fallback в живом конфиге", `{ grep -q '"tag": *"reality-out"' /opt/etc/sing-box/config.json 2>/dev/null || grep -q '"final": *"reality-out"' /opt/etc/sing-box/config.json 2>/dev/null; } && echo "WARN: в живом конфиге есть reality-out (ручной fallback) — subscribe-конфиг заменит его ЦЕЛИКОМ; после apply перепонтируй транспорт или перезалей reality-out" || true`)
+			// passthrough (design-P2 17.12; заменяет WARN 1.16.1 о стирании):
+			// деплой в подписочном доме обновляет merged-копию операторскими
+			// аутбаундами ЖИВОГО конфига — добавленные руками после apply
+			// (reality-out) переживают деплой. Dry-run ssh не трогает (в dry
+			// байты всё равно никуда не едут). Отказ = отмена замены ДО
+			// upload: роутер не тронут.
+			if !r.dry {
+				live, ferr := r.FetchLiveSingBoxConfig()
+				if ferr != nil {
+					r.fatal(fmt.Sprintf("деплой подписочного дома: живой конфиг роутера недоступен (%v) — владение outbounds не проверить, замена конфига отменена (fail-loud)", ferr))
+				}
+				if len(live) > 0 {
+					prevNodes, serr := subscribe.StateNodeTags()
+					if serr != nil {
+						r.fatal(fmt.Sprintf("деплой подписочного дома: %v — владельческие теги узлов не восстановить, замена конфига отменена (fail-loud)", serr))
+					}
+					nb, res, perr := subscribe.Passthrough(live, b, prevNodes)
+					if perr != nil {
+						r.fatal(fmt.Sprintf("деплой подписочного дома: passthrough не удался: %v — замена конфига отменена, роутер не тронут", perr))
+					}
+					b = nb
+					if len(res.Kept) > 0 {
+						fmt.Printf("      passthrough: %d операторских аутбаундов из живого конфига (%s)\n", len(res.Kept), strings.Join(res.Kept, ", "))
+					}
+					for _, tg := range res.Detours {
+						fmt.Printf("      %s у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверьте конфиг\n", r.warnMark(), tg)
+					}
+				}
+			}
 			r.upload(b, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json`, "конфиг из подписки (замена шаблона)")
 		}
 	}
@@ -414,6 +439,25 @@ func (r *Runner) uploadErr(data []byte, cmd, label string) error {
 		return fmt.Errorf("передача провалена: %s", label)
 	}
 	return nil
+}
+
+// FetchLiveSingBoxConfig returns the live engine config from the router
+// (/opt/etc/sing-box/config.json); (nil, nil) — файла нет (чистый роутер,
+// subscribe до deploy). Источник истины по outbounds для passthrough
+// (design-P2 17.12): владение не проверить на нечитаемом конфиге — ошибка
+// возвращается, вызывающий обязан отменить замену конфига (тихий merge
+// стёр бы операторские аутбаунды). Тело НИКОГДА не печатается в консоль —
+// в аутбаундах uuid/пароли; stderr скрипта глушится до объединения вывода.
+func (r *Runner) FetchLiveSingBoxConfig() ([]byte, error) {
+	out, err := r.ssh.run(`cat /opt/etc/sing-box/config.json 2>/dev/null || true`)
+	if err != nil {
+		return nil, err
+	}
+	out = strings.TrimSpace(out)
+	if out == "" {
+		return nil, nil
+	}
+	return []byte(out), nil
 }
 
 // PushConfig uploads a generated sing-box config (subscription mode),
