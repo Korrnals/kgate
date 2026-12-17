@@ -36,6 +36,11 @@
 #
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
 # (путей /opt/sbin нет) — их канон покрыт TestS99SafetyHook.
+# SELF_H_ABS — абсолютный путь к харнесу, захват ДО первого cd (каскад
+# BUG-S99 wave-9 п.2: dirname относительного пути резолвится ПОСЛЕ cd в
+# корень репо и даёт ROOT/basename — якоря не резолвятся, ложный RED)
+SELF_H_ABS="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
@@ -125,15 +130,22 @@ grep -q 'НЕ удалось создать lock' "$S99" || fail "нет чес�
 grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail "нет честного publish-вердикта «НЕ удалось перепубликовать lock» (root-зазор s7)"
 # порядок финальной секции харнеса: snapshot -> drain -> self-check -> purge
 # (каскад wave-7 п.2b: rm до self-check делал guard вакуумным)
-SELF_H="$0"
 # пины по ЯКОРЯМ ВЫЗОВОВ (строка вызова начинается с имени функции):
 # определения «name() {» и вызовы s8 с отступом не матчатся; маркерные
 # комментарии order:N остаются чистой документацией и в пины не входят
-L1=$(grep -n '^snapshot_pids$' "$SELF_H" | cut -d: -f1 | head -1 || true)
-L2=$(grep -n '^drain_pids$' "$SELF_H" | cut -d: -f1 | head -1 || true)
-L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H" | cut -d: -f1 | head -1 || true)
-L4=$(grep -n '^purge_tmp$' "$SELF_H" | cut -d: -f1 | head -1 || true)
-[ -n "$L1" ] && [ -n "$L2" ] && [ -n "$L3" ] && [ -n "$L4" ]   && [ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ]   || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
+L1=$(grep -n '^snapshot_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+L2=$(grep -n '^drain_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+L4=$(grep -n '^purge_tmp$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+if [ -z "$L1" ] || [ -z "$L2" ] || [ -z "$L3" ] || [ -z "$L4" ]; then
+  fail "якоря финальной секции не резолвятся (путь к харнесу?) — $SELF_H_ABS: ${L1:-?}/${L2:-?}/${L3:-?}/${L4:-?}"
+fi
+[ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ] || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
+# uniq-check (каскад BUG-S99 wave-9 п.1, предписан волной-8): дублированный
+# вызов якоря ревакуумизирует order-пин (head -1 берёт только первый)
+for ANCHOR in snapshot_pids drain_pids self_check_no_tracked_sleep purge_tmp; do
+  [ "$(grep -c "^$ANCHOR\$" "$SELF_H_ABS")" -eq 1 ] || fail "дублированный вызов $ANCHOR — order-пин ревакуумизируется"
+done
 grep -q 'random/boot_id' "$S99" || fail "нет boot_id в identity lock (класс «тот же pid+starttime после ребута»)" 
 grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
   || fail "нет реентрантности lock для restart (--inner, не env)"
@@ -557,8 +569,10 @@ fi
 # self-check: после дренажа не должно остаться НИ ОДНОГО отслеженного sleep
 # (рассинхрон writer/дренаж ловим навсегда, а не по утечкам на машине).
 # ГАРД АУДИРУЕТ LEDGER (снапшот pid-листов), НЕ РЕАЛЬНОСТЬ: дети, не
-# записанные writer'ом, невидимы — писатели только через шаблоны
-# write_serve/TRACK (каскад BUG-S99: граница ledger).
+# записанные writer'ом, невидимы (каскад BUG-S99: граница ledger).
+# Писатели ledger — известные места харнеса: TRACK-шаблон (write_serve/
+# write_serve_hang), c3-инлайн (write_serve_plain с tracked-телом),
+# c10-движковый (engine.pids). Новые писатели — только через эти шаблоны.
 # Читает СНАПШОТ pid-листов (снят до дренажа); зомби = мёртв (State:Z, по
 # образцу proc_alive S99); репент-окно ограничено 3с — иначе ложный RED.
 self_check_no_tracked_sleep() {
@@ -608,7 +622,7 @@ FAKE_PIDS="$FAKE_PIDS $F8"
 ) 2> "$T/s8-serve.err" && RC8=0 || RC8=$?
 [ "$RC8" -ne 0 ] || fail "s8: живой sleep в serve-снапшоте должен ронять self-check (вакуумный guard)"
 grep -q "self-check — выжили" "$T/s8-serve.err" || fail "s8: stderr без причины провала: $(cat "$T/s8-serve.err")"
-grep -q "$F8" "$T/s8-serve.err" || fail "s8: в вердикте нет подложенного pid $F8"
+grep -qE "(^| )$F8( |$)" "$T/s8-serve.err" || fail "s8: в вердикте нет подложенного pid $F8"
 
 sleep 30 & F8E=$!
 FAKE_PIDS="$FAKE_PIDS $F8E"
@@ -619,7 +633,7 @@ FAKE_PIDS="$FAKE_PIDS $F8E"
 ) 2> "$T/s8-engine.err" && RC8E=0 || RC8E=$?
 [ "$RC8E" -ne 0 ] || fail "s8e: живой sleep в engine-снапшоте должен ронять self-check"
 grep -q "self-check — выжили" "$T/s8-engine.err" || fail "s8e: stderr без причины провала: $(cat "$T/s8-engine.err")"
-grep -q "$F8E" "$T/s8-engine.err" || fail "s8e: в вердикте нет подложенного pid $F8E"
+grep -qE "(^| )$F8E( |$)" "$T/s8-engine.err" || fail "s8e: в вердикте нет подложенного pid $F8E"
 ok "s8: инверт обеих ног — живой pid в снапшоте → exit 1, причина и pid в stderr"
 kill -9 "$F8" "$F8E" 2>/dev/null || true
 
