@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# s99-restart.test.sh — BUG-S99: тесты examples/S99kgate (wave-4 семантика).
+# s99-restart.test.sh — BUG-S99: тесты examples/S99kgate (семантика BUG-S99).
 #  1) Синтаксис: dash -n (POSIX, ближайший к Entware busybox ash) + bash -n.
 #  2) Структурные ассерты: честные вердикты (start/stop FAILED), эскалация
 #     SIGKILL с движком с 12-й секунды, валидация OLDPID (comm), tail-окно
 #     boot.log (база ДО спавна), кап 8MB, lock (pid+starttime+boot_id),
 #     rc=1 у status.
-#  3) Функциональная песочница с comm-фиделити (QA, wave-2): фейк-супервизор —
+#  3) Функциональная песочница с comm-фиделити (каскад BUG-S99): фейк-супервизор —
 #     КОПИЯ /bin/sh под именем kgate (comm=kgate — pidof/killall видят его как
 #     на роутере); поведенческие варианты — служебный скрипт ./serve в CWD
 #     песочницы (sh интерпретирует первый аргумент запуска как файл);
@@ -32,7 +32,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
 
-# сериализация прогонов (каскад wave-5 P2-1d): два параллельных харнеса
+# сериализация прогонов (каскад BUG-S99, сериализация): два параллельных харнеса
 # делят /tmp-фикстуры и comm-имена — flock держит очередь; на хостах без
 # flock — деградация с WARN (гонка возможна, об изоляции честно)
 if command -v flock >/dev/null 2>&1; then
@@ -46,12 +46,12 @@ T=$(mktemp -d)
 FAKE_PIDS=""
 cleanup() {
   # строго по своему списку pid'ов + служебный файл serve.pid (дети
-  # serve-скриптов): никаких машинных pkill по comm (каскад wave-5 P2-1a)
+  # serve-скриптов): никаких машинных pkill по comm (изоляция прогонов)
   for p in $FAKE_PIDS; do
     kill -9 "$p" 2>/dev/null || true
   done
-  if [ -f "$T/serve.pid" ]; then
-    kill -9 "$(cat "$T/serve.pid" 2>/dev/null)" 2>/dev/null || true
+  if [ -f "$T/serve.pids" ]; then
+    while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$T/serve.pids"
   fi
   rm -rf "$T"
 }
@@ -107,13 +107,13 @@ cp /bin/sh "$T/kgate"
 chmod +x "$T/kgate"
 : > "$T/cfg"
 
-# boot-маркеры пишут САМИ serve-скрипты (каскад wave-3 Quality P3-1 + QA P3-1:
+# boot-маркеры пишут САМИ serve-скрипты (каскад BUG-S99, причинность:
 # причинность — строка появляется изнутри бута фейк-демона, а не абсолютной
 # осью харнеса; каждый exec демона сам кладёт свой маркер в своё окно).
 # bg_line остаётся только для ПОСТОРОННИХ писателей (шум, усечение).
 # Хвостовой сон serve-скрипта — отслеживаемый ребёнок: pid в serve.pid,
 # TERM-обработчик убивает его — сирот нет; cleanup/kill_fake снимают точный
-# pid (каскад wave-5 P2-1a: никаких машинных pkill между кейсами).
+# pid (каскад BUG-S99: изоляция прогонов, никаких машинных pkill между кейсами).
 TRACK='sleep 60 & CP=$!; printf %s\\n "$CP" > "'"$T"'/serve.pid"; wait "$CP"'
 write_serve() { # $1 = маркер-строка; $2 = задержка маркера после exec (сек)
   printf '#!/bin/sh\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
@@ -124,11 +124,11 @@ write_serve_plain() { # $1 = тело без маркера (die/no-marker сц�
 write_serve_hang() { # $1 = маркер; $2 = задержка; TERM-игнор (эскалация c10)
   printf '#!/bin/sh\ntrap "" TERM\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
 }
-kill_fake() { # точечное снятие СВОИХ фейков: список pid + serve-ребёнок
+kill_fake() { # точечное снятие СВОИХ фейков: список pid + все serve-дети
   for p in $FAKE_PIDS; do kill -9 "$p" 2>/dev/null || true; done
-  if [ -f "$T/serve.pid" ]; then
-    kill -9 "$(cat "$T/serve.pid" 2>/dev/null)" 2>/dev/null || true
-    rm -f "$T/serve.pid"
+  if [ -f "$T/serve.pids" ]; then
+    while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$T/serve.pids"
+    rm -f "$T/serve.pids"
   fi
 }
 bg_line() { # $1 = delay; $2 = строка в boot.log (ПОСТОРОННИЙ писатель: шум)
@@ -320,7 +320,7 @@ FAKE_PIDS="$FAKE_PIDS $(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/
 kill_fake   # гасим своего: c8b начинает с чистой границы
 ok "c8: усечение boot.log посреди окна → re-baseline, старт верифицирован"
 
-# --- c8b: кап boot.log (>8MB, каскад wave-3 QA P2-1) — стрим до хвоста 8MB
+# --- c8b: кап boot.log (>8MB, каскад BUG-S99) — стрим до хвоста 8MB
 # до снятия SIZE0, старт верифицируется по приросту; «30s» не ломается
 # полными чтениями на больших логах
 clean_state   # c8 оставил живого демона
@@ -351,7 +351,7 @@ done
 ok "c9: OLDPID «-1»/мусор — kill отменён, посторонний процесс выжил"
 
 assert_no_kgate "c9b"
-# --- c9b: comm-валидация (каскад wave-3 QA P2-2): ЖИВОЙ ЧУЖОЙ процесс в
+# --- c9b: comm-валидация (каскад BUG-S99): ЖИВОЙ ЧУЖОЙ процесс в
 # pidfile (пост-ребут переиспользование) — его настоящий pid, proc_alive его
 # пропустил бы; comm ≠ kgate → сигнал не доставляется, sentinel выживает
 echo "$SENT" > "$T/kgate.pid"
@@ -393,7 +393,7 @@ else
   fi
 fi
 
-# --- s1-s3: lock steal/hold — идентичность держателя (каскад wave-4 P1/P3-1).
+# --- s1-s3: lock steal/hold — идентичность держателя (каскад BUG-S99).
 # starttime_of-копия для подготовки фикстур (та же семантика, что в скрипте).
 hstarttime_of() { sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
 write_serve "$M1"
@@ -444,7 +444,7 @@ kill -0 "$HOLD" 2>/dev/null || fail "s3: держатель ($HOLD) убит —
 [ -f "$T/init.lock" ] || fail "s3: отказ не должен вскрывать валидный lock"
 ok "s3: живой держатель (pid+starttime совпали) → refused rc=1, lock не тронут"
 
-# --- s4/s5/s6: boot_id-измерение держателя (каскад wave-4 P3-1, 4 ноги).
+# --- s4/s5/s6: boot_id-измерение держателя (каскад BUG-S99: 4 ноги сошлись).
 write_serve "$M1"
 mk_sandbox
 
@@ -472,7 +472,7 @@ ok "s5: текущий boot_id → refused rc=1, держатель выжил"
 kill -9 "$H5" 2>/dev/null || true
 rm -f "$T/init.lock"
 
-# --- s6: legacy-мост (каскад wave-4 п.5): lock в ДВУ полях (без boot_id) от
+# --- s6: legacy-мост (каскад BUG-S99): lock в ДВУ полях (без boot_id) от
 # старого поколения скрипта — пустой LBID трактуется как СТЕКЛО: start
 # проходит, держатель выживает. RED на до-фиксном гварде (пустой LBID
 # засчитывался в совпадение → refused)
@@ -485,5 +485,26 @@ kill -0 "$H6" 2>/dev/null || fail "s6: держатель ($H6) убит"
 ok "s6: legacy-мост — пустой LBID = стекло, start rc=0, держатель выжил"
 run stop >/dev/null || fail "s6: stop не подтвердился"
 clean_state
+
+# --- s7: честная ветка publish-failed (каскад BUG-S99, Security P3-3):
+# lock-каталог без права записи → «НЕ удалось создать lock», rc!=0 —
+# и НЕ маскируется под «параллельную инвокацию». Root права каталога
+# обходит — на root-хосте ветка читается по коду acquire_lock (publish rc=1).
+if [ "$(id -u)" = "0" ]; then
+  echo "ok: s7 пропущен (root обходит права каталога — ветка верифицируется чтением acquire_lock)"
+else
+  write_serve "$M1"
+  mk_sandbox
+  mkdir -p "$T/ro" && chmod 555 "$T/ro"
+  sed -i "s|^LOCK=.*|LOCK=$T/ro/init.lock|" "$T/S99sandbox"
+  OUT=$(run start) && RC=0 || RC=$?
+  [ "$RC" -ne 0 ] || fail "s7: непубликуемый lock обязан дать rc!=0: $OUT"
+  echo "$OUT" | grep -q "НЕ удалось создать lock" || fail "s7: нет честного publish-вердикта: $OUT"
+  if echo "$OUT" | grep -q "параллельная"; then
+    fail "s7: publish-ошибка маскируется под «параллельную инвокацию»: $OUT"
+  fi
+  chmod 755 "$T/ro" 2>/dev/null || true
+  ok "s7: publish-failed → честный отказ (место/ROFS/права), не «параллельная»"
+fi
 
 echo "ВСЕ ТЕСТЫ S99kgate ПРОШЛИ"

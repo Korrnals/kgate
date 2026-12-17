@@ -1,14 +1,16 @@
 package update
 
-// s99_chain_pin_test.go — BUG-S99 wave-5 п.6 (Quality+Design): пин detached
-// рестарт-цепочки self-update. Каждый элемент несёт поле-урок:
-//   exec >> boot.log   — stdout detached иначе теряется целиком (wave-4 п.4b);
+// s99_chain_pin_test.go — BUG-S99: пин detached рестарт-цепочки self-update.
+// Каждый элемент несёт поле-урок:
+//   exec >> boot.log   — stdout detached иначе теряется целиком;
 //   sleep 1 до stop    — updater сам comm=kgate, killall сражал его (rc=143);
 //   stop && {…start}   — честный rc (BUG-S99), «;»-форма его глотала;
 //   НЕ ПОДТВЕРЖДЁН + stop && start в совете — НЕ restart (legacy-S99:
-//   usage с rc=0 = тихий NO-OP; три ноги, wave-4 п.4a);
-//   явный >> в echo    — ghost-fd: inherited exec-fd после капа boot.log
-//                        указывает на старый inode (wave-5 п.4).
+//   usage с rc=0 = тихий NO-OP);
+//   явный >> в ХВОСТЕ echo — ghost-fd: inherited exec-fd после капа boot.log
+//   (tmp+mv в start) указывает на старый inode; пин по хвосту echo-строки —
+//   подстрока «>> boot.log» удовлетворялась бы exec-строкой и была слепа
+//   к сносу редиректа из вердикта.
 
 import (
 	"os"
@@ -27,7 +29,7 @@ func TestDetachedRestartChainPinned(t *testing.T) {
 		"update: перезапуск НЕ ПОДТВЕРЖДЁН (stop/start rc!=0)",                             // честный вердикт провала
 		`сделай вручную: S99kgate stop && S99kgate start`,                                  // НЕ restart (legacy = usage rc=0)
 		`if /opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; }`, // rc-гейты
-		`>> /opt/var/log/kgate-boot.log`,                                                   // ghost-fd: ЯВНОЕ переоткрытие в echo
+		`S99kgate start" >> /opt/var/log/kgate-boot.log`,                                   // ghost-fd: переоткрытие в хвосте САМОЙ echo
 	} {
 		if !strings.Contains(s, must) {
 			t.Errorf("update.go потерял элемент detached-цепочки: %q — рестарт после self-update снова невидим/нечестен", must)
