@@ -472,27 +472,26 @@ func TestFallback_RealityDeath_BackToRing(t *testing.T) {
 	}
 }
 
-// TestFallback_Latch404_ReArms — devil's advocate P2: latch 404 снимается
-// по появлению живого reality-out БЕЗ рестарта демона.
+// TestFallback_Latch404_ReArms — devil's advocate P2 + волн-2 P2: latch 404
+// снимается по появлению живого reality-out БЕЗ рестарта демона (локальный
+// счётчик latchDead: окно re-probe = каждые 3 мёртвые пробы hy2).
 func TestFallback_Latch404_ReArms(t *testing.T) {
 	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	realityCalls := 0
 	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
-		return http.StatusNotFound, []byte(`{"message":"Resource not found"}`), nil
+		realityCalls++
+		if realityCalls <= 3 { // первые 2 окна re-probe: reality ещё не армирован
+			return http.StatusNotFound, []byte(`{"message":"Resource not found"}`), nil
+		}
+		return http.StatusOK, []byte(`{"delay":77}`), nil // оператор армировал
 	})
 	for i := 0; i < 6; i++ {
-		h.step(d)
+		h.step(d) // 3 мёртвых hy2-пробы → latch armed (404), latchDead=0
 	}
 	if d.entryFOState().fallbackUsable {
 		t.Fatal("precondition: latch не сработал")
 	}
-	// оператор армировал reality-out: 404 → живой delay
-	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
-		if d.entryFOState().fails%10 == 0 {
-			return http.StatusOK, []byte(`{"delay":77}`), nil
-		}
-		return http.StatusNotFound, []byte(`{"message":"Resource not found"}`), nil
-	})
-	for i := 0; i < 24; i++ { // ждём re-probe окно (fails%10==0)
+	for i := 0; i < 16; i++ { // 2 окна (3 мёртвых + re-probe 404) + окно с Alive → un-latch
 		h.step(d)
 	}
 	if !d.entryFOState().fallbackUsable {

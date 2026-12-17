@@ -91,7 +91,8 @@ type entryFOState struct {
 	fallbackUsable    bool   // reality-out настроен (false после первого 404 пробы; re-arm — re-probe)
 	hy2Green          int    // зелёных проб hy2 подряд в reality-режиме (возврат по streak)
 	realityRed        int    // красных проб reality подряд в reality-режиме (смерть фолбэка → возврат)
-	fallbackLatchTick bool   // latch-режим: периодический re-probe reality-out
+	fallbackLatchTick bool   // latch-режим: reality-out не настроен (периодический re-probe)
+	latchDead         int    // счётчик мёртвых проб в latch-режиме (окно re-probe = 3)
 }
 
 func (s *entryFOState) warnOnce(logger func(string), key, msg string) {
@@ -141,6 +142,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		logger("entry-failover: режим fallback-слоя " + fo.fallbackMode + " → " + m + " (по живому конфигу)")
 		fo.fallbackMode = m
 		fo.hy2Green = 0
+		fo.realityRed = 0
 	}
 	fo.tickCount++
 	if len(entries) < 2 {
@@ -235,14 +237,18 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		return
 	}
 	fo.fails++ // entryProbeDead: отказ delay-теста — считается в порог
-	// 404-latch re-probe (devil's advocate P2): оператор армировал
-	// reality-out при живом демоне — latch снимается по появлению Alive,
-	// рестарт демона не требуется.
-	if !fo.fallbackUsable && fo.fallbackLatchTick && fo.fails%10 == 0 {
-		if fv, _ := d.fallbackProbe(fo); fv == fallbackAlive {
-			fo.fallbackUsable = true
-			fo.fallbackLatchTick = false
-			logger("entry-failover: reality-out появился в конфиге и жив — fallback-слой перевооружён")
+	// 404-latch re-probe (devil's advocate P2, волн-2 P2): счётчик ЛОКАЛЬНЫЙ
+	// лача — кольцевой fails сбрасывается свитчами, триггер на нём недостижим.
+	// Окно: каждые 3 мёртвые пробы hy2 (~90s) — оператор армировал
+	// reality-out → un-latch громко, рестарт демона не требуется.
+	if !fo.fallbackUsable && fo.fallbackLatchTick {
+		fo.latchDead++
+		if fo.latchDead >= 3 {
+			fo.latchDead = 0
+			if fv, _ := d.fallbackProbe(fo); fv == fallbackAlive {
+				fo.fallbackUsable = true
+				logger("entry-failover: reality-out появился в конфиге и жив — fallback-слой перевооружён")
+			}
 		}
 	}
 	if fo.fails < entryFailThreshold {
@@ -314,8 +320,10 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.fallbackMode = d.fallbackDetectMode()
 			fo.hy2Green = 0
 		} else if fv == fallbackOff {
-			fo.fallbackUsable = false // latch: фича off (ре-арминг — re-probe ниже, раз в 10 деградаций)
+			// latch: фича off (re-arm — локальный счётчик, рестарт не нужен)
+			fo.fallbackUsable = false
 			fo.fallbackLatchTick = true
+			fo.latchDead = 0
 		} else {
 			fo.warnOnce(logger, "fbdead", "entry-failover: reality-fallback не проходим ("+fwhy+") — обычный кольцевой свитч")
 		}
