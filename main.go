@@ -627,7 +627,7 @@ Read-only диагностика: показывает, что реально в
 		// passthrough операторских аутбаундов (design-P2 17.12, backlog
 		// V1161): живой конфиг роутера — источник истины по outbounds
 		// (configgen); всё, что не kgate-owned, переживает apply. Отказ
-		// чте­ния живого конфига = отмена ДО PushConfig (роутер не тронут):
+		// чтения живого конфига = отмена ДО PushConfig (роутер не тронут):
 		// тихий merge стёр бы операторские аутбаунды.
 		live, err := deploy.New(c, false).FetchLiveSingBoxConfig()
 		if err != nil {
@@ -646,6 +646,12 @@ Read-only диагностика: показывает, что реально в
 		}
 		for _, tg := range res.Detours {
 			fmt.Printf("WARN: у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверь конфиг\n", tg)
+		}
+		for _, tg := range res.Members {
+			fmt.Printf("WARN: у операторского %q почищен member-список (умершие члены убраны) — проверь конфиг\n", tg)
+		}
+		for _, tg := range res.Skipped {
+			fmt.Printf("WARN: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", tg)
 		}
 		tags := make([]string, len(nodes))
 		for i, n := range nodes {

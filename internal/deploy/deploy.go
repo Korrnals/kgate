@@ -243,9 +243,22 @@ func (r *Runner) Files() {
 					for _, tg := range res.Detours {
 						fmt.Printf("      %s у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверьте конфиг\n", r.warnMark(), tg)
 					}
+					for _, tg := range res.Members {
+						fmt.Printf("      %s у операторского аутбаунда %q почищен member-список (умершие члены убраны) — проверьте конфиг\n", r.warnMark(), tg)
+					}
+					for _, tg := range res.Skipped {
+						fmt.Printf("      %s аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", r.warnMark(), tg)
+					}
 				}
 			}
-			r.upload(b, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json`, "конфиг из подписки (замена шаблона)")
+			// замена конфига — с валидацией на роутере (P2-fix TL-гейта 17.12):
+			// merged-конфиг подписки несёт операторский контент as-is
+			// (passthrough), голый cat поверх живого конфига невалидным JSON
+			// клал бы движок; схема PushConfig — .new → sing-box check →
+			// провал: .new удалён, живой конфиг не тронут; успех: backup+swap.
+			if err := r.pushSubscriptionConfig(b); err != nil {
+				r.fatal(fmt.Sprintf("конфиг из подписки НЕ применён (проверка/замена провалены, живой конфиг роутера не тронут): %v", err))
+			}
 		}
 	}
 	r.step("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", `set -e
@@ -442,22 +455,108 @@ func (r *Runner) uploadErr(data []byte, cmd, label string) error {
 }
 
 // FetchLiveSingBoxConfig returns the live engine config from the router
-// (/opt/etc/sing-box/config.json); (nil, nil) — файла нет (чистый роутер,
-// subscribe до deploy). Источник истины по outbounds для passthrough
-// (design-P2 17.12): владение не проверить на нечитаемом конфиге — ошибка
-// возвращается, вызывающий обязан отменить замену конфига (тихий merge
-// стёр бы операторские аутбаунды). Тело НИКОГДА не печатается в консоль —
-// в аутбаундах uuid/пароли; stderr скрипта глушится до объединения вывода.
+// (/opt/etc/sing-box/config.json); (nil, nil) — файла НЕТ (чистый роутер,
+// subscribe до deploy). «Файл есть, но пуст/нечитаем» — это НЕ «чистый
+// роутер»: молча пропустить passthrough значило бы заменить конфиг без
+// операторских аутбаундов — поэтому пустой/нечитаемое тело = ошибка
+// (P3-fix TL-гейта 17.12: различаем маркерами absent/empty/present/readfail,
+// вывод без ожидаемого маркера = сбой транспорта, тоже ошибка).
+// Источник истины по outbounds для passthrough (design-P2 17.12): владение
+// не проверить на нечитаемом конфиге — ошибка возвращается, вызывающий
+// обязан отменить замену конфига (тихий merge стёр бы операторские
+// аутбаунды). Тело НИКОГДА не печатается в консоль — в аутбаундах
+// uuid/пароли; stderr глушится в скрипте (exec мержит stderr в вывод).
+// liveConfigPath — путь живого конфига движка на роутере: единый источник
+// строки для ssh-скриптов и сообщений об ошибках.
+const liveConfigPath = "/opt/etc/sing-box/config.json"
+
 func (r *Runner) FetchLiveSingBoxConfig() ([]byte, error) {
-	out, err := r.ssh.run(`cat /opt/etc/sing-box/config.json 2>/dev/null || true`)
+	const marker = "KGATE_LIVE_CONFIG="
+	out, err := r.ssh.run(`f=` + liveConfigPath + `
+if [ ! -e "$f" ]; then echo "` + marker + `absent"
+elif [ ! -s "$f" ]; then echo "` + marker + `empty"
+else
+  echo "` + marker + `present"
+  cat "$f" 2>/dev/null || echo "` + marker + `readfail"
+fi`)
 	if err != nil {
 		return nil, err
 	}
-	out = strings.TrimSpace(out)
-	if out == "" {
-		return nil, nil
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), marker) {
+		return nil, fmt.Errorf("живой конфиг роутера: ssh-вывод без маркера состояния (%q) — сбой транспорта, замена конфига отменена", strings.TrimSpace(firstLine(out)))
 	}
-	return []byte(out), nil
+	switch strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[0]), marker)) {
+	case "absent":
+		return nil, nil
+	case "empty":
+		return nil, fmt.Errorf("живой конфиг роутера: %s существует, но ПУСТ — движок на таком не работает; разберитесь с файлом на роутере (замена конфига отменена)", liveConfigPath)
+	case "present":
+		// тело = всё после строки-маркера; хвостовой readfail = cat сорвался
+		for _, ln := range lines[1:] {
+			if strings.TrimSpace(ln) == marker+"readfail" {
+				return nil, fmt.Errorf("живой конфиг роутера: %s не читается (cat провален) — владение outbounds не проверить, замена конфига отменена", liveConfigPath)
+			}
+		}
+		body := strings.Join(lines[1:], "\n")
+		if strings.TrimSpace(body) == "" {
+			return nil, fmt.Errorf("живой конфиг роутера: %s читается, но тело пустое — сбой передачи, замена конфига отменена", liveConfigPath)
+		}
+		return []byte(body), nil
+	default:
+		return nil, fmt.Errorf("живой конфиг роутера: неизвестный маркер состояния %q — замена конфига отменена", lines[0])
+	}
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// pushSubscriptionConfig — зеркало PushConfig-дисциплины для deploy-пути
+// Files() (P2-fix TL-гейта 17.12): merged-конфиг подписки содержит
+// операторский контент as-is (passthrough), и голый `cat` поверх живого
+// конфига без валидации мог положить движок невалидным JSON. Схема PushConfig:
+// upload в .new → sing-box check НА роутере → при провале .new удаляется
+// (живой конфиг не тронут, роутер продолжает работать как работал) → при
+// успехе backup + атомарный swap (mv в одной файловой системе).
+// Осознанные отличия от PushConfig:
+//   - без рестарта: deploy-поток перезапускает стек стадией Services();
+//     рестарт здесь оставил бы стек в двойном рестарте за один прогон;
+//   - backup условный: в порядке «subscribe до deploy» config.json на
+//     роутере ещё нет — бэкапить нечего, а жёсткий cp (как в PushConfig)
+//     ронял бы своп на чистом роутере;
+//   - check исполняется только при установленном бинаре: на чистом роутере
+//     /opt/sbin/sing-box появляется ниже, в untar-шаге Files() — проверять
+//     нечем; пропуск печатается громко (содержимое .new уже прошло check
+//     при apply), а не глотается молча.
+//
+// Ошибка возвращается, а не r.fatal: fatal-path (os.Exit) не тестируем,
+// ветку провала пиннит тест; Files() превращает её в fatal — у deploy-стадии
+// нет канала ошибок.
+func (r *Runner) pushSubscriptionConfig(b []byte) error {
+	if !json.Valid(b) {
+		return fmt.Errorf("конфиг подписки: невалидный JSON — роутер не трогаю")
+	}
+	// 1. upload to .new — живой конфиг не обрезаем in place (mkdir — чистый
+	// роутер в порядке «subscribe до deploy»); при обрыве передачи
+	// полуписанный .new подчищается
+	if err := r.uploadErr(b, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json.new`, "конфиг из подписки (.new, проверка перед заменой)"); err != nil {
+		r.step("откат: .new удалён, живой конфиг не тронут", `rm -f /opt/etc/sing-box/config.json.new`)
+		return fmt.Errorf("передача .new провалена — существующий config.json НЕ заменён: %w", err)
+	}
+	// 2. validate on the router: полный путь — PATH демона не гарантирует
+	// /opt/sbin (идиома PushConfig); нет бинаря — громкий SKIP (см. шапку)
+	if err := r.stepErr("sing-box check (config.json.new)", `if [ -x /opt/sbin/sing-box ]; then /opt/sbin/sing-box check -c /opt/etc/sing-box/config.json.new; else echo "check SKIPPED: /opt/sbin/sing-box ещё не установлен (чистый роутер) — конфиг проверялся при apply"; fi`); err != nil {
+		r.step("откат: .new удалён, живой конфиг не тронут", `rm -f /opt/etc/sing-box/config.json.new`)
+		return fmt.Errorf("sing-box check провален — существующий config.json НЕ заменён: %w", err)
+	}
+	// 3. backup + atomic swap: backup только если есть что бэкапить;
+	// echo — только после успешного mv, иначе маскирует его провал
+	return r.stepErr("swap: backup → атомарная замена", `if [ -f /opt/etc/sing-box/config.json ]; then cp -f /opt/etc/sing-box/config.json /opt/etc/sing-box/config.json.bak || { echo "backup FAILED"; exit 1; }; fi
+mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo swapped`)
 }
 
 // PushConfig uploads a generated sing-box config (subscription mode),

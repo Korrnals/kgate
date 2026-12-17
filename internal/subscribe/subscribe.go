@@ -471,6 +471,8 @@ func Merge(skeleton []byte, nodes []Node) ([]byte, error) {
 type PassthroughResult struct {
 	Kept    []string // теги операторских аутбаундов, переживших merge
 	Detours []string // теги аутбаундов, у которых снесён висячий detour
+	Members []string // теги аутбаундов, у которых почищен member-список selector/urltest
+	Skipped []string // kgate-owned теги живого конфига, НЕ перенесённые (заменялись свежим парсом/скелетом) — правки оператора по этим тегам теряются, поэтому отчёт
 }
 
 // ownedTags — множество kgate-владельческих тегов: скелетные константы
@@ -500,6 +502,13 @@ func ownedTags(prevNodes []string) map[string]bool {
 //   - висячий detour операторского аутбаунда (ссылка на тег, не переживший
 //     merge) сносится по образцу parseSingboxJSON — ссылка на убывший тег
 //     валит старт sing-box; факт сноса попадает в отчёт;
+//   - member-списки selector/urltest ("outbounds": [...]) чистятся зеркально:
+//     члены-ссылки на не-surviving теги убираются из списка с отчётом; опустевший
+//     список = fail-loud (пустой selector движок не стартует, тихо оставить
+//     нельзя);
+//   - kgate-owned тег живого конфига (скелетный/прошлой подписки) — НЕ
+//     переносится (заменяется свежим парсом/скелетом), но попадает в отчёт
+//     Skipped: правка оператора по этому тегу теряется молча нельзя;
 //   - дубли тегов в живом конфиге — fail-loud (живой движок такого не
 //     допускает; дубль — признак мусорного/чужого файла).
 //
@@ -539,7 +548,11 @@ func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughRe
 			return nil, res, fmt.Errorf("живой конфиг роутера: outbound без тега — владение не классифицировать (fail-loud), apply отменён")
 		}
 		if owned[tg] {
-			continue // kgate-owned артефакт прошлой жизни конфига
+			// kgate-owned артефакт прошлой жизни конфига: заменяется свежим
+			// парсом/скелетом, но ручная правка оператора по этому тегу
+			// теряется — факт в отчёт (молча нельзя)
+			res.Skipped = append(res.Skipped, tg)
+			continue
 		}
 		if mergedTags[tg] {
 			return nil, res, fmt.Errorf("коллизия тега: операторский аутбаунд %q живого конфига совпадает с тегом merged-конфига (узел свежей подписки или скелетный) — переименуйте аутбаунд и повторите (тихие перезаписи запрещены)", tg)
@@ -565,6 +578,27 @@ func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughRe
 		if dv, ok := om["detour"].(string); ok && dv != "" && !surviving[dv] {
 			delete(om, "detour")
 			res.Detours = append(res.Detours, tg)
+		}
+		// member-списки selector/urltest: зеркально detour — ссылка на
+		// не-surviving тег валит старт движка; опустевший список = fail-loud
+		if raw, ok := om["outbounds"].([]any); ok {
+			var kept []any
+			for _, m := range raw {
+				mt, ok := m.(string)
+				if !ok {
+					return nil, res, fmt.Errorf("живой конфиг роутера: member %v списка %q не строка — файл не похож на валидный конфиг движка (fail-loud)", m, tg)
+				}
+				if surviving[mt] {
+					kept = append(kept, mt)
+				}
+			}
+			if len(kept) == 0 && len(raw) > 0 {
+				return nil, res, fmt.Errorf("живой конфиг роутера: member-список %q опустел (все члены ссылаются на убывшие теги) — такой selector/urltest движок не стартует; пересоберите список руками и повторите", tg)
+			}
+			if len(kept) != len(raw) {
+				om["outbounds"] = kept
+				res.Members = append(res.Members, tg)
+			}
 		}
 		res.Kept = append(res.Kept, tg)
 		obs = append(obs, om)

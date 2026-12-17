@@ -680,3 +680,190 @@ func TestStateNodeTagsAt(t *testing.T) {
 		t.Fatal("нестрока в nodes не подняла ошибку — тихий пропуск недопустим")
 	}
 }
+
+// ---- P3-2: пины fail-loud веток Passthrough + member-списки/Skipped
+// (фикс-волна TL-гейта 17.12). Всё адресно только на RFC5737. ----
+
+// ptMerged — merged-конфиг из скелета с одним узлом подписки (база для
+// Passthrough-пинов).
+func ptMerged(t *testing.T) []byte {
+	t.Helper()
+	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := Merge(ptSkeleton, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return merged
+}
+
+// TestPassthrough_MemberListDeadMemberCleaned — member-список операторского
+// selector/urltest с умершим членом (тег прошлой подписки, не переживший
+// merge) чистится зеркально detour: выжившие члены остаются в исходном
+// порядке, факт чистки — в отчёте Members.
+func TestPassthrough_MemberListDeadMemberCleaned(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Gone", "server": "198.51.100.31", "server_port": 443, "uuid": "u"},
+    {"type": "selector", "tag": "op-sel", "outbounds": ["sub-Gone", "op-out", "direct"], "default": "op-out"},
+    {"type": "vless", "tag": "op-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op"}
+  ],
+  "route": {"final": "op-sel", "rules": []},
+  "inbounds": []
+}`)
+	out, res, err := Passthrough(live, merged, []string{"sub-Gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := ptOutboundTags(t, out)
+	members, _ := tags["op-sel"]["outbounds"].([]any)
+	if len(members) != 2 || members[0] != "op-out" || members[1] != "direct" {
+		t.Fatalf("member-список op-sel не почищен (умерший sub-Gone должен уйти, порядок выживших сохранён): %v", members)
+	}
+	if len(res.Members) != 1 || res.Members[0] != "op-sel" {
+		t.Fatalf("отчёт passthrough: Members = %v, хочу [op-sel]", res.Members)
+	}
+	if !containsTag(res.Skipped, "sub-Gone") || !containsTag(res.Skipped, "direct") {
+		t.Fatalf("kgate-owned теги не в отчёте Skipped: %v", res.Skipped)
+	}
+}
+
+// TestPassthrough_MemberListEmptiedFails — чистка, опустошившая список
+// целиком, = fail-loud: пустой selector/urltest движок не стартует, тихо
+// оставить нельзя; ошибка называет тег и remedy.
+func TestPassthrough_MemberListEmptiedFails(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Gone", "server": "198.51.100.31", "server_port": 443, "uuid": "u"},
+    {"type": "urltest", "tag": "op-pool", "outbounds": ["sub-Gone"]}
+  ],
+  "route": {"final": "op-pool", "rules": []},
+  "inbounds": []
+}`)
+	_, _, err := Passthrough(live, merged, []string{"sub-Gone"})
+	if err == nil {
+		t.Fatal("опустевший member-список не поднял ошибку — движок на таком не стартует")
+	}
+	if !strings.Contains(err.Error(), "опустел") || !strings.Contains(err.Error(), "op-pool") {
+		t.Fatalf("ошибка не называет опустевший список и тег: %v", err)
+	}
+	if !strings.Contains(err.Error(), "пересоберите") {
+		t.Fatalf("ошибка без remedy: %v", err)
+	}
+}
+
+// TestPassthrough_MemberNonStringFails — нестроковый member = fail-loud:
+// файл не похож на валидный конфиг движка.
+func TestPassthrough_MemberNonStringFails(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "selector", "tag": "op-sel", "outbounds": ["direct", 42]}
+  ],
+  "route": {"final": "op-sel", "rules": []},
+  "inbounds": []
+}`)
+	_, _, err := Passthrough(live, merged, nil)
+	if err == nil {
+		t.Fatal("нестроковый member не поднял ошибку")
+	}
+	if !strings.Contains(err.Error(), "не строка") || !strings.Contains(err.Error(), "op-sel") {
+		t.Fatalf("ошибка не называет member и список: %v", err)
+	}
+}
+
+// TestPassthrough_OwnedTagSkippedNotCarried — kgate-owned теги живого конфига
+// (скелетные + узлы прошлой подписки) НЕ переносятся (заменяются свежим
+// парсом/скелетом), но каждая потеря — в отчёте Skipped.
+func TestPassthrough_OwnedTagSkippedNotCarried(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "vless", "tag": "sub-Old", "server": "198.51.100.41", "server_port": 443, "uuid": "u"},
+    {"type": "vless", "tag": "op-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op"}
+  ],
+  "route": {"final": "hy2-out", "rules": []},
+  "inbounds": []
+}`)
+	out, res, err := Passthrough(live, merged, []string{"sub-Old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := ptOutboundTags(t, out)
+	if _, ok := tags["sub-Old"]; ok {
+		t.Fatal("узел прошлой подписки перенесён — его заменит свежий парс")
+	}
+	if _, ok := tags["op-out"]; !ok {
+		t.Fatal("операторский op-out потерян")
+	}
+	if !containsTag(res.Skipped, "hy2-out") || !containsTag(res.Skipped, "sub-Old") {
+		t.Fatalf("Skipped должен назвать обе замены (скелетный hy2-out + прошлый узел): %v", res.Skipped)
+	}
+	if !containsTag(res.Kept, "op-out") {
+		t.Fatalf("Kept должен нести операторский аутбаунд: %v", res.Kept)
+	}
+}
+
+// TestPassthrough_NoTagFails — outbound живого конфига без тега = fail-loud:
+// владение не классифицировать.
+func TestPassthrough_NoTagFails(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "server": "198.51.100.20", "server_port": 443, "uuid": "op"}
+  ],
+  "route": {"final": "direct", "rules": []},
+  "inbounds": []
+}`)
+	_, _, err := Passthrough(live, merged, nil)
+	if err == nil {
+		t.Fatal("безтеговый outbound не поднял ошибку — владение не классифицировать")
+	}
+	if !strings.Contains(err.Error(), "без тега") {
+		t.Fatalf("ошибка не называет причину: %v", err)
+	}
+}
+
+// TestPassthrough_DuplicateTagFails — дубль тега в живом конфиге = fail-loud:
+// живой движок такого не допускает, дубль = мусорный/чужой файл.
+func TestPassthrough_DuplicateTagFails(t *testing.T) {
+	merged := ptMerged(t)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "op-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op"},
+    {"type": "vless", "tag": "op-out", "server": "198.51.100.21", "server_port": 443, "uuid": "op2"}
+  ],
+  "route": {"final": "direct", "rules": []},
+  "inbounds": []
+}`)
+	_, _, err := Passthrough(live, merged, nil)
+	if err == nil {
+		t.Fatal("дубль тега не поднял ошибку")
+	}
+	if !strings.Contains(err.Error(), "дубль") || !strings.Contains(err.Error(), "op-out") {
+		t.Fatalf("ошибка не называет дубль и тег: %v", err)
+	}
+}
+
+// TestPassthrough_InvalidLiveJSONFails — невалидный JSON живого конфига =
+// ошибка парсинга (не «чистый роутер», не тихий пропуск passthrough).
+func TestPassthrough_InvalidLiveJSONFails(t *testing.T) {
+	merged := ptMerged(t)
+	_, _, err := Passthrough([]byte("{не-JSON"), merged, nil)
+	if err == nil {
+		t.Fatal("невалидный JSON живого конфига не поднял ошибку")
+	}
+	if !strings.Contains(err.Error(), "живой конфиг") {
+		t.Fatalf("ошибка не указывает на живой конфиг: %v", err)
+	}
+}
