@@ -38,6 +38,11 @@ type tunRule struct {
 }
 
 type tunConfigView struct {
+	Outbounds []struct {
+		Type   string `json:"type"`
+		Tag    string `json:"tag"`
+		Server string `json:"server"`
+	} `json:"outbounds"`
 	Inbounds []struct {
 		Type          string   `json:"type"`
 		Tag           string   `json:"tag"`
@@ -163,6 +168,45 @@ func TestBuildTunConfig_TunSkeleton(t *testing.T) {
 	}
 	if len(v.Route.RuleSet) != 3 {
 		t.Errorf("rule_set declarations = %d, хочу 3 (geoip/geosite скелета)", len(v.Route.RuleSet))
+	}
+}
+
+// TestBuildTunConfig_SubscribeHouseKeepsOperatorOutbound — passthrough
+// (design-P2 17.12): в подписочном доме скелетом генератора служит живой
+// конфиг роутера (шапка configgen.go — источник истины по outbounds):
+// регенерация tun-матрицы обязана сохранить операторский reality-out
+// как есть — fallback-слой авто-детектит его по живому конфигу.
+func TestBuildTunConfig_SubscribeHouseKeepsOperatorOutbound(t *testing.T) {
+	skel := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443}
+  ],
+  "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}],
+            "rule_set": [{"tag": "geosite-category-ru"}, {"tag": "geoip-ru"}]},
+  "inbounds": [{"type": "mixed", "tag": "proxy-in", "listen": "127.0.0.1", "listen_port": 1080}]
+}`)
+	out, err := buildTunSingBoxConfig(skel, []tunSegmentInput{baseSeg()}, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	tags := map[string]string{} // tag → server
+	for _, ob := range v.Outbounds {
+		tags[ob.Tag] = ob.Server
+	}
+	for _, want := range []string{"direct", "sub-Exit-1", "sub-proxy", "reality-out"} {
+		if _, ok := tags[want]; !ok {
+			t.Fatalf("аутбаунд %q потерян регенерацией tun-матрицы: %v", want, tags)
+		}
+	}
+	if tags["reality-out"] != "198.51.100.20" {
+		t.Fatalf("поле операторского reality-out перекроено: server = %q", tags["reality-out"])
+	}
+	if v.Route.Final != "sub-proxy" {
+		t.Fatalf("route.final = %q, хочу sub-proxy (маршрутизация kgate не меняется)", v.Route.Final)
 	}
 }
 

@@ -572,7 +572,7 @@ Read-only диагностика: показывает, что реально в
 	root.AddCommand(manCmd)
 
 	homeDir, _ := os.UserHomeDir()
-	subStatePath := filepath.Join(homeDir, "subscribe.json")
+	subStatePath := subscribe.StatePath() // имя файла состояния — один источник
 	// absent → (nil, nil); нечитаемый/битый → ошибка (не «не настроена»):
 	// тихий fallback на yaml-URL при битом состоянии — это wave-1 MINOR-3
 	readSubState := func() (map[string]any, error) {
@@ -624,9 +624,34 @@ Read-only диагностика: показывает, что реально в
 				return fmt.Errorf("подписка: после фильтра %v не осталось ни одной ноды — туннель собирать не из чего", c.Subscription.DropProtocols)
 			}
 		}
-		merged, err := subscribe.Merge(subscribeSkeleton, nodes)
+		// passthrough операторских аутбаундов (design-P2 17.12, backlog
+		// V1161): живой конфиг роутера — источник истины по outbounds
+		// (configgen); всё, что не kgate-owned, переживает apply. Отказ
+		// чтения живого конфига = отмена ДО PushConfig (роутер не тронут):
+		// тихий merge стёр бы операторские аутбаунды.
+		live, err := deploy.New(c, false).FetchLiveSingBoxConfig()
+		if err != nil {
+			return fmt.Errorf("живой конфиг роутера недоступен: %w — владение outbounds не проверить, apply отменён (роутер не тронут)", err)
+		}
+		prevNodes, err := subscribe.StateNodeTags()
+		if err != nil {
+			return fmt.Errorf("состояние подписки: %w — владельческие теги узлов не восстановить, apply отменён", err)
+		}
+		merged, res, err := subscribe.MergeLive(live, subscribeSkeleton, nodes, prevNodes)
 		if err != nil {
 			return err
+		}
+		if len(res.Kept) > 0 {
+			fmt.Printf("passthrough: операторские аутбаунды сохранены (%d): %s\n", len(res.Kept), strings.Join(res.Kept, ", "))
+		}
+		for _, tg := range res.Detours {
+			fmt.Printf("WARN: у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверь конфиг\n", tg)
+		}
+		for _, tg := range res.Members {
+			fmt.Printf("WARN: у операторского %q почищен member-список (умершие члены убраны) — проверь конфиг\n", tg)
+		}
+		for _, tg := range res.Skipped {
+			fmt.Printf("WARN: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", tg)
 		}
 		tags := make([]string, len(nodes))
 		for i, n := range nodes {
@@ -684,7 +709,7 @@ Read-only диагностика: показывает, что реально в
 	}
 	subRemove := &cobra.Command{
 		Use:   "remove",
-		Short: "убрать подписку (конфиг вернётся из payload: kgate deploy --only files)",
+		Short: "убрать подписку (возврат в статический дом: rm /opt/etc/sing-box/config.json && kgate deploy --only files)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			os.Remove(subStatePath)
 			// и локальную копию merged-конфига — иначе следующий deploy

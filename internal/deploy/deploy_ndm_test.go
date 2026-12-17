@@ -18,8 +18,9 @@ import (
 // респондер (подстрока → вывод/ошибка). ptyRun = run (deploy-стадии читают
 // состояние через ptyRun, вербы через run — логика респондера та же).
 type fakeTransport struct {
-	scripts []string
-	respond func(script string) (string, error)
+	scripts   []string
+	respond   func(script string) (string, error)
+	uploadErr error // не nil: upload-транспорт сломан (тесты провала передачи)
 }
 
 func (f *fakeTransport) run(script string) (string, error) {
@@ -32,7 +33,7 @@ func (f *fakeTransport) run(script string) (string, error) {
 
 func (f *fakeTransport) ptyRun(script string) (string, error) { return f.run(script) }
 
-func (f *fakeTransport) upload([]byte, string) error { return nil }
+func (f *fakeTransport) upload([]byte, string) error { return f.uploadErr }
 
 func ndmTestRunner(t *testing.T, tr *fakeTransport) *Runner {
 	t.Helper()

@@ -375,6 +375,85 @@ func TestFallback_RestartFail_RollbackKeepsConsistency(t *testing.T) {
 	}
 }
 
+// ---- no-op-rollback гвард fallbackTransportSwitch (quality-P3, 503e05a) ----
+// Провал рестарта: откат выполняется ТОЛЬКО если перепонтирование реально
+// меняло правила; no-op (правила уже на цели) откату не подлежит — «откат»
+// увёл бы конфиг с корректного состояния. Тесты ниже — прямые вызовы
+// fallbackTransportSwitch (unit-уровень, состояние машины не участвует).
+
+// TestFallback_Switch_NoopRestartFail_NoRollback — ветка no-op: конфиг уже
+// указывает на цель (идемпотентный повтор свитча), рестарт падает → откат
+// НЕ вызывается, конфиг остаётся корректным, лог громко объясняет.
+func TestFallback_Switch_NoopRestartFail_NoRollback(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	hy2Refs := countOutboundRefs(t, h.cfgPath, "hy2-out")
+	if hy2Refs == 0 {
+		t.Fatal("фикстура без правил на hy2-out — тест бессмысленен")
+	}
+	// конфиг уже на hy2-out: свитч на hy2 = перепонтирование no-op (n=0)
+	d.entryRestartFn = func() error { return fmt.Errorf("restart failed (test)") }
+	err := d.fallbackTransportSwitch(h.logs.add, fallbackModeHy2)
+	if err == nil {
+		t.Fatal("провал рестарта должен быть честно возвращён как ошибка")
+	}
+	if !h.logs.has("перепонтирование было no-op — откат не требуется") {
+		t.Fatal("нет лога no-op-ветки (откат не требуется)")
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "hy2-out"); got != hy2Refs {
+		t.Fatalf("после no-op-ветки конфиг изменён: hy2-out ссылок = %d, было %d (откат переписал бы их на reality-out)", got, hy2Refs)
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got != 0 {
+		t.Fatalf("откат всё же выполнился: %d reality-out ссылок", got)
+	}
+}
+
+// TestFallback_Switch_RepointRestartFail_RollbackRuns — ветка реального
+// изменения: перепонтирование меняло правила (n>0), рестарт упал → откат
+// возвращает конфиг на исходный транспорт.
+func TestFallback_Switch_RepointRestartFail_RollbackRuns(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	hy2Refs := countOutboundRefs(t, h.cfgPath, "hy2-out")
+	d.entryRestartFn = func() error { return fmt.Errorf("restart failed (test)") }
+	err := d.fallbackTransportSwitch(h.logs.add, fallbackModeReality)
+	if err == nil {
+		t.Fatal("провал рестарта должен быть честно возвращён как ошибка")
+	}
+	if h.logs.has("перепонтирование было no-op") {
+		t.Fatal("перепонтирование было реальным — no-op-ветка не должна срабатывать")
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got != 0 {
+		t.Fatalf("откат не вернул правила с reality-out: %d ссылок", got)
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "hy2-out"); got != hy2Refs {
+		t.Fatalf("после отката правила должны быть на hy2-out в исходном объёме: %d, хочу %d", got, hy2Refs)
+	}
+}
+
+// TestFallback_Switch_RollbackAlsoFails_LoudLog — двойной отказ (рестарт +
+// откат): конфиг остаётся перепонтированным при упавшем движке — громкий
+// лог «ОТКАТ перепонтирования не удался» обязан прозвучать (разбор руками).
+func TestFallback_Switch_RollbackAlsoFails_LoudLog(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	d.entryRestartFn = func() error {
+		// второй отказ смоделирован сносом файла конфига в момент рестарта:
+		// откат не сможет его прочитать (repointOutbound вернёт ошибку)
+		if err := os.Remove(h.cfgPath); err != nil {
+			t.Errorf("снос конфига в тесте: %v", err)
+		}
+		return fmt.Errorf("restart failed (test)")
+	}
+	err := d.fallbackTransportSwitch(h.logs.add, fallbackModeReality)
+	if err == nil {
+		t.Fatal("провал рестарта должен быть честно возвращён как ошибка")
+	}
+	if !h.logs.has("ОТКАТ перепонтирования не удался") {
+		t.Fatal("нет громкого лога неудавшегося отката (двойной отказ)")
+	}
+	if h.logs.has("перепонтирование было no-op") {
+		t.Fatal("перепонтирование было реальным — no-op-ветка не должна срабатывать")
+	}
+}
+
 // TestFallback_Recovery_RestartFail_StaysReality — рестарт возврата провалился:
 // остаёмся на reality, streak сброшен, повтор на следующих зелёных (13/14).
 func TestFallback_Recovery_RestartFail_StaysReality(t *testing.T) {
