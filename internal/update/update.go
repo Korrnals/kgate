@@ -379,11 +379,15 @@ func Run(appVersion string) int {
 		// sleep 1 перед stop (wave-4 п.4c, Design): updater сам comm=kgate —
 		// killall в stop сразил бы его до выхода (rc=143 без указателя);
 		// секунда даёт updater'у допечатать и выйти.
+		// Ghost-fd (wave-5 п.4, Security+Design): вердикт-echo открывает
+		// boot.log ЯВНЫМ `>>` — inherited exec-fd после возможного капа
+		// (tmp+mv в start) указывает на старый каталог-entry, вердикт улетел
+		// бы в несуществующий inode.
 		cmd := exec.Command("/bin/sh", "-c",
 			`exec >> /opt/var/log/kgate-boot.log 2>&1
 sleep 1
 if /opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; }; then exit 0; fi
-echo "update: перезапуск НЕ ПОДТВЕРЖДЁН (stop/start rc!=0) — обновлённый бинарник НЕ активен, сделай вручную: S99kgate stop && S99kgate start"
+echo "update: перезапуск НЕ ПОДТВЕРЖДЁН (stop/start rc!=0) — обновлённый бинарник НЕ активен, сделай вручную: S99kgate stop && S99kgate start" >> /opt/var/log/kgate-boot.log
 exit 1`)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
