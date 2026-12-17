@@ -291,6 +291,9 @@ func TestFallback_RegenRevert_FinalSelfHeals(t *testing.T) {
 	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
 		return http.StatusGatewayTimeout, []byte(`{"message":"Timeout"}`), nil
 	})
+	// P3-фикс 17.12: вход в reality штампует lastSwitch — кольцо выдерживает
+	// entrySwitchCooldown (защита от пинг-понга) и только затем свитчит вход
+	h.advance(d, entrySwitchCooldown)
 	for i := 0; i < 6; i++ {
 		h.step(d)
 	}
@@ -460,12 +463,23 @@ func TestFallback_RealityDeath_BackToRing(t *testing.T) {
 		return http.StatusGatewayTimeout, []byte(`{"message":"Timeout"}`), nil
 	})
 	h.advance(d, 3*time.Minute)
+	returnedToHy2 := false
 	for i := 0; i < 12; i++ {
 		h.step(d)
 		t.Logf("step %d: mode=%s server=%s fails=%d hy2Green=%d", i, d.entryFOState().fallbackMode, entryServer(t, h.cfgPath), d.entryFOState().fails, d.entryFOState().hy2Green)
+		if d.entryFOState().fallbackMode == fallbackModeHy2 {
+			returnedToHy2 = true
+			break
+		}
 	}
-	if d.entryFOState().fallbackMode != fallbackModeHy2 {
+	if !returnedToHy2 {
 		t.Fatalf("mode = %s, хочу hy2 (reality умер — кольцо возвращено)", d.entryFOState().fallbackMode)
+	}
+	// P3-фикс 17.12: транспортный переход штампует lastSwitch — кольцо
+	// выдерживает entrySwitchCooldown (защита от пинг-понга), потом свитчит вход
+	h.advance(d, entrySwitchCooldown)
+	for i := 0; i < 6; i++ {
+		h.step(d)
 	}
 	if got := entryServer(t, h.cfgPath); got != "203.0.113.20" {
 		t.Fatalf("кольцо после возврата не переключило вход: server = %s", got)
@@ -499,5 +513,89 @@ func TestFallback_Latch404_ReArms(t *testing.T) {
 	}
 	if !h.logs.has("fallback-слой перевооружён") {
 		t.Fatal("нет громкого лога перевооружения")
+	}
+}
+
+// TestFallback_OffDesync_RepointsToRing — P2 ревью 17.12 (QA+Quality):
+// правила перепонтированы на reality-out, но outbound исчез (десинхрон:
+// subscribe apply заменил конфиг, упали рестарт+откат). Раньше — молча
+// обнулялись счётчики (мёртвое зависание); теперь громкий WARN + репойнт
+// на hy2-кольцо. Репойнт стоит за cooldown-гейтом (защита от пинг-понга).
+func TestFallback_OffDesync_RepointsToRing(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, nil) // hy2 503, reality жив → фолбэк
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if d.entryFOState().fallbackMode != fallbackModeReality {
+		t.Fatal("precondition: фолбэк не включился")
+	}
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return http.StatusNotFound, []byte(`{"message":"Object Not Found"}`), nil
+	})
+	h.advance(d, entrySwitchCooldown) // репойнт десинхрона стоит за cooldown-гейтом
+	for i := 0; i < 6; i++ {
+		h.step(d)
+	}
+	if d.entryFOState().fallbackMode != fallbackModeHy2 {
+		t.Fatalf("mode = %s, хочу hy2 (десинхрон устранён репойнтом)", d.entryFOState().fallbackMode)
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got != 0 {
+		t.Fatalf("правила всё ещё ссылаются на reality-out: %d", got)
+	}
+	if !h.logs.has("десинхрон") {
+		t.Fatal("нет громкого WARN о десинхроне")
+	}
+}
+
+// TestFallback_InfraFreezesRealityRed — P2 ревью 17.12 (Design+Quality):
+// отказ канала наблюдения (инфра) НЕ тикает в порог смерти reality —
+// счётчик заморожен (та же доктрина, что entryProbeInfra на hy2-стороне).
+func TestFallback_InfraFreezesRealityRed(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, nil)
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if d.entryFOState().fallbackMode != fallbackModeReality {
+		t.Fatal("precondition: фолбэк не включился")
+	}
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return 0, nil, fmt.Errorf("dial clash: connection refused")
+	})
+	h.advance(d, entrySwitchCooldown)
+	for i := 0; i < 8; i++ { // 8 тиков ≈ 2 порога смерти reality — если бы инфра тикала
+		h.step(d)
+	}
+	if d.entryFOState().fallbackMode != fallbackModeReality {
+		t.Fatalf("mode = %s, хочу reality (инфра-пробы не считаются в смерть)", d.entryFOState().fallbackMode)
+	}
+	if got := d.entryFOState().realityRed; got != 0 {
+		t.Fatalf("realityRed = %d, хочу 0 (прямой ассерт заморозки, P3 quality-ревью 17.12)", got)
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got == 0 {
+		t.Fatal("правила ушли с reality на инфра-пробах — заморозка не работает")
+	}
+	if !h.logs.has("заморожен") {
+		t.Fatal("нет WARN о заморозке счётчика")
+	}
+}
+
+// TestFallback_PrimaryInfra_HoldsRing — P3 ревью 17.12 (QA): инфра-проба
+// reality при деградировавшем hy2 НЕ расходует кольцевой свитч (перепроба
+// на следующем тике; интерливинг канала наблюдения не сжигает вход).
+func TestFallback_PrimaryInfra_HoldsRing(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return 0, nil, fmt.Errorf("dial clash: connection refused")
+	})
+	for i := 0; i < 5; i++ { // hy2 деградирует до порога при инфра-пробах reality
+		h.step(d)
+	}
+	if got := entryServer(t, h.cfgPath); got != "198.51.100.10" {
+		t.Fatalf("кольцевой свитч израсходован на инфра-пробах: server = %s", got)
+	}
+	if !h.logs.has("свитч отложен") {
+		t.Fatal("нет WARN об отложенном свитче")
 	}
 }

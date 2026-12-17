@@ -15,10 +15,15 @@ trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "ok: $*"; }
 
-# ---------- fixtures: фиктивные бинари ----------
-printf '#!/bin/sh\necho fake-kgate\n' > "$T/kgate-bin"
-printf '#!/bin/sh\necho fake-singbox\n' > "$T/sb-bin"
-chmod +x "$T/kgate-bin" "$T/sb-bin"
+# ---------- fixtures: минимальные ELF-заголовки для INC-1712-гейта ----------
+# гейт build-ipk.sh проверяет EI_CLASS (байт 4) и e_machine (байты 18-19) —
+# фикстура несёт ровно эти поля (магия + класс + нули + machine LE)
+mkelf() { { printf '\x7fELF'; printf "$(printf '\\%03o' "$2")"; printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'; printf "$(printf '\\%03o' "$3")$(printf '\\%03o' "$4")"; } > "$1"; }
+mkelf "$T/kgate-bin"    2 183 0   # aarch64: ELFCLASS64, EM_AARCH64
+mkelf "$T/sb-bin"       2 183 0
+mkelf "$T/kgate-mipsle" 1 8 0     # mipsle: ELFCLASS32, EM_MIPS
+mkelf "$T/sb-mipsle"    1 8 0
+chmod +x "$T/kgate-bin" "$T/sb-bin" "$T/kgate-mipsle" "$T/sb-mipsle"
 [ -s assets/ca-bundle.crt ] || fail "assets/ca-bundle.crt отсутствует (нужен для ipk)"
 
 # ---------- 1. aarch64 default: контроль-файл байт-в-байт ----------
@@ -51,7 +56,7 @@ cmp "$T/da/opt/sbin/kgate" "$T/kgate-bin" || fail "kgate-бинарь не то�
 ok "debian-binary/postinst/S99==examples/бинари — внутри пакета корректны"
 
 # ---------- 2. mipsle-режим: 4-й позиционный аргумент ----------
-IPK_DIR="$T/out" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >/dev/null 2>&1 \
+IPK_DIR="$T/out" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-mipsle" "$T/sb-mipsle" mipsel-3.4 >/dev/null 2>&1 \
   || fail "build-ipk.sh (ARCH arg mipsel-3.4) упал"
 IPK_M="$T/out/kgate_0.0.0-test-1_mipsel-3.4.ipk"
 [ -f "$IPK_M" ] || fail "нет $IPK_M"
@@ -63,10 +68,16 @@ diff "$T/ca/control" "$T/cm/control" > "$T/ctrl.diff" || true
 ok "ARCH-аргумент: mipsel-3.4 token, остальной control идентичен"
 
 # env-путь тоже работает (обратная совместимость вызовов)
-IPK_DIR="$T/out" ARCH=mipsel-3.4 bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-bin" >/dev/null 2>&1 \
+IPK_DIR="$T/out" ARCH=mipsel-3.4 bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-mipsle" "$T/sb-mipsle" >/dev/null 2>&1 \
   || fail "build-ipk.sh (ARCH env mipsel-3.4) упал"
 [ -f "$T/out/kgate_0.0.0-test-1_mipsel-3.4.ipk" ] || fail "ARCH env не применился"
 ok "ARCH env-переменная работает"
+
+# ---------- 2b. INC-1712: ELF-гейт архитектуры — fail-loud ----------
+IPK_DIR="$T/out" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-mipsle" > "$T/log-inc1712" 2>&1 \
+  && fail "гейт пропустил mipsle sing-box в aarch64-пакет (INC-1712 мёртв)"
+grep -q 'INC-1712' "$T/log-inc1712" || fail "FATAL гейта не называет INC-1712"
+ok "INC-1712: ELF-гейт отклонил чужую архитектуру с внятной причиной"
 
 # ---------- 3. Makefile-пины ----------
 grep -q '^SB_MIPSLE_VER := ' Makefile || fail "Makefile: нет SB_MIPSLE_VER"
@@ -119,8 +130,25 @@ grep -qE '^[[:space:]]*echo "WARN: дефолт без next-hop' examples/ndm-co
   || fail "ndm-commands.sh: нет dev-формы пина для gateway-less point-to-point (поле 17.12)"
 grep -qE 'WARN: шлюз дефолтного маршрута не распознан' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: нет WARN-ветки нераспознанного шлюза (поле 17.12)"
-grep -qE '^[[:space:]]*exit 1' examples/ndm-commands.sh \
+# exit-1-гвард скоупится пин-секцией (QA-ревью 17.12: легитимный exit 1 в
+# другой секции файла давал ложный RED с вводящим в заблуждение текстом)
+sed -n '/# PIN-SECTION-BEGIN/,/# PIN-SECTION-END/p' examples/ndm-commands.sh | grep -qE '^[[:space:]]*exit 1' \
   && fail "ndm-commands.sh: остался exit 1 в pin-секции (поле 17.12: apply не блокируется пином)"
+# DEFIF-SCAN-FIELDS: парсер WAN-дефолта сканирует поля и отсекает tun-строку
+grep -q 'DEFIF-SCAN-FIELDS' examples/ndm-commands.sh \
+  || fail "ndm-commands.sh: DEFIF-парсер не на скане полей (QA-ревью 17.12: \$NF брал метрику, пин молча не ставился)"
+grep '^DEFIF=' examples/ndm-commands.sh | grep -q 'Proxy0' \
+  || fail "ndm-commands.sh: DEFIF-парсер не отсекает tun-строку по Proxy0"
+# функциональная проба парсера гонит БОЕВОЙ awk из ndm-commands.sh (P3
+# quality-ревью 17.12: копия однострочника не ловит дрейф тела)
+DEFIF_AWK=$(sed -n "s/^DEFIF=.*| awk '//p" examples/ndm-commands.sh | sed "s/' | head -1)\$//")
+[ -n "$DEFIF_AWK" ] || fail "ndm-commands.sh: не извлёк DEFIF-awk (изменилась структура строки — синхронизируй тест)"
+parse_defif() { awk "$DEFIF_AWK"; }
+got=$(printf '0.0.0.0/0\t0.0.0.0\tProxy0\tU\t1000\n0.0.0.0/0\t91.238.91.1\tISP\tU\t1000\n' | parse_defif)
+[ "$got" = "ISP" ] || fail "DEFIF-парсер: WAN-дефолт не распознан (got: '$got', хочу ISP)"
+got=$(printf '0.0.0.0/0\t0.0.0.0\tt2s0\tU\t1000\n' | parse_defif)
+[ "$got" = "t2s0" ] || fail "DEFIF-парсер: gateway-less p2p-дефолт не распознан (got: '$got', хочу t2s0)"
+ok "DEFIF-парсер: скан полей, WAN- и t2s0-фикстуры распознаны"
 grep -q 'proxy0Missing' internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-гейта Proxy0 (каскад-2 P1: verify standby только при существующем Proxy0)"
 grep -q 'InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin' internal/dnsprobe/dnsprobe.go \
@@ -196,19 +224,19 @@ cp examples/S99kgate examples/ndm-commands.sh examples/kgate.yaml.example "$SB/e
 cp assets/ca-bundle.crt "$SB/assets/"
 printf 'server: KGATE-INTERNAL-TEST-MARKER\n' > "$SB/local/etc/kgate/kgate.yaml"
 # sanitized default: local/etc ЕСТЬ, флага НЕТ → маркер обязан отсутствовать
-( cd "$SB" && IPK_DIR="$T/out-def" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >"$T/def.log" 2>&1 ) \
+( cd "$SB" && IPK_DIR="$T/out-def" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-mipsle" "$T/sb-mipsle" mipsel-3.4 >"$T/def.log" 2>&1 ) \
   || fail "sanitized ipk (default, sandbox) упал: $(tail -3 "$T/def.log")"
 DEF_YAML=$(tar -xzOf "$T/out-def/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/kgate/kgate.yaml.example)
 echo "$DEF_YAML" | grep -q "KGATE-INTERNAL-TEST-MARKER" && fail "САНТИЗАЦИЯ ПРОРВАНА: маркер-кред в default ipk без KGATE_INTERNAL_IPK"
 ok "KGATE_INTERNAL_IPK: default ipk sanitized (маркер-кред не попал)"
 # internal: флаг ЕСТЬ → маркер обязан присутствовать в staged yaml.example
-( cd "$SB" && IPK_DIR="$T/out-int" KGATE_INTERNAL_IPK=1 bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >/dev/null 2>&1 ) \
+( cd "$SB" && IPK_DIR="$T/out-int" KGATE_INTERNAL_IPK=1 bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-mipsle" "$T/sb-mipsle" mipsel-3.4 >/dev/null 2>&1 ) \
   || fail "internal ipk (KGATE_INTERNAL_IPK=1) упал"
 INT_YAML=$(tar -xzOf "$T/out-int/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/kgate/kgate.yaml.example)
 echo "$INT_YAML" | grep -q "KGATE-INTERNAL-TEST-MARKER" || fail "internal ipk: маркер-кред не дошёл до staged yaml.example"
 ok "KGATE_INTERNAL_IPK=1: cred-embedded one-shot работает"
 # local/etc/sing-box без флага = SANITIZED + громкий WARN (каскад P1: креды не встраиваются НИКОГДА)
-( cd "$SB" && mkdir -p local/etc/sing-box && printf '{"password":"FAKE-CRED-MARKER"}\n' > local/etc/sing-box/config.json && IPK_DIR="$T/out-leak" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-bin" "$T/sb-bin" mipsel-3.4 >"$T/leak.log" 2>&1 ) \
+( cd "$SB" && mkdir -p local/etc/sing-box && printf '{"password":"FAKE-CRED-MARKER"}\n' > local/etc/sing-box/config.json && IPK_DIR="$T/out-leak" bash "$REPO/scripts/build-ipk.sh" 0.0.0-test "$T/kgate-mipsle" "$T/sb-mipsle" mipsel-3.4 >"$T/leak.log" 2>&1 ) \
   || fail "sanitized-with-local/etc сборка упала: $(tail -2 "$T/leak.log")"
 grep -q "FAKE-CRED-MARKER" "$T/leak.log" && fail "cred-утечка: маркер-кред встроился без флага"
 LEAK_YAML=$(tar -xzOf "$T/out-leak/kgate_0.0.0-test-1_mipsel-3.4.ipk" ./data.tar.gz | tar -xzO opt/etc/sing-box/config.json.example 2>/dev/null)

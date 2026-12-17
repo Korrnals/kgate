@@ -4,6 +4,51 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.16.1] - 2026-12-17
+
+### Fixed
+
+- **INC-1712: архитектурный гейт упаковки** — в aarch64-ipk v1.16.0 уехал mipsle-бинарь
+  sing-box (84 803 741 B, md5 `a408e2e…`) → на Netcraze Ultra `exec format error`,
+  crash-loop супервайзера, strict kill-switch = LAN без интернета (инцидент 17.12,
+  ~1.5 ч). `build-ipk.sh` сверяет EI_CLASS/e_machine обоих бинарей с целевым ARCH
+  до упаковки (fail-loud «INC-1712-гейт»); make-цели `build/sing-box` и
+  `build/sing-box-mipsle` проверяют архитектуру скачанного бинаря; `payload-mipsel`
+  возвращает слот `build/sing-box` в arm64 сразу после упаковки. **Деплой
+  опубликованного aarch64-ipk v1.16.0 на Ultra запрещён — ставьте v1.16.1.**
+- **fallback-слой: десинхрон больше не висит молча** (P2, QA+Quality независимо):
+  правила перепонтированы на reality-out, а outbound исчез (subscribe apply /
+  двойной сбой) — раньше счётчики молча обнулялись каждый тик (мёртвое зависание
+  без WARN). Теперь громкий WARN + репойнт на hy2-кольцо (за cooldown-гейтом).
+- **fallback-слой: отказ канала наблюдения ≠ смерть reality** (P2, Design+Quality):
+  `fallbackInfra` не тикает в `realityRed` (заморозка счётчика — та же доктрина,
+  что `entryProbeInfra` на hy2-стороне); инфра-проба reality при деградации hy2
+  не расходует кольцевой свитч.
+- **route-pin: DEFIF-парсер ndm-commands.sh** (QA-ревью 17.12): слепая `print $NF`
+  при колонках F/Metric забирала метрику → DEFIF не матчился → пин молча не
+  ставился. Теперь скан полей строк 0/0 с отсечением tun-строки по Proxy0;
+  фикстурные пробы парсера в mips-native.test.sh.
+- **проба fallback: классификация зеркалит entryProbe** (security-P3): 401 = инфра
+  (канал против нас), 503/504 = смерть outbound, прочие не-200 = инфра-заморозка.
+- **транспортные переходы штампуют `lastSwitch`** (quality-P3): cooldown действует
+  и на hy2↔reality (защита от пинг-понга; тайминги поля — в operations.md).
+- **S99kgate start: comm-гвард already-running** (quality-P3, симметрично stop);
+  атомарная запись конфига O_EXCL|O_NOFOLLOW с чисткой обломка (security-P3);
+  паттерны перепонтирования пре-компилированы на пакете (mipsel-P3); no-op
+  репойнт больше не «откатывается» (quality-P3); обломок tmp не оставляется при
+  ошибке записи (quality-P3).
+- **subscribe apply / деплой подписочного дома предупреждают** о стирании ручного
+  reality-fallback (design-P2 → WARN + документация; полная передача операторских
+  аутбаундов — backlog).
+- gofmt: выравнивание комментария в internal/model/config.go (санитизация 1.16.0).
+
+### Docs
+
+- operations.md: тайминги переходов (~2.5 мин офлайна, reconnect-шторм = ожидаемое
+  поведение, ping-pong-детектор), доктрина инфра-заморозки, CAUTION о
+  subscribe-доме; releases.md: откат = установка предыдущего `.ipk`
+  (бэкапа бинаря `kgate update` не хранит).
+
 ## [1.16.0] - 2026-12-17
 
 ### Added

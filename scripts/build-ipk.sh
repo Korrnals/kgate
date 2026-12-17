@@ -25,6 +25,36 @@ ARCH_RE='^[a-z0-9]+(-[0-9.]+)?$'                   # aarch64-3.10 | mipsel-3.4
 [[ "$VER" =~ $VER_RE ]] || { echo "FATAL: VER \"$VER\" не формы X.Y.Z[-суффикс] (regex: $VER_RE)" >&2; exit 1; }
 [[ "$ARCH" =~ $ARCH_RE ]] || { echo "FATAL: ARCH \"$ARCH\" не формы <opkg-token>[-<abi>] (regex: $ARCH_RE)" >&2; exit 1; }
 
+# ELF-гейт архитектуры (INC-1712, инцидент 17.12): в aarch64-ipk уехал
+# mipsle sing-box → на Ultra `exec format error` → crash-loop → kill-switch →
+# LAN без интернета ~1.5 ч. Machine-тип проверяем ДО упаковки, fail-loud:
+#   aarch64 = ELFCLASS64 (байт 4 = 2), e_machine = 183 (байты 18-19 = b7 00);
+#   mipsle  = ELFCLASS32 (байт 4 = 1), e_machine = 8   (байты 18-19 = 08 00).
+elf_arch() { # $1 = бинарь → печатает "класс:machine_hi:machine_lo"
+  local c m1 m2
+  c=$(od -A n -t u1 -j 4  -N 1 "$1" | tr -d ' ')
+  m1=$(od -A n -t u1 -j 18 -N 1 "$1" | tr -d ' ')
+  m2=$(od -A n -t u1 -j 19 -N 1 "$1" | tr -d ' ')
+  echo "${c}:${m1}:${m2}"
+}
+expect_arch() { # $1 = ARCH, $2 = файл, $3 = роль
+  local want=""
+  case "$1" in
+    aarch64-3.10) want="2:183:0" ;;
+    mipsel-3.4)   want="1:8:0"   ;;
+    *) echo "FATAL: ARCH \"$1\" вне whitelist {aarch64-3.10, mipsel-3.4} — INC-1712-гейт не сможет проверить архитектуру бинарей." >&2; exit 1 ;;
+  esac
+  local got; got=$(elf_arch "$2")
+  [[ "$got" == "$want" ]] || {
+    echo "FATAL: $3 ($2) не той архитектуры для $ARCH — got ELF($got), want $want. INC-1712-гейт: упаковка прервана." >&2
+    exit 1
+  }
+}
+[ -f "$KGATE_BIN" ] || { echo "FATAL: kgate-бинарь не найден: $KGATE_BIN" >&2; exit 1; }
+[ -f "$SB" ]        || { echo "FATAL: sing-box-бинарь не найден: $SB" >&2; exit 1; }
+expect_arch "$ARCH" "$KGATE_BIN" "kgate"
+expect_arch "$ARCH" "$SB" "sing-box"
+
 PKG="${OUT_DIR}/kgate_${VER}-1_${ARCH}.ipk"
 
 T=$(mktemp -d)

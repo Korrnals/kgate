@@ -227,6 +227,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				} else {
 					d.singboxStartedAt = d.entryNow()
 					d.markSelfToggle()
+					fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
 					fo.hy2Green = 0
 					fo.fallbackMode = fallbackModeHy2
 					fo.clearWarn("reality-active")
@@ -270,13 +271,48 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		case fallbackAlive:
 			fo.realityRed = 0
 			fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2 ПОДРЯД или "+fmt.Sprint(entryFailThreshold)+" красным reality)")
+			fo.clearWarn("reality-infra") // канал наблюдения ответил — инфра-WARN пере-вооружается
 			fo.fails = 0
 			fo.hy2Green = 0
 		case fallbackOff:
+			// P2 (ревью 17.12, QA+Quality независимо): правила перепонтированы
+			// на reality-out, но outbound из живого конфига исчез (десинхрон:
+			// упали рестарт+откат, либо subscribe apply заменил конфиг целиком).
+			// Молча обнулять счётчики = мёртвое зависание без единого WARN.
+			// Громко репортим и репоинтимся назад на hy2-кольцо.
+			fo.warnOnce(logger, "fb-off-desync", "entry-failover: правила указывают на reality-out, но reality-out в живом конфиге не найден (десинхрон) — возврат на hy2-кольцо")
+			serr := d.fallbackTransportSwitch(logger, fallbackModeHy2)
+			if serr == nil {
+				d.singboxStartedAt = d.entryNow()
+				d.markSelfToggle()
+				fo.lastSwitch = d.entryNow()
+				fo.fallbackMode = fallbackModeHy2
+				fo.realityRed = 0
+				fo.fails = 0
+				fo.hy2Green = 0
+				fo.clearWarn("reality-active")
+				fo.clearWarn("fb-off-desync") // P3 quality-ревью: повторный десинк в жизни процесса молчать не должен
+				logger("entry-failover: десинхрон устранён — транспорт возвращён на hy2-кольцо")
+				return
+			}
+			// возврат не удался: повтор на следующем тике; repointOutbound
+			// ошибку не логирует сам — выводим здесь, иначе цикл ретраев
+			// безлогов (security-ревью 17.12 P3)
+			logger("entry-failover: возврат на hy2 при десинхроне не удался: " + serr.Error())
 			fo.realityRed = 0
 			fo.fails = 0
 			fo.hy2Green = 0
-		default: // fallbackDead / fallbackInfra
+			return
+		case fallbackInfra:
+			// P2 (ревью 17.12, Design+Quality независимо): отказ канала
+			// наблюдения ≠ смерть reality — та же доктрина, что на hy2-стороне
+			// (entryProbeInfra → заморозка). НИ ОДИН счётчик не тикает и не
+			// сбрасывается: realityRed и fails сохраняют накопленное (P3
+			// quality-ревью: сброс fails = ~90 с повторного набора порога на
+			// каждый инфра-эпизод), порог двигает только Dead.
+			fo.warnOnce(logger, "reality-infra", "entry-failover: канал наблюдения не ответил ("+fwhy+") — счётчики заморожены")
+			fo.hy2Green = 0
+		case fallbackDead:
 			fo.realityRed++
 			if fo.realityRed >= entryFailThreshold {
 				logger("entry-failover: reality-fallback умер (" + fwhy + ", " + fmt.Sprint(fo.realityRed) + " подряд) → возврат на hy2-кольцо (входы перепробуются заново)")
@@ -284,6 +320,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err == nil {
 					d.singboxStartedAt = d.entryNow()
 					d.markSelfToggle()
+					fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
 					fo.fallbackMode = fallbackModeHy2
 					fo.hy2Green = 0
 					fo.clearWarn("reality-active")
@@ -307,6 +344,8 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				// примет Proxy0-вниз за «веб-тумблер» и заглушит туннель.
 				d.singboxStartedAt = d.entryNow()
 				d.markSelfToggle()
+				fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
+				fo.clearWarn("fb-infra")     // P3 quality-ревью: инфра-канал восстановился — WARN пере-вооружается
 				fo.fallbackMode = fallbackModeReality
 				fo.fails = 0
 				fo.clearWarn("degraded")
@@ -324,6 +363,13 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.fallbackUsable = false
 			fo.fallbackLatchTick = true
 			fo.latchDead = 0
+		} else if fv == fallbackInfra {
+			// P3 (ревью 17.12, QA): инфра-отказ канала наблюдения ≠ смерть
+			// reality — кольцевой свитч не расходуем (порог уже набран:
+			// fails СОХРАНЯЕТСЯ — перепроба на следующем тике, P3 quality-ревью)
+			fo.warnOnce(logger, "fb-infra", "entry-failover: канал наблюдения не ответил ("+fwhy+") — свитч отложен до следующего тика")
+			fo.hy2Green = 0
+			return
 		} else {
 			fo.warnOnce(logger, "fbdead", "entry-failover: reality-fallback не проходим ("+fwhy+") — обычный кольцевой свитч")
 		}
@@ -572,13 +618,10 @@ func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
 		return 0, fmt.Errorf("в живом конфиге нет токена \"server\": %q — форма конфига не распознана, правка отменена (fail-loud)", old)
 	}
 	nb := re.ReplaceAll(b, []byte(`"server": "`+next+`"`))
-	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
-	if err := os.WriteFile(tmp, nb, 0600); err != nil {
-		return 0, fmt.Errorf("запись %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
-		os.Remove(tmp)
-		return 0, fmt.Errorf("подмена конфига: %w", err)
+	// security-ревью 17.12: тот же харденинг записи, что и repointOutbound —
+	// общий writeConfigAtomic (O_EXCL|O_NOFOLLOW + чистка обломков)
+	if err := d.writeConfigAtomic(nb); err != nil {
+		return 0, err
 	}
 	return n, nil
 }
