@@ -42,7 +42,7 @@ expect_arch() { # $1 = ARCH, $5 = файл, $6 = роль (2-4 не исполь
   case "$1" in
     aarch64-3.10) want="2:183:0" ;;
     mipsel-3.4)   want="1:8:0"   ;;
-    *) return 0 ;; # неизвестный ARCH: гейт молчит (валидация ARCH выше)
+    *) echo "FATAL: ARCH \"$1\" вне whitelist {aarch64-3.10, mipsel-3.4} — INC-1712-гейт не сможет проверить архитектуру бинарей." >&2; exit 1 ;;
   esac
   local got; got=$(elf_arch "$5")
   [[ "$got" == "$want" ]] || {

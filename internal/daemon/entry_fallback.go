@@ -187,29 +187,37 @@ func (d *Daemon) repointOutbound(from, to string) (int, error) {
 	}
 	nb := pOut.ReplaceAll(b, []byte(`"outbound": "`+to+`"`))
 	nb = pFin.ReplaceAll(nb, []byte(`"final": "`+to+`"`))
+	if err := d.writeConfigAtomic(nb); err != nil {
+		return 0, err
+	}
+	return nOut + nFin, nil
+}
+
+// writeConfigAtomic — атомарная замена живого sing-box конфига: .new
+// (O_EXCL|O_NOFOLLOW, 0600) + rename в том же каталоге, обломки не
+// оставляются. Общий путь repointOutbound и entryRewriteServer
+// (security-ревью 17.12: один харденинг на оба сайта записи).
+func (d *Daemon) writeConfigAtomic(nb []byte) error {
 	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
-	// P3 (security-ревью 17.12): фиксированное имя tmp — O_EXCL|O_NOFOLLOW
-	// вместо слепого WriteFile (симлинк-гонка); обломок прошлой записи
-	// убираем заранее (P3 quality-ревью: при ENOSPC .new не оставляем).
 	os.Remove(tmp) //nolint:errcheck // нет файла — не страшно; unlink симлинка безопасен
 	tf, oerr := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if oerr != nil {
-		return 0, fmt.Errorf("создание %s: %w", tmp, oerr)
+		return fmt.Errorf("создание %s: %w", tmp, oerr)
 	}
 	_, werr := tf.Write(nb)
 	cerr := tf.Close()
 	if werr != nil || cerr != nil {
 		os.Remove(tmp)
 		if werr != nil {
-			return 0, fmt.Errorf("запись %s: %w", tmp, werr)
+			return fmt.Errorf("запись %s: %w", tmp, werr)
 		}
-		return 0, fmt.Errorf("закрытие %s: %w", tmp, cerr)
+		return fmt.Errorf("закрытие %s: %w", tmp, cerr)
 	}
 	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
 		os.Remove(tmp)
-		return 0, fmt.Errorf("подмена конфига: %w", err)
+		return fmt.Errorf("подмена конфига: %w", err)
 	}
-	return nOut + nFin, nil
+	return nil
 }
 
 // fallbackTransportSwitch — перепонтировать правила на транспорт to +

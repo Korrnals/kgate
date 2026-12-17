@@ -41,8 +41,8 @@ build/sing-box:
 	  tar -xzf build/sb.tgz -C build --strip-components=1 --wildcards '*/sing-box' && \
 	  rm -f build/sb.tgz; fi
 	@chmod +x build/sing-box
-	@od -A n -t u1 -j 4 -N 2 build/sing-box | grep -qE '^ *(2 +)' \
-	  && od -A n -t u1 -j 18 -N 2 build/sing-box | grep -qE '^ *183' \
+	@od -A n -t u1 -j 4 -N 2 build/sing-box | awk '{exit !($$1==2 && $$2==1)}' \
+	  && od -A n -t u1 -j 18 -N 2 build/sing-box | awk '{exit !($$1==183 && $$2==0)}' \
 	  || { echo "FATAL: build/sing-box не aarch64-ELF (INC-1712-гейт: в aarch64-пакет 17.12 уехал mipsle — инцидент с сетью)"; exit 1; }
 	@if [ -n "$(UPX)" ]; then $(UPX) -q --best build/sing-box && echo "sing-box: upx-сжат"; else echo "sing-box: upx не найден — без сжатия"; fi
 
@@ -162,8 +162,8 @@ build/sing-box-mipsle:
 	  mv -f build/sing-box-mipsle.tmp build/sing-box-mipsle && rm -f build/sb-mipsle.tgz && \
 	  echo "sing-box-mipsle: v$(SB_MIPSLE_VER) linux-mipsle-softfloat (sha256 ok)"; fi
 	@chmod +x build/sing-box-mipsle
-	@od -A n -t u1 -j 4 -N 2 build/sing-box-mipsle | grep -qE '^ *(1 +)' \
-	  && od -A n -t u1 -j 18 -N 2 build/sing-box-mipsle | grep -qE '^ *8' \
+	@od -A n -t u1 -j 4 -N 2 build/sing-box-mipsle | awk '{exit !($$1==1 && $$2==1)}' \
+	  && od -A n -t u1 -j 18 -N 2 build/sing-box-mipsle | awk '{exit !($$1==8 && $$2==0)}' \
 	  || { echo "FATAL: build/sing-box-mipsle не mipsle-ELF (INC-1712-гейт)"; exit 1; }
 
 payload-mipsel: build/kgate-mipsle build/sing-box-mipsle

@@ -280,7 +280,8 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			// Молча обнулять счётчики = мёртвое зависание без единого WARN.
 			// Громко репортим и репоинтимся назад на hy2-кольцо.
 			fo.warnOnce(logger, "fb-off-desync", "entry-failover: правила указывают на reality-out, но reality-out в живом конфиге не найден (десинхрон) — возврат на hy2-кольцо")
-			if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err == nil {
+			serr := d.fallbackTransportSwitch(logger, fallbackModeHy2)
+			if serr == nil {
 				d.singboxStartedAt = d.entryNow()
 				d.markSelfToggle()
 				fo.lastSwitch = d.entryNow()
@@ -292,8 +293,10 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				logger("entry-failover: десинхрон устранён — транспорт возвращён на hy2-кольцо")
 				return
 			}
-			// возврат не удался: повтор на следующем тике (причину логирует
-			// переключатель), счётчики не тикают — кольцевой порог не расходуем
+			// возврат не удался: повтор на следующем тике; repointOutbound
+			// ошибку не логирует сам — выводим здесь, иначе цикл ретраев
+			// безлогов (security-ревью 17.12 P3)
+			logger("entry-failover: возврат на hy2 при десинхроне не удался: " + serr.Error())
 			fo.realityRed = 0
 			fo.fails = 0
 			fo.hy2Green = 0
@@ -612,13 +615,10 @@ func (d *Daemon) entryRewriteServer(old, next string) (int, error) {
 		return 0, fmt.Errorf("в живом конфиге нет токена \"server\": %q — форма конфига не распознана, правка отменена (fail-loud)", old)
 	}
 	nb := re.ReplaceAll(b, []byte(`"server": "`+next+`"`))
-	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
-	if err := os.WriteFile(tmp, nb, 0600); err != nil {
-		return 0, fmt.Errorf("запись %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
-		os.Remove(tmp)
-		return 0, fmt.Errorf("подмена конфига: %w", err)
+	// security-ревью 17.12: тот же харденинг записи, что и repointOutbound —
+	// общий writeConfigAtomic (O_EXCL|O_NOFOLLOW + чистка обломков)
+	if err := d.writeConfigAtomic(nb); err != nil {
+		return 0, err
 	}
 	return n, nil
 }

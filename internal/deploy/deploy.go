@@ -219,7 +219,7 @@ func (r *Runner) Files() {
 			// reality-fallback (перепонтированный final / reality-out) —
 			// предупреждаем громко, чтобы оператор переприменил фолбэк после
 			// apply (см. docs/admin/operations.md, «Транспортный fallback»).
-			r.step("проверка ручного reality-fallback в живом конфиге", `grep -q '"tag": "reality-out"' /opt/etc/sing-box/config.json 2>/dev/null && echo "WARN: в живом конфиге есть reality-out (ручной fallback) — subscribe-конфиг заменит его ЦЕЛИКОМ; после apply перепонтируй транспорт или перезалей reality-out" || true`)
+			r.step("проверка ручного reality-fallback в живом конфиге", `{ grep -q '"tag": *"reality-out"' /opt/etc/sing-box/config.json 2>/dev/null || grep -q '"final": *"reality-out"' /opt/etc/sing-box/config.json 2>/dev/null; } && echo "WARN: в живом конфиге есть reality-out (ручной fallback) — subscribe-конфиг заменит его ЦЕЛИКОМ; после apply перепонтируй транспорт или перезалей reality-out" || true`)
 			r.upload(b, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json`, "конфиг из подписки (замена шаблона)")
 		}
 	}
