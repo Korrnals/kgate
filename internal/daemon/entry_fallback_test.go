@@ -26,7 +26,7 @@ func fallbackDriver(t *testing.T, liveServer string, entries ...string) (*Daemon
 	skel := fmt.Sprintf(`{
   "outbounds": [
     {"type": "hysteria2", "tag": "hy2-out", "server": %q, "server_port": 443},
-    {"type": "vless", "tag": "reality-out", "server": "176.109.101.84", "server_port": 443},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443},
     {"type": "direct", "tag": "direct"}
   ],
   "route": {
@@ -81,15 +81,18 @@ func scriptFallbackProbe(d *Daemon, hy2Fn, realityFn func() (int, []byte, error)
 	}
 }
 
-// countOutboundRefs — сколько раз "outbound": "<tag>" встречается в конфиге
-// (правила + final; "tag": "<tag>" аутбаунда НЕ считается — ключ другой).
+// countOutboundRefs — сколько раз "outbound": "<tag>" И "final": "<tag>"
+// встречается в конфиге (правила + final; "tag": "<tag>" аутбаунда НЕ
+// считается — ключ другой). Финал — главный носитель в tun-режиме
+// (регенератор матрицы строит правила из tunnelTag=final).
 func countOutboundRefs(t *testing.T, path, tag string) int {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.Count(string(b), `"outbound": "`+tag+`"`)
+	return strings.Count(string(b), `"outbound": "`+tag+`"`) +
+		strings.Count(string(b), `"final": "`+tag+`"`)
 }
 
 func TestFallback_Trigger503_RepointToReality(t *testing.T) {
@@ -257,5 +260,180 @@ func TestServerHosts_RingKeepsPins(t *testing.T) {
 	}
 	if !hosts["198.51.100.10"] {
 		t.Fatal("текущий вход отсутствует в serverHosts")
+	}
+}
+
+// TestFallback_RegenRevert_FinalSelfHeals — security-ревью 0ceb40b P1-в:
+// регенератор/деплой откатил final на hy2-out при mode=reality — ре-детект
+// на тике обязан вернуть mode=hy2 и разморозить кольцо (свитч на следующий
+// вход), иначе система запирается в reality-режиме с мёртвым UDP.
+func TestFallback_RegenRevert_FinalSelfHeals(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, nil)
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if countOutboundRefs(t, h.cfgPath, "reality-out") == 0 {
+		t.Fatal("precondition: фолбэк не включился")
+	}
+	// «Регенератор» откатил transport на hy2-out целиком (как и делает:
+	// перестраивает матрицу правил из tunnelTag=final) — mode обязан
+	// пере-детектиться в hy2.
+	b, err := os.ReadFile(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := strings.ReplaceAll(string(b), `"outbound": "reality-out"`, `"outbound": "hy2-out"`)
+	nb = strings.Replace(nb, `"final": "reality-out"`, `"final": "hy2-out"`, 1)
+	if err := os.WriteFile(h.cfgPath, []byte(nb), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return http.StatusGatewayTimeout, []byte(`{"message":"Timeout"}`), nil
+	})
+	for i := 0; i < 6; i++ {
+		h.step(d)
+	}
+	if got := entryServer(t, h.cfgPath); got == "198.51.100.10" {
+		t.Fatalf("кольцо не ожило после ре-детекта режима: server = %s", got)
+	}
+	if !h.logs.has("режим fallback-слоя reality → hy2") {
+		t.Fatal("нет лога ре-детекта режима")
+	}
+}
+
+// ---- failure-ветки матрицы (state-machine ревью: 7/8/13/14) ----
+
+// TestFallback_RepointFail_RingProceeds — repoint не находит токен (config
+// без правил на hy2-out) → fbfail → обычный кольцевой свитч.
+func TestFallback_RepointFail_RingProceeds(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	// ломаем config: убираем ВСЕ hy2-out ссылки (правила+final) — repoint
+	// не найдёт токенов
+	b, err := os.ReadFile(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := strings.ReplaceAll(string(b), `"outbound": "hy2-out"`, `"outbound": "direct"`)
+	nb = strings.Replace(nb, `"final": "hy2-out"`, `"final": "direct"`, 1)
+	if err := os.WriteFile(h.cfgPath, []byte(nb), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scriptFallbackProbe(d, nil, nil) // hy2 503, reality жив
+	h.advance(d, 3*time.Minute)
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if !h.logs.has("переключение на reality не удалось") {
+		t.Fatal("нет лога fbfail (repoint не удался)")
+	}
+	if !h.logs.has("переключено на") {
+		t.Fatal("кольцо не продолжило работу после fbfail")
+	}
+}
+
+// TestFallback_RestartFail_RollbackKeepsConsistency — рестарт провалился,
+// откат перепонтирования сработал: правила остаются на hy2, mode=hy2
+// (десинхрон-гвард), кольцо продолжает.
+func TestFallback_RestartFail_RollbackKeepsConsistency(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	restarts := 0
+	restartErr := false
+	baseRestart := d.entryRestartFn
+	d.entryRestartFn = func() error {
+		restarts++
+		if restartErr {
+			return fmt.Errorf("restart failed (test)")
+		}
+		return baseRestart()
+	}
+	scriptFallbackProbe(d, nil, nil) // hy2 503, reality жив
+	h.advance(d, 3*time.Minute)
+	restartErr = true
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	restartErr = false
+	// правила остаются на hy2-out (repoint откатился) — сокет-гвард:
+	if strings.Count(mustRead(t, h.cfgPath), `"outbound": "reality-out"`) != 1 {
+		// откат мог не сработать (двойной отказ) — тогда mode обязан
+		// пере-детектиться в reality; проверяем консистентность, не форму
+		if !h.logs.has("ОТКАТ перепонтирования не удался") {
+			t.Fatal("рестарт упал, но ни отката, ни громкого лога отката нет")
+		}
+		return
+	}
+	if d.entryFOState().fallbackMode != fallbackModeHy2 {
+		t.Fatalf("mode = %s, хочу hy2 (правила на hy2-out)", d.entryFOState().fallbackMode)
+	}
+}
+
+// TestFallback_Recovery_RestartFail_StaysReality — рестарт возврата провалился:
+// остаёмся на reality, streak сброшен, повтор на следующих зелёных (13/14).
+func TestFallback_Recovery_RestartFail_StaysReality(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	restartErr := false
+	baseRestart := d.entryRestartFn
+	d.entryRestartFn = func() error {
+		if restartErr {
+			return fmt.Errorf("restart failed (test)")
+		}
+		return baseRestart()
+	}
+	scriptFallbackProbe(d, nil, nil)
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if countOutboundRefs(t, h.cfgPath, "reality-out") == 0 {
+		t.Fatal("precondition: фолбэк не включился")
+	}
+	scriptFallbackProbe(d, probeOK, nil)
+	restartErr = true
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	restartErr = false
+	if d.entryFOState().fallbackMode != fallbackModeReality {
+		t.Fatalf("mode = %s, хочу reality (рестарт возврата упал)", d.entryFOState().fallbackMode)
+	}
+	if got := countOutboundRefs(t, h.cfgPath, "reality-out"); got == 0 {
+		t.Fatal("правила ушли с reality при провале рестарта возврата")
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestFallbackDetectMode_Table — детект режима по живому конфигу (16).
+func TestFallbackDetectMode_Table(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  string
+		want string
+	}{
+		{"rules+final hy2", `{"route":{"final":"hy2-out","rules":[{"outbound":"hy2-out"}]}}`, fallbackModeHy2},
+		{"rules reality", `{"route":{"final":"hy2-out","rules":[{"outbound":"reality-out"}]}}`, fallbackModeReality},
+		{"final reality", `{"route":{"final":"reality-out","rules":[]}}`, fallbackModeReality},
+		{"empty", `{}`, fallbackModeHy2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(p, []byte(tc.cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d := &Daemon{cfg: &model.Config{}}
+			d.cfg.Daemon.SingBoxConfig = p
+			if got := d.fallbackDetectMode(); got != tc.want {
+				t.Fatalf("mode = %s, хочу %s", got, tc.want)
+			}
+		})
 	}
 }

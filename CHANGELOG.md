@@ -39,7 +39,6 @@ follows [Semantic Versioning](https://semver.org/).
   Ethernet-случаи — WARN без блокировки apply (пин = path-оптимизация: антипетля
   держится bind_interface direct-аутбаунда и socks5-upstream Proxy0).
 
-### Fixed
 - **S99kgate restart мог отрабатывать как NO-OP** (поле 16.12.2026 21:09 UTC, BUG-S99):
   «kgate stopped / kgate daemon started» при rc=0, но процессы не пересозданы — изменения
   конфига не применялись до настоящего перезапуска. Причины: `start` рапортовал успех

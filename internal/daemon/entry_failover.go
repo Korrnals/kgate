@@ -132,6 +132,14 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		return // фича выключена декларацией — поведение как до среза
 	}
 	fo := d.entryFOState()
+	// Fallback-режим сверяется с живым конфигом КАЖДЫЙ тик (security-ревью
+	// 0ceb40b P1-в): регенератор/деплой могут откатить final — sticky-детект
+	// на бут залипал бы mode против фактических правил.
+	if m := d.fallbackDetectMode(); m != fo.fallbackMode {
+		logger("entry-failover: режим fallback-слоя " + fo.fallbackMode + " → " + m + " (по живому конфигу)")
+		fo.fallbackMode = m
+		fo.hy2Green = 0
+	}
 	fo.tickCount++
 	if len(entries) < 2 {
 		// один вход в списке: круговое переключение вырождено (свитч сам в себя
@@ -190,6 +198,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		// теряем накопленную деградацию; не ++ — отказ нашего канала не
 		// имитирует смерть входа и не должен свитчить ЗДОРОВЫЙ вход).
 		fo.warnOnce(logger, "infra", "entry-failover: clash API недостижим/не-200 ("+why+") — счётчик деградации заморожен, вход не трогаю (отказ канала наблюдения ≠ смерть входа)")
+		fo.hy2Green = 0 // streak «3 подряд» рвётся любой не-зелёной пробой
 		return
 	}
 	if verdict == entryProbeAlive {
@@ -209,8 +218,11 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.hy2Green++
 			if fo.hy2Green >= fallbackRecoverStreak {
 				if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err != nil {
-					fo.hy2Green = 0 // повтор на следующих зелёных
+					fo.hy2Green = 0                          // повтор на следующих зелёных
+					fo.fallbackMode = d.fallbackDetectMode() // десинхрон-гвард
 				} else {
+					d.singboxStartedAt = d.entryNow()
+					d.markSelfToggle()
 					fo.hy2Green = 0
 					fo.fallbackMode = fallbackModeHy2
 					fo.clearWarn("reality-active")
@@ -233,15 +245,22 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	// сначала reality-TCP; кольцо — только если и он мёртв.
 	if fo.fallbackMode == fallbackModeReality {
 		// кольцо приостановлено в reality-режиме: возврат на hy2 — только
-		// через зелёные пробы (Alive-ветка)
-		fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2)")
+		// через 3 зелёных пробы ПОДРЯД (мёртвая проба рвёт streak — защита
+		// от осцилляции transport↔transport на флапающем UDP-пути)
+		fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2 ПОДРЯД)")
 		fo.fails = 0
+		fo.hy2Green = 0
 		return
 	}
 	if fo.fallbackUsable {
 		if fv, fwhy := d.fallbackProbe(fo); fv == fallbackAlive {
 			switchErr := d.fallbackTransportSwitch(logger, fallbackModeReality)
 			if switchErr == nil {
+				// Контракт кольца (поле-приёмка 11.11): свежий startedAt +
+				// 30s markSelfToggle — иначе flapSelfHeal в окне прогрева
+				// примет Proxy0-вниз за «веб-тумблер» и заглушит туннель.
+				d.singboxStartedAt = d.entryNow()
+				d.markSelfToggle()
 				fo.fallbackMode = fallbackModeReality
 				fo.fails = 0
 				fo.clearWarn("degraded")
@@ -250,6 +269,10 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				return
 			}
 			fo.warnOnce(logger, "fbfail", "entry-failover: переключение на reality не удалось ("+switchErr.Error()+") — обычный кольцевой свитч")
+			// Десинхрон-гвард (state-machine ревью): рестарт упал + откат упал
+			// → mode может не соответствовать правилам; сверяем с живым конфигом
+			fo.fallbackMode = d.fallbackDetectMode()
+			fo.hy2Green = 0
 		} else if fv == fallbackOff {
 			fo.fallbackUsable = false // outbound не настроен — фича off навсегда (до рестарта процесса)
 		} else {

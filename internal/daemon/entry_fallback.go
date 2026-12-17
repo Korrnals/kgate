@@ -119,24 +119,35 @@ func (d *Daemon) fallbackProbe(fo *entryFOState) (fallbackProbeVerdict, string) 
 	return fallbackInfra, lastErr.Error()
 }
 
-// repointOutbound — перепонтирование правил маршрута между транспортами:
-// токен `"outbound": "<from>"` → `"<to>"` (SED-семантика по токену,
-// атомарная запись .new+rename — паттерн entryRewriteServer). Форма с ключом
-// "outbound" не матчит собственный "tag" аутбаунда. Возвращает число замен.
+// repointOutbound — перепонтирование транспорта: токены `"outbound": "<from>"`
+// (правила) И `"final": "<from>"` → to, одной атомарной записью (паттерн
+// entryRewriteServer). final обязателен: в tun-режиме конфиг-регенератор
+// каждый тик перестраивает матрицу правил из tunnelTag=final — репонт правил
+// без финала откатывается тем же тиком (security-ревью 0ceb40b P1, поле
+// 17.12). Форма с ключами "outbound"/"final" не матчит собственный "tag"
+// аутбаунда. Возвращает суммарное число замен.
 func (d *Daemon) repointOutbound(from, to string) (int, error) {
 	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
 		return 0, fmt.Errorf("живой конфиг %s: %w", d.cfg.Daemon.SingBoxConfig, err)
 	}
-	re, err := regexp.Compile(`"outbound"\s*:\s*"` + regexp.QuoteMeta(from) + `"`)
-	if err != nil {
-		return 0, err
+	pOut := regexp.MustCompile(`"outbound"\s*:\s*"` + regexp.QuoteMeta(from) + `"`)
+	pFin := regexp.MustCompile(`"final"\s*:\s*"` + regexp.QuoteMeta(from) + `"`)
+	tOut := regexp.MustCompile(`"outbound"\s*:\s*"` + regexp.QuoteMeta(to) + `"`)
+	tFin := regexp.MustCompile(`"final"\s*:\s*"` + regexp.QuoteMeta(to) + `"`)
+	nOut := len(pOut.FindAll(b, -1))
+	nFin := len(pFin.FindAll(b, -1))
+	if nOut+nFin == 0 {
+		// Уже на цели (повторный свитч/возврат после неуспешного отката) —
+		// идемпотентный no-op успех: правила и так указывают куда надо
+		// (state-machine ревью 0ceb40b P2-десинхрон).
+		if len(tOut.FindAll(b, -1))+len(tFin.FindAll(b, -1)) > 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("в живом конфиге нет токенов outbound/final: %q — форма конфига не распознана, правка отменена (fail-loud)", from)
 	}
-	n := len(re.FindAll(b, -1))
-	if n == 0 {
-		return 0, fmt.Errorf("в живом конфиге нет токена \"outbound\": %q — форма конфига не распознана, правка отменена (fail-loud)", from)
-	}
-	nb := re.ReplaceAll(b, []byte(`"outbound": "`+to+`"`))
+	nb := pOut.ReplaceAll(b, []byte(`"outbound": "`+to+`"`))
+	nb = pFin.ReplaceAll(nb, []byte(`"final": "`+to+`"`))
 	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
 	if err := os.WriteFile(tmp, nb, 0600); err != nil {
 		return 0, fmt.Errorf("запись %s: %w", tmp, err)
@@ -145,7 +156,7 @@ func (d *Daemon) repointOutbound(from, to string) (int, error) {
 		os.Remove(tmp)
 		return 0, fmt.Errorf("подмена конфига: %w", err)
 	}
-	return n, nil
+	return nOut + nFin, nil
 }
 
 // fallbackTransportSwitch — перепонтировать правила на транспорт to +
@@ -179,7 +190,7 @@ func (d *Daemon) fallbackDetectMode() string {
 	}
 	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err == nil {
-		re := regexp.MustCompile(`"outbound"\s*:\s*"` + fallbackOutbound + `"`)
+		re := regexp.MustCompile(`"(outbound|final)"\s*:\s*"` + fallbackOutbound + `"`)
 		if len(re.FindAll(b, -1)) > 0 {
 			return fallbackModeReality
 		}
