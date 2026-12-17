@@ -87,9 +87,11 @@ type entryFOState struct {
 	probeEP    string          // закешированный отвечающий bind clash API ("" = нет — перебор с начала списка)
 	warned     map[string]bool // log-once per состояние (паттерн pinWarned)
 	// Fallback-слой (entry_fallback.go): активный транспорт правил + возврат.
-	fallbackMode   string // hy2 | reality — куда указывают правила (детект на бут)
-	fallbackUsable bool   // reality-out настроен (false после первого 404 пробы)
-	hy2Green       int    // зелёных проб hy2 подряд в reality-режиме (возврат по streak)
+	fallbackMode      string // hy2 | reality — куда указывают правила (детект на бут)
+	fallbackUsable    bool   // reality-out настроен (false после первого 404 пробы; re-arm — re-probe)
+	hy2Green          int    // зелёных проб hy2 подряд в reality-режиме (возврат по streak)
+	realityRed        int    // красных проб reality подряд в reality-режиме (смерть фолбэка → возврат)
+	fallbackLatchTick bool   // latch-режим: периодический re-probe reality-out
 }
 
 func (s *entryFOState) warnOnce(logger func(string), key, msg string) {
@@ -232,7 +234,17 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		}
 		return
 	}
-	fo.fails++ // entryProbeDead: probe-protocol отказ (данные 200-ответа) — считается в порог
+	fo.fails++ // entryProbeDead: отказ delay-теста — считается в порог
+	// 404-latch re-probe (devil's advocate P2): оператор армировал
+	// reality-out при живом демоне — latch снимается по появлению Alive,
+	// рестарт демона не требуется.
+	if !fo.fallbackUsable && fo.fallbackLatchTick && fo.fails%10 == 0 {
+		if fv, _ := d.fallbackProbe(fo); fv == fallbackAlive {
+			fo.fallbackUsable = true
+			fo.fallbackLatchTick = false
+			logger("entry-failover: reality-out появился в конфиге и жив — fallback-слой перевооружён")
+		}
+	}
 	if fo.fails < entryFailThreshold {
 		return // количественный порог не набран — единичные флапы молчат
 	}
@@ -244,16 +256,44 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	// Fallback-уровень (поле 17.12): полный UDP-блок делает кольцо впустую —
 	// сначала reality-TCP; кольцо — только если и он мёртв.
 	if fo.fallbackMode == fallbackModeReality {
-		// кольцо приостановлено в reality-режиме: возврат на hy2 — только
-		// через 3 зелёных пробы ПОДРЯД (мёртвая проба рвёт streak — защита
-		// от осцилляции transport↔transport на флапающем UDP-пути)
-		fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2 ПОДРЯД)")
-		fo.fails = 0
-		fo.hy2Green = 0
+		// Кольцо приостановлено, но САМ reality под наблюдением: его смерть
+		// (3 подряд) возвращает hy2-кольцо к жизни (возврат с reality —
+		// поле-решение: без этого система замирает на мёртвом TCP навсегда).
+		fv, fwhy := d.fallbackProbe(fo)
+		switch fv {
+		case fallbackAlive:
+			fo.realityRed = 0
+			fo.warnOnce(logger, "reality-active", "entry-failover: hy2-вход деградировал при активном reality-fallback — кольцо приостановлено (возврат по "+fmt.Sprint(fallbackRecoverStreak)+" зелёным пробам hy2 ПОДРЯД или "+fmt.Sprint(entryFailThreshold)+" красным reality)")
+			fo.fails = 0
+			fo.hy2Green = 0
+		case fallbackOff:
+			fo.realityRed = 0
+			fo.fails = 0
+			fo.hy2Green = 0
+		default: // fallbackDead / fallbackInfra
+			fo.realityRed++
+			if fo.realityRed >= entryFailThreshold {
+				logger("entry-failover: reality-fallback умер (" + fwhy + ", " + fmt.Sprint(fo.realityRed) + " подряд) → возврат на hy2-кольцо (входы перепробуются заново)")
+				fo.realityRed = 0
+				if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err == nil {
+					d.singboxStartedAt = d.entryNow()
+					d.markSelfToggle()
+					fo.fallbackMode = fallbackModeHy2
+					fo.hy2Green = 0
+					fo.clearWarn("reality-active")
+					return
+				}
+				logger("entry-failover: возврат на hy2 не удался — повтор на следующем тике")
+				return
+			}
+			fo.fails = 0
+			fo.hy2Green = 0
+		}
 		return
 	}
 	if fo.fallbackUsable {
 		if fv, fwhy := d.fallbackProbe(fo); fv == fallbackAlive {
+			fo.clearWarn("fbdead") // ре-вооружение: следующая смерть reality логируется заново
 			switchErr := d.fallbackTransportSwitch(logger, fallbackModeReality)
 			if switchErr == nil {
 				// Контракт кольца (поле-приёмка 11.11): свежий startedAt +
@@ -274,7 +314,8 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.fallbackMode = d.fallbackDetectMode()
 			fo.hy2Green = 0
 		} else if fv == fallbackOff {
-			fo.fallbackUsable = false // outbound не настроен — фича off навсегда (до рестарта процесса)
+			fo.fallbackUsable = false // latch: фича off (ре-арминг — re-probe ниже, раз в 10 деградаций)
+			fo.fallbackLatchTick = true
 		} else {
 			fo.warnOnce(logger, "fbdead", "entry-failover: reality-fallback не проходим ("+fwhy+") — обычный кольцевой свитч")
 		}

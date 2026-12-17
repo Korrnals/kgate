@@ -354,17 +354,21 @@ func TestFallback_RestartFail_RollbackKeepsConsistency(t *testing.T) {
 		h.step(d)
 	}
 	restartErr = false
-	// правила остаются на hy2-out (repoint откатился) — сокет-гвард:
-	if strings.Count(mustRead(t, h.cfgPath), `"outbound": "reality-out"`) != 1 {
-		// откат мог не сработать (двойной отказ) — тогда mode обязан
-		// пере-детектиться в reality; проверяем консистентность, не форму
+	// Рестарт упал → откат перепонтирования вернул правила на hy2-out
+	// (desync-гвард пере-детектит mode из живого конфига).
+	if got := strings.Count(mustRead(t, h.cfgPath), `"outbound": "reality-out"`); got != 0 {
+		// двойной отказ (рестарт+откат) — mode обязан пере-детектиться в
+		// reality по живому конфигу; проверяем консистентность, не форму
 		if !h.logs.has("ОТКАТ перепонтирования не удался") {
-			t.Fatal("рестарт упал, но ни отката, ни громкого лога отката нет")
+			t.Fatal("двойной отказ без громкого лога неудавшегося отката")
+		}
+		if d.entryFOState().fallbackMode != fallbackModeReality {
+			t.Fatalf("mode = %s, хочу reality (правила остались на reality)", d.entryFOState().fallbackMode)
 		}
 		return
 	}
 	if d.entryFOState().fallbackMode != fallbackModeHy2 {
-		t.Fatalf("mode = %s, хочу hy2 (правила на hy2-out)", d.entryFOState().fallbackMode)
+		t.Fatalf("mode = %s, хочу hy2 (правила откатились на hy2-out)", d.entryFOState().fallbackMode)
 	}
 }
 
@@ -435,5 +439,66 @@ func TestFallbackDetectMode_Table(t *testing.T) {
 				t.Fatalf("mode = %s, хочу %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestFallback_RealityDeath_BackToRing — devil's advocate: в reality-режиме
+// умер сам reality (3 красных подряд) → возврат на hy2-кольцо, которое
+// продолжает пробовать входы (без этого система замирает на мёртвом TCP).
+func TestFallback_RealityDeath_BackToRing(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, nil) // hy2 503, reality жив → фолбэк
+	for i := 0; i < 4; i++ {
+		h.step(d)
+	}
+	if countOutboundRefs(t, h.cfgPath, "reality-out") == 0 {
+		t.Fatal("precondition: фолбэк не включился")
+	}
+	// reality умер (504), hy2 всё ещё 503: 3 красных reality → возврат на
+	// hy2-кольцо → кольцо свитчит вход на 203.0.113.20
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return http.StatusGatewayTimeout, []byte(`{"message":"Timeout"}`), nil
+	})
+	h.advance(d, 3*time.Minute)
+	for i := 0; i < 12; i++ {
+		h.step(d)
+		t.Logf("step %d: mode=%s server=%s fails=%d hy2Green=%d", i, d.entryFOState().fallbackMode, entryServer(t, h.cfgPath), d.entryFOState().fails, d.entryFOState().hy2Green)
+	}
+	if d.entryFOState().fallbackMode != fallbackModeHy2 {
+		t.Fatalf("mode = %s, хочу hy2 (reality умер — кольцо возвращено)", d.entryFOState().fallbackMode)
+	}
+	if got := entryServer(t, h.cfgPath); got != "203.0.113.20" {
+		t.Fatalf("кольцо после возврата не переключило вход: server = %s", got)
+	}
+}
+
+// TestFallback_Latch404_ReArms — devil's advocate P2: latch 404 снимается
+// по появлению живого reality-out БЕЗ рестарта демона.
+func TestFallback_Latch404_ReArms(t *testing.T) {
+	d, h := fallbackDriver(t, "198.51.100.10", "198.51.100.10", "203.0.113.20")
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		return http.StatusNotFound, []byte(`{"message":"Resource not found"}`), nil
+	})
+	for i := 0; i < 6; i++ {
+		h.step(d)
+	}
+	if d.entryFOState().fallbackUsable {
+		t.Fatal("precondition: latch не сработал")
+	}
+	// оператор армировал reality-out: 404 → живой delay
+	scriptFallbackProbe(d, nil, func() (int, []byte, error) {
+		if d.entryFOState().fails%10 == 0 {
+			return http.StatusOK, []byte(`{"delay":77}`), nil
+		}
+		return http.StatusNotFound, []byte(`{"message":"Resource not found"}`), nil
+	})
+	for i := 0; i < 24; i++ { // ждём re-probe окно (fails%10==0)
+		h.step(d)
+	}
+	if !d.entryFOState().fallbackUsable {
+		t.Fatal("latch не снялся после армирования reality-out")
+	}
+	if !h.logs.has("fallback-слой перевооружён") {
+		t.Fatal("нет громкого лога перевооружения")
 	}
 }
