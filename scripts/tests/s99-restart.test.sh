@@ -23,8 +23,9 @@
 #     s2 переиспользованный живой pid (другой starttime) / s3 живой держатель
 #     (совпал pid+starttime) → refused / s4 чужой boot_id → steal / s5 текущий
 #     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
-#     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip).
-#     ИТОГО 21 исполняемый кейс (c10 — одна логическая единица с двумя
+#     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip) /
+#     s8 инвертированный self-тест (живой pid в pid-листе → self-check роняет).
+#     ИТОГО 22 исполняемых кейса (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
@@ -47,9 +48,13 @@ fi
 
 T=$(mktemp -d)
 FAKE_PIDS=""
-cleanup() {
-  # строго по своему списку pid'ов + служебный файл serve.pids (дети
-  # serve-скриптов): никаких машинных pkill по comm (изоляция прогонов)
+# drain_pids — снять свои фейки и ДРЕНИРОВАТЬ оба pid-листа (дети serve-
+# скриптов + ребёнок движка); БЕЗ rm: порядок дренаж→self-check→purge
+# пинен маркерами order:1..4 (каскад wave-7 п.1: прежний cleanup делал
+# rm -rf $T ДО self-check — guard читал несуществующий файл и был вакуумным)
+drain_pids() {
+  # строго по своему списку pid'ов + pid-листы: никаких машинных pkill по
+  # comm (изоляция прогонов)
   for p in $FAKE_PIDS; do
     kill -9 "$p" 2>/dev/null || true
   done
@@ -58,9 +63,20 @@ cleanup() {
       while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$PF"
     fi
   done
+}
+
+# snapshot_pids — копия pid-листов ДО дренажа: self-check сверяет ИМЕННО
+# отслеженных детей (снапшот переживает дренаж и purge)
+snapshot_pids() {
+  cp "$T/serve.pids" "$T/serve.pids.snap" 2>/dev/null || : > "$T/serve.pids.snap"
+  cp "$T/engine.pids" "$T/engine.pids.snap" 2>/dev/null || : > "$T/engine.pids.snap"
+}
+
+# purge_tmp — финальное удаление песочницы (только после self-check)
+purge_tmp() {
   rm -rf "$T"
 }
-trap cleanup EXIT
+trap 'drain_pids; purge_tmp' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "ok: $*"; }
 S99=examples/S99kgate
@@ -98,6 +114,14 @@ grep -q 'acquire_lock' "$S99" || fail "нет guard от параллельны�
 grep -q '^publish_lock()' "$S99" || fail "нет publish_lock (атомарная ln-публикация содержимого lock)"
 grep -q 'НЕ удалось создать lock' "$S99" || fail "нет честного publish-вердикта «НЕ удалось создать lock» (root-зазор s7: ветка верифицируется только чтением кода)"
 grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail "нет честного publish-вердикта «НЕ удалось перепубликовать lock» (root-зазор s7)"
+# порядок финальной секции харнеса: snapshot -> drain -> self-check -> purge
+# (каскад wave-7 п.2b: rm до self-check делал guard вакуумным)
+SELF_H="$0"
+L1=$(grep -n 'order:1 snapshot' "$SELF_H" | cut -d: -f1 | head -1)
+L2=$(grep -n 'order:2 drain' "$SELF_H" | cut -d: -f1 | head -1)
+L3=$(grep -n 'order:3 self-check' "$SELF_H" | cut -d: -f1 | head -1)
+L4=$(grep -n 'order:4 purge' "$SELF_H" | cut -d: -f1 | head -1)
+[ -n "$L1" ] && [ -n "$L2" ] && [ -n "$L3" ] && [ -n "$L4" ]   && [ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ]   || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
 grep -q 'random/boot_id' "$S99" || fail "нет boot_id в identity lock (класс «тот же pid+starttime после ребута»)" 
 grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
   || fail "нет реентрантности lock для restart (--inner, не env)"
@@ -518,19 +542,60 @@ else
   ok "s7: publish-failed → честный отказ (место/ROFS/права), не «параллельная»"
 fi
 
-# self-check: после cleanup не должно остаться НИ ОДНОГО отслеженного sleep
-# (рассинхрон writer/reader serve.pids ловим навсегда, а не по утечкам на машине)
+# self-check: после дренажа не должно остаться НИ ОДНОГО отслеженного sleep
+# (рассинхрон writer/дренаж ловим навсегда, а не по утечкам на машине).
+# Читает СНАПШОТ pid-листов (снят до дренажа); зомби = мёртв (State:Z, по
+# образцу proc_alive S99); репент-окно ограничено 3с — иначе ложный RED.
 self_check_no_tracked_sleep() {
-  if [ -f "$T/serve.pids" ]; then
-    while read -r sp; do
-      if kill -0 "$sp" 2>/dev/null && grep -qs 'sleep' "/proc/$sp/comm" 2>/dev/null; then
-        echo "FAIL: self-check — выжил отслеженный sleep $sp (рассинхрон writer/reader serve.pids)" >&2
-        exit 1
-      fi
-    done < "$T/serve.pids"
+  waited=0
+  while :; do
+    ALIVE=""
+    for PF in "$T/serve.pids.snap" "$T/engine.pids.snap"; do
+      [ -f "$PF" ] || continue
+      while read -r sp; do
+        [ -n "$sp" ] || continue
+        if [ -d "/proc/$sp" ] && ! grep -qs '^State:.*Z' "/proc/$sp/status" 2>/dev/null; then
+          if grep -qs 'sleep' "/proc/$sp/comm" 2>/dev/null; then
+            ALIVE="$ALIVE $sp"
+          fi
+        fi
+      done < "$PF"
+    done
+    [ -z "$ALIVE" ] && break
+    [ "$waited" -ge 15 ] && break   # 15 x 0.2s = 3s bounded reap
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  if [ -n "$ALIVE" ]; then
+    echo "FAIL: self-check — выжили отслеженные sleep:$ALIVE (рассинхрон writer/дренажа)" >&2
+    exit 1
   fi
 }
-cleanup
+
+# --- s8 (инвертированный self-тест, каскад wave-7 п.2a): ЖИВОЙ pid в
+# СНАПШОТЕ pid-листа → self_check обязан уронить прогон (exit 1).
+# Дренаж в кейс не вызывается (он честно убил бы подложенный pid — и проверка
+# стала бы вакуумной); subject — сам guard против снапшота. Трио в ПОДСЕЛЛЕ —
+# exit 1 читается как rc, харнес продолжается.
+sleep 30 & F8=$!
+FAKE_PIDS="$FAKE_PIDS $F8"
+( snapshot_pids
+  echo "$F8" >> "$T/serve.pids.snap"   # живой «выживший» в снапшоте
+  self_check_no_tracked_sleep          # обязан exit 1
+) && RC8=0 || RC8=$?
+[ "$RC8" -ne 0 ] || fail "s8: живой sleep в снапшоте должен ронять self-check (вакуумный guard)"
+ok "s8: инвертированный self-тест — живой pid в снапшоте → exit 1"
+kill -9 "$F8" 2>/dev/null || true
+
+# порядок финальной секции пинен маркерами (каскад wave-7 п.2b):
+# snapshot -> drain -> self-check -> purge (никогда не rm ДО проверки)
+# order:1 snapshot
+snapshot_pids
+# order:2 drain
+drain_pids
+# order:3 self-check
 self_check_no_tracked_sleep
+# order:4 purge
+purge_tmp
 
 echo "ВСЕ ТЕСТЫ S99kgate ПРОШЛИ"
