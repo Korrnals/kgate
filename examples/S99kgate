@@ -78,6 +78,9 @@ BID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \t\n\r')
 # либо отсутствующий lock, либо готовую строку). Пишем в уникальный tmp,
 # затем ln: жёсткая ссылка создаётся ТОЛЬКО если $LOCK ещё нет —
 # эксклюзивность сохранена (mv здесь нельзя — он молча перезаписал бы чужой).
+# Коды: 0 = опубликовали; 2 = занято ($LOCK существует); 1 = ОШИБКА
+# публикации (нет места/ROFS/фс без жёстких ссылок, напр. vfat-USB) —
+# вызывающий различает «занято» и «не смогли» (каскад wave-5 п.2).
 publish_lock() {
   printf '%s %s %s\n' "$$" "$(starttime_of $$)" "$BID" > "$LOCK.$$.new" 2>/dev/null \
     || { rm -f "$LOCK.$$.new"; return 1; }
@@ -86,7 +89,10 @@ publish_lock() {
     return 0
   fi
   rm -f "$LOCK.$$.new"
-  return 1
+  if [ -e "$LOCK" ]; then
+    return 2   # занято — честная ветка «параллельная инвокация»
+  fi
+  return 1     # публикатор не смог — честная ветка «publish failed»
 }
 
 # acquire_lock — guard от параллельных инвокаций start/stop/restart (две
@@ -107,38 +113,64 @@ publish_lock() {
 # каждый steal умирал в «занят», запирая start/stop/restart навсегда).
 acquire_lock() {
   [ "$INNER" = "1" ] && return 0
-  if publish_lock; then
+  publish_lock
+  RC=$?
+  if [ "$RC" = "0" ]; then
     trap 'rm -f "$LOCK" "$LOCK".*.broken "$LOCK".*.new' EXIT
     return 0
+  fi
+  if [ "$RC" = "1" ]; then
+    # каскад wave-5 п.2: НЕ «занято» — публикатор не смог (ROFS/место/нет
+    # hardlink); отличать честно, а не маскировать под «параллельную»
+    echo "kgate: НЕ удалось создать lock $LOCK (место/ROFS/фс без hardlink) — инвокация отменена" >&2
+    exit 1
   fi
   LP=""; LSTART=""; LBID=""
   read -r LP LSTART LBID < "$LOCK" 2>/dev/null || true   # rc≠0 при EOF без \n — переменные уже прочитаны
   case "$LP" in ''|*[!0-9]*) LP="" ;; esac
   if [ -n "$LP" ] && [ -n "$LSTART" ] && proc_alive "$LP" \
      && [ "$(starttime_of "$LP")" = "$LSTART" ] \
-     && { [ -z "$LBID" ] || [ -z "$BID" ] || [ "$LBID" = "$BID" ]; }; then
+     && [ "$LBID" = "$BID" ]; then
     echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK, держатель pid $LP)" >&2
     exit 1
   fi
   # стеклянный (держатель мёртв), переиспользованный (starttime/boot_id
-  # другие) или мусор — вскрываем атомарно
+  # другие), legacy 2-полевой (пустой LBID = стекло: новый издатель всегда
+  # пишет 3 поля, "nobootid" гарантирован — каскад wave-5 п.5) или мусор —
+  # вскрываем атомарно
   if mv "$LOCK" "$LOCK.$$.broken" 2>/dev/null; then
     BP=""; BST=""; BBID=""
     read -r BP BST BBID < "$LOCK.$$.broken" 2>/dev/null || true
     if [ "$BP" != "$LP" ] || [ "$BST" != "$LSTART" ]; then
-      # унесён НЕ тот файл, что мы прочли — чужая свежая публикация, вернём
-      mv -f "$LOCK.$$.broken" "$LOCK" 2>/dev/null
-      echo "kgate: lock $LOCK перехвачен другой инвокацией — повторите команду" >&2
+      # унесён НЕ тот файл, что мы прочли — чужая свежая публикация; вернём
+      # атомарно (ln фейлится на существующем — каскад wave-5 п.3)
+      if ln "$LOCK.$$.broken" "$LOCK" 2>/dev/null; then
+        echo "kgate: lock $LOCK перехвачен другой инвокацией — повторите команду" >&2
+        exit 1
+      fi
+      rm -f "$LOCK.$$.broken"
+      echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK занят)" >&2
       exit 1
     fi
-    if publish_lock; then
+    publish_lock
+    RC=$?
+    if [ "$RC" = "0" ]; then
       trap 'rm -f "$LOCK" "$LOCK".*.broken "$LOCK".*.new' EXIT   # (b) до сравнения
-      rm -f "$LOCK".*.broken   # обломки прошлых обрывов питания — наш ход
+      rm -f "$LOCK".*.broken   # (b) обломки прошлых обрывов питания — наш ход
       read -r RL _ < "$LOCK" 2>/dev/null || RL=""              # (a) только PID-часть
       if [ "$RL" = "$$" ]; then
         return 0
       fi
       rm -f "$LOCK"   # (b) неудачная ветка чистит свой lock
+    else
+      rm -f "$LOCK.$$.broken"   # каскад wave-5 п.2: trap не вооружён —
+                                # обломок снимаем сами, не оставляем в /opt/var/run
+      if [ "$RC" = "2" ]; then
+        echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK занят)" >&2
+      else
+        echo "kgate: НЕ удалось перепубликовать lock $LOCK (место/ROFS/фс без hardlink) — инвокация отменена" >&2
+      fi
+      exit 1
     fi
   fi
   echo "kgate: параллельная инвокация $0 уже идёт (lock $LOCK занят)" >&2

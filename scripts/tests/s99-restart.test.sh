@@ -21,20 +21,38 @@
 #     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
 #     с движком (TERM-игнорирующий супервизор) / s1 стеклянный lock /
 #     s2 переиспользованный живой pid (другой starttime) / s3 живой держатель
-#     (совпал pid+starttime) → refused.
+#     (совпал pid+starttime) → refused / s4 чужой boot_id → steal / s5 текущий
+#     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло).
+#     ИТОГО 20 исполняемых кейсов (c10 — одна логическая единица с двумя
+#     ветками вердикта: успех эскалации и честный FAILED).
 #
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
 # (путей /opt/sbin нет) — их канон покрыт TestS99SafetyHook.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
+
+# сериализация прогонов (каскад wave-5 P2-1d): два параллельных харнеса
+# делят /tmp-фикстуры и comm-имена — flock держит очередь; на хостах без
+# flock — деградация с WARN (гонка возможна, об изоляции честно)
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/tmp/kgate-harness.lock
+  flock -x 9 || echo "WARN: flock не взят — параллельный прогон возможен" >&2
+else
+  echo "WARN: flock недоступен — параллельные прогоны харнеса могут мешать друг другу" >&2
+fi
+
 T=$(mktemp -d)
 FAKE_PIDS=""
 cleanup() {
-  kill $FAKE_PIDS 2>/dev/null || true
-  pkill -9 -x kgate 2>/dev/null || true      # comm-фейки песочницы
-  pkill -9 -x sing-box 2>/dev/null || true   # фейк-движок эскалации
-  pkill -9 -f '^sleep 60$' 2>/dev/null || true  # сироты serve-скриптов
+  # строго по своему списку pid'ов + служебный файл serve.pid (дети
+  # serve-скриптов): никаких машинных pkill по comm (каскад wave-5 P2-1a)
+  for p in $FAKE_PIDS; do
+    kill -9 "$p" 2>/dev/null || true
+  done
+  if [ -f "$T/serve.pid" ]; then
+    kill -9 "$(cat "$T/serve.pid" 2>/dev/null)" 2>/dev/null || true
+  fi
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -72,6 +90,8 @@ grep -q 'tail -c +$((SIZE0+1))' "$S99" \
 grep -q "case \"\$OLDPID\" in ''|\*\[!0-9\]\*)" "$S99" \
   || fail "нет валидации OLDPID (kill по содержимому pidfile)"
 grep -q 'acquire_lock' "$S99" || fail "нет guard от параллельных инвокаций"
+grep -q '^publish_lock()' "$S99" || fail "нет publish_lock (атомарная ln-публикация содержимого lock)"
+grep -q 'random/boot_id' "$S99" || fail "нет boot_id в identity lock (класс «тот же pid+starttime после ребута»)" 
 grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
   || fail "нет реентрантности lock для restart (--inner, не env)"
 # pidfile снимается только после вердикта (QA): в stop нет rm до verify-цикла
@@ -91,14 +111,25 @@ chmod +x "$T/kgate"
 # причинность — строка появляется изнутри бута фейк-демона, а не абсолютной
 # осью харнеса; каждый exec демона сам кладёт свой маркер в своё окно).
 # bg_line остаётся только для ПОСТОРОННИХ писателей (шум, усечение).
+# Хвостовой сон serve-скрипта — отслеживаемый ребёнок: pid в serve.pid,
+# TERM-обработчик убивает его — сирот нет; cleanup/kill_fake снимают точный
+# pid (каскад wave-5 P2-1a: никаких машинных pkill между кейсами).
+TRACK='sleep 60 & CP=$!; printf %s\\n "$CP" > "'"$T"'/serve.pid"; wait "$CP"'
 write_serve() { # $1 = маркер-строка; $2 = задержка маркера после exec (сек)
-  printf '#!/bin/sh\nsleep %s\necho "%s" >> "%s"\nsleep 60\n' "${2:-0.5}" "$1" "$T/boot.log" > "$T/serve"
+  printf '#!/bin/sh\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
 }
-write_serve_plain() { # $1 = тело без маркера (die/no-marker сценарии)
-  printf '#!/bin/sh\n%s\n' "$1" > "$T/serve"
+write_serve_plain() { # $1 = тело без маркера (die/no-marker сценарии; хвост = tracked child)
+  printf '#!/bin/sh\n%s\n%s\n' "$1" "$TRACK" > "$T/serve"
 }
 write_serve_hang() { # $1 = маркер; $2 = задержка; TERM-игнор (эскалация c10)
-  printf '#!/bin/sh\ntrap "" TERM\nsleep %s\necho "%s" >> "%s"\nsleep 60\n' "${2:-0.5}" "$1" "$T/boot.log" > "$T/serve"
+  printf '#!/bin/sh\ntrap "" TERM\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
+}
+kill_fake() { # точечное снятие СВОИХ фейков: список pid + serve-ребёнок
+  for p in $FAKE_PIDS; do kill -9 "$p" 2>/dev/null || true; done
+  if [ -f "$T/serve.pid" ]; then
+    kill -9 "$(cat "$T/serve.pid" 2>/dev/null)" 2>/dev/null || true
+    rm -f "$T/serve.pid"
+  fi
 }
 bg_line() { # $1 = delay; $2 = строка в boot.log (ПОСТОРОННИЙ писатель: шум)
   ( sleep "$1"; printf '%s\n' "$2" >> "$T/boot.log" ) &
@@ -137,14 +168,30 @@ EOF
 run() { # запуск в CWD песочницы (sh ищет ./serve); PATH — shim killall
   ( cd "$T" && PATH="$T/bin:$PATH" "$T/S99sandbox" "$@" 2>&1 )
 }
-clean_state() { # граница сценариев: гасим демона/сироты предыдущего кейса
-  pkill -9 -x kgate 2>/dev/null || true
-  pkill -9 -f '^sleep 60$' 2>/dev/null || true
+clean_state() { # граница сценариев: гасим ТОЛЬКО своих фейков по pid-списку
+  kill_fake
   rm -f "$T/kgate.pid"
+}
+assert_no_kgate() { # $1 = метка кейса: граница кейса обязана быть чистой
+  if [ -n "$(pidof kgate 2>/dev/null)" ]; then
+    echo "FAIL($1): граница кейса грязная — жив kgate:" >&2
+    ps -ef | grep -a "[k]gate" >&2 || true
+    fail "$1: pidof kgate не пуст на входе в кейс"
+  fi
+}
+hstarttime_of() { # копия starttime_of из S99kgate — для подготовки фикстур
+  sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+hbootid() { # та же нормализация boot_id, что в скрипте (fallback nobootid симметричен)
+  B=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \t\n\r')
+  [ -n "$B" ] || B="nobootid"
+  echo "$B"
 }
 
 # --- c1: start verified (живой pid с comm=kgate + маркер в приросте) ---
 # ТАЙМИНГ: маркер пишется serve-скриптом через +0.5s ПОСЛЕ exec демона
+assert_no_kgate "c1"
+
 # (~1.55s абс.) — база SIZE0 снимается раньше (~1.05s), на роутере то же
 # по построению (демон ещё не exec'd, когда снята база)
 write_serve "$M1"
@@ -192,11 +239,13 @@ OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -ne 0 ] || fail "c3: живой pid без boot-маркера должен дать rc!=0"
 echo "$OUT" | grep -q "boot-маркер не появился" || fail "c3: нет вердикта про маркер: $OUT"
 echo "$OUT" | grep -q "процесс снят" || fail "c3: деструктивный таймаут должен быть честно назван: $OUT"
-pkill -9 -x kgate 2>/dev/null || true      # timeout-ветка снимает killall'ом; на хосте без killall — добиваем
-pkill -9 -f '^sleep 60$' 2>/dev/null || true  # сирота serve-скрипта
+kill_fake   # timeout-ветка снимает killall'ом; добиваем точным pid (свой список)
+assert_no_kgate "c3"
 ok "c3: жив без маркера → честный отказ по таймауту (процесс снят)"
 
 # --- c4: stop verified dead (pidfile-kill по живому comm=kgate) ---
+
+assert_no_kgate "c4"
 write_serve "$M1"
 mk_sandbox
 OUT=$(run start) || fail "c4: первичный старт: $OUT"
@@ -211,6 +260,8 @@ ok "c4: stop верифицирован (pidfile вычищен, pidof пуст)
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
+
+assert_no_kgate "c5"
 write_serve "$M1"
 mk_sandbox
 OUT=$(run start) || fail "c5: первичный старт: $OUT"
@@ -230,23 +281,31 @@ ok "c5: restart e2e верифицирован (pid $PID_A → $PID_B, boot-ст
 # --- c6: фолбэк-маркер «принял стек» (конфиг без dns-manage) ---
 clean_state   # c5 оставил живого демона (PID_B)
 write_serve "$M2"   # ТОЛЬКО фолбэк-строка, основного маркера нет
+assert_no_kgate "c6"
+
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c6: фолбэк-маркер должен подтверждать старт: $OUT"
 echo "$OUT" | grep -q "verified: pid" || fail "c6: нет верифицированного рапорта: $OUT"
+FAKE_PIDS="$FAKE_PIDS $(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')"
+kill_fake   # гасим своего: c7 начинает с чистой границы
 ok "c6: фолбэк-ветка «принял стек» → start verified"
 
 # --- c7: шум в tail после базы не ломает верификацию (tail-окно P1) ---
 clean_state   # c6 оставил живого демона
+assert_no_kgate "c7"
 write_serve "$M1"
 mk_sandbox
 bg_line 1.2 "noise A"
 bg_line 1.2 "noise B"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c7: шум между базой и маркером не должен ломать старт: $OUT"
+FAKE_PIDS="$FAKE_PIDS $(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')"
+kill_fake   # гасим своего: c8 начинает с чистой границы
 ok "c7: tail-окно — шум после SIZE0 не мешает верификации"
 
 # --- c8: усечение boot.log посреди окна → re-baseline (детерминированно):
 clean_state   # c7 оставил живого демона
+assert_no_kgate "c8"
 # база = 40Б прекуза; усечение на 1.2s видится пиком #2 (2.05s: CUR 0<SIZE0 →
 # SIZE0=0); маркер serve-скрипта УМЫШЛЕННО поздний (+1.5s после exec ≈ 2.55s)
 # — попадает УЖЕ после re-baseline → найден в приросте
@@ -257,12 +316,15 @@ printf 'old boot line 1\nold boot line 2\n' > "$T/boot.log"
 FAKE_PIDS="$FAKE_PIDS $!"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c8: усечение boot.log посреди окна не должно валить старт: $OUT"
+FAKE_PIDS="$FAKE_PIDS $(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')"
+kill_fake   # гасим своего: c8b начинает с чистой границы
 ok "c8: усечение boot.log посреди окна → re-baseline, старт верифицирован"
 
 # --- c8b: кап boot.log (>8MB, каскад wave-3 QA P2-1) — стрим до хвоста 8MB
 # до снятия SIZE0, старт верифицируется по приросту; «30s» не ломается
 # полными чтениями на больших логах
 clean_state   # c8 оставил живого демона
+assert_no_kgate "c8b"
 write_serve "$M1"
 mk_sandbox
 head -c 9437184 /dev/zero | tr '\0' 'x' > "$T/boot.log"   # 9MB мусора
@@ -270,10 +332,12 @@ OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c8b: старт с >8MB boot.log должен пройти: $OUT"
 CSZ=$(wc -c < "$T/boot.log")
 [ "$((CSZ + 0))" -le 8388700 ] || fail "c8b: boot.log не подрезан капом ($CSZ байт)"
+FAKE_PIDS="$FAKE_PIDS $(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')"
+kill_fake   # гасим своего: c9 начинает с чистой границы
 ok "c8b: кап boot.log — 9MB → хвост 8MB (${CSZ} байт), старт верифицирован"
 
 # --- c9: валидация OLDPID — kill по мусорному/чужому pidfile не выполняется ---
-pkill -9 -x kgate 2>/dev/null || true
+assert_no_kgate "c9"
 write_serve_plain 'sleep 60'
 mk_sandbox
 sleep 30 & SENT=$!
@@ -286,6 +350,7 @@ for GARBAGE in "-1" "1abc2"; do
 done
 ok "c9: OLDPID «-1»/мусор — kill отменён, посторонний процесс выжил"
 
+assert_no_kgate "c9b"
 # --- c9b: comm-валидация (каскад wave-3 QA P2-2): ЖИВОЙ ЧУЖОЙ процесс в
 # pidfile (пост-ребут переиспользование) — его настоящий pid, proc_alive его
 # пропустил бы; comm ≠ kgate → сигнал не доставляется, sentinel выживает
@@ -333,6 +398,7 @@ fi
 hstarttime_of() { sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
 write_serve "$M1"
 mk_sandbox
+assert_no_kgate "s1"
 
 # --- s1: стеклянный lock (мёртвый pid) → start обязан пройти, вскрыв атомарно;
 # .broken-обломок подчищен, новый lock живой
@@ -346,12 +412,13 @@ OUT=$(run start) && RC=0 || RC=$?
 [ -z "$(ls "$T"/init.lock.*.broken 2>/dev/null)" ] || fail "s1: .broken-обломок не подчищен"
 [ -f "$T/init.lock" ] && fail "s1: lock должен быть освобождён trap'ом при выходе (held только на время инвокации)"
 ok "s1: стеклянный lock вскрыт атомарно, обломки подчищены, start rc=0"
-run stop >/dev/null 2>&1 || true   # гасим демона, lock освобождается trap'ом
+run stop >/dev/null || fail "s1: stop после старта не подтвердился (честный rc проглочен || true)"
 clean_state
 
 # --- s2: переиспользованный ЖИВОЙ чужой pid с ДРУГИМ starttime в lock →
 # start проходит (identity-гвард: живость совпадает, идентичность — нет),
 # чужой процесс выживает
+assert_no_kgate "s2"
 sleep 30 & SENT=$!
 FAKE_PIDS="$FAKE_PIDS $SENT"
 echo "$SENT 424242" > "$T/init.lock"   # starttime нарочно чужой
@@ -359,19 +426,64 @@ OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "s2: переиспользованный pid с чужим starttime должен вскрываться: $OUT"
 kill -0 "$SENT" 2>/dev/null || fail "s2: чужой процесс ($SENT) убит — starttime-гвард не сработал"
 ok "s2: живой чужой pid (другой starttime) — lock вскрыт, чужой процесс выжил"
-run stop >/dev/null 2>&1 || true
+run stop >/dev/null || fail "s2: stop после старта не подтвердился (честный rc проглочен || true)"
 clean_state
 
-# --- s3: ЖИВОЙ держатель с совпавшими pid+starttime → refused rc=1 ---
+# --- s3: ЖИВОЙ держатель, идентичность подтверждена полностью
+# (pid+starttime+ТЕКУЩИЙ boot_id) → refused rc=1; 2-полевой lock — это
+# legacy-стекло (s6), полный 3-полевой — единственная форма «занят»
+assert_no_kgate "s3"
 sleep 30 & HOLD=$!
 FAKE_PIDS="$FAKE_PIDS $HOLD"
 HST=$(hstarttime_of "$HOLD")
-echo "$HOLD $HST" > "$T/init.lock"
+echo "$HOLD $HST $(hbootid)" > "$T/init.lock"
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -ne 0 ] || fail "s3: живой держатель lock обязан давать rc!=0: $OUT"
 echo "$OUT" | grep -q "параллельная инвокация" || fail "s3: нет вердикта параллельной инвокации: $OUT"
 kill -0 "$HOLD" 2>/dev/null || fail "s3: держатель ($HOLD) убит — refusal не должен трогать чужие процессы"
 [ -f "$T/init.lock" ] || fail "s3: отказ не должен вскрывать валидный lock"
 ok "s3: живой держатель (pid+starttime совпали) → refused rc=1, lock не тронут"
+
+# --- s4/s5/s6: boot_id-измерение держателя (каскад wave-4 P3-1, 4 ноги).
+write_serve "$M1"
+mk_sandbox
+
+# --- s4: живой держатель pid+starttime + ЧУЖОЙ boot_id → lock стеклянный
+# для этой машины: steal, rc=0, держатель выживает
+sleep 30 & H4=$!
+FAKE_PIDS="$FAKE_PIDS $H4"
+echo "$H4 $(hstarttime_of "$H4") 00000000-0000-0000-0000-000000000000" > "$T/init.lock"
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "s4: чужой boot_id должен делать lock стеклянным (rc=$RC): $OUT"
+kill -0 "$H4" 2>/dev/null || fail "s4: держатель ($H4) убит — boot_id-гвард не должен сигналить"
+ok "s4: чужой boot_id → steal, держатель выжил"
+run stop >/dev/null || fail "s4: stop не подтвердился"
+clean_state
+
+# --- s5: живой держатель pid+starttime + ТЕКУЩИЙ boot_id → refused rc=1
+sleep 30 & H5=$!
+FAKE_PIDS="$FAKE_PIDS $H5"
+echo "$H5 $(hstarttime_of "$H5") $(hbootid)" > "$T/init.lock"
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -ne 0 ] || fail "s5: текущий boot_id обязан держать lock (rc=0 — гвард сломан): $OUT"
+echo "$OUT" | grep -q "параллельная инвокация" || fail "s5: нет вердикта параллельной инвокации: $OUT"
+kill -0 "$H5" 2>/dev/null || fail "s5: держатель ($H5) убит"
+ok "s5: текущий boot_id → refused rc=1, держатель выжил"
+kill -9 "$H5" 2>/dev/null || true
+rm -f "$T/init.lock"
+
+# --- s6: legacy-мост (каскад wave-4 п.5): lock в ДВУ полях (без boot_id) от
+# старого поколения скрипта — пустой LBID трактуется как СТЕКЛО: start
+# проходит, держатель выживает. RED на до-фиксном гварде (пустой LBID
+# засчитывался в совпадение → refused)
+sleep 30 & H6=$!
+FAKE_PIDS="$FAKE_PIDS $H6"
+echo "$H6 $(hstarttime_of "$H6")" > "$T/init.lock"
+OUT=$(run start) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "s6: legacy 2-полевой lock (пустой LBID) должен трактоваться как стекло (rc=$RC): $OUT"
+kill -0 "$H6" 2>/dev/null || fail "s6: держатель ($H6) убит"
+ok "s6: legacy-мост — пустой LBID = стекло, start rc=0, держатель выжил"
+run stop >/dev/null || fail "s6: stop не подтвердился"
+clean_state
 
 echo "ВСЕ ТЕСТЫ S99kgate ПРОШЛИ"
