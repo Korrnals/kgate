@@ -4,6 +4,30 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **passthrough операторских аутбаундов** (design-P2 17.12, backlog V1161 — заменяет
+  WARN 1.16.1 о стирании ручного reality-fallback): `subscribe add/update/apply` и
+  деплой подписочного дома переносят аутбаунды живого конфига роутера, не
+  принадлежащие kgate (например, ручной `reality-out`), в новый конфиг как есть.
+  Владение по тегам: скелетные `hy2-out`/`sub-proxy`/`direct` + узлы прошлой
+  подписки (состояние `~/subscribe.json`). Коллизия тега / безтеговый аутбаунд /
+  дубль тега в живом конфиге — fail-loud с remedy «переименуйте аутбаунд и
+  повторите» (замена отменяется до записи на роутер); висячий detour сносится
+  с WARN в консоль; `deploy --dry-run` passthrough НЕ выполняет (dry показывает
+  байты без passthrough); `subscribe remove` трогает только локальные артефакты —
+  чистый возврат в статический дом = remove + `deploy --only files`. Семантика —
+  operations.md («Транспортный fallback») и requirements.md.
+
+### Tests
+
+- **no-op-rollback гвард `fallbackTransportSwitch` закреплена с двух сторон**
+  (деливери-1 слайса p2-fallback-tails): обе ветки гварда — no-op репойнт
+  (тихий пропуск отката) и реальный сдвиг (rollback выполняется) — покрыты
+  тестами; выламывание гварда красит прогон (проверено негативным тестом).
+
 ## [1.16.1] - 2026-12-17
 
 ### Fixed
