@@ -709,7 +709,7 @@ Read-only диагностика: показывает, что реально в
 	}
 	subRemove := &cobra.Command{
 		Use:   "remove",
-		Short: "убрать подписку (конфиг вернётся из payload: kgate deploy --only files)",
+		Short: "убрать подписку (возврат в статический дом: rm /opt/etc/sing-box/config.json && kgate deploy --only files)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			os.Remove(subStatePath)
 			// и локальную копию merged-конфига — иначе следующий deploy
