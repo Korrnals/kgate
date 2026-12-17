@@ -367,8 +367,8 @@ func Run(appVersion string) int {
 		// stop+start вместо restart: у S99, установленного старыми версиями kgate,
 		// restart-кейса нет — self-update обязан работать с любым установленным
 		// скриптом (и совет при провале такой же: stop && start, НЕ restart —
-		// на legacy-S99 restart = usage с rc=0, тихий NO-OP; каскад wave-4 п.4a).
-		// &&-дисциплина (каскад wave-3 Security N4 + Design F5): прежняя
+		// на legacy-S99 restart = usage с rc=0, тихий NO-OP).
+		// &&-дисциплина: прежняя
 		// «;»-цепочка глотала честный rc stop (BUG-S99: stop rc!=0 = смерть не
 		// подтверждена) и рапортовала «обновлено» при старом бинаре.
 		// exec-редирект (каскад BUG-S99): вывод цепочки по умолчанию уходит
@@ -383,8 +383,8 @@ func Run(appVersion string) int {
 		// updater'у допечатать и выйти.
 		// Ghost-fd (Security+Design): verdict-echo открывает boot.log ЯВНЫМ
 		// `>>` — inherited exec-fd после возможного капа (tmp+mv в start)
-		// указывает на старый каталог-entry, вердикт улетел бы в
-		// несуществующий inode.
+		// остаётся на осироченном (отвязанном от пути) иноде — вердикт улетел
+		// бы в невидимый инод.
 		cmd := exec.Command("/bin/sh", "-c",
 			`exec >> /opt/var/log/kgate-boot.log 2>&1
 sleep 1
