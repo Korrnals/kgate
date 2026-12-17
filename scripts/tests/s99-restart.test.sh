@@ -22,8 +22,9 @@
 #     с движком (TERM-игнорирующий супервизор) / s1 стеклянный lock /
 #     s2 переиспользованный живой pid (другой starttime) / s3 живой держатель
 #     (совпал pid+starttime) → refused / s4 чужой boot_id → steal / s5 текущий
-#     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло).
-#     ИТОГО 20 исполняемых кейсов (c10 — одна логическая единица с двумя
+#     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
+#     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip).
+#     ИТОГО 21 исполняемый кейс (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # ОГРАНИЧЕНИЯ (честно): iptables/ndmc ветки в песочнице деградируют в no-op
@@ -37,7 +38,9 @@ ROOT=$PWD
 # flock — деградация с WARN (гонка возможна, об изоляции честно)
 if command -v flock >/dev/null 2>&1; then
   exec 9>/tmp/kgate-harness.lock
-  flock -x 9 || echo "WARN: flock не взят — параллельный прогон возможен" >&2
+  # -w 600: loud-фейл вместо вечного ожидания (зависший соседний прогон —
+  # ошибка окружения, а не повод молча бежать без сериализации)
+  flock -w 600 -x 9 || { echo "FAIL: другой прогон харнеса держит flock дольше 600с" >&2; exit 1; }
 else
   echo "WARN: flock недоступен — параллельные прогоны харнеса могут мешать друг другу" >&2
 fi
@@ -45,14 +48,16 @@ fi
 T=$(mktemp -d)
 FAKE_PIDS=""
 cleanup() {
-  # строго по своему списку pid'ов + служебный файл serve.pid (дети
+  # строго по своему списку pid'ов + служебный файл serve.pids (дети
   # serve-скриптов): никаких машинных pkill по comm (изоляция прогонов)
   for p in $FAKE_PIDS; do
     kill -9 "$p" 2>/dev/null || true
   done
-  if [ -f "$T/serve.pids" ]; then
-    while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$T/serve.pids"
-  fi
+  for PF in "$T/serve.pids" "$T/engine.pids"; do
+    if [ -f "$PF" ]; then
+      while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$PF"
+    fi
+  done
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -91,6 +96,8 @@ grep -q "case \"\$OLDPID\" in ''|\*\[!0-9\]\*)" "$S99" \
   || fail "нет валидации OLDPID (kill по содержимому pidfile)"
 grep -q 'acquire_lock' "$S99" || fail "нет guard от параллельных инвокаций"
 grep -q '^publish_lock()' "$S99" || fail "нет publish_lock (атомарная ln-публикация содержимого lock)"
+grep -q 'НЕ удалось создать lock' "$S99" || fail "нет честного publish-вердикта «НЕ удалось создать lock» (root-зазор s7: ветка верифицируется только чтением кода)"
+grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail "нет честного publish-вердикта «НЕ удалось перепубликовать lock» (root-зазор s7)"
 grep -q 'random/boot_id' "$S99" || fail "нет boot_id в identity lock (класс «тот же pid+starttime после ребута»)" 
 grep -q '"\$0" stop --inner' "$S99" && grep -q '"\$0" start --inner' "$S99" \
   || fail "нет реентрантности lock для restart (--inner, не env)"
@@ -111,10 +118,10 @@ chmod +x "$T/kgate"
 # причинность — строка появляется изнутри бута фейк-демона, а не абсолютной
 # осью харнеса; каждый exec демона сам кладёт свой маркер в своё окно).
 # bg_line остаётся только для ПОСТОРОННИХ писателей (шум, усечение).
-# Хвостовой сон serve-скрипта — отслеживаемый ребёнок: pid в serve.pid,
-# TERM-обработчик убивает его — сирот нет; cleanup/kill_fake снимают точный
-# pid (каскад BUG-S99: изоляция прогонов, никаких машинных pkill между кейсами).
-TRACK='sleep 60 & CP=$!; printf %s\\n "$CP" > "'"$T"'/serve.pid"; wait "$CP"'
+# Хвостовой сон serve-скрипта — отслеживаемый ребёнок: pid ДОПИСЫВАЕТСЯ в
+# serve.pids (аккумулятор); дренаж — cleanup/kill_fake (читают весь список),
+# никаких машинных pkill между кейсами (изоляция прогонов).
+TRACK='sleep 60 & CP=$!; echo "$CP" >> "'"$T"'/serve.pids"; wait "$CP"'
 write_serve() { # $1 = маркер-строка; $2 = задержка маркера после exec (сек)
   printf '#!/bin/sh\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
 }
@@ -233,7 +240,9 @@ echo "$OUT" | grep -q "умер" || fail "c2: вердикт без причин
 ok "c2: мгновенная смерть → rc!=0 за ${ELAPSED}s, pidfile вычищен"
 
 # --- c3: жив, но маркера нет → отказ по таймауту (сироты чистим) ---
-write_serve_plain 'sleep 60'
+# ребёнок отслеживается: body кладёт pid в serve.pids сам (TRACK ниже недостижим
+# при foreground-сне — именно здесь утечка была найдена)
+write_serve_plain 'sleep 60 & CP=$!; echo "$CP" >> "'"$T"'/serve.pids"; wait "$CP"'
 mk_sandbox
 OUT=$(run start) && RC=0 || RC=$?
 [ "$RC" -ne 0 ] || fail "c3: живой pid без boot-маркера должен дать rc!=0"
@@ -373,7 +382,9 @@ else
   # роутере); /bin/sleep копией нельзя — coreutils-мультиколл диспетчерится
   # по argv[0] и падает на чужом имени
   cp /bin/sh "$T/sing-box"
-  "$T/sing-box" -c 'sleep 60' & ENGINE=$!
+  # ребёнок движка tracked в engine.pids: killall -9 снимает sh-обёртку,
+  # его sleep-ребёнок без записи становился сиротой (1 за прогон)
+  "$T/sing-box" -c 'sleep 60 & CP=$!; echo "$CP" >> "'"$T"'/engine.pids"; wait "$CP"' & ENGINE=$!
   disown "$ENGINE" 2>/dev/null || true   # без death-уведомления bash о -9
   FAKE_PIDS="$FAKE_PIDS $ENGINE"
   pidof sing-box | tr ' ' '\n' | grep -qx "$ENGINE" || fail "c10: pidof не видит фейк-движок"
@@ -506,5 +517,20 @@ else
   chmod 755 "$T/ro" 2>/dev/null || true
   ok "s7: publish-failed → честный отказ (место/ROFS/права), не «параллельная»"
 fi
+
+# self-check: после cleanup не должно остаться НИ ОДНОГО отслеженного sleep
+# (рассинхрон writer/reader serve.pids ловим навсегда, а не по утечкам на машине)
+self_check_no_tracked_sleep() {
+  if [ -f "$T/serve.pids" ]; then
+    while read -r sp; do
+      if kill -0 "$sp" 2>/dev/null && grep -qs 'sleep' "/proc/$sp/comm" 2>/dev/null; then
+        echo "FAIL: self-check — выжил отслеженный sleep $sp (рассинхрон writer/reader serve.pids)" >&2
+        exit 1
+      fi
+    done < "$T/serve.pids"
+  fi
+}
+cleanup
+self_check_no_tracked_sleep
 
 echo "ВСЕ ТЕСТЫ S99kgate ПРОШЛИ"
