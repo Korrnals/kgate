@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -865,5 +866,186 @@ func TestPassthrough_InvalidLiveJSONFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "живой конфиг") {
 		t.Fatalf("ошибка не указывает на живой конфиг: %v", err)
+	}
+}
+
+// ---- порт-хоппинг hysteria2 (слайс hy2-porthop, поле 19.12) ----
+
+// TestParseHysteria2_PortHopping_LiveFeedForm — живая форма фида
+// (синтетические креды): мультипорт в authority + percent-encoded auth +
+// obfs + sni. До фикса url.Parse падал на «invalid port ":443,20000-50000"
+// after host» и валил ВСЮ подписку.
+func TestParseHysteria2_PortHopping_LiveFeedForm(t *testing.T) {
+	uri := "hysteria2://subuser%3Asubpass@cdn.example.com:443,20000-50000/" +
+		"?obfs=salamander&obfs-password=obfspw&sni=cdn.example.com#Hop-Node"
+	n, err := parseHysteria2(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Outbound["server"] != "cdn.example.com" || n.Outbound["server_port"] != 443 {
+		t.Fatalf("server/port: %+v", n.Outbound)
+	}
+	// auth percent-decoded: %3A в userinfo — двоеточие user:pass
+	if n.Outbound["password"] != "subuser:subpass" {
+		t.Fatalf("password: %+v", n.Outbound["password"])
+	}
+	// sing-box server_ports: end ИНКЛЮЗИВНЫЙ (sing-quic hysteria.ParsePorts,
+	// `i <= end`, пиннутый sing-box 1.14.4 — бинарник поле принял) → форма
+	// URI «a-b» тоже инклюзивна, числа переносятся БЕЗ +1; одиночные как
+	// «p:p» (ParsePorts отклоняет записи без «:»).
+	want := []string{"443:443", "20000:50000"}
+	if !reflect.DeepEqual(n.ServerPorts, want) {
+		t.Fatalf("ServerPorts = %v, want %v", n.ServerPorts, want)
+	}
+	if !reflect.DeepEqual(n.Outbound["server_ports"], want) {
+		t.Fatalf("outbound server_ports: %+v", n.Outbound["server_ports"])
+	}
+	obfs, ok := n.Outbound["obfs"].(map[string]any)
+	if !ok || obfs["type"] != "salamander" || obfs["password"] != "obfspw" {
+		t.Fatalf("obfs: %+v", n.Outbound["obfs"])
+	}
+	tls, ok := n.Outbound["tls"].(map[string]any)
+	if !ok || tls["server_name"] != "cdn.example.com" {
+		t.Fatalf("tls: %+v", n.Outbound["tls"])
+	}
+}
+
+// TestParseHysteria2_PortHopping_Hy2AliasRangeOnly — алиас hy2:// и список
+// из одного диапазона (без одиночного порта): server_port = начало диапазона.
+func TestParseHysteria2_PortHopping_Hy2AliasRangeOnly(t *testing.T) {
+	n, err := parseHysteria2("hy2://pw@r.example:20000-50000/?sni=r.example#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Outbound["server_port"] != 20000 {
+		t.Fatalf("server_port: %+v", n.Outbound)
+	}
+	if want := []string{"20000:50000"}; !reflect.DeepEqual(n.ServerPorts, want) {
+		t.Fatalf("ServerPorts = %v, want %v", n.ServerPorts, want)
+	}
+}
+
+// TestParseHysteria2_PortHopping_MultiSingles — список одиночных портов.
+func TestParseHysteria2_PortHopping_MultiSingles(t *testing.T) {
+	n, err := parseHysteria2("hysteria2://pw@m.example:443,8443,9000/#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"443:443", "8443:8443", "9000:9000"}
+	if !reflect.DeepEqual(n.ServerPorts, want) {
+		t.Fatalf("ServerPorts = %v, want %v", n.ServerPorts, want)
+	}
+	if n.Outbound["server_port"] != 443 {
+		t.Fatalf("server_port: %+v", n.Outbound)
+	}
+}
+
+// TestParseHysteria2_PortHopping_Negatives — мусорные списки портов:
+// чистая контент-фри ошибка, ничего не эхоится.
+func TestParseHysteria2_PortHopping_Negatives(t *testing.T) {
+	bad := []string{
+		"hysteria2://pw@h.example:443,abc/?x",     // мусор вместо порта
+		"hysteria2://pw@h.example:443,/?x",        // пустой элемент списка
+		"hysteria2://pw@h.example:,443/?x",        // пустой элемент в начале
+		"hysteria2://pw@h.example:0-500/?x",       // 0 вне 1..65535
+		"hysteria2://pw@h.example:1-70000/?x",     // верх вне 65535
+		"hysteria2://pw@h.example:50000-20000/?x", // реверс диапазона
+		"hysteria2://pw@h.example:443-/?x",        // оборванный диапазон
+		"hysteria2://pw@h.example:+443-500/?x",    // не цифры
+		"hysteria2://pw@:443,50000-20000/?x",      // пустой host
+	}
+	for i, uri := range bad {
+		n, err := parseHysteria2(uri)
+		if err == nil {
+			t.Fatalf("case %d: ожидалась ошибка, получен %+v", i, n)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"h.example", "pw", "443", "50000", "20000", "abc"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("case %d: ошибка эхоит часть URI (%q): %v", i, secret, msg)
+			}
+		}
+	}
+}
+
+// TestParseHysteria2_SinglePort_NoServerPorts — регрессия одно-портовой
+// формы: путь через url.Parse не изменился, hop-полей нет, omitempty держит
+// маршал (и фид-хэш NodesFeedHash старых подписок) байт-в-байт прежним —
+// иначе апгрейд даст ложное «фид изменился» на первом цикле refresh.
+func TestParseHysteria2_SinglePort_NoServerPorts(t *testing.T) {
+	n, err := parseHysteria2("hysteria2://secretpw@hy2.example.net:8443/?sni=hy2.example.net&obfs=salamander&obfs-password=obfspw#Backup-HY2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.ServerPorts != nil {
+		t.Fatalf("ServerPorts у одно-портовой формы: %v", n.ServerPorts)
+	}
+	if _, ok := n.Outbound["server_ports"]; ok {
+		t.Fatalf("outbound несёт server_ports у одно-портовой формы: %+v", n.Outbound)
+	}
+	b, err := json.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "server_ports") {
+		t.Fatalf("server_ports просочился в маршал одно-портового узла: %s", b)
+	}
+}
+
+// TestParseURIList_PortHoppingEndToEnd — живая строка фида сквозь
+// диспетчер parseURIList (и через base64-обёртку, как фид приходит реально).
+func TestParseURIList_PortHoppingEndToEnd(t *testing.T) {
+	line := "hysteria2://subuser%3Asubpass@cdn.example.com:443,20000-50000/?obfs=salamander&obfs-password=obfspw&sni=cdn.example.com#Hop-Node"
+	for _, payload := range []string{line, base64.StdEncoding.EncodeToString([]byte(line))} {
+		nodes, err := Parse([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(nodes) != 1 {
+			t.Fatalf("nodes = %d, want 1", len(nodes))
+		}
+		want := []string{"443:443", "20000:50000"}
+		if !reflect.DeepEqual(nodes[0].ServerPorts, want) {
+			t.Fatalf("ServerPorts = %v, want %v", nodes[0].ServerPorts, want)
+		}
+	}
+}
+
+// TestParseErrors_ContentFree_NoCredentialEcho — дефект утечки 19.12:
+// внутренняя ошибка url.Parse эхоила сырой URI с паролем (терминал/лог
+// 0644). Свип по семейству: битый мультипорт-список при живых кредах —
+// наружу только номер строки и схема, ни пароля, ни host, ни текстов net/url.
+func TestParseErrors_ContentFree_NoCredentialEcho(t *testing.T) {
+	const (
+		pass = "top-secret-pw-9137"
+		host = "cdn-private.example.net"
+	)
+	cases := []string{
+		"hysteria2://bob%3A" + pass + "@" + host + ":443,xx-yy/?obfs=salamander&obfs-password=" + pass,
+		"hysteria2://bob:" + pass + "@" + host + ":443,50000-20000/?x",
+		"hysteria2://bob%3A" + pass + "@:443,abc/?x",
+		// путь до url.Parse (список портов валиден, эхо печатает весь URI):
+		// битый percent-escape
+		"hysteria2://bob%3A" + pass + "@" + host + ":443,20000-50000/%zz?obfs-password=" + pass,
+		// битый IPv6-host после пересборки канонического URI
+		"hysteria2://bob%3A" + pass + "@[gg::1]:443,20000-50000/?x",
+		"vless://uuid-" + pass + "@" + host + ":443,500/?x",
+		"trojan://" + pass + "@" + host + ":443,500/?x",
+		"ss://user:" + pass + "@" + host + ":443,500/?x",
+	}
+	for i, uri := range cases {
+		_, err := parseURIList(uri)
+		if err == nil {
+			t.Fatalf("case %d: ожидалась ошибка", i)
+		}
+		msg := err.Error()
+		for _, secret := range []string{pass, host, "bob", "uuid-", "invalid port", "net/url"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("case %d: утечка в ошибке (%q): %v", i, secret, msg)
+			}
+		}
+		if !strings.Contains(msg, "строка 1 (") {
+			t.Fatalf("case %d: нет обёртки «строка N (схема)»: %v", i, msg)
+		}
 	}
 }

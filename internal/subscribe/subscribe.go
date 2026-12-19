@@ -29,6 +29,13 @@ type Node struct {
 	Type      string         `json:"type"` // vless|hysteria2|trojan|shadowsocks
 	Outbound  map[string]any `json:"outbound"`
 	RawServer string         `json:"raw_server"`
+	// ServerPorts — порт-хоппинг hysteria2 в формате sing-box `server_ports`:
+	// «start:end», end ИНКЛЮЗИВНЫЙ (сверено с пиннутым sing-box 1.14.4:
+	// sing-quic hysteria.ParsePorts расширяет `i := start; i <= end`),
+	// одиночные порты как «p:p» (ParsePorts отклоняет записи без «:»).
+	// nil у обычных одно-портовых узлов; omitempty держит маршал (а значит
+	// и фид-хэш NodesFeedHash) старых подписок байт-в-байт прежним.
+	ServerPorts []string `json:"server_ports,omitempty"`
 }
 
 const selectorTag = "sub-proxy" // selector outbound kgate's route rules point at
@@ -125,7 +132,9 @@ func parseSingboxJSON(b []byte) ([]Node, error) {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
-		return nil, err
+		// синтакс-ошибки encoding/json печатают первый некорректный символ
+		// входа — контент-фри замена (в JSON-фиде тоже есть креды)
+		return nil, fmt.Errorf("sing-box JSON: некорректный JSON")
 	}
 	skip := map[string]bool{"direct": true, "block": true, "dns": true, "selector": true, "urltest": true}
 	var nodes []Node
@@ -176,7 +185,9 @@ func parseSingboxJSON(b []byte) ([]Node, error) {
 func parseVLESS(uri string) (Node, error) {
 	u, err := urlpkg.Parse(uri)
 	if err != nil {
-		return Node{}, err
+		// net/url эхоит сырую строку (креды) — контент-фри замена,
+		// см. errHysteria2BadURI (дефект утечки 19.12, свип по семейству)
+		return Node{}, fmt.Errorf("vless: некорректный формат URI")
 	}
 	if u.Scheme != "vless" {
 		return Node{}, fmt.Errorf("не vless")
@@ -254,10 +265,51 @@ func parseVLESS(uri string) (Node, error) {
 	return Node{Tag: name, Type: "vless", Outbound: out, RawServer: host}, nil
 }
 
+// Контент-фри ошибки разбора (дефект утечки 19.12): строка фида несёт креды
+// (пароль в userinfo hysteria2, uuid vless), а внутренние ошибки net/url
+// (url.Error) печатают сырую строку ЦЕЛИКОМ — владелец получил URI с паролем
+// в терминале. Наружу выходит только схема (обёртка parseURIList: «строка N
+// (схема)») и класс проблемы — без host, портов и пароля.
+var (
+	errHysteria2BadURI   = errors.New("hysteria2: некорректный формат URI (порты?)")
+	errHysteria2BadPorts = errors.New("hysteria2: некорректный список портов")
+	errHysteria2NoHost   = errors.New("hysteria2: нет host/port")
+)
+
+// parseHysteria2 parses hysteria2:// (and the hy2:// alias) URIs.
+//
+// Порт-хоппинг (поле 19.12): фиды несут мультипортовую authority
+//
+//	hysteria2://<user>%3A<pass>@host:443,20000-50000/?obfs=…&obfs-password=…&sni=…
+//
+// которую net/url отвергает («invalid port … after host»). До url.Parse
+// authority разбирается вручную (точки split'а — «сырые» символы: userinfo
+// percent-encoded по спецификации URI hysteria2, поэтому последний '@'
+// закрывает userinfo, последний ':' отделяет список портов; IPv6 в скобках
+// хранит свои ':' до последнего). Список портов валидируется и уходит в
+// Node.ServerPorts / outbound `server_ports`, а канонический URI с ОДНИМ
+// портом идёт через url.Parse (auth/query/fragment — как раньше).
+//
+// Семантика sing-box (проверено по пиннутому 1.14.4: бинарник принимает
+// поле — `sing-box check`; sing-quic@7e0a5869 hysteria.ParsePorts расширяет
+// start..end ИНКЛЮЗИВНО и отклоняет записи без «:»): форма URI «a-b» тоже
+// инклюзивна с обоих концов, поэтому числа переносятся как есть
+// («20000-50000» → «20000:50000»), одиночные — «p:p». Полный список,
+// включая одиночные, образует hop-набор; server_port несёт первый порт
+// списка (при заданном server_ports sing-box его не использует — оставлен
+// для совместимости/читаемости конфига).
+//
+// Любая ошибка — контент-фри (errHysteria2*): внутренние ошибки url.Parse
+// эхоят сырой URI с кредами и наружу не проходят.
 func parseHysteria2(uri string) (Node, error) {
-	u, err := urlpkg.Parse(strings.Replace(uri, "hy2://", "hysteria2://", 1))
+	canonical := strings.Replace(uri, "hy2://", "hysteria2://", 1)
+	serverPorts, canonical, err := hysteria2PortHopping(canonical)
 	if err != nil {
 		return Node{}, err
+	}
+	u, err := urlpkg.Parse(canonical)
+	if err != nil {
+		return Node{}, errHysteria2BadURI
 	}
 	if u.Scheme != "hysteria2" {
 		return Node{}, fmt.Errorf("не hysteria2")
@@ -266,7 +318,7 @@ func parseHysteria2(uri string) (Node, error) {
 	port := u.Port()
 	password := u.User.Username()
 	if host == "" || port == "" {
-		return Node{}, fmt.Errorf("hysteria2: нет host/port")
+		return Node{}, errHysteria2NoHost
 	}
 	q := u.Query()
 	name := shortName(u.Fragment)
@@ -276,6 +328,9 @@ func parseHysteria2(uri string) (Node, error) {
 		"server":      host,
 		"server_port": atoi(port, 443),
 		"password":    password,
+	}
+	if len(serverPorts) > 0 {
+		out["server_ports"] = serverPorts
 	}
 	if sni := q.Get("sni"); sni != "" {
 		tls := map[string]any{"enabled": true, "server_name": sni}
@@ -291,13 +346,109 @@ func parseHysteria2(uri string) (Node, error) {
 		}
 		out["obfs"] = o
 	}
-	return Node{Tag: name, Type: "hysteria2", Outbound: out, RawServer: host}, nil
+	return Node{Tag: name, Type: "hysteria2", Outbound: out, RawServer: host, ServerPorts: serverPorts}, nil
+}
+
+// hysteria2PortHopping detects the port-hopping authority form
+// «host:443,20000-50000» and rewrites the URI into a single-port canonical
+// form, returning the sing-box-format server_ports entries. Non-multi-port
+// URIs pass through untouched (nil list) — их путь через url.Parse не
+// меняется ни на бит. Ошибки валидации списка контент-фри: список — часть
+// URI с кредами и в тексты ошибок не эхоится.
+func hysteria2PortHopping(canonical string) (ports []string, single string, err error) {
+	rest, ok := strings.CutPrefix(canonical, "hysteria2://")
+	if !ok {
+		return nil, canonical, nil
+	}
+	auth := rest
+	tail := ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		auth, tail = rest[:i], rest[i:]
+	}
+	hp := auth
+	userinfo := ""
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		userinfo, hp = auth[:at+1], auth[at+1:]
+	}
+	colon := strings.LastIndexByte(hp, ':')
+	if colon < 0 || !strings.ContainsAny(hp[colon+1:], ",-") {
+		return nil, canonical, nil // одиночный порт (или его отсутствие) — обычная форма
+	}
+	host := hp[:colon]
+	if host == "" {
+		return nil, "", errHysteria2NoHost
+	}
+	ports, primary, err := hysteria2PortList(hp[colon+1:])
+	if err != nil {
+		return nil, "", err
+	}
+	return ports, "hysteria2://" + userinfo + host + ":" + strconv.Itoa(primary) + tail, nil
+}
+
+// hysteria2PortList validates a comma-separated port list («443,20000-50000»)
+// and converts it to sing-box server_ports entries. Обе нотации инклюзивны
+// с обоих концов — URI по конвенции порт-хоппинга hysteria2, sing-box по
+// sing-quic hysteria.ParsePorts (`i <= end`, пиннутые сорцы 1.14.4) — числа
+// переносятся без изменений; server_port = первый элемент списка (первый
+// одиночный, иначе начало первого диапазона). Ошибки контент-фри: элементы
+// списка в текст не попадают.
+func hysteria2PortList(list string) (ports []string, primary int, err error) {
+	for _, elem := range strings.Split(list, ",") {
+		lo, hi, ok := hysteria2PortRange(elem)
+		if !ok {
+			return nil, 0, errHysteria2BadPorts
+		}
+		ports = append(ports, strconv.Itoa(lo)+":"+strconv.Itoa(hi))
+		if primary == 0 {
+			primary = lo
+		}
+	}
+	if len(ports) == 0 {
+		return nil, 0, errHysteria2BadPorts
+	}
+	return ports, primary, nil
+}
+
+// hysteria2PortRange validates one list element — «443» или «20000-50000»:
+// только цифры, 1..65535, lo<=hi (границы инклюзивны). Возвращает границы;
+// для одиночного порта lo==hi.
+func hysteria2PortRange(elem string) (lo, hi int, ok bool) {
+	loS, hiS := elem, elem
+	if i := strings.IndexByte(elem, '-'); i >= 0 {
+		loS, hiS = elem[:i], elem[i+1:]
+	}
+	lo, ok = hysteria2PortNum(loS)
+	if !ok {
+		return 0, 0, false
+	}
+	hi, ok = hysteria2PortNum(hiS)
+	if !ok || hi < lo {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+func hysteria2PortNum(s string) (int, bool) {
+	if s == "" || len(s) > 5 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 1 || v > 65535 {
+		return 0, false
+	}
+	return v, true
 }
 
 func parseTrojan(uri string) (Node, error) {
 	u, err := urlpkg.Parse(uri)
 	if err != nil {
-		return Node{}, err
+		// контент-фри: см. errHysteria2BadURI (дефект утечки 19.12)
+		return Node{}, fmt.Errorf("trojan: некорректный формат URI")
 	}
 	if u.Scheme != "trojan" {
 		return Node{}, fmt.Errorf("не trojan")
@@ -332,7 +483,8 @@ func parseTrojan(uri string) (Node, error) {
 func parseSS(uri string) (Node, error) {
 	u, err := urlpkg.Parse(uri)
 	if err != nil {
-		return Node{}, err
+		// контент-фри: см. errHysteria2BadURI (дефект утечки 19.12)
+		return Node{}, fmt.Errorf("ss: некорректный формат URI")
 	}
 	if u.Scheme != "ss" {
 		return Node{}, fmt.Errorf("не ss")
