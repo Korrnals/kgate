@@ -699,7 +699,9 @@ mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo sw
 	// usage-строка с rc=0 была бы тихим NO-OP (та же причина, что в Services).
 	// stop/start — верифицирующие ветки S99 (BUG-S99): rc!=0 = recycle не
 	// подтверждён; финальный status (rc=1 при stopped) — второй честный гейт.
-	return r.stepErr("рестарт sing-box (S99kgate)", `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; } && /opt/etc/init.d/S99kgate status`)
+	// Цепочка — общий const s99RestartChain (healthgate.go): рестарт отката
+	// health-gate обязан быть тем же подтверждённым recycle.
+	return r.stepErr("рестарт sing-box (S99kgate)", s99RestartChain)
 }
 
 // Destroy undoes the deploy (the mechanical part — confirmation happens in

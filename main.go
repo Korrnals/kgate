@@ -4,6 +4,7 @@ import (
 	"bufio"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -701,19 +702,11 @@ Read-only диагностика: показывает, что реально в
 		state, _ := json.MarshalIndent(map[string]any{
 			"url": url, "updated_at": time.Now().UTC().Format(time.RFC3339), "nodes": tags,
 		}, "", "  ")
-		r := deploy.New(c, dryRun)
-		fmt.Printf("узлов: %d — применяю на роутер…\n", len(nodes))
-		// push FIRST (wave-1 MAJOR-4): состояние и локальная копия пишутся
-		// только при подтверждённом успехе — иначе status врал бы
-		if err := r.PushConfig(merged); err != nil {
-			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
-		}
 		// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки для
 		// daemon-side автообновления. feedHash посчитан ДО пинов (см. выше);
 		// pins (system-резолв ∪ state carry-over) едут в Resolved — источник
-		// hostname-пинов демона при refresh. Провал — не отмена apply (конфиг
-		// уже применён), но громкий WARN: автообновление останется в
-		// degraded-режиме («выполните kgate subscribe apply») до следующего раза
+		// hostname-пинов демона при refresh. Маршал до apply: ApplyConfigWithGate
+		// пишет его ТОЛЬКО после подтверждённого здоровья (push-first)
 		routerState, merr := json.MarshalIndent(subscribe.RouterState{
 			URL:        url,
 			Nodes:      tags,
@@ -725,9 +718,31 @@ Read-only диагностика: показывает, что реально в
 		if merr != nil {
 			return fmt.Errorf("состояние подписки (роутер): %w", merr)
 		}
-		if err := r.PushSubscriptionState(routerState); err != nil {
-			fmt.Println("WARN: состояние подписки не записано на роутер:", err)
-			fmt.Println("      автообновление на роутере отложено (degraded) — повтори kgate subscribe apply позже")
+		r := deploy.New(c, dryRun)
+		fmt.Printf("узлов: %d — применяю на роутер…\n", len(nodes))
+		// push FIRST (wave-1 MAJOR-4) + post-swap health-gate (тикет d28ee5d2,
+		// приёмка 19.12): своп+рестарт «готово» при мёртвом туннеле = strict
+		// kill-switch закрыл LAN до ручного вмешательства. Гейт: подтверждение
+		// подъёма (mTLS, ≤90s) → egress-проба через роутерный socks (2 зелёных
+		// подряд) → мертво = автоматический откат на config.json.bak + рестарт,
+		// состояние подписки НЕ пишется, ошибка наружу. Прод-замыкания здесь:
+		// client импортирует deploy (doctor) — прод-ветки не могут жить в deploy.
+		waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+		probe := func() bool {
+			ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+			if err != nil {
+				fmt.Printf("      egress: %v\n", err)
+				return false
+			}
+			fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+			return true
+		}
+		if err := r.ApplyConfigWithGate(merged, routerState, waitUp, probe); err != nil {
+			var gf *deploy.GateFailure
+			if errors.As(err, &gf) {
+				return fmt.Errorf("конфиг подписки был применён, но health-gate НЕ ПРОЙДЕН — %w", err)
+			}
+			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
 		}
 		if err := writeFileAtomic(subStatePath, state, 0o600); err != nil {
 			return err
