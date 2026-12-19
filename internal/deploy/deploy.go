@@ -525,9 +525,6 @@ func firstLine(s string) string {
 // Осознанные отличия от PushConfig:
 //   - без рестарта: deploy-поток перезапускает стек стадией Services();
 //     рестарт здесь оставил бы стек в двойном рестарте за один прогон;
-//   - backup условный: в порядке «subscribe до deploy» config.json на
-//     роутере ещё нет — бэкапить нечего, а жёсткий cp (как в PushConfig)
-//     ронял бы своп на чистом роутере;
 //   - check исполняется только при установленном бинаре: на чистом роутере
 //     /opt/sbin/sing-box появляется ниже, в untar-шаге Files() — проверять
 //     нечем; пропуск печатается громко (содержимое .new уже прошло check
@@ -564,13 +561,22 @@ mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo sw
 // the stack. Returns an error instead of silently succeeding
 // (wave-1 review MAJOR-4/5): the caller must not record state unless this
 // confirms success, and a check failure must leave the live config intact.
+// Clean-router tail (гейт 19.12): в порядке «subscribe до deploy» на роутере
+// ещё нет /opt/etc/sing-box и config.json — upload создаёт каталог (mkdir
+// -p), backup условный (жёсткий cp ронял бы своп без config.json), а
+// оборванная передача подчищает полуписанный .new (зеркало
+// pushSubscriptionConfig; check остаётся жёстким — apply идёт после deploy).
 func (r *Runner) PushConfig(merged []byte) error {
 	if !json.Valid(merged) {
 		return fmt.Errorf("merged config: невалидный JSON — роутер не трогаю")
 	}
-	// 1. upload to .new — живой конфиг не обрезаем in place
-	if err := r.uploadErr(merged, `cat > /opt/etc/sing-box/config.json.new`, "передача конфига подписки (.new)"); err != nil {
-		return err
+	// 1. upload to .new — живой конфиг не обрезаем in place; mkdir — чистый
+	// роутер в порядке «subscribe до deploy» (каталога ещё нет, голый cat
+	// падал бы на передаче); при обрыве передачи полуписанный .new
+	// подчищается
+	if err := r.uploadErr(merged, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json.new`, "передача конфига подписки (.new)"); err != nil {
+		r.step("откат: .new удалён, живой конфиг не тронут", `rm -f /opt/etc/sing-box/config.json.new`)
+		return fmt.Errorf("передача .new провалена — конфиг НЕ применён: %w", err)
 	}
 	// 2. validate on the router: невалидный merged не должен убить туннель;
 	// полный путь — PATH демона не гарантирует /opt/sbin
@@ -578,9 +584,11 @@ func (r *Runner) PushConfig(merged []byte) error {
 		r.step("откат: .new удалён, живой конфиг не тронут", `rm -f /opt/etc/sing-box/config.json.new`)
 		return fmt.Errorf("sing-box check провален — конфиг НЕ применён: %w", err)
 	}
-	// 3. backup + atomic swap (mv в одной файловой системе); echo — только
-	// после успешного mv, иначе маскирует его провал
-	if err := r.stepErr("swap: backup → атомарная замена", `cp -f /opt/etc/sing-box/config.json /opt/etc/sing-box/config.json.bak || { echo "backup FAILED"; exit 1; }
+	// 3. backup + atomic swap (mv в одной файловой системе): backup условный
+	// — порядок «subscribe до deploy» оставляет роутер без config.json,
+	// жёсткий cp ронял бы своп (гейт 19.12, зеркало pushSubscriptionConfig);
+	// echo — только после успешного mv, иначе маскирует его провал
+	if err := r.stepErr("swap: backup → атомарная замена", `if [ -f /opt/etc/sing-box/config.json ]; then cp -f /opt/etc/sing-box/config.json /opt/etc/sing-box/config.json.bak || { echo "backup FAILED"; exit 1; }; fi
 mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo swapped`); err != nil {
 		return err
 	}

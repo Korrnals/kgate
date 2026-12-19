@@ -29,6 +29,31 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **чтение состояния политик на роутере без baseline/deploy.result** (полевой
+  кейс 19.12, Ultra): `deploy --adopt-user --only ndm` падал на стадии
+  hotspot policies — «чтение живого состояния … не удалось за 3 попытки», —
+  хотя DNSHosts тем же pty-чтением running-config проходил. Причина:
+  policyStateScript заканчивался `cat deploy.result 2>/dev/null` — на
+  отсутствующем файле busybox cat даёт rc=1, вся `;`-цепочка умирала по
+  exit-коду, и readStateRetrying выбрасывал корректный вывод (все маркеры
+  секций на месте) и ретраил 3× впустую. Теперь оба cat под `|| true`
+  (идиома чтения baseline в save-пути): guard маскирует только «файла нет» —
+  легитимное состояние первого деплоя, пустые секции — штатный случай
+  splitPolicyState; провалы ndmc-чтений остаются fail-loud.
+
+- **apply подписки на роутере, где конфига ещё нет** (хвост гейта 19.12):
+  PushConfig (apply-путь `subscribe add/update/apply`) заливал `.new` без
+  `mkdir -p /opt/etc/sing-box` и бэкапил жёстким `cp` — на роутере без
+  `/opt/etc/sing-box/config.json` (deploy ставит бинарь и каталог, но сам
+  config.json появляется только через подписку) своп падал «backup FAILED»,
+  без каталога падал уже upload. Теперь PushConfig зеркалит дисциплину
+  pushSubscriptionConfig: `mkdir -p` в upload, условный backup
+  (`if [ -f config.json ]`), откат полуписанного `.new` при обрыве передачи.
+  Check остаётся жёстким: на ни разу не деплоенном роутере apply отказывает
+  на нём fail-loud (бинаря нет; состояние не пишется, роутер не тронут).
+  Порядок upload → check → backup+swap → рестарт и error-контракт (состояние
+  пишется только после успешного push) без изменений.
+
 - **деплой подписочного дома валидирует конфиг перед заменой** (P2, TL-гейт
   17.12): merged-конфиг подписки (после passthrough — с операторским
   контентом as-is) заливался голым `cat` поверх живого `config.json` без
