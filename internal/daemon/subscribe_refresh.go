@@ -88,10 +88,11 @@ type subSwapPending struct {
 	finalTag   string            // тег пробы: route.final применённого конфига
 	preVerdict entryProbeVerdict // проба ДО свопа (коммит 4: матрица было/стало)
 	preDetail  string
-	nodes      []string // теги применённого фида (фиксация при adopt/keep)
-	feedHash   string   // хэш применённого фида
-	greens     int      // зелёных проб подряд
-	ticks      int      // тиков в наблюдении (лимит subObserveDeadlineTicks)
+	nodes      []string          // теги применённого фида (фиксация при adopt/keep)
+	feedHash   string            // хэш применённого фида
+	resolved   map[string]string // НОВЫЕ bootstrap-пины hostname→IP (subscribe-bootstrap): фиксация при adopt/keep; nil = state.Resolved не трогаем (rollback тоже теряет их осознанно — применённый конфиг откатился)
+	greens     int               // зелёных проб подряд
+	ticks      int               // тиков в наблюдении (лимит subObserveDeadlineTicks)
 }
 
 // subRefreshState — состояние фичи (одна на жизнь процесса; tick-only поля —
@@ -391,6 +392,65 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		return
 	}
 
+	// ---- hostname-пины (subscribe-bootstrap 19.12): демон НЕ резолвит ----
+	// Хэш посчитан по СЫРЫМ узлам ДО пинов (контракт NodesFeedHash) — пины
+	// меняют только Outbound["server"], change detection не зависит от
+	// резолва. Порядок приоритета: (а) state.Resolved — последний известный
+	// CLI-резолв (главный ротационный путь HYST-058: тот же hostname, НОВЫЕ
+	// креды → пин из state, своп работает без единого DNS-запроса);
+	// (б) cfg.Subscription.BootstrapDNS — опциональный конфиговый резерв,
+	// новый результат едет в state при adopt/keep; (в) без того и другого —
+	// hostname как есть: health-gate (green→red rollback) и backoff защитят.
+	statePins := map[string]string{}
+	var missingPins []string
+	for i := range nodes {
+		h := nodes[i].ServerHost
+		if h == "" {
+			continue
+		}
+		if ip, ok := st.Resolved[h]; ok && ip != "" {
+			statePins[h] = ip
+		} else {
+			missingPins = append(missingPins, h)
+		}
+	}
+	subscribe.PinResolvedServers(nodes, statePins)
+	var resolvedNew map[string]string
+	if len(missingPins) > 0 && len(d.cfg.Subscription.BootstrapDNS) > 0 {
+		boot, failed := subscribe.ResolveNodeHosts(nodes, d.cfg.Subscription.BootstrapDNS)
+		bootPins := map[string]string{}
+		for _, h := range missingPins {
+			if ip, ok := boot[h]; ok && ip != "" {
+				bootPins[h] = ip
+			}
+		}
+		if len(bootPins) > 0 {
+			subscribe.PinResolvedServers(nodes, bootPins)
+			resolvedNew = map[string]string{}
+			for h, ip := range st.Resolved {
+				resolvedNew[h] = ip
+			}
+			for h, ip := range bootPins {
+				resolvedNew[h] = ip
+			}
+			logger(fmt.Sprintf("subscribe: bootstrap_dns резолвил hostname→IP (%d) — пины поедут в state при adopt/keep", len(bootPins)))
+		}
+		if len(failed) > 0 {
+			logger("subscribe: bootstrap_dns не ответил: " + strings.Join(failed, ", "))
+		}
+		var stillMissing []string
+		for _, h := range missingPins {
+			if _, ok := bootPins[h]; !ok {
+				stillMissing = append(stillMissing, h)
+			}
+		}
+		missingPins = stillMissing
+	}
+	if len(missingPins) > 0 {
+		sr.warnOnce(logger, "no-pin", "subscribe: hostname без пина и без резолва — остаются hostname в конфиге ("+
+			strings.Join(missingPins, ", ")+"): state.Resolved пуст и bootstrap_dns не задан/не ответил — задай subscription.bootstrap_dns или выполни kgate subscribe apply с ноутбука; health-gate защитит")
+	}
+
 	live, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
 		d.subscribeCycleFailed(logger, now, "живой конфиг "+d.cfg.Daemon.SingBoxConfig+" нечитаем: "+err.Error())
@@ -470,6 +530,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		preDetail:  preWhy,
 		nodes:      nodeTags(nodes),
 		feedHash:   hash,
+		resolved:   resolvedNew,
 	}
 	logger(fmt.Sprintf("subscribe: конфиг подписки обновлён (%d узлов, URL %s) — движок перезапущен (recycle подтверждён), наблюдаю пробу egress %s",
 		len(nodes), maskedSubURL(st.URL), preTag))
@@ -545,6 +606,9 @@ func (d *Daemon) subscribeRecordAdopt(logger func(string), now time.Time) {
 	}
 	st.Nodes = p.nodes
 	st.FeedHash = p.feedHash
+	if p.resolved != nil {
+		st.Resolved = p.resolved // новые bootstrap-пины применённого фида (subscribe-bootstrap)
+	}
 	st.FailStreak = 0
 	sr.failStreak = 0
 	st.LastAttempt = rfc3339(now)
@@ -569,6 +633,9 @@ func (d *Daemon) subscribeRecordKept(logger func(string), now time.Time, result 
 	}
 	st.Nodes = p.nodes
 	st.FeedHash = p.feedHash
+	if p.resolved != nil {
+		st.Resolved = p.resolved // новые bootstrap-пины применённого фида (subscribe-bootstrap)
+	}
 	st.LastAttempt = rfc3339(now)
 	st.LastResult = result
 	d.subWriteState(logger, st)

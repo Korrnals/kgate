@@ -624,6 +624,21 @@ Read-only диагностика: показывает, что реально в
 				return fmt.Errorf("подписка: после фильтра %v не осталось ни одной ноды — туннель собирать не из чего", c.Subscription.DropProtocols)
 			}
 		}
+		// фид-хэш ДО hostname-пинов (subscribe-bootstrap): канонический JSON
+		// сырых узлов — идентичность ФИДА, не результата резолва. Демон считает
+		// хэш по тем же сырым узлам; пин меняет только Outbound["server"], вариативность
+		// резолва (несколько A-записей, разные ответы CLI/демона) не может
+		// разорвать change detection (иначе churn: swap+рестарт на каждом цикле).
+		feedHash, fherr := subscribe.NodesFeedHash(nodes)
+		if fherr != nil {
+			return fmt.Errorf("хэш фида подписки: %w", fherr)
+		}
+		// bootstrap-резолв hostname-узлов НА НОУТБУКЕ (TL-дизайн
+		// subscribe-bootstrap: роутеру резолвер не нужен): system-DNS ноутбука
+		// — при кризисе ротации интернет через телефон/hotspot. IP уходит в
+		// Outbound["server"], hostname остаётся в ServerHost и пишется в
+		// роутерный state (Resolved) — демон при refresh резолвит НИЧЕГО.
+		fresh, failedHosts := subscribe.ResolveNodeHosts(nodes, nil)
 		// passthrough операторских аутбаундов (design-P2 17.12, backlog
 		// V1161): живой конфиг роутера — источник истины по outbounds
 		// (configgen); всё, что не kgate-owned, переживает apply. Отказ
@@ -636,6 +651,32 @@ Read-only диагностика: показывает, что реально в
 		prevNodes, err := subscribe.StateNodeTags()
 		if err != nil {
 			return fmt.Errorf("состояние подписки: %w — владельческие теги узлов не восстановить, apply отменён", err)
+		}
+		// роутерное состояние: пины hostname→IP прошлых резолвов — fallback,
+		// когда ноутбучный DNS тоже не отвечает (домен под фильтром — главный
+		// ротационный кейс HYST-058). Отказ чтения = отмена ДО PushConfig
+		// (роутер не тронут): молча потерять пины = hostname-узлы в конфиге
+		// при мёртвом DNS роутера.
+		var prevResolved map[string]string
+		prevStateBody, err := deploy.New(c, false).FetchSubscriptionState()
+		if err != nil {
+			return fmt.Errorf("состояние подписки роутера недоступно: %w — пины hostname→IP не проверить, apply отменён", err)
+		}
+		if prevStateBody != nil {
+			prevState, perr := subscribe.ParseRouterState(prevStateBody)
+			if perr != nil {
+				return fmt.Errorf("состояние подписки роутера нечитаемо: %w — пины hostname→IP не проверить, apply отменён", perr)
+			}
+			prevResolved = prevState.Resolved
+		}
+		pins, unresolved := subscribe.MergeResolvedPins(fresh, failedHosts, prevResolved)
+		if pinned := subscribe.PinResolvedServers(nodes, pins); pinned > 0 {
+			fmt.Printf("подписка: hostname→IP запинены (%d): system-резолв %d, из роутерного state %d\n",
+				pinned, len(fresh), pinned-len(fresh))
+		}
+		if len(unresolved) > 0 {
+			fmt.Printf("WARN: hostname не резолвится и пина в state нет — остаются hostname в конфиге (при мёртвом DNS роутера эти узлы не поднимутся): %s — повтори apply с рабочим DNS (bootstrap-резолв описан в operations.md)\n",
+				strings.Join(unresolved, ", "))
 		}
 		merged, res, err := subscribe.MergeLive(live, subscribeSkeleton, nodes, prevNodes)
 		if err != nil {
@@ -668,17 +709,16 @@ Read-only диагностика: показывает, что реально в
 			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
 		}
 		// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки для
-		// daemon-side автообновления. Провал — не отмена apply (конфиг уже
-		// применён), но громкий WARN: автообновление останется в
+		// daemon-side автообновления. feedHash посчитан ДО пинов (см. выше);
+		// pins (system-резолв ∪ state carry-over) едут в Resolved — источник
+		// hostname-пинов демона при refresh. Провал — не отмена apply (конфиг
+		// уже применён), но громкий WARN: автообновление останется в
 		// degraded-режиме («выполните kgate subscribe apply») до следующего раза
-		feedHash, fherr := subscribe.NodesFeedHash(nodes)
-		if fherr != nil {
-			return fmt.Errorf("хэш фида подписки: %w", fherr)
-		}
 		routerState, merr := json.MarshalIndent(subscribe.RouterState{
 			URL:        url,
 			Nodes:      tags,
 			FeedHash:   feedHash,
+			Resolved:   pins,
 			UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 			LastResult: "applied-cli",
 		}, "", "  ")

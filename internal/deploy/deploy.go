@@ -582,6 +582,59 @@ func (r *Runner) pushSubscriptionConfig(b []byte) error {
 mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo swapped`)
 }
 
+// routerSubStatePath — путь состояния подписки НА РОУТЕРЕ: единый источник
+// строки для ssh-скриптов (зеркало liveConfigPath; то же имя, что пишет
+// PushSubscriptionState и читает демон через subscribe.RouterStatePath).
+const routerSubStatePath = "/opt/etc/kgate/subscribe-state.json"
+
+// FetchSubscriptionState — чтение роутерного состояния подписки (subscribe-
+// bootstrap 19.12): CLI apply достаёт пины hostname→IP (state.Resolved) для
+// hostname-узлов, которые ноутбучный DNS не резолвит (домен под фильтром —
+// главный ротационный кейс HYST-058). Чтение через readState (pty + 3 ретрая)
+// — та же дисциплина, что FetchLiveSingBoxConfig: non-pty run() интермиттентно
+// отдаёт пустой вывод с nil-ошибкой (Entware sshd, полевой кейс 19.12).
+// absent → (nil, nil) — bootstrap, состояния ещё нет (первый apply): НЕ ошибка,
+// пинов просто нет. empty/readfail/битый транспорт — fail-loud: молча потерять
+// пины = hostname-узлы в конфиге при мёртвом DNS роутера.
+func (r *Runner) FetchSubscriptionState() ([]byte, error) {
+	const marker = "KGATE_SUB_STATE="
+	script := `f=` + routerSubStatePath + `
+if [ ! -e "$f" ]; then echo "` + marker + `absent"
+elif [ ! -s "$f" ]; then echo "` + marker + `empty"
+else
+  echo "` + marker + `present"
+  cat "$f" 2>/dev/null || echo "` + marker + `readfail"
+fi`
+	out, ok := r.readState(script)
+	if !ok {
+		return nil, fmt.Errorf("состояние подписки роутера: ssh-вывод без маркера состояния (%q) — сбой транспорта, apply отменён", out)
+	}
+	out = policy.StripANSI(out)
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), marker) {
+		return nil, fmt.Errorf("состояние подписки роутера: ssh-вывод без маркера состояния (%q) — сбой транспорта, apply отменён", strings.TrimSpace(firstLine(out)))
+	}
+	switch strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[0]), marker)) {
+	case "absent":
+		return nil, nil
+	case "empty":
+		return nil, fmt.Errorf("состояние подписки роутера: %s существует, но ПУСТ — пины hostname→IP потеряны; разберитесь с файлом на роутере (apply отменён)", routerSubStatePath)
+	case "present":
+		for _, ln := range lines[1:] {
+			if strings.TrimSpace(ln) == marker+"readfail" {
+				return nil, fmt.Errorf("состояние подписки роутера: %s не читается (cat провален) — пины hostname→IP не проверить, apply отменён", routerSubStatePath)
+			}
+		}
+		body := strings.Join(lines[1:], "\n")
+		if strings.TrimSpace(body) == "" {
+			return nil, fmt.Errorf("состояние подписки роутера: %s читается, но тело пустое — сбой передачи, apply отменён", routerSubStatePath)
+		}
+		return []byte(body), nil
+	default:
+		return nil, fmt.Errorf("состояние подписки роутера: неизвестный маркер состояния %q — apply отменён", lines[0])
+	}
+}
+
 // PushSubscriptionState заливает файл состояния подписки НА РОУТЕР
 // (/opt/etc/kgate/subscribe-state.json, 0600, атомарная замена) — владение
 // прошлой подписки для daemon-side автообновления (v1.17.0): без него демон
