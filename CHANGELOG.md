@@ -4,6 +4,26 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **ротация подписки при мёртвом DNS роутера (bootstrap-пины hostname)** —
+  фид hysteria несёт узлы с `server = hostname` (cdn-фронт), который DNS
+  роутера не резолвит (провайдер перекрывает внешний DNS, домен под
+  фильтром): после первого apply туннель падал с `lookup REFUSED`, и
+  ротация кредов (HYST-058, живая приёмка 19.12) с hostname-узлами и новыми
+  кредами не поднималась вовсе. Теперь резолв выполняет ноутбук при
+  `subscribe add/update/apply` (system-DNS, при кризисе — hotspot):
+  IP подставляется в outbound, а пара hostname→IP пишется в роутерное
+  состояние (`resolved`); демон при автообновлении hostname не резолвит —
+  пинует IP из state (ротация = тот же hostname с новыми кредами применяется
+  без единого DNS-запроса), опциональный резерв — `subscription.bootstrap_dns`
+  (голые IP). У hostname-узлов изменился канонический JSON (`server_host`) —
+  первый apply после обновления пере-применит hostname-фид один раз;
+  IP-фиды байт-в-байт прежние. См. `docs/admin/operations.md`
+  («Hostname-узлы: роутеру резолвер не нужен»).
+
 ## [1.17.1] - 2026-12-19
 
 ### Fixed
