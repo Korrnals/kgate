@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.2] - 2026-12-20
+
 ### Fixed
 
 - **ротация подписки при мёртвом DNS роутера (bootstrap-пины hostname)** —
