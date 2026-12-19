@@ -378,6 +378,14 @@ func hysteria2PortHopping(canonical string) (ports []string, single string, err 
 	if host == "" {
 		return nil, "", errHysteria2NoHost
 	}
+	// P3-1 ревью hy2-porthop: unbracketed-хост с «:» (мусор вида
+	// «fe80::1-443», «host::443-500») — прежний код отвергал весь URI
+	// на url.Parse, сплиттер же молча принял бы узел с хвостовым «:»
+	// и фиктивным hop-набором. Fail-loud как прежде; валидный bracketed
+	// IPv6 («[fe80::1]:443,500») начинается с «[» и проходит.
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return nil, "", errHysteria2BadURI
+	}
 	ports, primary, err := hysteria2PortList(hp[colon+1:])
 	if err != nil {
 		return nil, "", err

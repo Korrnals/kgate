@@ -1049,3 +1049,28 @@ func TestParseErrors_ContentFree_NoCredentialEcho(t *testing.T) {
 		}
 	}
 }
+
+// TestParseHysteria2_PortHopping_UnbracketedColonHostRejected — P3-1
+// ревью hy2-porthop: сплиттер вовлекался на мусорных unbracketed-хостах
+// с «:» — старый код отвергал весь URI на url.Parse, новый принимал бы
+// мусорный узел (RawServer с хвостовым «:», фиктивные server_ports).
+// Fail-loud как прежде: обе формы — ошибка, узел НЕ создаётся,
+// содержимое URI не эхоится.
+func TestParseHysteria2_PortHopping_UnbracketedColonHostRejected(t *testing.T) {
+	bad := []string{
+		"hysteria2://pw@fe80::1-443/?x",
+		"hysteria2://pw@host::443-500/?x",
+	}
+	for i, uri := range bad {
+		n, err := parseHysteria2(uri)
+		if err == nil {
+			t.Fatalf("case %d: мусорный узел принят: %+v", i, n)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"pw", "fe80", "host::", "443"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("case %d: ошибка эхоит часть URI (%q): %v", i, secret, msg)
+			}
+		}
+	}
+}
