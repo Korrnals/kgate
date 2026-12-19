@@ -108,6 +108,7 @@ cosign verify-blob --key cosign.pub --bundle kgate_1.17.0_linux_arm64.tar.gz.sig
 
 | Поезд | cosign `cosign.pub` (fpr = sha256 DER публичной части) | gpg (fpr, uid) |
 |---|---|---|
+| **v1.17.1** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.17.0** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | ≤ v1.16.x | не публиковался. v1.16.x — аварийные ручные релизы без `.sig`/`.asc`; `.sig` v1.15.0 исполнен ключом `4ce385d0…09b9c7`, публичная часть которого не сохранялась — проверить нечем (суммы остаются рабочим минимумом) | тот же `7382EC25…A15145` (подписывал `.asc` v1.14.0 и v1.15.0) |
 
