@@ -9,8 +9,10 @@ package subscribe
 import (
 	"bytes"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -128,8 +130,27 @@ func TestHTTPSClientPolicyAndTimeout(t *testing.T) {
 		t.Fatalf("таймаут клиента %v — хочу поданный 7s", c.Timeout)
 	}
 	// политика редиректов та же, что у лаптопного fetchClient: https-only +
-	// тот же host (утечка фида с credentials в редиректе недопустима)
+	// тот же host (утечка фида с credentials в редиректе недопустима) —
+	// проверяем ЖИВЫМ вызовом политики, а не nil-чеком
 	if c.CheckRedirect == nil {
 		t.Fatal("HTTPSClient без redirect-политики — downgrade/чужой host не отклоняется")
+	}
+	first, err := url.Parse("https://sub.srwx.app/sub/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down, _ := url.Parse("http://sub.srwx.app/sub/x")
+	if err := c.CheckRedirect(&http.Request{URL: down}, []*http.Request{{URL: first}}); err == nil ||
+		!strings.Contains(err.Error(), "https") {
+		t.Fatalf("http-downgrade redirect обязан быть отклонён: %v", err)
+	}
+	foreign, _ := url.Parse("https://evil.example/sub/x")
+	if err := c.CheckRedirect(&http.Request{URL: foreign}, []*http.Request{{URL: first}}); err == nil ||
+		!strings.Contains(err.Error(), "host") {
+		t.Fatalf("redirect на чужой host обязан быть отклонён: %v", err)
+	}
+	same, _ := url.Parse("https://sub.srwx.app/sub/x/2")
+	if err := c.CheckRedirect(&http.Request{URL: same}, []*http.Request{{URL: first}}); err != nil {
+		t.Fatalf("same-host https redirect легитимен: %v", err)
 	}
 }

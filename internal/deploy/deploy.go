@@ -269,7 +269,8 @@ func (r *Runner) Files() {
 // (тело байт-в-байт, + ca-bundle-строка): Files() в тестах не исполняется
 // (payload-стаб роняет стадию через r.fatal/os.Exit), а ca-bundle-гард
 // пиннится структурой скрипта (паттерн условного backup 19.12).
-func filesUntarScript() string { return `set -e
+func filesUntarScript() string {
+	return `set -e
 mkdir -p /tmp/px && cd /tmp/px && rm -rf * && tar -xzf /tmp/payload.tgz
 mv -f kgate-arm64 /opt/sbin/kgate
 mv -f sing-box /opt/sbin/sing-box
@@ -298,7 +299,8 @@ mkdir -p /opt/etc/kgate /opt/etc/ssh /opt/var/log /opt/var/run
 # version-evidence БЕЗ съеденного exit-кода (wave-1 B1): head в пайпе маскировал
 # бы падение самого бинаря
 v=$(/opt/sbin/kgate version) || { echo "kgate version FAILED"; exit 1; }
-echo "$v" | head -1` }
+echo "$v" | head -1`
+}
 
 func (r *Runner) Migrate() {
 	fmt.Println("→ deploy: migrate (legacy под замок)")
