@@ -214,6 +214,10 @@ func TestPushConfig_UploadFailRollsBack(t *testing.T) {
 }
 
 // ---- FetchLiveSingBoxConfig: маркерный протокол (P3-3) ----
+// Чтение идёт через readState = ptyRun + 3 ретрая (слайс livelfetch-pty
+// 19.12: non-pty run() интермиттентно отдаёт ПУСТОЙ вывод с nil-ошибкой —
+// Entware sshd 19.12, живой пробник; на run() subscribe add падал
+// «ssh-вывод без маркера ("")» 2/2 попыток в поле).
 
 func TestFetchLiveSingBoxConfig_MarkerProtocol(t *testing.T) {
 	cases := []struct {
@@ -236,6 +240,9 @@ func TestFetchLiveSingBoxConfig_MarkerProtocol(t *testing.T) {
 			tr := &fakeTransport{respond: func(string) (string, error) { return c.out, nil }}
 			r := ndmTestRunner(t, tr)
 			body, err := r.FetchLiveSingBoxConfig()
+			if tr.ptyCalls == 0 {
+				t.Fatal("чтение прошло мимо pty (run-путь) — полевой дефект Entware sshd 19.12 возвращён")
+			}
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("не ждали ошибки: %v", err)
@@ -263,5 +270,60 @@ func TestFetchLiveSingBoxConfig_AbsentIsNilNil(t *testing.T) {
 	body, err := r.FetchLiveSingBoxConfig()
 	if err != nil || body != nil {
 		t.Fatalf("absent: (%v, %v), хочу (nil, nil)", body, err)
+	}
+	if tr.ptyCalls == 0 {
+		t.Fatal("чтение прошло мимо pty (run-путь) — полевой дефект Entware sshd 19.12 возвращён")
+	}
+}
+
+// Полевой кейс 19.12: первая pty-попытка отдаёт ПУСТОЙ вывод с nil-ошибкой
+// (Entware sshd), ретрай readState достаёт данные — FetchLive возвращает
+// тело без ошибки; попыток ровно 2 (ретрай был, третьей не нужно).
+func TestFetchLiveSingBoxConfig_EmptyFirstAttemptRetried(t *testing.T) {
+	calls := 0
+	tr := &fakeTransport{respond: func(string) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", nil // пустой вывод при живом транспорте — симптом 19.12
+		}
+		return "KGATE_LIVE_CONFIG=present\n{\"outbounds\":[]}\n", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	body, err := r.FetchLiveSingBoxConfig()
+	if err != nil {
+		t.Fatalf("ретрай обязан достать данные после пустой первой попытки: %v", err)
+	}
+	if strings.TrimSpace(string(body)) != `{"outbounds":[]}` {
+		t.Fatalf("body = %q, хочу {\"outbounds\":[]}", string(body))
+	}
+	if tr.ptyCalls != 2 || len(tr.scripts) != 2 {
+		t.Fatalf("ожидались ровно 2 pty-попытки: pty=%d scripts=%d", tr.ptyCalls, len(tr.scripts))
+	}
+}
+
+// pty-рендер мусорит вокруг маркера (ANSI-коды, CRLF): StripANSI до
+// маркер-разбора обязан давать распознать маркер и чистое тело.
+func TestFetchLiveSingBoxConfig_PtyNoiseAroundMarker(t *testing.T) {
+	tr := &fakeTransport{respond: func(string) (string, error) {
+		return "\x1b[KKGATE_LIVE_CONFIG=present\r\n{\"outbounds\":[]}\r\n", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	body, err := r.FetchLiveSingBoxConfig()
+	if err != nil {
+		t.Fatalf("ANSI+CR мусор вокруг маркера не должен ронять разбор: %v", err)
+	}
+	if strings.TrimSpace(string(body)) != `{"outbounds":[]}` {
+		t.Fatalf("body = %q, хочу {\"outbounds\":[]}", string(body))
+	}
+	// absent под тем же мусором — тоже (nil, nil); мусор прилип к маркерной
+	// строке: голый \n ПЕРЕД маркером — это «вывод без маркера» (парсер
+	// lines[0]-строгий, логика не ослаблена)
+	tr2 := &fakeTransport{respond: func(string) (string, error) {
+		return "\x1b[2J\x1b[0m\x1b[KKGATE_LIVE_CONFIG=absent\r\n", nil
+	}}
+	r2 := ndmTestRunner(t, tr2)
+	body2, err2 := r2.FetchLiveSingBoxConfig()
+	if err2 != nil || body2 != nil {
+		t.Fatalf("absent под pty-мусором: (%v, %v), хочу (nil, nil)", body2, err2)
 	}
 }

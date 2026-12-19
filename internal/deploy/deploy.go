@@ -479,22 +479,35 @@ func (r *Runner) uploadErr(data []byte, cmd, label string) error {
 // обязан отменить замену конфига (тихий merge стёр бы операторские
 // аутбаунды). Тело НИКОГДА не печатается в консоль — в аутбаундах
 // uuid/пароли; stderr глушится в скрипте (exec мержит stderr в вывод).
+// Чтение — через readState (pty + 3 ретрая, как show-стадии): non-pty run()
+// интермиттентно отдаёт ПУСТОЙ вывод с nil-ошибкой ssh (Entware sshd 19.12,
+// живой пробник: echo X 2/3 пусто; ptyRun 3/3 с выводом; полевой кейс
+// 2026-11-12) — на run() subscribe add падал «ssh-вывод без маркера ("")»
+// 2/2 попыток. Скрипт — чистое чтение (cat), ретрай идемпотентен.
+// pty-рендер (ANSI-коды, CRLF) снимается StripANSI до маркер-разбора
+// (маркер-равенство через TrimSpace, тело без \r — json.Unmarshal
+// whitespace терпит, но чистое тело надёжнее).
 // liveConfigPath — путь живого конфига движка на роутере: единый источник
 // строки для ssh-скриптов и сообщений об ошибках.
 const liveConfigPath = "/opt/etc/sing-box/config.json"
 
 func (r *Runner) FetchLiveSingBoxConfig() ([]byte, error) {
 	const marker = "KGATE_LIVE_CONFIG="
-	out, err := r.ssh.run(`f=` + liveConfigPath + `
+	script := `f=` + liveConfigPath + `
 if [ ! -e "$f" ]; then echo "` + marker + `absent"
 elif [ ! -s "$f" ]; then echo "` + marker + `empty"
 else
   echo "` + marker + `present"
   cat "$f" 2>/dev/null || echo "` + marker + `readfail"
-fi`)
-	if err != nil {
-		return nil, err
+fi`
+	out, ok := r.readState(script)
+	if !ok {
+		// readStateRetrying возвращает "" при провале всех попыток — сам
+		// пустой вывод с nil-ошибкой и есть полевой симптом; текст ошибки
+		// сохранён (пин «без маркера» в deploy_pushconfig_test).
+		return nil, fmt.Errorf("живой конфиг роутера: ssh-вывод без маркера состояния (%q) — сбой транспорта, замена конфига отменена", out)
 	}
+	out = policy.StripANSI(out)
 	lines := strings.Split(out, "\n")
 	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), marker) {
 		return nil, fmt.Errorf("живой конфиг роутера: ssh-вывод без маркера состояния (%q) — сбой транспорта, замена конфига отменена", strings.TrimSpace(firstLine(out)))
