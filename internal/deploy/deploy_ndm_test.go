@@ -33,7 +33,10 @@ func (f *fakeTransport) run(script string) (string, error) {
 
 func (f *fakeTransport) ptyRun(script string) (string, error) { return f.run(script) }
 
-func (f *fakeTransport) upload([]byte, string) error { return f.uploadErr }
+func (f *fakeTransport) upload(data []byte, remoteCmd string) error {
+	f.scripts = append(f.scripts, remoteCmd) // upload-команда в общем журнале: пины mkdir/rollback видят её
+	return f.uploadErr
+}
 
 func ndmTestRunner(t *testing.T, tr *fakeTransport) *Runner {
 	t.Helper()

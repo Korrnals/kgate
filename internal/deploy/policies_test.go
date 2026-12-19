@@ -226,6 +226,47 @@ func TestSplitPolicyState(t *testing.T) {
 	}
 }
 
+// Полевой кейс 19.12 (живой Ultra): baseline/deploy.result отсутствуют
+// (первый деплой / opkg-деплой их не писал) — легитимное состояние. busybox
+// cat на отсутствующем файле даёт rc=1, `;`-цепочка чтения умирала целиком и
+// readStateRetrying выбрасывал корректный вывод по err!=nil, ретраяс 3×
+// впустую. Каждый cat обязан сидеть под `|| true` (guard на чтение файла, не
+// хвостовой true: провалы ndmc остаются fail-loud), и цепочка обязана
+// заканчиваться guard'ом — rc последнего стейтмента = rc всего захода.
+func TestPolicyStateScriptAbsentFilesGuarded(t *testing.T) {
+	s := policyStateScript()
+	for _, want := range []string{
+		"cat " + baselinePath + " 2>/dev/null || true",
+		"cat " + resultPath + " 2>/dev/null || true",
+		`ndmc -c "show running-config";`,
+		`ndmc -c "show ip policy";`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("в policyStateScript нет %q; скрипт:\n%s", want, s)
+		}
+	}
+	if !strings.HasSuffix(s, resultPath+" 2>/dev/null || true") {
+		t.Fatalf("цепочка не заканчивается guard'ом — rc отсутствующего deploy.result умирает наверх:\n%s", s)
+	}
+}
+
+// «Файлы отсутствуют» — не ошибка split: обе файловые секции пусты (между
+// маркерами только \n) — baseline/result тримятся в «», контентные секции
+// живы (обратная сторона пина TestPolicyStateScriptAbsentFilesGuarded).
+func TestSplitPolicyStateAbsentFilesEmptySections(t *testing.T) {
+	out := "running-config body\n" + showSeparator + "\nshow ip policy body\n" + baselineSeparator + "\n" + resultSeparator + "\n"
+	rc, ip, base, res, err := splitPolicyState(out)
+	if err != nil {
+		t.Fatalf("пустые baseline/result (файлов нет) не должны быть ошибкой: %v", err)
+	}
+	if base != "" || res != "" {
+		t.Fatalf("пустые секции обязаны триметься в «»: base=%q res=%q", base, res)
+	}
+	if rc == "" || ip == "" {
+		t.Fatalf("контентные секции потеряны: rc=%q ip=%q", rc, ip)
+	}
+}
+
 // Destroy: скрипт снятия привязок kgate — D∪B (ключ baseline без декларации
 // тоже отвязывается: иначе он блокирует `no ip policy`).
 func TestPoliciesUnbindScript(t *testing.T) {

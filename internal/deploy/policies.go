@@ -208,10 +208,18 @@ const (
 )
 
 // policyStateScript — один заход: running-config, show ip policy, baseline,
-// deploy.result. Отсутствующие файлы дают пустые секции (2>/dev/null) —
-// «baseline неизвестен» — легитимное состояние первого деплоя, не провал.
+// deploy.result. Отсутствующие файлы — легитимное состояние (первый деплой;
+// opkg-деплой baseline/deploy.result не писал), поэтому каждый cat под
+// `|| true` (идиома чтения baseline, policies.go save-путь): rc=1 busybox cat
+// на отсутствующем файле не должен ронять весь `;`-заход — полевой кейс
+// 19.12 (Ultra): обоих файлов нет, цепочка отдавала rc=1, ssh-Run возвращал
+// ошибку и readStateRetrying ВЫБРАСЫВАЛ корректный вывод (все маркеры были!)
+// и ретраил впустую 3× → «не удалось за 3 попытки». Guard именно на каждый
+// cat, не хвостовой `true`: rc цепочки = rc последнего стейтмента, и
+// маскировать обязан только «файла нет» (пустая секция — штатный случай для
+// splitPolicyState), а провалы ndmc-чтений остаются fail-loud.
 func policyStateScript() string {
-	return `ndmc -c "show running-config"; printf '%s\n' "` + showSeparator + `"; ndmc -c "show ip policy"; printf '%s\n' "` + baselineSeparator + `"; cat ` + baselinePath + ` 2>/dev/null; printf '%s\n' "` + resultSeparator + `"; cat ` + resultPath + ` 2>/dev/null`
+	return `ndmc -c "show running-config"; printf '%s\n' "` + showSeparator + `"; ndmc -c "show ip policy"; printf '%s\n' "` + baselineSeparator + `"; cat ` + baselinePath + ` 2>/dev/null || true; printf '%s\n' "` + resultSeparator + `"; cat ` + resultPath + ` 2>/dev/null || true`
 }
 
 // splitPolicyState режет вывод на четыре секции. ANSI-муусор вычищается

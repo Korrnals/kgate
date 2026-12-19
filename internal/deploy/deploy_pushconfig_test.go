@@ -8,11 +8,17 @@ package deploy
 // (2) FetchLiveSingBoxConfig — маркерный протокол absent/empty/present/readfail:
 // «файл есть, но пуст/нечитаем» = ошибка (НЕ «чистый роутер»), вывод без
 // маркера = сбой транспорта = ошибка.
+// (3) PushConfig (apply-путь, гейт 19.12, слайс deploy-clean-router): хвост
+// чистого роутера — upload .new с mkdir -p (каталога ещё нет), условный
+// backup (жёсткий cp ронял бы своп в порядке «subscribe до deploy»), откат
+// .new при обрыве передачи; check остаётся жёстким (apply после deploy).
 // Паттерн — мок-ssh fakeTransport из deploy_ndm_test.go (transport seam):
 // консольная механика Runner (upload/step/stepErr, счётчик failures)
 // продовая. Сам Files() в тестах не гоняется: встроенный payload-стаб
 // роняет стадию через r.fatal (os.Exit) до подписочной ветки —
-// пиннится helper + FetchLive, см. отчёт слайса.
+// пиннится helper + FetchLive, см. отчёт слайса. Мок не исполняет shell —
+// условный backup пинится структурой скрипта (cp только под
+// if [ -f config.json ]), как и в пинах pushSubscriptionConfig.
 
 import (
 	"errors"
@@ -106,6 +112,104 @@ func TestPushSubscriptionConfig_InvalidJSONBeforeSSH(t *testing.T) {
 	}
 	if len(tr.scripts) != 0 {
 		t.Fatalf("невалидный JSON дошёл до ssh: %v", tr.scripts)
+	}
+}
+
+// ---- PushConfig (apply-путь): хвост чистого роутера (гейт 19.12) ----
+
+// Чистый роутер (config.json ещё нет — порядок «subscribe до deploy»):
+// mkdir -p до записи .new (голый cat падал бы на отсутствии каталога),
+// backup-ветка условна (на роутере без config.json cp не исполняется),
+// check+swap+рестарт проходят — семантика PushConfig сохранена.
+func TestPushConfig_CleanRouter_MkdirConditionalBackup(t *testing.T) {
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	if err := r.PushConfig([]byte(`{"outbounds":[]}`)); err != nil {
+		t.Fatalf("ванильный конфиг не должен падать: %v", err)
+	}
+	if r.Failures() != 0 {
+		t.Fatalf("happy path растит failures: %d", r.Failures())
+	}
+	// (1) mkdir -p до записи .new: каталога /opt/etc/sing-box на чистом
+	// роутере нет — без него upload падает первым же шагом
+	if !ranScriptContaining(tr, `mkdir -p /opt/etc/sing-box && cat > /opt/etc/sing-box/config.json.new`) {
+		t.Fatalf("upload .new без mkdir -p — на чистом роутере падает: %v", tr.scripts)
+	}
+	// (2) backup-ветка пропускается при отсутствии config.json: cp обязан
+	// сидеть под if [ -f config.json ] — жёсткий cp = backup FAILED на
+	// чистом роутере (регресс-пин, анти-форму унаследовал от
+	// pushSubscriptionConfig)
+	for _, s := range tr.scripts {
+		if strings.Contains(s, `cp -f /opt/etc/sing-box/config.json `) && !strings.Contains(s, `if [ -f /opt/etc/sing-box/config.json ]`) {
+			t.Fatalf("безусловный backup в свопе — subscribe-до-deploy сломан: %q", s)
+		}
+	}
+	// (3) check+swap прошли (check жёсткий — apply идёт после deploy)
+	if !ranScriptContaining(tr, `/opt/sbin/sing-box check -c /opt/etc/sing-box/config.json.new`) {
+		t.Fatalf("check на роутере не исполнялся: %v", tr.scripts)
+	}
+	if !ranScriptContaining(tr, `mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json`) {
+		t.Fatalf("swap не исполнялся: %v", tr.scripts)
+	}
+	if !ranScriptContaining(tr, `/opt/etc/init.d/S99kgate stop`) {
+		t.Fatalf("рестарт после свопа не исполнялся: %v", tr.scripts)
+	}
+}
+
+// Существующий config.json: backup создаётся как прежде (регресс-пин) —
+// условность не отменила сам backup, failure-семантика (backup FAILED →
+// exit 1 → ошибка шага) и атомарный mv на месте.
+func TestPushConfig_ExistingConfig_BackupAsBefore(t *testing.T) {
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	if err := r.PushConfig([]byte(`{"outbounds":[]}`)); err != nil {
+		t.Fatalf("ванильный конфиг не должен падать: %v", err)
+	}
+	var swap string
+	for _, s := range tr.scripts {
+		if strings.Contains(s, `mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json`) {
+			swap = s
+		}
+	}
+	if swap == "" {
+		t.Fatalf("swap не исполнялся: %v", tr.scripts)
+	}
+	if !strings.Contains(swap, `cp -f /opt/etc/sing-box/config.json /opt/etc/sing-box/config.json.bak || { echo "backup FAILED"; exit 1; }`) {
+		t.Fatalf("backup-команда изменилась — существующий config.json не бэкапится как прежде: %q", swap)
+	}
+	if !strings.Contains(swap, `&& echo swapped`) {
+		t.Fatalf("echo после успешного mv пропал — маскировка провала mv: %q", swap)
+	}
+	// ничего не падало — отката быть не должно
+	if ranScriptContaining(tr, `rm -f /opt/etc/sing-box/config.json.new`) {
+		t.Fatalf("откат .new на happy path: %v", tr.scripts)
+	}
+}
+
+// Обрыв передачи .new (apply-путь): ошибка наверх, полуписанный .new
+// подчищен, check/swap/рестарт не исполнялись — до фикса .new оставался
+// на роутере мусором.
+func TestPushConfig_UploadFailRollsBack(t *testing.T) {
+	tr := &fakeTransport{uploadErr: errors.New("ssh broken pipe")}
+	r := ndmTestRunner(t, tr)
+	err := r.PushConfig([]byte(`{"outbounds":[]}`))
+	if err == nil {
+		t.Fatal("провал передачи не поднял ошибку")
+	}
+	if !strings.Contains(err.Error(), "НЕ применён") {
+		t.Fatalf("ошибка не говорит, что конфиг не применён: %v", err)
+	}
+	if !ranScriptContaining(tr, `rm -f /opt/etc/sing-box/config.json.new`) {
+		t.Fatalf("полуписанный .new не подчищен: %v", tr.scripts)
+	}
+	if ranScriptContaining(tr, `sing-box check`) {
+		t.Fatalf("check запускался после провала передачи: %v", tr.scripts)
+	}
+	if ranScriptContaining(tr, `mv -f /opt/etc/sing-box/config.json.new`) {
+		t.Fatalf("swap исполнялся после провала передачи: %v", tr.scripts)
+	}
+	if ranScriptContaining(tr, `S99kgate stop`) {
+		t.Fatalf("рестарт запускался после провала передачи: %v", tr.scripts)
 	}
 }
 
