@@ -47,9 +47,12 @@ builds:
       - amd64
       - arm64
     # -s -w: strip debug tables (~14.3MB -> ~10MB) — router storage is tight
+    # stamp: kgate/internal/build.Version (main.go `kgate version`/`kgate update`
+    # read build.Version; v1.17.0 injected into a dead main.appVersion symbol —
+    # linker silently ignored it and release binaries reported "dev")
     ldflags:
       - -s -w
-      - -X main.appVersion={{.Version}}
+      - -X kgate/internal/build.Version={{.Version}}
 
 archives:
   - id: default

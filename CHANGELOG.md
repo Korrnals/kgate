@@ -4,6 +4,34 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.17.1] - 2026-12-19
+
+### Fixed
+
+- **парсер подписки: hysteria2 с порт-хоппингом** — URI вида
+  `hysteria2://…@host:443,20000-50000/?…` отвергались `net/url`
+  («invalid port … after host»), и фид целиком из таких узлов не парсился
+  (живая приёмка 19.12: весь фид hysteria — порт-хоппинг). Разбор теперь
+  отделяет список портов (валидация: цифры, 1..65535, lo≤hi; IPv6 — в
+  скобках, «голое» мульти-двоеточие без скобок = отказ с ясной ошибкой),
+  рендерит sing-box `server_ports` («start:end», конец ИНКЛЮЗИВНЫЙ — сверено
+  с пиннутым sing-box 1.14.4; одиночные — «p:p») и пропускает через
+  url.Parse канонический одно-портовый URI. Маршал одно-портовых подписок
+  байт-в-байт прежний (`omitempty`) — обновление не имитирует смену фида
+  (хэш контента узлов не меняется, ноль лишних рестартов).
+- **ошибки парсинга фида — контент-фри** — внутренняя ошибка `url.Parse` /
+  `encoding/json` больше не попадает в лог/терминал вместе с URI фида
+  (владелец получал полный URI с паролем в терминале): все парсеры
+  семейства parseURIList (hysteria2/vless/trojan/ss + sing-box JSON)
+  отдают сообщение без содержимого строки; обёртка «line N (scheme)»
+  сохраняется.
+- **версия в релизных бинарях** — tar.gz-бинари v1.17.0 сообщали
+  `kgate dev`: goreleaser-сборка инжектила версию в несуществующий символ
+  (`main.appVersion`) вместо `kgate/internal/build.Version`, поэтому
+  `kgate version` печатал «kgate dev», а `kgate update` не мог сравнить
+  версии. ldflags исправлены — бинари релиза ≥ 1.17.1 рапортуют свою
+  версию.
+
 ## [1.17.0] - 2026-12-19
 
 ### Added
