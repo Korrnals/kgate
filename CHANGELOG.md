@@ -4,6 +4,41 @@ All notable changes to kgate are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/); the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **ротация подписки при мёртвом DNS роутера (bootstrap-пины hostname)** —
+  фид hysteria несёт узлы с `server = hostname` (cdn-фронт), который DNS
+  роутера не резолвит (провайдер перекрывает внешний DNS, домен под
+  фильтром): после первого apply туннель падал с `lookup REFUSED`, и
+  ротация кредов (HYST-058, живая приёмка 19.12) с hostname-узлами и новыми
+  кредами не поднималась вовсе. Теперь резолв выполняет ноутбук при
+  `subscribe add/update/apply` (system-DNS, при кризисе — hotspot):
+  IP подставляется в outbound, а пара hostname→IP пишется в роутерное
+  состояние (`resolved`); демон при автообновлении hostname не резолвит —
+  пинует IP из state (ротация = тот же hostname с новыми кредами применяется
+  без единого DNS-запроса), опциональный резерв — `subscription.bootstrap_dns`
+  (голые IP). У hostname-узлов изменился канонический JSON (`server_host`) —
+  первый apply после обновления пере-применит hostname-фид один раз;
+  IP-фиды байт-в-байт прежние. См. `docs/admin/operations.md`
+  («Hostname-узлы: роутеру резолвер не нужен»).
+- **`subscribe add/update/apply` не оставляет мёртвый туннель «готово»**
+  (health-gate после swap+рестарта; приёмка 19.12: первый apply сменил
+  конфиг, туннель не поднялся, kill-switch закрыл LAN до ручного
+  вмешательства): после применения CLI ждёт подтверждение подъёма (mTLS,
+  до 90s) и пробует egress через роутерный socks (2 зелёных подряд, окно
+  4 попыток). Туннель мёртв — АВТОМАТИЧЕСКИЙ откат: прежний конфиг
+  возвращается из `config.json.bak` (оставляет PushConfig), движок
+  перезапускается, состояние подписки НЕ записывается (push-first), ошибка
+  наружу. Недоступность mTLS API вердиктом не является — решает egress-проба;
+  если бэкапа нет (первый конфиг на чистом роутере) — громкий отказ без
+  маскировки под откат. Перед рестартом apply ставит deploy-маркер
+  `deploy.epoch` — супервизор и автообновление демона молчат в окне
+  apply/гейта (иначе daemon-refresh мог бы свапнуть конфиг посреди чужого
+  apply); в текстах отката — remedy «kgate toggle on» на случай принятого
+  intent=down.
+
 ## [1.17.1] - 2026-12-19
 
 ### Fixed

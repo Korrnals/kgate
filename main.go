@@ -4,6 +4,7 @@ import (
 	"bufio"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -624,6 +625,21 @@ Read-only диагностика: показывает, что реально в
 				return fmt.Errorf("подписка: после фильтра %v не осталось ни одной ноды — туннель собирать не из чего", c.Subscription.DropProtocols)
 			}
 		}
+		// фид-хэш ДО hostname-пинов (subscribe-bootstrap): канонический JSON
+		// сырых узлов — идентичность ФИДА, не результата резолва. Демон считает
+		// хэш по тем же сырым узлам; пин меняет только Outbound["server"], вариативность
+		// резолва (несколько A-записей, разные ответы CLI/демона) не может
+		// разорвать change detection (иначе churn: swap+рестарт на каждом цикле).
+		feedHash, fherr := subscribe.NodesFeedHash(nodes)
+		if fherr != nil {
+			return fmt.Errorf("хэш фида подписки: %w", fherr)
+		}
+		// bootstrap-резолв hostname-узлов НА НОУТБУКЕ (TL-дизайн
+		// subscribe-bootstrap: роутеру резолвер не нужен): system-DNS ноутбука
+		// — при кризисе ротации интернет через телефон/hotspot. IP уходит в
+		// Outbound["server"], hostname остаётся в ServerHost и пишется в
+		// роутерный state (Resolved) — демон при refresh резолвит НИЧЕГО.
+		fresh, failedHosts := subscribe.ResolveNodeHosts(nodes, nil)
 		// passthrough операторских аутбаундов (design-P2 17.12, backlog
 		// V1161): живой конфиг роутера — источник истины по outbounds
 		// (configgen); всё, что не kgate-owned, переживает apply. Отказ
@@ -636,6 +652,44 @@ Read-only диагностика: показывает, что реально в
 		prevNodes, err := subscribe.StateNodeTags()
 		if err != nil {
 			return fmt.Errorf("состояние подписки: %w — владельческие теги узлов не восстановить, apply отменён", err)
+		}
+		// роутерное состояние: пины hostname→IP прошлых резолвов — fallback,
+		// когда ноутбучный DNS тоже не отвечает (домен под фильтром — главный
+		// ротационный кейс HYST-058). Отказ чтения = отмена ДО PushConfig
+		// (роутер не тронут): молча потерять пины = hostname-узлы в конфиге
+		// при мёртвом DNS роутера.
+		var prevResolved map[string]string
+		prevStateBody, err := deploy.New(c, false).FetchSubscriptionState()
+		if err != nil {
+			return fmt.Errorf("состояние подписки роутера недоступно: %w — пины hostname→IP не проверить, apply отменён", err)
+		}
+		if prevStateBody != nil {
+			prevState, perr := subscribe.ParseRouterState(prevStateBody)
+			if perr != nil {
+				return fmt.Errorf("состояние подписки роутера нечитаемо: %w — пины hostname→IP не проверить, apply отменён", perr)
+			}
+			prevResolved = prevState.Resolved
+		}
+		pins, unresolved := subscribe.MergeResolvedPins(fresh, failedHosts, prevResolved)
+		pinned, rejectedPins := subscribe.PinResolvedServers(nodes, pins)
+		if pinned > 0 {
+			fmt.Printf("подписка: hostname→IP запинены (%d): system-резолв %d, из роутерного state %d\n",
+				pinned, len(fresh), pinned-len(fresh))
+		}
+		for _, h := range rejectedPins {
+			// НЕ-IP пин в state (root-подмена, P3 ре-ревью d28ee5d2): узел
+			// считается unresolved, значение пина НЕ эхоим (root-контроль) и
+			// НЕ пере-persistим в Resolved (яд не живёт дальше одной apply)
+			delete(pins, h)
+			unresolved = append(unresolved, h)
+		}
+		if len(rejectedPins) > 0 {
+			fmt.Printf("WARN: пин hostname→IP из роутерного state — не IP-адрес, ОТБРОШЕН (узлы остались hostname, state не перезаписан): %s — проверь /opt/etc/kgate/subscribe-state.json на роутере\n",
+				strings.Join(rejectedPins, ", "))
+		}
+		if len(unresolved) > 0 {
+			fmt.Printf("WARN: hostname не резолвится и пина в state нет — остаются hostname в конфиге (при мёртвом DNS роутера эти узлы не поднимутся): %s — повтори apply с рабочим DNS (bootstrap-резолв описан в operations.md)\n",
+				strings.Join(unresolved, ", "))
 		}
 		merged, res, err := subscribe.MergeLive(live, subscribeSkeleton, nodes, prevNodes)
 		if err != nil {
@@ -660,34 +714,47 @@ Read-only диагностика: показывает, что реально в
 		state, _ := json.MarshalIndent(map[string]any{
 			"url": url, "updated_at": time.Now().UTC().Format(time.RFC3339), "nodes": tags,
 		}, "", "  ")
-		r := deploy.New(c, dryRun)
-		fmt.Printf("узлов: %d — применяю на роутер…\n", len(nodes))
-		// push FIRST (wave-1 MAJOR-4): состояние и локальная копия пишутся
-		// только при подтверждённом успехе — иначе status врал бы
-		if err := r.PushConfig(merged); err != nil {
-			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
-		}
 		// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки для
-		// daemon-side автообновления. Провал — не отмена apply (конфиг уже
-		// применён), но громкий WARN: автообновление останется в
-		// degraded-режиме («выполните kgate subscribe apply») до следующего раза
-		feedHash, fherr := subscribe.NodesFeedHash(nodes)
-		if fherr != nil {
-			return fmt.Errorf("хэш фида подписки: %w", fherr)
-		}
+		// daemon-side автообновления. feedHash посчитан ДО пинов (см. выше);
+		// pins (system-резолв ∪ state carry-over) едут в Resolved — источник
+		// hostname-пинов демона при refresh. Маршал до apply: ApplyConfigWithGate
+		// пишет его ТОЛЬКО после подтверждённого здоровья (push-first)
 		routerState, merr := json.MarshalIndent(subscribe.RouterState{
 			URL:        url,
 			Nodes:      tags,
 			FeedHash:   feedHash,
+			Resolved:   pins,
 			UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 			LastResult: "applied-cli",
 		}, "", "  ")
 		if merr != nil {
 			return fmt.Errorf("состояние подписки (роутер): %w", merr)
 		}
-		if err := r.PushSubscriptionState(routerState); err != nil {
-			fmt.Println("WARN: состояние подписки не записано на роутер:", err)
-			fmt.Println("      автообновление на роутере отложено (degraded) — повтори kgate subscribe apply позже")
+		r := deploy.New(c, dryRun)
+		fmt.Printf("узлов: %d — применяю на роутер…\n", len(nodes))
+		// push FIRST (wave-1 MAJOR-4) + post-swap health-gate (тикет d28ee5d2,
+		// приёмка 19.12): своп+рестарт «готово» при мёртвом туннеле = strict
+		// kill-switch закрыл LAN до ручного вмешательства. Гейт: подтверждение
+		// подъёма (mTLS, ≤90s) → egress-проба через роутерный socks (2 зелёных
+		// подряд) → мертво = автоматический откат на config.json.bak + рестарт,
+		// состояние подписки НЕ пишется, ошибка наружу. Прод-замыкания здесь:
+		// client импортирует deploy (doctor) — прод-ветки не могут жить в deploy.
+		waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+		probe := func() bool {
+			ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+			if err != nil {
+				fmt.Printf("      egress: %v\n", err)
+				return false
+			}
+			fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+			return true
+		}
+		if err := r.ApplyConfigWithGate(merged, routerState, waitUp, probe); err != nil {
+			var gf *deploy.GateFailure
+			if errors.As(err, &gf) {
+				return fmt.Errorf("конфиг подписки был применён, но health-gate НЕ ПРОЙДЕН — %w", err)
+			}
+			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
 		}
 		if err := writeFileAtomic(subStatePath, state, 0o600); err != nil {
 			return err

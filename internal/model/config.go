@@ -46,6 +46,15 @@ type Config struct {
 			Interval string `yaml:"interval"` // парсится Dur, дефолт 30m
 			Jitter   string `yaml:"jitter"`   // добавка 0..jitter, Dur, дефолт 5m
 		} `yaml:"auto_refresh"`
+		// BootstrapDNS — резервные DNS-резолверы ТОЛЬКО для hostname-пинов
+		// подписки (subscribe-bootstrap 19.12, HYST-058): демон пинует IP
+		// hostname-узлов из state.Resolved (записал CLI apply с ноутбука),
+		// bootstrap_dns отвечает, когда пина нет И штатный DNS роутера мёртв
+		// (провайдер душит внешний DNS + домен под фильтром). Каждый элемент —
+		// голый IP-литерал (Validate); пусто/нет секции = легаси: state-пин
+		// единственный путь, незапиненный hostname остаётся как есть под
+		// health-gate/rollback. Клиент не использует (резолв — ноутбучный).
+		BootstrapDNS []string `yaml:"bootstrap_dns"`
 	} `yaml:"subscription"`
 
 	// Policies — декларативные hotspot-привязки (1.8.0): применяются стадией
@@ -590,6 +599,15 @@ func (c *Config) Validate() error {
 	// громкий отказ вместо поведения-по-умолчанию непонятно чего)
 	if c.Subscription.AutoRefresh.Enabled && strings.TrimSpace(c.Subscription.URL) == "" {
 		return fmt.Errorf("subscription.auto_refresh.enabled=true требует subscription.url — фетчить неоткуда")
+	}
+	// bootstrap_dns (subscribe-bootstrap): каждый элемент — голый IP-литерал.
+	// Hostname в списке резолверов не нужен по определению (резолвить хост
+	// резолвера — рекурсия в мёртвый DNS), форма с портом — тоже: это
+	// bootstrap-пины, а не общий резолвер роутера (семантика Dial — resolve.go).
+	for i, r := range c.Subscription.BootstrapDNS {
+		if net.ParseIP(strings.TrimSpace(r)) == nil {
+			return fmt.Errorf("subscription.bootstrap_dns[%d]: %q — не IP-адрес (ожидался голый IP, напр. 9.9.9.9)", i, r)
+		}
 	}
 	return nil
 }

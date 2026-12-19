@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	urlpkg "net/url"
 	"os"
@@ -29,6 +30,15 @@ type Node struct {
 	Type      string         `json:"type"` // vless|hysteria2|trojan|shadowsocks
 	Outbound  map[string]any `json:"outbound"`
 	RawServer string         `json:"raw_server"`
+	// ServerHost — исходный hostname узла из URI/фида (subscribe-bootstrap
+	// 19.12, HYST-058): цель резолва CLI/демона. Пин меняет только
+	// Outbound["server"] (туда идёт IP), ServerHost остаётся hostname —
+	// источник пере-резолва при следующем apply/refresh. IP-литерал даёт ""
+	// (omitempty): JSON и фид-хэш старых IP-фидов байт-в-байт прежние.
+	// Непустой ServerHost на hostname-узлах МЕНЯЕТ канонический JSON — хэш
+	// NodesFeedHash старых hostname-фидов расходится с прежним state, это
+	// ОДНОРАЗОВАЯ пере-применка (задокументировано в operations.md).
+	ServerHost string `json:"server_host,omitempty"`
 	// ServerPorts — порт-хоппинг hysteria2 в формате sing-box `server_ports`:
 	// «start:end», end ИНКЛЮЗИВНЫЙ (сверено с пиннутым sing-box 1.14.4:
 	// sing-quic hysteria.ParsePorts расширяет `i := start; i <= end`),
@@ -42,6 +52,18 @@ const selectorTag = "sub-proxy" // selector outbound kgate's route rules point a
 const legacyTag = "hy2-out"     // static skeleton's tunnel tag (rewritten)
 const directTag = "direct"      // kept as-is
 const tagPrefix = "sub"         // node tag prefix
+
+// serverHostFor — исходный server → ServerHost: hostname даёт непустой
+// ServerHost (цель bootstrap-резолва, resolve.go), IP-литерал — ""
+// (машинке резолвить нечего; omitempty держит JSON и фид-хэш IP-фидов
+// байт-в-байт прежними). Bracketed IPv6 сюда не доходит: Hostname()
+// парсеров отдаёт литерал без скобок.
+func serverHostFor(server string) string {
+	if server == "" || net.ParseIP(server) != nil {
+		return ""
+	}
+	return server
+}
 
 // Parse detects the payload format and returns nodes.
 // Formats: sing-box JSON (object with "outbounds"), or base64/plain URI list
@@ -159,7 +181,7 @@ func parseSingboxJSON(b []byte) ([]Node, error) {
 		seen[full] = true
 		kept[tag] = true
 		nodes = append(nodes, Node{Tag: full, Type: typ,
-			Outbound: ob, RawServer: server})
+			Outbound: ob, RawServer: server, ServerHost: serverHostFor(server)})
 	}
 	// detour из passthrough может ссылаться на отфильтрованный outbound
 	// (selector/urltest/пустой тег) — висячая ссылка валит старт sing-box;
@@ -262,7 +284,7 @@ func parseVLESS(uri string) (Node, error) {
 		out["transport"] = tr
 	}
 	out["tag"] = name
-	return Node{Tag: name, Type: "vless", Outbound: out, RawServer: host}, nil
+	return Node{Tag: name, Type: "vless", Outbound: out, RawServer: host, ServerHost: serverHostFor(host)}, nil
 }
 
 // Контент-фри ошибки разбора (дефект утечки 19.12): строка фида несёт креды
@@ -346,7 +368,7 @@ func parseHysteria2(uri string) (Node, error) {
 		}
 		out["obfs"] = o
 	}
-	return Node{Tag: name, Type: "hysteria2", Outbound: out, RawServer: host, ServerPorts: serverPorts}, nil
+	return Node{Tag: name, Type: "hysteria2", Outbound: out, RawServer: host, ServerHost: serverHostFor(host), ServerPorts: serverPorts}, nil
 }
 
 // hysteria2PortHopping detects the port-hopping authority form
@@ -485,7 +507,7 @@ func parseTrojan(uri string) (Node, error) {
 		}
 		out["transport"] = tr
 	}
-	return Node{Tag: name, Type: "trojan", Outbound: out, RawServer: host}, nil
+	return Node{Tag: name, Type: "trojan", Outbound: out, RawServer: host, ServerHost: serverHostFor(host)}, nil
 }
 
 func parseSS(uri string) (Node, error) {
@@ -547,7 +569,8 @@ func parseSS(uri string) (Node, error) {
 			"server": host, "server_port": atoi(port, 443),
 			"method": method, "password": password,
 		},
-		RawServer: host,
+		RawServer:  host,
+		ServerHost: serverHostFor(host),
 	}, nil
 }
 
@@ -858,14 +881,15 @@ var routerStatePath = "/opt/etc/kgate/subscribe-state.json"
 // (state — данные, не истина: неверный формат не валит refresh, а
 // сбрасывает планирование на «пора»).
 type RouterState struct {
-	URL         string   `json:"url"`                    // URL применённой подписки
-	Nodes       []string `json:"nodes"`                  // владельческие теги узлов (prevNodes passthrough)
-	FeedHash    string   `json:"feed_hash,omitempty"`    // sha256 канонического JSON узлов — change detection
-	UpdatedAt   string   `json:"updated_at,omitempty"`   // момент записи состояния (CLI apply или refresh)
-	LastAttempt string   `json:"last_attempt,omitempty"` // последний цикл refresh (включая неудачный)
-	LastSuccess string   `json:"last_success,omitempty"` // последний ПОДТВЕРЖДЁННЫЙ (health-green) apply
-	LastResult  string   `json:"last_result,omitempty"`  // исход последнего цикла (applied-cli/no-change/rolled-back/…)
-	FailStreak  int      `json:"fail_streak,omitempty"`  // подряд неудачных циклов — backoff
+	URL         string            `json:"url"`                    // URL применённой подписки
+	Nodes       []string          `json:"nodes"`                  // владельческие теги узлов (prevNodes passthrough)
+	FeedHash    string            `json:"feed_hash,omitempty"`    // sha256 канонического JSON узлов — change detection
+	Resolved    map[string]string `json:"resolved,omitempty"`     // пины hostname→IP последних резолвов (subscribe-bootstrap)
+	UpdatedAt   string            `json:"updated_at,omitempty"`   // момент записи состояния (CLI apply или refresh)
+	LastAttempt string            `json:"last_attempt,omitempty"` // последний цикл refresh (включая неудачный)
+	LastSuccess string            `json:"last_success,omitempty"` // последний ПОДТВЕРЖДЁННЫЙ (health-green) apply
+	LastResult  string            `json:"last_result,omitempty"`  // исход последнего цикла (applied-cli/no-change/rolled-back/…)
+	FailStreak  int               `json:"fail_streak,omitempty"`  // подряд неудачных циклов — backoff
 }
 
 // ReadRouterState читает состояние по пути p: файла нет → (nil, nil) — это
@@ -880,9 +904,21 @@ func ReadRouterState(p string) (*RouterState, error) {
 		}
 		return nil, err
 	}
+	st, perr := ParseRouterState(b)
+	if perr != nil {
+		return nil, fmt.Errorf("файл состояния %s %w", p, perr)
+	}
+	return st, nil
+}
+
+// ParseRouterState разбирает ТЕЛО состояния (subscribe-bootstrap 19.12):
+// CLI читает состояние по ssh (deploy FetchSubscriptionState) и разбирает
+// тем же кодом, что и файл с диска. Отсутствие поля resolved (старые state)
+// = nil-карта — обратная совместимость по построению.
+func ParseRouterState(b []byte) (*RouterState, error) {
 	var st RouterState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return nil, fmt.Errorf("файл состояния %s не читается как JSON: %w", p, err)
+		return nil, fmt.Errorf("не читается как JSON: %w", err)
 	}
 	return &st, nil
 }
@@ -930,6 +966,16 @@ func WriteRouterState(p string, st *RouterState) error {
 // обязана приводить к apply. json.Marshal детерминирован (ключи map
 // сортируются), порядок узлов отсортирован Parse'ом — одинаковый фид даёт
 // одинаковый хэш независимо от порядка строк URI-листа.
+//
+// КОНТРАКТ (subscribe-bootstrap 19.12): хэш считается по СЫРЫМ распарсенным
+// узлам, ДО hostname-пинов — и CLI apply, и демон зовут его сразу после
+// Parse/FilterNodes. Пин меняет только Outbound["server"] (IP вместо
+// hostname) и в хэш не попадает: вариативность резолва (несколько A-записей,
+// разные ответы CLI и демона) не может разорвать change detection (иначе
+// демона ждал бы churn — swap+рестарт на каждом цикле). Ротация меняет
+// КРЕДЫ в outbound — хэш меняется, apply происходит. Добавление
+// ServerHost (hostname-узлы) меняет канонический JSON против старых state —
+// одноразовая пере-применка hostname-фидов (см. Node.ServerHost).
 func NodesFeedHash(nodes []Node) (string, error) {
 	b, err := json.Marshal(nodes)
 	if err != nil {
