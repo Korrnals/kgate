@@ -128,6 +128,15 @@ type Daemon struct {
 	entryNowFn        func() time.Time // часы (nil = time.Now) — cooldown-тесты
 	entryRestartFn    func() error     // рестарт движка (nil = прод mgr.restart) — spy; error = честный провал recycle (BUG-S99 wave-3)
 	entryAliveFn      func() bool      // «движок жив» (nil = прод mgr.aliveRead)
+	// subRF — состояние автообновления подписки (v1.17.0, subscribe_refresh.go).
+	// nil = фича выключена декларацией (легаси: ни горутины, ни state-файла).
+	subRF *subRefreshState
+	// Сеамы автообновления (nil = прод): фетч, рестарт движка, путь
+	// state-файла, рандом jitter — детерминированные тесты цикла.
+	subFetchFn           func(url string, timeout time.Duration) ([]byte, error)
+	subRestartFn         func() error
+	subStatePathOverride string
+	subRandFn            func() float64
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1516,6 +1525,10 @@ func (d *Daemon) Run() error {
 		}
 	}()
 
+	// автообновление подписки (v1.17.0): стартирует ДО тикера — первый
+	// плановый цикл на первом тике; выключено декларацией = одна строка лога
+	d.subscribeRefreshStart(logger)
+
 	interval := model.Dur(d.cfg.Daemon.Interval, 15*time.Second)
 	tick := time.NewTicker(interval)
 	go func() {
@@ -1607,6 +1620,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
 	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
+	d.subscribeRefreshTick(logger) // автообновление подписки (v1.17.0) — последним: apply видит конфиг после reconciler'ов
 }
 
 // logRotateKeepBytes — хвост лога, пережидающий ротацию (поле 16.12: порог

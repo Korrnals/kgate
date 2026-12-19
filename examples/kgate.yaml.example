@@ -147,3 +147,19 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   subscription:
 #     url: https://provider.example/sub/key
 #     drop_protocols: ["hysteria2", "tuic"]
+#
+# auto_refresh (1.17.0): демон на роутере САМ подтягивает обновлённый конфиг
+# из подписки — как клиенты-подписки на телефоне, без ноутбука. Плановый
+# фетч раз в interval+jitter; при деградации туннеля (порог entry-failover)
+# — внеплановый (не чаще раза в 15m), поэтому ротация кредов провайдера
+# подхватывается за минуты. Применение: sing-box check → атомарный своп →
+# проба egress; было живо → стало мертво = авто-откат на прежний конфиг;
+# было мертво → стало мертво = сохранить (кейс ротации). Нет секции /
+# enabled: false = фича выключена полностью. Первый шаг — один раз выполнить
+# `kgate subscribe apply` с ноутбука (устанавливает состояние на роутер).
+#   subscription:
+#     url: https://provider.example/sub/key
+#     auto_refresh:
+#       enabled: true
+#       interval: 30m
+#       jitter: 5m

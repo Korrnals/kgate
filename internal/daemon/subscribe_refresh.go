@@ -1,0 +1,809 @@
+package daemon
+
+// subscribe_refresh — daemon-side САМООБНОВЛЕНИЕ подписки (v1.17.0, слайс
+// subscribe-autorefresh; дизайн-спека 19.12 ратифицирована TL, директива
+// владельца 2026-12-19). Роутер сам подтягивает обновлённый конфиг из
+// подписки — как клиенты-подписки на телефоне — без ноутбука. Целевой кейс:
+// HYST-058 (ротация кредов hysteria): после reissue роутер получает
+// auth-fail ДО обновления конфига; автообновление закрывает это окно.
+//
+// Архитектура (всё переиспользует существующие механизмы):
+//
+//	фласк планирования — супервизорный тик (без cron и своей горутины-
+//	планировщика: один источник времени, все мутации под tickMu);
+//	фетч — single-flight горутина ВНЕ tickMu (прецедент dnsHealth:
+//	долгий сетевой I/O не растягивает тик и не задерживает SIGTERM),
+//	результат передаётся в тик через mutex-handoff;
+//	merge — тот же subscribe.MergeLive(live, live, nodes, prevNodes):
+//	live-as-skeleton (Merge берёт из скелета только direct + всю структуру —
+//	inbounds/dns/rule_set/route, configgen.go считает скелетом живой файл),
+//	passthrough переносит операторские аутбаунды, prevNodes из
+//	/opt/etc/kgate/subscribe-state.json (пишет CLI apply, переписывает демон);
+//	apply — дисциплина applyGeneratedConfig (tun_apply.go): .new 0600 →
+//	sing-box check на роутере → атомарный rename → верифицированный
+//	recycle-рестарт (mgr.restart); перед свопом — бэкап config.json.pre-refresh
+//	(источник отката после краша между swap и фиксацией состояния);
+//	health-gate — clash delay-проба тега route.final (механика entryProbe:
+//	те же endpoints, get-сеам и вердикты alive/dead/infra);
+//		URL фетча — только декларированный (state → yaml), https-only +
+//		same-host redirect — политика subscribe.HTTPSClient; TLS — system pool,
+//		при отсутствии firmware /etc/ssl/certs — RootCAs из ca-bundle
+//		(зеркало daemonEnv; бандл доставляют ipk и deploy — filesUntarScript);
+//	коммит 3 = движок + простой гейт (1 зелёная → adopt, красная → откат,
+//	infra → окно наблюдения); коммит 4 = матрица было/стало (green→red откат,
+//	red→green adopt, red→red СОХРАНИТЬ — кейс ротации: старый конфиг и есть
+//	причина красной пробы), backoff 2^n cap 24h, fast-path «туннель
+//	деградировал → внеплановый refresh» (min-gap 15m).
+//
+// Легаси: секция auto_refresh отсутствует / enabled=false → subRF == nil →
+// ни одной горутины, ни одного файла, ни одного фетча (байт-в-байт).
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"kgate/internal/subscribe"
+)
+
+// Ратифицированные параметры (дизайн-спека 19.12; меняются только через
+// владельца — тесты завязаны на значения).
+const (
+	// subFetchTimeout — таймаут фетча демона: короче лаптопного 60s, чтобы
+	// окно горутины не задерживало SIGTERM/gracefulRestore дольше минуты.
+	subFetchTimeout = 30 * time.Second
+	// subAdoptGreenStreak — зелёных проб egress ПОДРЯД для adopt (гейт от
+	// единичного флапа в окне прогрева движка; матрица красных — не стриком,
+	// а сравнением было/стало, см. subscribeObserveTick).
+	subAdoptGreenStreak = 2
+	// subObserveDeadlineTicks — тик-лимит наблюдения post-swap: если за окно
+	// (~1 мин при тике 15s) канал наблюдения так и не ответил (infra),
+	// вердикт «проверить нечем» — конфиг оставлен с громким логом (check
+	// прошёл, recycle подтверждён; откат по неопровержимой инфре = churn).
+	subObserveDeadlineTicks = 4
+	// subFastPathGap — min-gap внепланового refresh по деградации туннеля
+	// (ратифицировано: fast-path «туннель деградировал + enabled + min-gap
+	// 15m → refresh»): окно ротации HYST-058 сжимается до минут независимо
+	// от планового интервала; backoff на fast-path не действует (деградация
+	// срочнее экономии фетчей), gap — единственный ограничитель.
+	subFastPathGap = 15 * time.Minute
+	// subBackoffCap — потолок экспоненциального backoff планового цикла
+	// (interval × 2^min(fail_streak, 4), cap 24h).
+	subBackoffCap = 24 * time.Hour
+)
+
+// subSwapPending — пост-свопное наблюдение (конфиг уже применён и движок
+// перезапущен; вердикт здоровья определяет adopt/откат). nodes/feedHash —
+// применённый фид: фиксируются в состоянии только при adopt/keep (состояние
+// обязано отражать ФАКТИЧЕСКИ применённый конфиг, не попытку).
+type subSwapPending struct {
+	finalTag   string            // тег пробы: route.final применённого конфига
+	preVerdict entryProbeVerdict // проба ДО свопа (коммит 4: матрица было/стало)
+	preDetail  string
+	nodes      []string // теги применённого фида (фиксация при adopt/keep)
+	feedHash   string   // хэш применённого фида
+	greens     int      // зелёных проб подряд
+	ticks      int      // тиков в наблюдении (лимит subObserveDeadlineTicks)
+}
+
+// subRefreshState — состояние фичи (одна на жизнь процесса; tick-only поля —
+// сериализованы tickMu, handoff-поля под mu).
+type subRefreshState struct {
+	// ---- handoff горутина-фетч → тик (только под mu) ----
+	mu        sync.Mutex
+	fetching  bool   // single-flight: горутина фетча в полёте
+	fetchDone bool   // результат готов (тело ИЛИ ошибка)
+	fetchBody []byte // payload (fetchErr == "")
+	fetchErr  string // "" = успех
+
+	// ---- tick-only (tickMu сериализует с остальными reconciler'ами) ----
+	nextAttempt time.Time       // ноль = «пора» (первый цикл на первом тике)
+	lastAttempt time.Time       // момент старта ПОСЛЕДНЕГО фетча (min-gap fast-path)
+	failStreak  int             // зеркало state.FailStreak (инициализация на старте; бэкофф планового цикла)
+	pending     *subSwapPending // наблюдение post-swap (nil = нет)
+	probeEP     string          // кеш отвечающего clash-bind (паттерн fo.probeEP)
+	warned      map[string]bool // log-once per состояние (паттерн ksWarnOnce)
+	restarts    int             // тестовый счётчик (пины no-change/rollback)
+}
+
+func (s *subRefreshState) warnOnce(logger func(string), key, msg string) {
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+	if s.warned[key] {
+		return
+	}
+	s.warned[key] = true
+	logger(msg)
+}
+
+func (s *subRefreshState) clearWarn(key string) { delete(s.warned, key) }
+
+// ---- старт/тик ----
+
+// subscribeRefreshStart — вызов из Run() ДО тикера. Выключенная фича =
+// одна информационная строка и ноль активности (легаси-пин: ни горутины,
+// ни state-файла, ни фетчей).
+func (d *Daemon) subscribeRefreshStart(logger func(string)) {
+	if !d.cfg.Subscription.AutoRefresh.Enabled {
+		logger("subscribe: автообновление выключено (subscription.auto_refresh.enabled)")
+		return
+	}
+	d.subRF = &subRefreshState{}
+	// fail_streak переживает рестарт демона (state — источник): бэкофф
+	// проваленного цикла не обнуляется перезапуском процесса
+	if st, err := subscribe.ReadRouterState(d.subStatePath()); err == nil && st != nil {
+		d.subRF.failStreak = st.FailStreak
+	}
+	logger(fmt.Sprintf("subscribe: автообновление включено (интервал %v + jitter до %v; URL %s)",
+		d.cfg.AutoRefreshInterval(), d.cfg.AutoRefreshJitter(), maskedSubURL(d.subURL())))
+}
+
+// subscribeRefreshTick — вызов из supervisorTick (под tickMu) ПОСЛЕ
+// reconciler'ов (tunTick/dnsFilterTick): apply видит конфиг, приведённый
+// тиком к актуальной route-матрице.
+func (d *Daemon) subscribeRefreshTick(logger func(string)) {
+	sr := d.subRF
+	if sr == nil || d.stopping.Load() {
+		return
+	}
+	// деплой-окно: рестарты движка легитимны — пробы и apply лгут
+	// (зеркало гейта entry-failover; epoch живёт ≤3 мин — наблюдение
+	// пост-свопа просто продолжится после)
+	if d.deployInFlight() {
+		return
+	}
+	now := d.entryNow()
+
+	// 1) наблюдение post-swap — пока не решён вердикт, новые циклы не
+	// стартуют (следующий фетч мог бы применить конфиг ПОВЕРХ невыясненного)
+	if sr.pending != nil {
+		d.subscribeObserveTick(logger, now)
+		return
+	}
+
+	// 2) consume результата фетча (handoff из горутины)
+	sr.mu.Lock()
+	done, body, ferr := sr.fetchDone, sr.fetchBody, sr.fetchErr
+	if done {
+		sr.fetchDone = false
+		sr.fetchBody = nil
+		sr.fetchErr = ""
+	}
+	fetching := sr.fetching
+	sr.mu.Unlock()
+	if done {
+		if ferr != "" {
+			d.subscribeCycleFailed(logger, now, "fetch: "+ferr)
+		} else {
+			d.subscribeApplyCycle(body, logger, now)
+		}
+	}
+
+	// 3) планирование: плановый срок подошёл (или ни разу не фетчили) — либо
+	// fast-path: туннель деградировал по количественному порогу entry-failover
+	// (ратифицировано; HYST-058: reissue кладёт auth-fail'ом старые креды —
+	// внеплановый refresh подтягивает новые без ноутбука), не чаще subFastPathGap
+	due := !fetching && (sr.nextAttempt.IsZero() || !now.Before(sr.nextAttempt))
+	fast := !fetching && d.entryTunnelDegraded() &&
+		(sr.lastAttempt.IsZero() || now.Sub(sr.lastAttempt) >= subFastPathGap)
+	if due || fast {
+		if fast && !due {
+			logger("subscribe: туннель деградировал (порог entry-failover) — внеплановый refresh (min-gap " + subFastPathGap.String() + ")")
+		}
+		url := d.subURL()
+		if url == "" {
+			sr.warnOnce(logger, "nourl", "subscribe: нет URL подписки (ни в state, ни в yaml) — цикл пропущен")
+			sr.nextAttempt = now.Add(time.Hour) // не молотить каждый тик
+			return
+		}
+		sr.nextAttempt = d.subNextAttempt(now)
+		sr.lastAttempt = now
+		d.subscribeFetchAsync(url)
+	}
+}
+
+// subNextAttempt — срок следующей ПЛАНОВОЙ попытки: now + effectiveInterval +
+// jitter (равномерно 0..jitter). effectiveInterval = interval × 2^min(fail_streak, 4),
+// cap 24h — экспоненциальный backoff подряд неудачных циклов (fetch/parse/
+// merge/check/health), сброс по adopt/no-change; fast-path деградации от
+// бэкоффа НЕ зависит (срочнее экономии фетчей, ограничен min-gap).
+func (d *Daemon) subNextAttempt(now time.Time) time.Time {
+	interval := d.cfg.AutoRefreshInterval()
+	eff := interval
+	if d.subRF.failStreak > 0 {
+		// экспоненциально: ×2^streak (стрик выше 4 не наращивает), cap 24h;
+		// cap никогда не укорачивает паузу НИЖЕ базового интервала
+		// (interval > cap у оператора = осознанная редкость циклов)
+		eff = interval * time.Duration(1<<min(d.subRF.failStreak, 4))
+		if eff > interval && eff > subBackoffCap {
+			eff = max(subBackoffCap, interval)
+		}
+	}
+	jitter := time.Duration(0)
+	if max := d.cfg.AutoRefreshJitter(); max > 0 {
+		jitter = time.Duration(d.subRand() * float64(max))
+	}
+	return now.Add(eff + jitter)
+}
+
+func (d *Daemon) subRand() float64 {
+	if d.subRandFn != nil {
+		return d.subRandFn()
+	}
+	return rand.Float64()
+}
+
+// subURL — URL фетча: применённая подписка (state) приоритетнее, yaml —
+// фолбэк (приоритет зеркалит лаптопный subscribe update, main.go: state url → yaml).
+func (d *Daemon) subURL() string {
+	if st, err := subscribe.ReadRouterState(d.subStatePath()); err == nil && st != nil && st.URL != "" {
+		return st.URL
+	}
+	return d.cfg.Subscription.URL
+}
+
+func (d *Daemon) subStatePath() string {
+	if d.subStatePathOverride != "" {
+		return d.subStatePathOverride
+	}
+	return subscribe.RouterStatePath()
+}
+
+// subscribeFetchAsync — single-flight фетч ВНЕ tickMu (dnsHealth-прецедент:
+// сеть в тик не тащим). Повторный вызов при живой горутине — no-op.
+func (d *Daemon) subscribeFetchAsync(url string) {
+	sr := d.subRF
+	sr.mu.Lock()
+	if sr.fetching {
+		sr.mu.Unlock()
+		return
+	}
+	sr.fetching = true
+	sr.mu.Unlock()
+	go func() {
+		body, err := d.subFetch(url)
+		sr.mu.Lock()
+		sr.fetching = false
+		sr.fetchDone = true
+		if err != nil {
+			sr.fetchBody = nil
+			// P1-1 фикс-волны 19.12: санитизация ДО handoff — *url.Error
+			// печатает исходный URL ЦЕЛИКОМ (stripPassword маскирует только
+			// userinfo-пароль, токен в пути /sub/<SUBID> проходит), а текст
+			// уедет в постоянный лог 0644 через subscribeCycleFailed
+			sr.fetchErr = subscribe.SanitizeFetchErr(err)
+		} else {
+			sr.fetchBody = body
+			sr.fetchErr = ""
+		}
+		sr.mu.Unlock()
+	}()
+}
+
+func (d *Daemon) subFetch(url string) ([]byte, error) {
+	if d.subFetchFn != nil {
+		return d.subFetchFn(url, subFetchTimeout) // тесты: детерминированный фетч
+	}
+	client := subscribe.HTTPSClient(subFetchTimeout)
+	if tr := subscribeTLSTransport(); tr != nil {
+		client.Transport = tr
+	}
+	return subscribe.FetchWithClient(url, client)
+}
+
+// ca-bundle пути — var (seam тестов): прод-значения зеркалят daemonEnv.
+var (
+	subSystemCertsDir = "/etc/ssl/certs"
+	subCABundlePath   = "/opt/etc/kgate/ca-bundle.crt"
+)
+
+// subscribeTLSTransport — Entware-хосты без firmware /etc/ssl/certs: фетч
+// подписки демоном идёт с RootCAs из доставленного ca-bundle (ipk и deploy
+// кладут /opt/etc/kgate/ca-bundle.crt). Логика байт-в-байт daemonEnv:
+// системный каталог есть → nil (system pool, не перекрываем свежие firmware
+// корни устаревшим бандлом); каталога нет + бандл есть → Transport с бандлом;
+// нет ни того ни другого → nil (честный x509-отказ — не молча http).
+func subscribeTLSTransport() http.RoundTripper {
+	if _, err := os.Stat(subSystemCertsDir); err == nil {
+		return nil
+	}
+	b, err := os.ReadFile(subCABundlePath)
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil // битый бандл — system pool откажет честно, громко
+	}
+	return &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+	}
+}
+
+// ---- apply-цикл ----
+
+// subscribeApplyCycle — фетч удался: parse → change detection → merge →
+// check → swap → restart → наблюдение. Любой отказ = ОТЛОЖИТЬ ЦИКЛ: живой
+// конфиг и движок не тронуты, счётчик неудач растёт (частичного применения
+// нет по построению — swap только после check, состояние только после
+// подтверждённого успеха; push-first доктрина wave-1 MAJOR-4).
+func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.Time) {
+	sr := d.subRF
+	st, err := subscribe.ReadRouterState(d.subStatePath())
+	if err != nil {
+		sr.warnOnce(logger, "state-read", "subscribe: файл состояния нечитаем — цикл отложен ("+err.Error()+"); разберитесь вручную или выполните kgate subscribe apply")
+		return
+	}
+	if st == nil {
+		// degraded bootstrap (ратифицировано TL 19.12): фетч/парс идут,
+		// apply откладывается — без владельческого списка prevNodes merge
+		// врёт (старые узлы выглядят операторскими). Эвристик нет.
+		if _, perr := subscribe.Parse(body); perr != nil {
+			logger("subscribe: фид не парсится (bootstrap): " + perr.Error())
+		}
+		sr.warnOnce(logger, "bootstrap", "subscribe: на роутере нет состояния подписки — выполните ОДИН раз kgate subscribe apply с ноутбука; автообновление в degraded-режиме (фетч/парс идут, apply отложен)")
+		return
+	}
+	if st.URL == "" && d.cfg.Subscription.URL == "" {
+		d.subscribeCycleFailed(logger, now, "нет URL подписки ни в state, ни в yaml")
+		return
+	}
+
+	nodes, err := subscribe.Parse(body)
+	if err != nil {
+		d.subscribeCycleFailed(logger, now, "parse: "+err.Error())
+		return
+	}
+	if len(d.cfg.Subscription.DropProtocols) > 0 {
+		var dropped int
+		nodes, dropped = subscribe.FilterNodes(nodes, d.cfg.Subscription.DropProtocols)
+		if dropped > 0 {
+			logger(fmt.Sprintf("subscribe: отброшено нод (%v): %d — неподдерживаемые протоколы на этой архитектуре", d.cfg.Subscription.DropProtocols, dropped))
+		}
+		if len(nodes) == 0 {
+			d.subscribeCycleFailed(logger, now, fmt.Sprintf("после фильтра %v не осталось ни одной ноды", d.cfg.Subscription.DropProtocols))
+			return
+		}
+	}
+	hash, err := subscribe.NodesFeedHash(nodes)
+	if err != nil {
+		d.subscribeCycleFailed(logger, now, "hash: "+err.Error())
+		return
+	}
+	if hash == st.FeedHash {
+		// change detection: фид тот же — рестарт движка не оправдан
+		// (доктрина «рестарт только при изменении»; фетч при этом честно
+		// зафиксирован: last_attempt обновлён, fail_streak сброшен)
+		st.FailStreak = 0
+		sr.failStreak = 0
+		st.LastAttempt = rfc3339(now)
+		st.LastResult = "no-change"
+		d.subWriteState(logger, st)
+		return
+	}
+
+	live, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
+	if err != nil {
+		d.subscribeCycleFailed(logger, now, "живой конфиг "+d.cfg.Daemon.SingBoxConfig+" нечитаем: "+err.Error())
+		return
+	}
+	// live-as-skeleton (ратифицировано): Merge берёт из скелета только
+	// direct + структуру, passthrough переносит операторские аутбаунды
+	// из того же live; fail-loud гейты (коллизия/безтеговый/дубль/пустой
+	// member-список) НЕ ослабляются для авто-режима — отложить цикл.
+	merged, _, err := subscribe.MergeLive(live, live, nodes, st.Nodes)
+	if err != nil {
+		d.subscribeCycleFailed(logger, now, "merge: "+err.Error())
+		return
+	}
+
+	if d.intentDown() {
+		// туннель явно выключен владельцем: фетч/парс/merge сделаны (ранняя
+		// валидация фида), но движок не дёргаем
+		sr.warnOnce(logger, "intentdown", "subscribe: intent=down (туннель выключен владельцем) — apply отложен, конфиг не тронут")
+		st.LastAttempt = rfc3339(now)
+		st.LastResult = "intent-down"
+		d.subWriteState(logger, st)
+		return
+	}
+
+	// проба ДО свопа — база матрицы было/стало (коммит 4; коммит 3 — фиксация)
+	preTag, tagErr := finalTagOf(live)
+	preV, preWhy := entryProbeInfra, "probe: route.final не найден"
+	if tagErr == nil {
+		preV, preWhy = d.subscribeProbe(preTag)
+	}
+
+	// .new → check (дисциплина applyGeneratedConfig: PATH демона не
+	// гарантирует /opt/sbin — полный путь бинаря)
+	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
+	if err := os.WriteFile(tmp, merged, 0600); err != nil {
+		d.subscribeCycleFailed(logger, now, "запись "+tmp+": "+err.Error())
+		return
+	}
+	check := d.shRun(shQuote(d.cfg.Daemon.SingBoxBin) + " check -c " + shQuote(tmp))
+	if strings.HasPrefix(check, "ERR(") {
+		os.Remove(tmp)
+		d.subscribeCycleFailed(logger, now, "sing-box check отверг merged-конфиг: "+check)
+		return
+	}
+	// бэкап прежнего конфига ДО свопа: источник отката, если краш случится
+	// между rename и фиксацией состояния (в памяти cur есть, краш его теряет)
+	if err := d.subWriteAtomic(d.cfg.Daemon.SingBoxConfig+".pre-refresh", live); err != nil {
+		os.Remove(tmp)
+		d.subscribeCycleFailed(logger, now, "бэкап pre-refresh: "+err.Error())
+		return
+	}
+	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
+		os.Remove(tmp)
+		d.subscribeCycleFailed(logger, now, "подмена конфига: "+err.Error())
+		return
+	}
+	if err := d.subRestartEngine(logger); err != nil {
+		// рестарт не подтверждён — конфиг возвращается (зеркало
+		// fallbackTransportSwitch: НЕ ПОДТВЕРЖДЁННЫЙ рестарт не фиксируется);
+		// ensure() следующего тика поднимет движок на откаченном конфиге
+		if rberr := d.subRestoreBackup(live, logger); rberr != nil {
+			logger("subscribe: ОТКАТ после несостоявшегося рестарта НЕ УДАЛСЯ: " + rberr.Error() + " — конфиг остался новым при мёртвом/старом движке, разберись руками")
+		}
+		d.subscribeCycleFailed(logger, now, "рестарт не подтверждён — откат на прежний конфиг: "+err.Error())
+		return
+	}
+	// flap-контракт (прецедент entry-failover): свежий startedAt + 30s
+	// markSelfToggle — иначе flapSelfHeal в окне прогрева примет Proxy0-вниз
+	// за «веб-тумблер» и заглушит туннель
+	d.singboxStartedAt = d.entryNow()
+	d.markSelfToggle()
+
+	sr.pending = &subSwapPending{
+		finalTag:   preTag,
+		preVerdict: preV,
+		preDetail:  preWhy,
+		nodes:      nodeTags(nodes),
+		feedHash:   hash,
+	}
+	logger(fmt.Sprintf("subscribe: конфиг подписки обновлён (%d узлов, URL %s) — движок перезапущен (recycle подтверждён), наблюдаю пробу egress %s",
+		len(nodes), maskedSubURL(st.URL), preTag))
+}
+
+// subscribeObserveTick — проба egress применённого конфига, матрица
+// было/стало (ратифицирована TL 19.12):
+//
+//	green→green (2 подряд) → adopt;
+//	green→red  — регрессия против прежнего состояния → ОТКАТ немедленно;
+//	red→red / база неизвестна (off/infra до свопа) → СОХРАНИТЬ новый конфиг
+//	с громким логом (кейс ротации HYST-058: старый конфиг auth-dead — откат
+//	возвращал бы причину);
+//	infra post-swap — окно наблюдения; за пределами окна — keep (check прошёл,
+//	recycle подтверждён; откат по неопровержимой инфре = churn).
+func (d *Daemon) subscribeObserveTick(logger func(string), now time.Time) {
+	sr := d.subRF
+	p := sr.pending
+	if p.finalTag == "" {
+		// merged всегда несёт селектор и route.final — пустой тег означает
+		// нечитаемую форму конфига: наблюдение бессмысленно, конфиг оставлен
+		// (check прошёл), громко
+		sr.warnOnce(logger, "notag", "subscribe: route.final применённого конфига не опознан — проба egress невозможна, конфиг оставлен (проверь kgate verify)")
+		d.subscribeRecordKept(logger, now, "kept-unverified")
+		return
+	}
+	v, why := d.subscribeProbe(p.finalTag)
+	p.ticks++
+	switch v {
+	case entryProbeAlive:
+		p.greens++
+		if p.greens >= subAdoptGreenStreak {
+			logger("subscribe: проба egress зелёная " + fmt.Sprint(p.greens) + " раза подряд (" + why + ") — конфиг подписки подтверждён")
+			d.subscribeRecordAdopt(logger, now)
+		}
+	case entryProbeDead:
+		if p.preVerdict == entryProbeAlive {
+			// green→red: прежний конфиг был жив, применённый мёртв —
+			// регрессия фида, откат немедленно
+			logger("subscribe: egress был жив ДО свопа, мёртв ПОСЛЕ (" + why + ") — регрессия применённого фида")
+			d.subscribeRollback(logger, now, why)
+			return
+		}
+		// red→red или база неизвестна (проба до свопа не ответила/тег не
+		// нашёлся): регрессии НЕТ — прежний конфиг и сам был мёртв или
+		// неверифицируем. Откат возвращал бы причину (кейс ротации) —
+		// применённый фид сохраняется, громко.
+		logger("subscribe: egress мёртв после свопа (" + why + "), проба до свопа: " + p.preDetail + " — регрессии нет, конфиг оставлен (кейс ротации: старый конфиг и есть причина красной пробы)")
+		d.subscribeRecordKept(logger, now, "kept-degraded")
+	case entryProbeInfra:
+		if p.ticks >= subObserveDeadlineTicks {
+			// канал наблюдения не ответил за всё окно: вердикта нет —
+			// откат по неопровержимой инфре был бы churn (check прошёл,
+			// recycle подтверждён); конфиг оставлен, громко
+			sr.warnOnce(logger, "infra-window", "subscribe: канал наблюдения (clash API) не ответил за "+fmt.Sprint(subObserveDeadlineTicks)+" тиков — вердикта нет, конфиг оставлен (проверь kgate verify)")
+			d.subscribeRecordKept(logger, now, "kept-unverified")
+		}
+		// else: ждём следующего тика в пределах окна
+	}
+}
+
+// subscribeRecordAdopt — фиксация применённого фида: владельческие теги и
+// хэш обновляются, счётчик неудач сброшен (пуш-первым был конфиг, состояние —
+// только после подтверждённого здоровья).
+func (d *Daemon) subscribeRecordAdopt(logger func(string), now time.Time) {
+	sr := d.subRF
+	p := sr.pending
+	st, err := subscribe.ReadRouterState(d.subStatePath())
+	if err != nil || st == nil {
+		logger("subscribe: ОШИБКА фиксации adopt — состояние нечитаемо: " + fmt.Sprint(err))
+		sr.pending = nil
+		return
+	}
+	st.Nodes = p.nodes
+	st.FeedHash = p.feedHash
+	st.FailStreak = 0
+	sr.failStreak = 0
+	st.LastAttempt = rfc3339(now)
+	st.LastSuccess = rfc3339(now)
+	st.LastResult = "adopted"
+	d.subWriteState(logger, st)
+	sr.pending = nil
+}
+
+// subscribeRecordKept — конфиг оставлен без подтверждения здоровья (infra-
+// окно / неопознанный route.final): состояние ОБЯЗАНО отразить применённый
+// фид (владение тегами = факт на диске, не вердикт пробы), счётчик неудач НЕ
+// сбрасывается (подтверждения здоровья не было).
+func (d *Daemon) subscribeRecordKept(logger func(string), now time.Time, result string) {
+	sr := d.subRF
+	p := sr.pending
+	st, err := subscribe.ReadRouterState(d.subStatePath())
+	if err != nil || st == nil {
+		logger("subscribe: ОШИБКА фиксации keep — состояние нечитаемо: " + fmt.Sprint(err))
+		sr.pending = nil
+		return
+	}
+	st.Nodes = p.nodes
+	st.FeedHash = p.feedHash
+	st.LastAttempt = rfc3339(now)
+	st.LastResult = result
+	d.subWriteState(logger, st)
+	sr.pending = nil
+}
+
+// subscribeRollback — green→red (регрессия применённого фида): вернуть
+// config.json.pre-refresh, перезапустить движок, громкий лог + fail_streak.
+// Красная проба при мёртвой/неверифицируемой базе (red→red) сюда НЕ доходит —
+// матрица сохраняет новый конфиг (кейс ротации).
+func (d *Daemon) subscribeRollback(logger func(string), now time.Time, why string) {
+	sr := d.subRF
+	backup, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig + ".pre-refresh")
+	if err != nil {
+		// бэкап нечитаем — откатить нечем: применённый конфиг остаётся
+		// (check прошёл, recycle подтверждён), громко и с fail_streak
+		sr.warnOnce(logger, "nobackup", "subscribe: ОТКАТ НЕВОЗМОЖЕН (бэкап pre-refresh нечитаем: "+err.Error()+") — конфиг оставлен, разберись руками (kgate verify)")
+		d.subscribeCycleFailed(logger, now, "откат невозможен: "+err.Error())
+		sr.pending = nil
+		return
+	}
+	if err := d.subWriteAtomic(d.cfg.Daemon.SingBoxConfig, backup); err != nil {
+		logger("subscribe: ОТКАТ НЕ УДАЛСЯ (запись прежнего конфига): " + err.Error() + " — конфиг остался новым, разберись руками")
+		d.subscribeCycleFailed(logger, now, "откат: запись прежнего конфига: "+err.Error())
+		sr.pending = nil
+		return
+	}
+	if err := d.subRestartEngine(logger); err != nil {
+		logger("subscribe: ОТКАТ: рестарт на прежнем конфиге НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — супервизор повторит на следующем тике (конфиг на диске уже прежний)")
+	}
+	logger("subscribe: ЗДОРОВЬЕ НЕ ПОДТВЕРЖДЕНО (" + why + ") — ОТКАТ на прежний конфиг, движок перезапускается")
+	d.subscribeCycleFailed(logger, now, "health-gate: откат на прежний конфиг ("+why+")")
+	sr.pending = nil
+}
+
+// subscribeCycleFailed — отложенный цикл: конфиг/движок не тронуты (или
+// вернулись к прежним), fail_streak растёт (state + зеркало для бэкоффа),
+// факт в состоянии. Формула бэкоффа — КОНТРАКТ: nextAttempt назначался при
+// старте фетча со СТАРЫМ стриком (0), поэтому после первой неудачи он
+// переназначается здесь — иначе пауза после 1-й неудачи была бы базовым
+// интервалом без ×2 (P3-1 фикс-волны 19.12).
+func (d *Daemon) subscribeCycleFailed(logger func(string), now time.Time, why string) {
+	d.subRF.failStreak++
+	d.subRF.nextAttempt = d.subNextAttempt(now)
+	st, err := subscribe.ReadRouterState(d.subStatePath())
+	if err == nil && st != nil {
+		st.FailStreak = d.subRF.failStreak
+		st.LastAttempt = rfc3339(now)
+		st.LastResult = "failed"
+		d.subWriteState(logger, st)
+	}
+	logger(fmt.Sprintf("subscribe: цикл отложен (%s) — следующая плановая попытка через %v", why, d.subRF.nextAttempt.Sub(now)))
+}
+
+// subRestartEngine — верифицированный recycle движка (mgr.restart: старый
+// pid → новый живой pid, stability-окно, 1 ретрай). Сеам — тестам.
+func (d *Daemon) subRestartEngine(logger func(string)) error {
+	if d.subRestartFn != nil {
+		d.subRF.restarts++
+		return d.subRestartFn()
+	}
+	if d.mgr == nil {
+		return fmt.Errorf("procManager не сконструирован")
+	}
+	return d.mgr.restart(d.mgr.procs[0])
+}
+
+// subRestoreBackup — возврат прежнего конфига на диск (атомарно).
+func (d *Daemon) subRestoreBackup(live []byte, logger func(string)) error {
+	if err := d.subWriteAtomic(d.cfg.Daemon.SingBoxConfig, live); err != nil {
+		return err
+	}
+	logger("subscribe: прежний конфиг возвращён на диск")
+	return nil
+}
+
+// subWriteState — best-effort запись состояния: провал записи громкий, но
+// не валит вердикт (конфиг уже применён — состояние догоняет факт).
+func (d *Daemon) subWriteState(logger func(string), st *subscribe.RouterState) {
+	if err := subscribe.WriteRouterState(d.subStatePath(), st); err != nil {
+		logger("subscribe: ОШИБКА записи состояния " + d.subStatePath() + ": " + err.Error())
+	}
+}
+
+// subWriteAtomic — атомарная запись файла рядом с конфигом (.new 0600
+// O_EXCL|O_NOFOLLOW + rename; общий харденинг writeConfigAtomic, но с
+// произвольным именем — бэкап pre-refresh / возврат прежнего конфига).
+func (d *Daemon) subWriteAtomic(path string, b []byte) error {
+	tmp := path + ".new"
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// O_NOFOLLOW — заявленная дисциплина writeConfigAtomic: tmp в общем
+	// каталоге /opt/etc/sing-box, симлинк-подмена = запись конфига/бэкапа
+	// в чужой файл (P3-2 фикс-волны 19.12: флаг доставлен, не только текст)
+	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("создание %s: %w", tmp, err)
+	}
+	_, werr := tf.Write(b)
+	cerr := tf.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		if werr != nil {
+			return fmt.Errorf("запись %s: %w", tmp, werr)
+		}
+		return fmt.Errorf("закрытие %s: %w", tmp, cerr)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("подмена %s: %w", path, err)
+	}
+	return nil
+}
+
+// subscribeProbe — одна проба egress через clash API по тегу route.final:
+// GET {base}/proxies/<tag>/delay?timeout=5000&url=gstatic-204 — механика
+// entryProbe (entry_failover.go), параметризованная тегом: в подписочном
+// доме final = sub-proxy (селектор), в статичном — hy2-out. Кеш отвечающего
+// bind'а — свой (sr.probeEP), чтобы не трогать кеш фейловера. Классификация
+// вердиктов идентична entryProbe (503/504 = смерть; 401/404/транспорт = инфра).
+func (d *Daemon) subscribeProbe(tag string) (entryProbeVerdict, string) {
+	eps := d.entryProbeEndpointList()
+	sr := d.subRF
+	if len(eps) == 0 {
+		return entryProbeInfra, "probe: список clash-endpoint'ов пуст"
+	}
+	timeout := entryProbeTimeout
+	if d.entryProbeTimeout > 0 {
+		timeout = d.entryProbeTimeout // тесты: короткий таймаут
+	}
+	get := d.entryProbeGet
+	if get == nil {
+		get = prodProbeGet
+	}
+	order := make([]string, 0, len(eps))
+	if sr.probeEP != "" {
+		order = append(order, sr.probeEP)
+	}
+	for _, ep := range eps {
+		if ep != sr.probeEP {
+			order = append(order, ep)
+		}
+	}
+	var lastErr error
+	for _, ep := range order {
+		target := ep + "/proxies/" + tag + "/delay?timeout=" +
+			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + probeURLQueryEscaped
+		status, b, err := get(target, timeout)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sr.probeEP = ep
+		if status == http.StatusUnauthorized || status == http.StatusNotFound {
+			return entryProbeInfra, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
+		}
+		if status == http.StatusGatewayTimeout || status == http.StatusServiceUnavailable {
+			// 504 «Timeout» / 503 «error in the delay test» — задокументированные
+			// отказы delay-теста sing-box: канал жив, egress мёртв (поле 17.12)
+			return entryProbeDead, "probe: HTTP " + fmt.Sprint(status) + ": " + truncateForLog(string(b))
+		}
+		if status != http.StatusOK {
+			return entryProbeInfra, "probe: HTTP " + fmt.Sprint(status) + " от clash API: " + truncateForLog(string(b))
+		}
+		var r struct {
+			Delay   int    `json:"delay"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(b, &r) != nil {
+			return entryProbeDead, "probe: не-JSON ответ: " + truncateForLog(string(b))
+		}
+		if r.Delay > 0 {
+			return entryProbeAlive, "delay=" + fmt.Sprint(r.Delay) + "ms"
+		}
+		if r.Message != "" {
+			return entryProbeDead, "probe: " + r.Message
+		}
+		return entryProbeDead, "probe: пустой ответ без delay: " + truncateForLog(string(b))
+	}
+	sr.probeEP = ""
+	if lastErr == nil {
+		lastErr = fmt.Errorf("нет endpoint'ов для пробы")
+	}
+	return entryProbeInfra, "probe: " + lastErr.Error()
+}
+
+// prodProbeGet — прод-реализация get-сеама пробы (HTTP GET с таймаутом,
+// тело ≤4KB); вынесена, чтобы subscribeProbe не дублировал замыкание.
+func prodProbeGet(u string, t time.Duration) (int, []byte, error) {
+	client := &http.Client{Timeout: t}
+	resp, err := client.Get(u)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := readAllLimited(resp.Body, 4096)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
+// probeURLQueryEscaped — цель delay-теста (generate 204 через outbound).
+const probeURLQueryEscaped = "url=" + "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+
+// finalTagOf — тег пробы: route.final конфига (в подписочном доме sub-proxy;
+// configgen не хардкодит туннельный тег — configgen.go:146-151). Пусто/битый
+// JSON = ошибка: пробить egress нечем.
+func finalTagOf(cfg []byte) (string, error) {
+	var c struct {
+		Route struct {
+			Final string `json:"final"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(cfg, &c); err != nil {
+		return "", fmt.Errorf("живой конфиг: %w", err)
+	}
+	if c.Route.Final == "" {
+		return "", fmt.Errorf("в конфиге нет route.final — тег пробы egress не определить")
+	}
+	return c.Route.Final, nil
+}
+
+// maskedSubURL — делегат к единой реализации в subscribe (P1-1 фикс-волны
+// 19.12: одна маска для логов демона И сообщений subscribe; у подписочных
+// URL ТОКЕН живёт в пути (/sub/<SUBID>) — путь не печатается вовсе).
+func maskedSubURL(raw string) string { return subscribe.MaskedURL(raw) }
+
+func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+func nodeTags(nodes []subscribe.Node) []string {
+	tags := make([]string, len(nodes))
+	for i, n := range nodes {
+		tags[i] = n.Tag
+	}
+	return tags
+}

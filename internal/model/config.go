@@ -34,6 +34,18 @@ type Config struct {
 		// mipsle-сборки ship sing-box без QUIC: нода hysteria2/tuic валит
 		// движок на старте (field 2026-12-05: hysteria2-only фид на KN-1810).
 		DropProtocols []string `yaml:"drop_protocols"`
+		// AutoRefresh — самообновление подписки ДЕМОНОМ на роутере (v1.17.0):
+		// плановый фетч (direct по main-таблице, правила туннеля
+		// source-constrained — локальный OUTPUT демона в туннель не попадает)
+		// + merge/passthrough тем же кодом, что CLI apply, + sing-box check,
+		// атомарный своп и health-gate с авто-откатом. Секция отсутствует /
+		// enabled=false = легаси: ни одной горутины, ни одного файла.
+		// Рендерится деплоем на роутер вместе с секцией (ConfigAndCerts).
+		AutoRefresh struct {
+			Enabled  bool   `yaml:"enabled"`
+			Interval string `yaml:"interval"` // парсится Dur, дефолт 30m
+			Jitter   string `yaml:"jitter"`   // добавка 0..jitter, Dur, дефолт 5m
+		} `yaml:"auto_refresh"`
 	} `yaml:"subscription"`
 
 	// Policies — декларативные hotspot-привязки (1.8.0): применяются стадией
@@ -570,7 +582,36 @@ func (c *Config) Validate() error {
 	if err := c.DNS.Validate(); err != nil {
 		return err
 	}
-	return c.Tun.Validate()
+	if err := c.Tun.Validate(); err != nil {
+		return err
+	}
+	// автообновление подписки (v1.17.0): включено без URL = осознанная ошибка
+	// декларации, а не тихий no-op (каскад P2 Code-F5: валидация на СТАРТЕ,
+	// громкий отказ вместо поведения-по-умолчанию непонятно чего)
+	if c.Subscription.AutoRefresh.Enabled && strings.TrimSpace(c.Subscription.URL) == "" {
+		return fmt.Errorf("subscription.auto_refresh.enabled=true требует subscription.url — фетчить неоткуда")
+	}
+	return nil
+}
+
+// Дефолты автообновления подписки (ратифицированы TL, дизайн-спека 19.12):
+// интервал 30m — окно ротации кредов (HYST-058) до 30 минут на плановом пути,
+// fast-path по деградации туннеля закрывает его до минут; jitter 5m — размазывание
+// попыток (провайдерские панели чувствительны к штампованным ритмам).
+const (
+	SubRefreshDefaultInterval = 30 * time.Minute
+	SubRefreshDefaultJitter   = 5 * time.Minute
+)
+
+// AutoRefreshInterval — плановый интервал фетча подписки (auto_refresh.interval);
+// пусто/мусор/неположительное значение = дефолт 30m (семантика Dur).
+func (c *Config) AutoRefreshInterval() time.Duration {
+	return Dur(c.Subscription.AutoRefresh.Interval, SubRefreshDefaultInterval)
+}
+
+// AutoRefreshJitter — добавка к интервалу (0..jitter равномерно); пусто/мусор = 5m.
+func (c *Config) AutoRefreshJitter() time.Duration {
+	return Dur(c.Subscription.AutoRefresh.Jitter, SubRefreshDefaultJitter)
 }
 
 // deviceByMAC — поиск устройства по MAC (регистр/пробелы нормализуются, как

@@ -261,7 +261,16 @@ func (r *Runner) Files() {
 			}
 		}
 	}
-	r.step("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", `set -e
+	r.step("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", filesUntarScript())
+	r.step("opkg-зависимости (iptables, openssh-server)", `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -2`)
+}
+
+// filesUntarScript — распаковка payload и раскладка стека. Вынесена из Files()
+// (тело байт-в-байт, + ca-bundle-строка): Files() в тестах не исполняется
+// (payload-стаб роняет стадию через r.fatal/os.Exit), а ca-bundle-гард
+// пиннится структурой скрипта (паттерн условного backup 19.12).
+func filesUntarScript() string {
+	return `set -e
 mkdir -p /tmp/px && cd /tmp/px && rm -rf * && tar -xzf /tmp/payload.tgz
 mv -f kgate-arm64 /opt/sbin/kgate
 mv -f sing-box /opt/sbin/sing-box
@@ -282,11 +291,15 @@ rm -f /opt/etc/ssh/authorized_keys.new
 chmod +x /opt/sbin/kgate /opt/sbin/sing-box /opt/etc/init.d/S99kgate
 rm -rf /tmp/px /tmp/payload.tgz
 mkdir -p /opt/etc/kgate /opt/etc/ssh /opt/var/log /opt/var/run
+# ca-bundle: ТОЛЬКО на чистый роутер (гард не перетирает более свежий бандл
+# с ipk-релиза — тот обновляется на каждом релизе, build-ipk.sh); нужен
+# TLS-фетчу подписки демоном при отсутствии firmware /etc/ssl/certs
+# (daemonEnv SSL_CERT_FILE, daemon.go)
+[ -s /opt/etc/kgate/ca-bundle.crt ] || cp -f root/opt/etc/kgate/ca-bundle.crt /opt/etc/kgate/ca-bundle.crt
 # version-evidence БЕЗ съеденного exit-кода (wave-1 B1): head в пайпе маскировал
 # бы падение самого бинаря
 v=$(/opt/sbin/kgate version) || { echo "kgate version FAILED"; exit 1; }
-echo "$v" | head -1`)
-	r.step("opkg-зависимости (iptables, openssh-server)", `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -2`)
+echo "$v" | head -1`
 }
 
 func (r *Runner) Migrate() {
@@ -554,6 +567,27 @@ func (r *Runner) pushSubscriptionConfig(b []byte) error {
 	// echo — только после успешного mv, иначе маскирует его провал
 	return r.stepErr("swap: backup → атомарная замена", `if [ -f /opt/etc/sing-box/config.json ]; then cp -f /opt/etc/sing-box/config.json /opt/etc/sing-box/config.json.bak || { echo "backup FAILED"; exit 1; }; fi
 mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo swapped`)
+}
+
+// PushSubscriptionState заливает файл состояния подписки НА РОУТЕР
+// (/opt/etc/kgate/subscribe-state.json, 0600, атомарная замена) — владение
+// прошлой подписки для daemon-side автообновления (v1.17.0): без него демон
+// не может отличить узлы прошлой подписки от операторских аутбаундов и
+// refresh навсегда откладывается (degraded bootstrap). Зовёт main.go ПОСЛЕ
+// подтверждённого PushConfig — порядок «конфиг сначала, состояние после»
+// (push-first доктрина wave-1 MAJOR-4). Провал передачи подчищает .new и
+// возвращает ошибку — вызывающий решает (CLI: громкий WARN, apply не отмена).
+func (r *Runner) PushSubscriptionState(b []byte) error {
+	if !json.Valid(b) {
+		return fmt.Errorf("состояние подписки: невалидный JSON — роутер не трогаю")
+	}
+	if err := r.uploadErr(b, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/subscribe-state.json.new`, "передача состояния подписки (.new)"); err != nil {
+		r.step("откат: .new удалён", `rm -f /opt/etc/kgate/subscribe-state.json.new`)
+		return fmt.Errorf("передача .new провалена — состояние НЕ записано: %w", err)
+	}
+	// атомарная замена; 0600 ДО mv (P3-3 фикс-волны 19.12: chmod ПОСЛЕ mv
+	// оставлял окно world-readable state с токеном <SUBID> между mv и chmod)
+	return r.stepErr("swap состояния: 0600 до mv → атомарная замена", `chmod 600 /opt/etc/kgate/subscribe-state.json.new && mv -f /opt/etc/kgate/subscribe-state.json.new /opt/etc/kgate/subscribe-state.json && echo swapped`)
 }
 
 // PushConfig uploads a generated sing-box config (subscription mode),
