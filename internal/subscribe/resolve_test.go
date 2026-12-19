@@ -218,7 +218,8 @@ type errMockResolve struct{}
 func (errMockResolve) Error() string { return "mock: resolve refused" }
 
 // Пины маршрутизации пинов: ServerHost переживает пин (источник пере-резолва),
-// nil-карта — no-op, хосты вне карты не трогаются.
+// nil-карта — no-op, хосты вне карты не трогаются; НЕ-IP пин (root-подмена
+// state) — rejected, узел не пинуется (P3 ре-ревью d28ee5d2).
 func TestPinResolvedServers(t *testing.T) {
 	nodes := []Node{
 		{Tag: "sub-a", Type: "hysteria2", ServerHost: "cdn.example.net",
@@ -227,10 +228,18 @@ func TestPinResolvedServers(t *testing.T) {
 			Outbound: map[string]any{"type": "vless", "server": "other.example.net", "server_port": 443, "uuid": "u"}},
 		{Tag: "sub-ip", Type: "vless", ServerHost: "",
 			Outbound: map[string]any{"type": "vless", "server": "203.0.113.99", "server_port": 443, "uuid": "u"}},
+		{Tag: "sub-poison", Type: "vless", ServerHost: "evil.example.net",
+			Outbound: map[string]any{"type": "vless", "server": "evil.example.net", "server_port": 443, "uuid": "u"}},
 	}
-	n := PinResolvedServers(nodes, map[string]string{"cdn.example.net": "203.0.113.10"})
-	if n != 1 {
-		t.Fatalf("запинено %d, хочу 1", n)
+	pinned, rejected := PinResolvedServers(nodes, map[string]string{
+		"cdn.example.net":  "203.0.113.10",
+		"evil.example.net": "rm -rf / || not-an-ip", // root-подмена state
+	})
+	if pinned != 1 {
+		t.Fatalf("запинено %d, хочу 1", pinned)
+	}
+	if len(rejected) != 1 || rejected[0] != "evil.example.net" {
+		t.Fatalf("НЕ-IP пин обязан попасть в rejected: %v", rejected)
 	}
 	if nodes[0].Outbound["server"] != "203.0.113.10" {
 		t.Fatalf("пин не лёг в server: %v", nodes[0].Outbound["server"])
@@ -244,8 +253,12 @@ func TestPinResolvedServers(t *testing.T) {
 	if nodes[2].Outbound["server"] != "203.0.113.99" {
 		t.Fatalf("IP-узел (ServerHost='') тронут: %v", nodes[2].Outbound["server"])
 	}
-	if got := PinResolvedServers(nodes, nil); got != 0 {
-		t.Fatalf("nil-карта обязана быть no-op, запинено %d", got)
+	if nodes[3].Outbound["server"] != "evil.example.net" {
+		t.Fatalf("НЕ-IP пин просочился в outbound (root-подмена): %v", nodes[3].Outbound["server"])
+	}
+	pinned, rejected = PinResolvedServers(nodes, nil)
+	if pinned != 0 || rejected != nil {
+		t.Fatalf("nil-карта обязана быть no-op: pinned=%d rejected=%v", pinned, rejected)
 	}
 }
 

@@ -44,6 +44,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -414,10 +415,30 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 			missingPins = append(missingPins, h)
 		}
 	}
-	subscribe.PinResolvedServers(nodes, statePins)
+	_, rejected := subscribe.PinResolvedServers(nodes, statePins)
+	for _, h := range rejected {
+		// НЕ-IP пин в state (root-подмена, P3 ре-ревью d28ee5d2): отброшен,
+		// узел трактуется как unresolved (может спасти bootstrap-резолв);
+		// значение пина не эхоим — root-контроль над содержимым
+		sr.warnOnce(logger, "bad-pin-"+h, "subscribe: пин hostname→IP из state для "+h+" — не IP-адрес, ОТБРОШЕН (узел остался hostname; проверь "+d.subStatePath()+")")
+		missingPins = append(missingPins, h)
+	}
 	var resolvedNew map[string]string
 	if len(missingPins) > 0 && len(d.cfg.Subscription.BootstrapDNS) > 0 {
-		boot, failed := subscribe.ResolveNodeHosts(nodes, d.cfg.Subscription.BootstrapDNS)
+		// P3 ре-ревью: резолв ТОЛЬКО по missing hostname'ам (без state-пинов) —
+		// полный фид молотил бы резолверы и для уже запиненных узлов
+		// (tickMu-wall до 5s × N при мёртвых резолверах).
+		missingSet := map[string]bool{}
+		for _, h := range missingPins {
+			missingSet[h] = true
+		}
+		var missingNodes []subscribe.Node
+		for i := range nodes {
+			if missingSet[nodes[i].ServerHost] {
+				missingNodes = append(missingNodes, nodes[i])
+			}
+		}
+		boot, failed := subscribe.ResolveNodeHosts(missingNodes, d.cfg.Subscription.BootstrapDNS)
 		bootPins := map[string]string{}
 		for _, h := range missingPins {
 			if ip, ok := boot[h]; ok && ip != "" {
@@ -425,9 +446,20 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 			}
 		}
 		if len(bootPins) > 0 {
-			subscribe.PinResolvedServers(nodes, bootPins)
+			if _, bootRejected := subscribe.PinResolvedServers(nodes, bootPins); len(bootRejected) > 0 {
+				// bootstrap-ответы по построению IP — ветка защитная; хосты с
+				// отброшенным пином остаются hostname (health-gate защитит)
+				logger("subscribe: bootstrap-ответ не IP — отброшен: " + strings.Join(bootRejected, ", "))
+			}
 			resolvedNew = map[string]string{}
 			for h, ip := range st.Resolved {
+				// Яд из старого state (не-IP пин, root-подмена — P3 ре-ревью
+				// d28ee5d2) в НОВЫЙ state не переезжает: валидные пины
+				// переживают adopt, не-IP мусор — нет (в т.ч. устаревший яд
+				// узла, которого в фиде больше нет).
+				if net.ParseIP(ip) == nil {
+					continue
+				}
 				resolvedNew[h] = ip
 			}
 			for h, ip := range bootPins {

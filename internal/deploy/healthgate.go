@@ -70,6 +70,23 @@ const s99RestartChain = `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/in
 // НЕ успех, fail-loud.
 const configBackupRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; then cp -f /opt/etc/sing-box/config.json.bak /opt/etc/sing-box/config.json.rollback && mv -f /opt/etc/sing-box/config.json.rollback /opt/etc/sing-box/config.json && echo restored; else echo NO-BACKUP; fi`
 
+// deployEpochScript — CLI-путь apply тоже рестартует движок, но штамп
+// deploy.epoch писала только Services() полного деплоя (P1 ре-ревью
+// d28ee5d2): демон с enabled auto_refresh мог фетчить+свапнуть конфиг ПОСРЕДИ
+// CLI-apply/гейта (fast-path деградации стреляет на том же событии ротации) —
+// ложные вердикты гейта в обе стороны; ложный зелёный записал бы state с
+// FeedHash при чужом running-конфиге → no-change навсегда (тихая нулевая
+// ротация). mkdir — порядок «subscribe до deploy»: на чистом роутере
+// /opt/etc/kgate ещё нет.
+const deployEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch`
+
+// gateRemedy — remedy-строка в текстах GateFailure (P2 ре-ревью d28ee5d2):
+// в красном окне супервизор мог adopt intent=down (stale startedAt — CLI
+// рестарт не обновляет singboxStartedAt демона), flapSelfHeal уважает
+// intent=down и Proxy0 сам не поднимется. Epoch-штамп гасит окно супервизора;
+// если intent всё же принят ранее — оператор поднимает туннель toggle'ом.
+const gateRemedy = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
+
 // ApplyConfigWithGate — apply подписки ЦЕЛИКОМ: PushConfig (check → backup →
 // swap → рестарт) → post-swap health-gate → состояние подписки НА РОУТЕР
 // (push-first: только после подтверждённого здоровья гейтом). МЕРТВО → откат
@@ -82,6 +99,14 @@ const configBackupRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; 
 func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, waitUp, probe func() bool) error {
 	if waitUp == nil || probe == nil {
 		return fmt.Errorf("health-gate: сеамы waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+	}
+	if !r.dry {
+		// deploy-маркер ДО рестарта движка (P1 ре-ревью d28ee5d2): окно
+		// deployInFlight ≤3 мин покрывает гейт (~110-130s); провал записи —
+		// отмена apply ДО свопа: без маркера демон может вмешаться в окно.
+		if err := r.stepErr("deploy-маркер: супервизор/автообновление молчат 3 мин (deploy.epoch)", deployEpochScript); err != nil {
+			return fmt.Errorf("deploy-маркер deploy.epoch не записан — apply отменён ДО свопа (без маркера демон может вмешаться в окно CLI-apply/гейта): %w", err)
+		}
 	}
 	if err := r.PushConfig(merged); err != nil {
 		return err // не GateFailure: роутер не тронут (или честный отказ свопа)
@@ -151,13 +176,13 @@ func (r *Runner) rollbackAfterSwap(why string) error {
 	out := r.step("откат: возврат config.json.bak", configBackupRestoreScript)
 	switch {
 	case strings.Contains(out, "NO-BACKUP"):
-		return fmt.Errorf("ОТКАТ НЕВОЗМОЖЕН: config.json.bak отсутствует — это был ПЕРВЫЙ конфиг на роутере (до apply конфига не было), прежнего состояния вернуть нечем; новый конфиг ОСТАВЛЕН, туннель, вероятно, мёртв (%s); диагностика: kgate verify, kgate logs; возврат в статический дом: kgate subscribe remove + deploy", why)
+		return fmt.Errorf("ОТКАТ НЕВОЗМОЖЕН: config.json.bak отсутствует — это был ПЕРВЫЙ конфиг на роутере (до apply конфига не было), прежнего состояния вернуть нечем; новый конфиг ОСТАВЛЕН, туннель, вероятно, мёртв (%s); диагностика: kgate verify, kgate logs; возврат в статический дом: kgate subscribe remove + deploy; %s", why, gateRemedy)
 	case !strings.Contains(out, "restored"):
-		return fmt.Errorf("ОТКАТ НЕ УДАЛСЯ: возврат config.json.bak не подтверждён (пустой/мусорный вывод — транспорт или cp) — конфиг остался НОВЫМ, разберись руками: kgate verify, kgate logs (%s)", why)
+		return fmt.Errorf("ОТКАТ НЕ УДАЛСЯ: возврат config.json.bak не подтверждён (пустой/мусорный вывод — транспорт или cp) — конфиг остался НОВЫМ, разберись руками: kgate verify, kgate logs (%s); %s", why, gateRemedy)
 	}
 	if err := r.stepErr("рестарт на прежнем конфиге (S99kgate)", s99RestartChain); err != nil {
-		return fmt.Errorf("прежний конфиг возвращён НА ДИСК, но рестарт НЕ подтверждён — супервизор демона поднимет движок на нём сам; проверь kgate status (%s)", why)
+		return fmt.Errorf("прежний конфиг возвращён НА ДИСК, но рестарт НЕ подтверждён — супервизор демона поднимет движок на нём сам; проверь kgate status (%s); %s", why, gateRemedy)
 	}
 	fmt.Println("  ✓ откат выполнен: прежний конфиг возвращён, движок перезапущен")
-	return fmt.Errorf("туннель не подтверждён (%s) — прежний конфиг восстановлен и движок перезапущен; состояние подписки НЕ записано; диагностика: kgate verify, kgate logs", why)
+	return fmt.Errorf("туннель не подтверждён (%s) — прежний конфиг восстановлен и движок перезапущен; состояние подписки НЕ записано; диагностика: kgate verify, kgate logs; %s", why, gateRemedy)
 }

@@ -67,26 +67,34 @@ func ResolveNodeHosts(nodes []Node, resolvers []string) (resolved map[string]str
 // Outbound["server"] = IP, ServerHost остаётся hostname (источник
 // пере-резолва). Хосты вне resolved не трогаются; nil-карта — no-op (пин
 // «резолва никогда не было» = hostname остаётся как есть, деградация).
-// Возвращает число запиненных узлов.
-func PinResolvedServers(nodes []Node, resolved map[string]string) int {
+// НЕ-IP значение пина (root-подмена state.Resolved — defense-in-depth,
+// P3 ре-ревью d28ee5d2) НЕ пинуется: хост возвращается в rejected, вызывающий
+// трактует его как unresolved (WARN) и в state не пере-persistит. Возвращает
+// число запиненных узлов и список hostname'ов с отброшенными пинами.
+func PinResolvedServers(nodes []Node, resolved map[string]string) (pinned int, rejected []string) {
 	if resolved == nil {
-		return 0
+		return 0, nil
 	}
-	pinned := 0
 	for i := range nodes {
 		h := nodes[i].ServerHost
 		if h == "" {
 			continue
 		}
-		if ip, ok := resolved[h]; ok && ip != "" {
-			if nodes[i].Outbound == nil {
-				nodes[i].Outbound = map[string]any{}
-			}
-			nodes[i].Outbound["server"] = ip
-			pinned++
+		ip, ok := resolved[h]
+		if !ok || ip == "" {
+			continue
 		}
+		if net.ParseIP(ip) == nil {
+			rejected = append(rejected, h) // содержимое пина НЕ эхоим (root-контроль)
+			continue
+		}
+		if nodes[i].Outbound == nil {
+			nodes[i].Outbound = map[string]any{}
+		}
+		nodes[i].Outbound["server"] = ip
+		pinned++
 	}
-	return pinned
+	return pinned, rejected
 }
 
 // MergeResolvedPins — итоговая карта пинов CLI apply (чистая функция):

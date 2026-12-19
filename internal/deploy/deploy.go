@@ -596,6 +596,16 @@ const routerSubStatePath = "/opt/etc/kgate/subscribe-state.json"
 // absent → (nil, nil) — bootstrap, состояния ещё нет (первый apply): НЕ ошибка,
 // пинов просто нет. empty/readfail/битый транспорт — fail-loud: молча потерять
 // пины = hostname-узлы в конфиге при мёртвом DNS роутера.
+//
+// Известное ограничение (P3 ре-ревью d28ee5d2 — задокументировано наблюдением,
+// в этой волне НЕ чинится): readState-ретрай покрывает только ПУСТОЙ вывод
+// (Entware-квирк), PARTIAL-тело маркер-протокол не ловит — обрезанное cat-ом
+// тело прошло бы как «present». Последствие ограничено: ParseRouterState в
+// main.go отвергает битый JSON → apply отменён ДО PushConfig (роутер не тронут;
+// деградация = доступность, не корректность — пины молча не теряются). Файл
+// состояния <1KB (вероятность обрыва в pty-канале ничтожна); честный фикс =
+// протокол целостности (хвостовой маркер/длина) в readState, общем на
+// 4 call-site — отдельный тикет, если поле покажет случай.
 func (r *Runner) FetchSubscriptionState() ([]byte, error) {
 	const marker = "KGATE_SUB_STATE="
 	script := `f=` + routerSubStatePath + `

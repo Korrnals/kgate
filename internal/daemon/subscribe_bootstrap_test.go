@@ -247,3 +247,132 @@ func TestSubscribeRefresh_NoPinsNoBootstrapStaysHostname(t *testing.T) {
 		t.Fatalf("деградация не залогирована: %v", env.logs)
 	}
 }
+
+// Двух-node hostname-фид для P3-пинов ре-ревью (один узел запинен state'ом,
+// второй — missing).
+const bootstrapFeed = "hysteria2://new-pass@cdn1.example.net:443/?sni=x#NodeA\nhysteria2://new-pass@cdn2.example.net:443/?sni=x#NodeB\n"
+const oldBootstrapFeed = "hysteria2://old-pass@cdn1.example.net:443/?sni=x#NodeA\nhysteria2://old-pass@cdn2.example.net:443/?sni=x#NodeB\n"
+
+// P3 ре-ревью: bootstrap-резолв гоняется ТОЛЬКО по missing hostname'ам
+// (без state-пинов) — запиненный cdn1 резолверу не скармливается
+// (tickMu-wall ≤5s×N при мёртвых резолверах); state-пин cdn1 при этом
+// работает и переживает adopt.
+func TestSubscribeRefresh_BootstrapOnlyMissingHosts(t *testing.T) {
+	env := newRefreshEnv(t, func(e *refreshEnv) {
+		e.payloads = []string{bootstrapFeed}
+		e.d.cfg.Subscription.BootstrapDNS = []string{"10.66.6.6"}
+	})
+	calls := mockResolver(t, map[string]string{"cdn2.example.net": "203.0.113.20"}, nil)
+	st0 := &subscribe.RouterState{
+		URL:      refreshSubURL,
+		Nodes:    []string{"sub-NodeA", "sub-NodeB"},
+		FeedHash: feedHashOf(t, oldBootstrapFeed),
+		Resolved: map[string]string{"cdn1.example.net": "203.0.113.10"},
+	}
+	env.writeState(t, st0)
+
+	env.tick()
+	env.waitFetch(t)
+	env.tick()
+	if env.restarts != 1 {
+		t.Fatalf("своп не дошёл до рестарта: %d", env.restarts)
+	}
+	if len(*calls) != 1 || !strings.HasPrefix((*calls)[0], "cdn2.example.net|") {
+		t.Fatalf("резолв обязан идти ТОЛЬКО по missing (cdn2), вызовы: %v", *calls)
+	}
+	live, _ := os.ReadFile(env.livePath)
+	if !strings.Contains(string(live), `"server": "203.0.113.10"`) || !strings.Contains(string(live), `"server": "203.0.113.20"`) {
+		t.Fatalf("state-пин cdn1 и bootstrap-пин cdn2 обязаны быть в outbound:\n%s", live)
+	}
+	env.tick()
+	env.tick()
+	st := envState(t, env)
+	if st.LastResult != "adopted" || st.Resolved["cdn1.example.net"] != "203.0.113.10" || st.Resolved["cdn2.example.net"] != "203.0.113.20" {
+		t.Fatalf("adopt обязан сохранить state-пин и добавить bootstrap-пин: %+v", st)
+	}
+}
+
+// P3 ре-ревью: НЕ-IP пин в state (root-подмена) — отброшен, узел трактуется
+// как unresolved (спасает bootstrap-резолв), яд не пере-persistится:
+// после adopt в state лежит ВАЛИДНЫЙ bootstrap-IP, не мусор.
+func TestSubscribeRefresh_PoisonStatePinRejected(t *testing.T) {
+	env := newRefreshEnv(t, func(e *refreshEnv) {
+		e.payloads = []string{bootstrapFeed}
+		e.d.cfg.Subscription.BootstrapDNS = []string{"10.66.6.6"}
+	})
+	mockResolver(t, map[string]string{"cdn1.example.net": "203.0.113.77", "cdn2.example.net": "203.0.113.20"}, nil)
+	st0 := &subscribe.RouterState{
+		URL:      refreshSubURL,
+		Nodes:    []string{"sub-NodeA", "sub-NodeB"},
+		FeedHash: feedHashOf(t, oldBootstrapFeed),
+		Resolved: map[string]string{"cdn1.example.net": "not-an-ip"},
+	}
+	env.writeState(t, st0)
+
+	env.tick()
+	env.waitFetch(t)
+	env.tick()
+	joined := strings.Join(env.logs, "\n")
+	if !strings.Contains(joined, "не IP-адрес, ОТБРОШЕН") || !strings.Contains(joined, "cdn1.example.net") {
+		t.Fatalf("яд-пин обязан быть отброшен громко, без эха значения: %v", env.logs)
+	}
+	live, _ := os.ReadFile(env.livePath)
+	if strings.Contains(string(live), "not-an-ip") {
+		t.Fatalf("яд просочился в outbound:\n%s", live)
+	}
+	if !strings.Contains(string(live), `"server": "203.0.113.77"`) || !strings.Contains(string(live), `"server": "203.0.113.20"`) {
+		t.Fatalf("bootstrap обязан спасти оба узла после отброса яда:\n%s", live)
+	}
+	env.tick()
+	env.tick()
+	st := envState(t, env)
+	if st.LastResult != "adopted" || st.Resolved["cdn1.example.net"] != "203.0.113.77" {
+		t.Fatalf("state.Resolved после adopt обязан нести валидный bootstrap-IP, не яд: %+v", st)
+	}
+}
+
+// P3 ре-ревью, смешанный случай: яд cdn1 bootstrap НЕ спас (резолвер ответил
+// только за cdn2) — при построении resolvedNew яд из старого state не
+// пере-persistится: в новом state его нет вовсе (валидный пин cdn2 — есть),
+// cdn1 остаётся hostname под health-gate.
+func TestSubscribeRefresh_PoisonPinNotRepersistedWhenBootstrapMisses(t *testing.T) {
+	env := newRefreshEnv(t, func(e *refreshEnv) {
+		e.payloads = []string{bootstrapFeed}
+		e.d.cfg.Subscription.BootstrapDNS = []string{"10.66.6.6"}
+	})
+	mockResolver(t, map[string]string{"cdn2.example.net": "203.0.113.20"}, nil) // cdn1 НЕ отвечает
+	st0 := &subscribe.RouterState{
+		URL:      refreshSubURL,
+		Nodes:    []string{"sub-NodeA", "sub-NodeB"},
+		FeedHash: feedHashOf(t, oldBootstrapFeed),
+		Resolved: map[string]string{"cdn1.example.net": "not-an-ip"},
+	}
+	env.writeState(t, st0)
+
+	env.tick()
+	env.waitFetch(t)
+	env.tick()
+	joined := strings.Join(env.logs, "\n")
+	if !strings.Contains(joined, "не IP-адрес, ОТБРОШЕН") {
+		t.Fatalf("яд-пин обязан быть отброшен громко: %v", env.logs)
+	}
+	live, _ := os.ReadFile(env.livePath)
+	if strings.Contains(string(live), "not-an-ip") {
+		t.Fatalf("яд просочился в outbound:\n%s", live)
+	}
+	if !strings.Contains(string(live), `"server": "cdn1.example.net"`) || !strings.Contains(string(live), `"server": "203.0.113.20"`) {
+		t.Fatalf("неспасённый cdn1 остаётся hostname, cdn2 — bootstrap-IP:\n%s", live)
+	}
+	env.tick()
+	env.tick()
+	st := envState(t, env)
+	if st.LastResult != "adopted" {
+		t.Fatalf("adopt обязан состояться: %+v", st)
+	}
+	if v, ok := st.Resolved["cdn1.example.net"]; ok {
+		t.Fatalf("яд cdn1 не обязан переехать в новый state (не-IP не пере-persistится), лежит: %q", v)
+	}
+	if st.Resolved["cdn2.example.net"] != "203.0.113.20" {
+		t.Fatalf("валидный bootstrap-пин cdn2 обязан быть в state: %+v", st.Resolved)
+	}
+}

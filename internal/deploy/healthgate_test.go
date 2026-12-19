@@ -49,16 +49,44 @@ func countScripts(tr *fakeTransport, sub string) int {
 const (
 	wantRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; then cp -f /opt/etc/sing-box/config.json.bak /opt/etc/sing-box/config.json.rollback && mv -f /opt/etc/sing-box/config.json.rollback /opt/etc/sing-box/config.json && echo restored; else echo NO-BACKUP; fi`
 	wantRestartChain  = `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; } && /opt/etc/init.d/S99kgate status`
+	wantEpochScript   = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch`
+	wantGateRemedy    = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
 )
 
-// Байт-в-байт пин прод-констант против литералов: сдвиг скрипта отката или
-// рестарт-цепочки (разделяемой с PushConfig) ловится здесь и в скрипт-пинах ниже.
+// Байт-в-байт пин прод-констант против литералов: сдвиг скрипта отката,
+// рестарт-цепочки (разделяемой с PushConfig) или epoch-штампа ловится здесь
+// и в скрипт-пинах ниже.
 func TestHealthGate_ScriptsByteExact(t *testing.T) {
 	if configBackupRestoreScript != wantRestoreScript {
 		t.Fatalf("скрипт возврата бэкапа изменился против пина (атомарность cp→.rollback→mv / маркеры):\n%s", configBackupRestoreScript)
 	}
 	if s99RestartChain != wantRestartChain {
 		t.Fatalf("рестарт-цепочка изменилась против пина (верифицирующий recycle S99):\n%s", s99RestartChain)
+	}
+	if deployEpochScript != wantEpochScript {
+		t.Fatalf("epoch-штамп изменился против пина (mkdir для subscribe-до-deploy + date > deploy.epoch):\n%s", deployEpochScript)
+	}
+	if gateRemedy != wantGateRemedy {
+		t.Fatalf("remedy-строка изменилась против пина (операторский рецепт подъёма туннеля при принятом intent=down):\n%s", gateRemedy)
+	}
+}
+
+func scriptIndex(tr *fakeTransport, sub string) int {
+	for i, s := range tr.scripts {
+		if strings.Contains(s, sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+// P1 ре-ревью: epoch-штамп пишется ДО рестарта движка в каждом apply — окно
+// deployInFlight обязано быть открыто заранее (порядок, не только факт).
+func assertEpochBeforeRestart(t *testing.T, tr *fakeTransport) {
+	t.Helper()
+	epochIdx, restartIdx := scriptIndex(tr, "deploy.epoch"), scriptIndex(tr, wantRestartChain)
+	if epochIdx < 0 || restartIdx < 0 || epochIdx > restartIdx {
+		t.Fatalf("deploy.epoch обязан писаться ДО рестарт-цепочки: epoch=%d restart=%d, скрипты: %v", epochIdx, restartIdx, tr.scripts)
 	}
 }
 
@@ -85,6 +113,7 @@ func TestApplyConfigWithGate_HealthOKWritesState(t *testing.T) {
 	if !ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
 		t.Fatalf("health-ok обязан записать состояние подписки (push-first): %v", tr.scripts)
 	}
+	assertEpochBeforeRestart(t, tr) // P1 ре-ревью: штамп до рестарта
 	// дискриминатор ИМЕННО отката — .rollback (config.json.bak входит и в
 	// легитимный backup-шаг PushConfig)
 	if countScripts(tr, "config.json.rollback") != 0 {
@@ -114,6 +143,12 @@ func TestApplyConfigWithGate_DeadRollsBackStateNotWritten(t *testing.T) {
 	if !strings.Contains(err.Error(), "прежний конфиг восстановлен") {
 		t.Fatalf("текст ошибки обязан называть факт отката: %v", err)
 	}
+	// P2 ре-ревью: remedy для intent=down (стейл startedAt в красном окне —
+	// flapSelfHeal уважает intent, Proxy0 сам не поднимется)
+	if !strings.Contains(err.Error(), "kgate toggle on") {
+		t.Fatalf("текст отката обязан нести remedy kgate toggle on: %v", err)
+	}
+	assertEpochBeforeRestart(t, tr) // P1 ре-ревью: штамп до рестарта
 	// откат байт-в-байт: атомарный возврат бэкапа + верифицированный рестарт
 	if !ranScriptContaining(tr, wantRestoreScript) {
 		t.Fatalf("скрипт возврата бэкапа искажён (атомарность/маркеры): %v", tr.scripts)
@@ -178,6 +213,9 @@ func TestApplyConfigWithGate_NoBackupCannotRollback(t *testing.T) {
 	if !strings.Contains(err.Error(), "ОТКАТ НЕВОЗМОЖЕН") || !strings.Contains(err.Error(), "config.json.bak") {
 		t.Fatalf("текст обязан называть причину (нет бэкапа): %v", err)
 	}
+	if !strings.Contains(err.Error(), "kgate toggle on") {
+		t.Fatalf("NO-BACKUP текст обязан нести remedy kgate toggle on: %v", err)
+	}
 	if got := countScripts(tr, wantRestartChain); got != 1 {
 		t.Fatalf("рестартов %d (только PushConfig), откат без бэкапа рестартовать не должен: %v", got, tr.scripts)
 	}
@@ -202,8 +240,47 @@ func TestApplyConfigWithGate_RestoreNotConfirmedNoRestart(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ОТКАТ НЕ УДАЛСЯ") {
 		t.Fatalf("пустой вывод возврата обязан быть fail-loud: %v", err)
 	}
+	if !strings.Contains(err.Error(), "kgate toggle on") {
+		t.Fatalf("restore-not-confirmed обязан нести remedy kgate toggle on: %v", err)
+	}
 	if got := countScripts(tr, wantRestartChain); got != 1 {
 		t.Fatalf("рестарт при неподтверждённом возврате недопустим: %d", got)
+	}
+}
+
+// 4-й путь rollback (P2 ре-ревью): бэкап возвращён, но рестарт-цепочка
+// провалилась — конфиг на диске ПРАВЫЙ, движок может не подняться на нём;
+// fail-loud с remedy (супервизор поднимет движок, но туннель при принятом
+// intent=down сам не встанет — рецепт оператору обязателен).
+func TestApplyConfigWithGate_RestartNotConfirmedStillFails(t *testing.T) {
+	withZeroProbePause(t)
+	chainRuns := 0
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, "config.json.bak") {
+			return "restored\n", nil
+		}
+		if strings.Contains(script, "S99kgate") {
+			chainRuns++
+			if chainRuns == 2 { // 1-й — рестарт PushConfig, 2-й — рестарт отката
+				return "", errors.New("ssh: restart chain failed")
+			}
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
+		func() bool { return true }, func() bool { return false })
+	if err == nil || !strings.Contains(err.Error(), "рестарт НЕ подтверждён") {
+		t.Fatalf("неподтверждённый рестарт отката обязан быть fail-loud: %v", err)
+	}
+	if !strings.Contains(err.Error(), "kgate toggle on") {
+		t.Fatalf("restart-not-confirmed обязан нести remedy kgate toggle on: %v", err)
+	}
+	if ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
+		t.Fatalf("состояние подписки при провале рестарта отката НЕ пишется (push-first): %v", tr.scripts)
+	}
+	if got := countScripts(tr, "config.json.rollback"); got != 1 {
+		t.Fatalf("возврат бэкапа обязан был состояться до провала рестарта: %d: %v", got, tr.scripts)
 	}
 }
 

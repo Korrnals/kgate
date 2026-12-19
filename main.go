@@ -671,9 +671,21 @@ Read-only диагностика: показывает, что реально в
 			prevResolved = prevState.Resolved
 		}
 		pins, unresolved := subscribe.MergeResolvedPins(fresh, failedHosts, prevResolved)
-		if pinned := subscribe.PinResolvedServers(nodes, pins); pinned > 0 {
+		pinned, rejectedPins := subscribe.PinResolvedServers(nodes, pins)
+		if pinned > 0 {
 			fmt.Printf("подписка: hostname→IP запинены (%d): system-резолв %d, из роутерного state %d\n",
 				pinned, len(fresh), pinned-len(fresh))
+		}
+		for _, h := range rejectedPins {
+			// НЕ-IP пин в state (root-подмена, P3 ре-ревью d28ee5d2): узел
+			// считается unresolved, значение пина НЕ эхоим (root-контроль) и
+			// НЕ пере-persistим в Resolved (яд не живёт дальше одной apply)
+			delete(pins, h)
+			unresolved = append(unresolved, h)
+		}
+		if len(rejectedPins) > 0 {
+			fmt.Printf("WARN: пин hostname→IP из роутерного state — не IP-адрес, ОТБРОШЕН (узлы остались hostname, state не перезаписан): %s — проверь /opt/etc/kgate/subscribe-state.json на роутере\n",
+				strings.Join(rejectedPins, ", "))
 		}
 		if len(unresolved) > 0 {
 			fmt.Printf("WARN: hostname не резолвится и пина в state нет — остаются hostname в конфиге (при мёртвом DNS роутера эти узлы не поднимутся): %s — повтори apply с рабочим DNS (bootstrap-резолв описан в operations.md)\n",
