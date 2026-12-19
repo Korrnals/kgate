@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,8 +60,9 @@ func Parse(payload []byte) ([]Node, error) {
 func parseURIList(list string) ([]Node, error) {
 	var nodes []Node
 	seen := map[string]bool{}
-	for _, line := range strings.Split(list, "\n") {
-		line = strings.TrimSpace(line)
+	for i, rawLine := range strings.Split(list, "\n") {
+		line := strings.TrimSpace(rawLine)
+		lineNo := i + 1 // 1-based: нумерация строк фида для сообщений об ошибках
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -80,7 +83,11 @@ func parseURIList(list string) ([]Node, error) {
 			continue // vmess:// и прочие — позже
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", short(line), err)
+			// Security (P2-2 фикс-волны 19.12): сырая строка фида несёт креды
+			// (uuid vless, пароль hysteria2, ss-base64) — в сообщении ошибки
+			// опознаём строку НОМЕРОМ и схемой, содержимое не печатается
+			// (демон пишет ошибку парсинга в постоянный лог 0644).
+			return nil, fmt.Errorf("строка %d (%s): %w", lineNo, lineScheme(line), err)
 		}
 		if seen[n.Tag] {
 			continue
@@ -95,12 +102,21 @@ func parseURIList(list string) ([]Node, error) {
 	return nodes, nil
 }
 
-func short(s string) string {
-	r := []rune(s)
-	if len(r) > 32 {
-		return string(r[:32]) + "…" // резать по границе руны: байтовая обрезка ломает UTF-8
+// lineScheme — схема строки URI-листа для сообщений об ошибках: только
+// имя схемы, БЕЗ содержимого строки (строка несёт креды — см. parseURIList).
+// Не-URI строка = «без схемы».
+func lineScheme(line string) string {
+	i := strings.Index(line, "://")
+	if i <= 0 {
+		return "без схемы"
 	}
-	return s
+	s := line[:i]
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.') {
+			return "без схемы"
+		}
+	}
+	return s + "://…"
 }
 
 // parseSingboxJSON extracts usable outbounds from a sing-box client config.
@@ -726,7 +742,9 @@ func WriteRouterState(p string, st *RouterState) error {
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// O_NOFOLLOW — не строка для галочки: tmp в общем каталоге /opt/etc,
+	// симлинк-подмена = запись состояния с токеном в чужой файл (P3-2)
+	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
@@ -801,7 +819,9 @@ func fetchClient() *http.Client {
 				return fmt.Errorf("остановлен после %d редиректов", len(via))
 			}
 			if req.URL.Scheme != "https" {
-				return fmt.Errorf("редирект на %s отклонён: только https (downgrade = утечка фида)", req.URL)
+				// P1-1 фикс-волны 19.12: цель редиректа печатается маскированной
+				// (схема://host/…) — в пути может быть токен подписки
+				return fmt.Errorf("редирект на %s отклонён: только https (downgrade = утечка фида)", MaskedURL(req.URL.String()))
 			}
 			if req.URL.Host != via[0].URL.Host {
 				return fmt.Errorf("редирект на чужой host %s отклонён", req.URL.Host)
@@ -825,8 +845,10 @@ func Fetch(url string) ([]byte, error) {
 func fetch(url string, client *http.Client) ([]byte, error) {
 	// wave-3 N-9: начальный URL тоже https-only — http:// фид утащил бы
 	// credentials (вшитые в URL) plaintext'ом ещё до политики редиректов.
+	// P1-1 фикс-волны 19.12: отказ печатает URL МАСКИРОВАННЫМ — токен живёт
+	// в пути (/sub/<SUBID>), %q полного url утащил бы его в лог.
 	if u, perr := urlpkg.Parse(url); perr != nil || u.Scheme != "https" {
-		return nil, fmt.Errorf("подписка только по https — credentials в URL: %q отклонён", url)
+		return nil, fmt.Errorf("подписка только по https — credentials в URL: %s отклонён", MaskedURL(url))
 	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -839,13 +861,46 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// P1-1: *url.Error (транспортные ошибки И отказы redirect-политики)
+		// несёт исходный URL целиком — санитизация в точке выхода из fetch,
+		// чтобы ни один вызывающий (CLI-консоль, лог демона) не получил токен
+		return nil, sanitizeFetchErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// sanitizeFetchErr — ошибка фетча БЕЗ полного URL (см. SanitizeFetchErr).
+func sanitizeFetchErr(err error) error {
+	var ue *urlpkg.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %v", ue.Op, MaskedURL(ue.URL), ue.Err)
+	}
+	return err
+}
+
+// SanitizeFetchErr — текст ошибки фетча БЕЗ полного URL: net/http заворачивает
+// транспортные ошибки и отказы redirect-политики в *url.Error, чей Error()
+// содержит исходный URL целиком (с токеном в пути). Демон санитизирует им
+// текст ДО handoff в лог (вторая линия обороны после sanitizeFetchErr в fetch).
+func SanitizeFetchErr(err error) string {
+	return sanitizeFetchErr(err).Error()
+}
+
+// MaskedURL — безопасная форма URL для логов: схема://host/… БЕЗ пути,
+// userinfo и query. Токен подписки живёт в ПУТИ (/sub/<SUBID>), поэтому
+// путь не печатается вовсе (P1-1 фикс-волны 19.12; stripPassword маскирует
+// только userinfo-пароль и не годится). Неразбираемый URL не печатается
+// никак.
+func MaskedURL(raw string) string {
+	u, err := urlpkg.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "<url не разбирается — не печатаю>"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
 }
 
 func shortName(frag string) string {

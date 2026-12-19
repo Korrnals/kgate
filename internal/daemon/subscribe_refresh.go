@@ -45,10 +45,10 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
-	urlpkg "net/url"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"kgate/internal/subscribe"
@@ -276,7 +276,11 @@ func (d *Daemon) subscribeFetchAsync(url string) {
 		sr.fetchDone = true
 		if err != nil {
 			sr.fetchBody = nil
-			sr.fetchErr = err.Error()
+			// P1-1 фикс-волны 19.12: санитизация ДО handoff — *url.Error
+			// печатает исходный URL ЦЕЛИКОМ (stripPassword маскирует только
+			// userinfo-пароль, токен в пути /sub/<SUBID> проходит), а текст
+			// уедет в постоянный лог 0644 через subscribeCycleFailed
+			sr.fetchErr = subscribe.SanitizeFetchErr(err)
 		} else {
 			sr.fetchBody = body
 			sr.fetchErr = ""
@@ -602,9 +606,13 @@ func (d *Daemon) subscribeRollback(logger func(string), now time.Time, why strin
 
 // subscribeCycleFailed — отложенный цикл: конфиг/движок не тронуты (или
 // вернулись к прежним), fail_streak растёт (state + зеркало для бэкоффа),
-// факт в состоянии.
+// факт в состоянии. Формула бэкоффа — КОНТРАКТ: nextAttempt назначался при
+// старте фетча со СТАРЫМ стриком (0), поэтому после первой неудачи он
+// переназначается здесь — иначе пауза после 1-й неудачи была бы базовым
+// интервалом без ×2 (P3-1 фикс-волны 19.12).
 func (d *Daemon) subscribeCycleFailed(logger func(string), now time.Time, why string) {
 	d.subRF.failStreak++
+	d.subRF.nextAttempt = d.subNextAttempt(now)
 	st, err := subscribe.ReadRouterState(d.subStatePath())
 	if err == nil && st != nil {
 		st.FailStreak = d.subRF.failStreak
@@ -612,7 +620,7 @@ func (d *Daemon) subscribeCycleFailed(logger func(string), now time.Time, why st
 		st.LastResult = "failed"
 		d.subWriteState(logger, st)
 	}
-	logger("subscribe: цикл отложен (" + why + ")")
+	logger(fmt.Sprintf("subscribe: цикл отложен (%s) — следующая плановая попытка через %v", why, d.subRF.nextAttempt.Sub(now)))
 }
 
 // subRestartEngine — верифицированный recycle движка (mgr.restart: старый
@@ -653,7 +661,10 @@ func (d *Daemon) subWriteAtomic(path string, b []byte) error {
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// O_NOFOLLOW — заявленная дисциплина writeConfigAtomic: tmp в общем
+	// каталоге /opt/etc/sing-box, симлинк-подмена = запись конфига/бэкапа
+	// в чужой файл (P3-2 фикс-волны 19.12: флаг доставлен, не только текст)
+	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return fmt.Errorf("создание %s: %w", tmp, err)
 	}
@@ -782,16 +793,10 @@ func finalTagOf(cfg []byte) (string, error) {
 	return c.Route.Final, nil
 }
 
-// maskedSubURL — схема://host БЕЗ пути/userinfo/query: у подписочных URL
-// ТОКЕН живёт в пути (/sub/<SUBID>), поэтому путь не печатается вовсе
-// (CR-055: маскирование в логах — обязательная часть слайса).
-func maskedSubURL(raw string) string {
-	u, err := urlpkg.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return "<url не разбирается — не печатаю>"
-	}
-	return u.Scheme + "://" + u.Host + "/…"
-}
+// maskedSubURL — делегат к единой реализации в subscribe (P1-1 фикс-волны
+// 19.12: одна маска для логов демона И сообщений subscribe; у подписочных
+// URL ТОКЕН живёт в пути (/sub/<SUBID>) — путь не печатается вовсе).
+func maskedSubURL(raw string) string { return subscribe.MaskedURL(raw) }
 
 func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 

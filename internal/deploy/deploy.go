@@ -585,8 +585,9 @@ func (r *Runner) PushSubscriptionState(b []byte) error {
 		r.step("откат: .new удалён", `rm -f /opt/etc/kgate/subscribe-state.json.new`)
 		return fmt.Errorf("передача .new провалена — состояние НЕ записано: %w", err)
 	}
-	// атомарная замена + 0600: состояние несёт URL с токеном (<SUBID>)
-	return r.stepErr("swap состояния: атомарная замена + 0600", `mv -f /opt/etc/kgate/subscribe-state.json.new /opt/etc/kgate/subscribe-state.json && chmod 600 /opt/etc/kgate/subscribe-state.json && echo swapped`)
+	// атомарная замена; 0600 ДО mv (P3-3 фикс-волны 19.12: chmod ПОСЛЕ mv
+	// оставлял окно world-readable state с токеном <SUBID> между mv и chmod)
+	return r.stepErr("swap состояния: 0600 до mv → атомарная замена", `chmod 600 /opt/etc/kgate/subscribe-state.json.new && mv -f /opt/etc/kgate/subscribe-state.json.new /opt/etc/kgate/subscribe-state.json && echo swapped`)
 }
 
 // PushConfig uploads a generated sing-box config (subscription mode),

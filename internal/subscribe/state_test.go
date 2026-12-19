@@ -8,7 +8,9 @@ package subscribe
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -152,5 +154,88 @@ func TestHTTPSClientPolicyAndTimeout(t *testing.T) {
 	same, _ := url.Parse("https://sub.srwx.app/sub/x/2")
 	if err := c.CheckRedirect(&http.Request{URL: same}, []*http.Request{{URL: first}}); err != nil {
 		t.Fatalf("same-host https redirect легитимен: %v", err)
+	}
+}
+
+// ---- фикс-волна 19.12: P1-1 (маскирование URL в ошибках) + P2-2 (парсер
+// без содержимого строк) + P3-2 (O_NOFOLLOW) ----
+
+// P1-1: MaskedURL — схема://host/… (токен живёт в ПУТИ — путь не печатается);
+// SanitizeFetchErr — *url.Error разворачивается в операцию + маскированный
+// URL + причину (нетокенная ошибка проходит как есть).
+func TestMaskedURLAndSanitizeFetchErr(t *testing.T) {
+	const tokenURL = "https://sub.srwx.app/sub/TOKEN123"
+	if got := MaskedURL(tokenURL); got != "https://sub.srwx.app/…" {
+		t.Fatalf("MaskedURL = %q, хочу https://sub.srwx.app/…", got)
+	}
+	if strings.Contains(MaskedURL(tokenURL), "TOKEN123") {
+		t.Fatal("MaskedURL напечатал путь с токеном")
+	}
+	ue := &url.Error{Op: "Get", URL: tokenURL, Err: errors.New("dial tcp: i/o timeout")}
+	got := SanitizeFetchErr(ue)
+	if strings.Contains(got, "TOKEN123") || strings.Contains(got, "/sub/") {
+		t.Fatalf("SanitizeFetchErr протёк URL с токеном: %q", got)
+	}
+	if !strings.Contains(got, "Get") || !strings.Contains(got, "sub.srwx.app") || !strings.Contains(got, "dial tcp") {
+		t.Fatalf("SanitizeFetchErr потерял операцию/хост/причину: %q", got)
+	}
+	plain := errors.New("локальная не-сетевая ошибка")
+	if SanitizeFetchErr(plain) != plain.Error() {
+		t.Fatalf("не-url.Error обязан пройти как есть: %q", SanitizeFetchErr(plain))
+	}
+}
+
+// P1-1: сообщения ОТКАЗОВ фетча не содержат сырого URL с токеном пути
+// (https-refusal и downgrade-redirect — оба печатали полный URL).
+func TestFetchRefusalsMaskCredentials(t *testing.T) {
+	const token = "TOKEN-in-path-42"
+	// отказ https-only: начальный URL http с токеном в пути
+	_, err := fetch("http://sub.srwx.app/sub/"+token, fetchClient())
+	if err == nil {
+		t.Fatal("http-фид обязан быть отклонён")
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "/sub/") {
+		t.Fatalf("https-refusal протёк токен пути: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "http://sub.srwx.app/…") {
+		t.Fatalf("https-refusal потерял маскированный URL: %q", err.Error())
+	}
+	// отказ redirect-политики: https→http downgrade, токен в пути цели редиректа
+	final := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("x"))
+	}))
+	defer final.Close()
+	start := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+final.Listener.Addr().String()+"/sub/"+token, http.StatusFound)
+	}))
+	defer start.Close()
+	client := fetchClient()
+	client.Transport = start.Client().Transport
+	_, err = fetch(start.URL+"/jump", client)
+	if err == nil {
+		t.Fatal("downgrade-redirect обязан быть отклонён")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("redirect-отказ протёк токен пути: %q", err.Error())
+	}
+}
+
+// P2-2: ошибки парсера опознают строку НОМЕРОМ и схемой, сырая строка фида
+// (креды: uuid/пароль/base64) в сообщении отсутствует.
+func TestParseURIErrorsHideCredentials(t *testing.T) {
+	feed := "hysteria2://PASS-SECRET@203.0.113.9:443/?sni=x#GoodNode\n" +
+		"vless://@203.0.113.7:443?sni=x#BrokenNode\n" // нет uuid → ошибка
+	_, err := Parse([]byte(feed))
+	if err == nil {
+		t.Fatal("битая vless-строка обязана дать ошибку")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"PASS-SECRET", "203.0.113.7", "BrokenNode", "vless://@"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("ошибка парсера протекла содержимое фида (%q): %q", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "строка 2") || !strings.Contains(msg, "vless://…") {
+		t.Fatalf("ошибка парсера потеряла опознание строки/схемы: %q", msg)
 	}
 }

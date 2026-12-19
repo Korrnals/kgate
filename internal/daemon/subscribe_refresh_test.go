@@ -11,8 +11,16 @@ package daemon
 // фактом удаления .new и отсутствием рестарта.
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	crand "crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -660,4 +668,118 @@ func feedHashA(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// ---- фикс-волна 19.12: P1-1 санитизация fetch-ошибок, P3-1 backoff на
+// call-site неудачи, P3-4 ветки TLS-транспорта ----
+
+// P1-1: ошибка фетча с ПОЛНЫМ URL (токен в пути) не доезжает ни до лога,
+// ни до state — санитизация до handoff (класс maskedSubURL).
+func TestSubscribeRefresh_FetchErrSanitizedBeforeLogAndState(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	// мок с URL-несущей ошибкой — ровно форма *url.Error из net/http
+	env.d.subFetchFn = func(u string, timeout time.Duration) ([]byte, error) {
+		env.fetches++
+		return nil, &url.Error{Op: "Get", URL: "https://sub.srwx.app/sub/TOKEN-42", Err: errors.New("dial tcp: i/o timeout")}
+	}
+	env.tick()
+	env.waitFetch(t)
+	env.tick() // consume: fetch failed
+	for _, l := range env.logs {
+		if strings.Contains(l, "TOKEN-42") || strings.Contains(l, "/sub/") {
+			t.Fatalf("лог протёк URL с токеном: %q", l)
+		}
+	}
+	if !strings.Contains(strings.Join(env.logs, "|"), "sub.srwx.app") {
+		t.Fatalf("санитизация потеряла хост для диагностики: %v", env.logs)
+	}
+	if st := envState(t, env); st.LastResult != "failed" || st.FailStreak != 1 {
+		t.Fatalf("fetch-fail не зафиксирован: %+v", st)
+	}
+}
+
+// P3-1: backoff — контракт формулы на call-site НЕУДАЧИ: после первой
+// неудачи nextAttempt переназначается с новым стриком (×2), а не остаётся
+// базовым интервалом, назначенным до исхода фетча.
+func TestSubscribeRefresh_BackoffAppliedAfterFailure(t *testing.T) {
+	env := newRefreshEnv(t, nil) // subRandFn = 0: jitter нулевой
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	env.tick() // планирование: nextAttempt = now + interval (стрик ещё 0)
+	env.waitFetch(t)
+	base := env.now.Add(30 * time.Minute)
+	if !env.d.subRF.nextAttempt.Equal(base) {
+		t.Fatalf("до исхода фетча nextAttempt = базовый интервал: %v", env.d.subRF.nextAttempt.Sub(env.now))
+	}
+	env.tick() // consume: fetch failed → стрик 1 → nextAttempt переназначен
+	want := env.now.Add(2 * 30 * time.Minute)
+	if got := env.d.subRF.nextAttempt; !got.Equal(want) {
+		t.Fatalf("после неудачи nextAttempt = %v после now, хочу %v (×2 по контракту)", got.Sub(env.now), want.Sub(env.now))
+	}
+}
+
+// P3-4: три ветки TLS-транспорта фетча (seam-переменные subSystemCertsDir/
+// subCABundlePath): системный каталог есть → system pool (бандл игнорируется);
+// каталога нет + живой бандл → Transport с RootCAs; каталога нет + битый
+// бандл → nil (честный отказ system pool, не тихий http).
+func TestSubscribeTLSTransportBranches(t *testing.T) {
+	sysDir := t.TempDir()
+	bundle := filepath.Join(t.TempDir(), "ca-bundle.crt")
+	validPEM := testSelfSignedPEM(t)
+	if err := os.WriteFile(bundle, validPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restore := func() {
+		subSystemCertsDir = "/etc/ssl/certs"
+		subCABundlePath = "/opt/etc/kgate/ca-bundle.crt"
+	}
+	defer restore()
+
+	// 1) системный каталог есть → nil, даже при живом бандле (firmware-корни
+	// не перекрываются бандлом — доктрина daemonEnv)
+	subSystemCertsDir = sysDir
+	subCABundlePath = bundle
+	if tr := subscribeTLSTransport(); tr != nil {
+		t.Fatalf("при живом системном каталоге бандл не должен перекрывать system pool: %T", tr)
+	}
+
+	// 2) каталога нет + живой бандл → Transport с RootCAs
+	if err := os.Remove(sysDir); err != nil {
+		t.Fatal(err)
+	}
+	tr := subscribeTLSTransport()
+	httpTr, ok := tr.(*http.Transport)
+	if !ok || httpTr.TLSClientConfig == nil || httpTr.TLSClientConfig.RootCAs == nil {
+		t.Fatalf("без системного каталога и с живым бандлом хочу Transport с RootCAs, got %T", tr)
+	}
+
+	// 3) каталога нет + битый бандл → nil (честный x509-отказ)
+	if err := os.WriteFile(bundle, []byte("это не PEM"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tr := subscribeTLSTransport(); tr != nil {
+		t.Fatalf("битый бандл обязан дать nil (не тихий http): %T", tr)
+	}
+}
+
+// testSelfSignedPEM — валидный self-signed PEM для пула AppendCertsFromPEM.
+func testSelfSignedPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(crand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
