@@ -28,7 +28,7 @@ before:
     # .sig without the maintainer). Fail-loud: no COSIGN_KEY -> no build.
     # The cluster conveyor always has the key (k8s Secret); a local publish
     # run without it refuses honestly instead of shipping a keyless release.
-    - sh -c 'set -e; test -n "${COSIGN_KEY:-}" || { echo "FATAL: COSIGN_KEY not set — train cosign pubkey unavailable, refusing to build a publishable release" >&2; exit 1; }; cosign public-key --key "$COSIGN_KEY" > .goreleaser-ipk/cosign.pub'
+    - sh -c 'set -e; test -n "${COSIGN_KEY:-}" || { echo "FATAL — COSIGN_KEY not set, refusing keyless publishable build" >&2; exit 1; }; cosign public-key --key "$COSIGN_KEY" > .goreleaser-ipk/cosign.pub'
 
 builds:
   - id: kgate
