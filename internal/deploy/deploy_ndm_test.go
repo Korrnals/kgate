@@ -16,11 +16,14 @@ import (
 
 // fakeTransport — мок ssh-поверхности: журнал скриптов + настраиваемый
 // респондер (подстрока → вывод/ошибка). ptyRun = run (deploy-стадии читают
-// состояние через ptyRun, вербы через run — логика респондера та же).
+// состояние через ptyRun, вербы через run — логика респондера та же);
+// ptyCalls считает pty-чтения отдельно — пины маршрутизации (FetchLive
+// обязан ходить через pty, не через run: полевой дефект Entware sshd 19.12).
 type fakeTransport struct {
 	scripts   []string
 	respond   func(script string) (string, error)
 	uploadErr error // не nil: upload-транспорт сломан (тесты провала передачи)
+	ptyCalls  int   // число ptyRun-вызовов: пин «чтение через pty»
 }
 
 func (f *fakeTransport) run(script string) (string, error) {
@@ -31,7 +34,10 @@ func (f *fakeTransport) run(script string) (string, error) {
 	return "", nil
 }
 
-func (f *fakeTransport) ptyRun(script string) (string, error) { return f.run(script) }
+func (f *fakeTransport) ptyRun(script string) (string, error) {
+	f.ptyCalls++
+	return f.run(script)
+}
 
 func (f *fakeTransport) upload(data []byte, remoteCmd string) error {
 	f.scripts = append(f.scripts, remoteCmd) // upload-команда в общем журнале: пины mkdir/rollback видят её
