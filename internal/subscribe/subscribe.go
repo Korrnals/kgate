@@ -5,7 +5,9 @@
 package subscribe
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -657,6 +659,126 @@ func stateNodeTagsAt(p string) ([]string, error) {
 // Канонический читатель состояния — и путь apply (main), и деплой подписочного
 // дома (deploy Files) используют только его.
 func StateNodeTags() ([]string, error) { return stateNodeTagsAt(StatePath()) }
+
+// ---- состояние подписки НА РОУТЕРЕ (/opt/etc/kgate/subscribe-state.json) ----
+//
+// Роутерного состояния у подписки до v1.17.0 не было: владение прошлой
+// подписки (prevNodes для passthrough) жило только на ноутбуке
+// (~/subscribe.json), поэтому демон не мог самообновляться — merge без
+// владельческого списка превращает старые узлы подписки в «операторские»
+// (мусор выживает) или ловит fail-loud коллизии тегов навсегда. Файл пишет
+// CLI apply (main.go, после успешного PushConfig) и переписывает демон
+// после каждого подтверждённого refresh (internal/daemon). Содержимое
+// конвергентно (теги последнего применённого фида), окно гонки writers
+// ничтожно — два писателя это осознанный компромисс дизайн-спеки.
+
+// routerStatePath — путь состояния на роутере; var (не const) — seam тестов.
+func RouterStatePath() string { return routerStatePath }
+
+var routerStatePath = "/opt/etc/kgate/subscribe-state.json"
+
+// RouterState — файл состояния подписки на роутере (0600, атомарная запись).
+// Времена — RFC3339 UTC строки; битая дата трактуется читателем как ноль
+// (state — данные, не истина: неверный формат не валит refresh, а
+// сбрасывает планирование на «пора»).
+type RouterState struct {
+	URL         string   `json:"url"`                    // URL применённой подписки
+	Nodes       []string `json:"nodes"`                  // владельческие теги узлов (prevNodes passthrough)
+	FeedHash    string   `json:"feed_hash,omitempty"`    // sha256 канонического JSON узлов — change detection
+	UpdatedAt   string   `json:"updated_at,omitempty"`   // момент записи состояния (CLI apply или refresh)
+	LastAttempt string   `json:"last_attempt,omitempty"` // последний цикл refresh (включая неудачный)
+	LastSuccess string   `json:"last_success,omitempty"` // последний ПОДТВЕРЖДЁННЫЙ (health-green) apply
+	LastResult  string   `json:"last_result,omitempty"`  // исход последнего цикла (applied-cli/no-change/rolled-back/…)
+	FailStreak  int      `json:"fail_streak,omitempty"`  // подряд неудачных циклов — backoff
+}
+
+// ReadRouterState читает состояние по пути p: файла нет → (nil, nil) — это
+// НЕ ошибка (bootstrap: демон откладывает apply с громким логом); битый JSON —
+// ошибка (тихая трактовка «не настроена» исказила бы владение, зеркало
+// wave-1 MINOR-3 лаптопного состояния).
+func ReadRouterState(p string) (*RouterState, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st RouterState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("файл состояния %s не читается как JSON: %w", p, err)
+	}
+	return &st, nil
+}
+
+// WriteRouterState пишет состояние атомарно (0600, .new O_EXCL|O_NOFOLLOW +
+// rename в том же каталоге — дисциплина writeConfigAtomic демона): параллельный
+// читатель/краш посреди записи не видят пол-файла.
+func WriteRouterState(p string, st *RouterState) error {
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	tmp := p + ".new"
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := tf.Write(b)
+	cerr := tf.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// NodesFeedHash — sha256 канонического JSON узлов: change detection
+// daemon-side refresh. Кредиты едут ВНУТРИ outbound (пароль hysteria/vless
+// uuid), поэтому хэш контента, а не только тегов: ротация с теми же тегами
+// обязана приводить к apply. json.Marshal детерминирован (ключи map
+// сортируются), порядок узлов отсортирован Parse'ом — одинаковый фид даёт
+// одинаковый хэш независимо от порядка строк URI-листа.
+func NodesFeedHash(nodes []Node) (string, error) {
+	b, err := json.Marshal(nodes)
+	if err != nil {
+		return "", fmt.Errorf("канонизация узлов для хэша: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// HTTPSClient — клиент фетча с https-only/same-host-redirect политикой
+// fetchClient() и явным таймаутом (демон фетчит из цикла, окно короче
+// лаптопного 60s — SIGTERM не должен ждать минуту).
+func HTTPSClient(timeout time.Duration) *http.Client {
+	c := fetchClient()
+	c.Timeout = timeout
+	return c
+}
+
+// FetchWithClient — Fetch с поданным клиентом (демон: свой таймаут + при
+// отсутствии системного ca-bundle — Transport с RootCAs из
+// /opt/etc/kgate/ca-bundle.crt). CLI продолжает звать Fetch (60s, system pool).
+func FetchWithClient(url string, client *http.Client) ([]byte, error) {
+	if !strings.Contains(url, "://") {
+		return os.ReadFile(url) // локальный путь: оператор поручился за файл (см. Fetch)
+	}
+	return fetch(url, client)
+}
 
 func atoi(s string, def int) int {
 	// порт сингбокса — 1..65535; вне диапазона (кривой фид с :99999) считается

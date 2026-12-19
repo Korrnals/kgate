@@ -667,6 +667,28 @@ Read-only диагностика: показывает, что реально в
 		if err := r.PushConfig(merged); err != nil {
 			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
 		}
+		// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки для
+		// daemon-side автообновления. Провал — не отмена apply (конфиг уже
+		// применён), но громкий WARN: автообновление останется в
+		// degraded-режиме («выполните kgate subscribe apply») до следующего раза
+		feedHash, fherr := subscribe.NodesFeedHash(nodes)
+		if fherr != nil {
+			return fmt.Errorf("хэш фида подписки: %w", fherr)
+		}
+		routerState, merr := json.MarshalIndent(subscribe.RouterState{
+			URL:        url,
+			Nodes:      tags,
+			FeedHash:   feedHash,
+			UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
+			LastResult: "applied-cli",
+		}, "", "  ")
+		if merr != nil {
+			return fmt.Errorf("состояние подписки (роутер): %w", merr)
+		}
+		if err := r.PushSubscriptionState(routerState); err != nil {
+			fmt.Println("WARN: состояние подписки не записано на роутер:", err)
+			fmt.Println("      автообновление на роутере отложено (degraded) — повтори kgate subscribe apply позже")
+		}
 		if err := writeFileAtomic(subStatePath, state, 0o600); err != nil {
 			return err
 		}
