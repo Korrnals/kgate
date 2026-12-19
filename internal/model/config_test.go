@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -933,5 +934,65 @@ func TestValidEntryToken(t *testing.T) {
 		if ValidEntryToken(s) {
 			t.Errorf("ValidEntryToken(%q) = true, хочу false", s)
 		}
+	}
+}
+
+// ---- subscription.auto_refresh (v1.17.0) ----
+
+func TestValidateAutoRefreshRequiresURL(t *testing.T) {
+	c := &Config{}
+	c.Subscription.AutoRefresh.Enabled = true
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "subscription.url") {
+		t.Fatalf("enabled=true без url — хочу громкий отказ с указанием на subscription.url, got: %v", err)
+	}
+	// выключенное автообновление без URL легаси-легитимно (подписка не настроена)
+	c.Subscription.AutoRefresh.Enabled = false
+	if err := c.Validate(); err != nil {
+		t.Fatalf("enabled=false без url — легаси, валидация не должна ругаться: %v", err)
+	}
+	// включённое с URL проходит
+	c.Subscription.AutoRefresh.Enabled = true
+	c.Subscription.URL = "https://sub.srwx.app/sub/<SUBID>"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("enabled=true с url — хочу успех: %v", err)
+	}
+}
+
+func TestAutoRefreshDurations(t *testing.T) {
+	c := &Config{}
+	if got := c.AutoRefreshInterval(); got != SubRefreshDefaultInterval {
+		t.Fatalf("пустой interval — дефолт %v, got %v", SubRefreshDefaultInterval, got)
+	}
+	if got := c.AutoRefreshJitter(); got != SubRefreshDefaultJitter {
+		t.Fatalf("пустой jitter — дефолт %v, got %v", SubRefreshDefaultJitter, got)
+	}
+	c.Subscription.AutoRefresh.Interval = "1h"
+	c.Subscription.AutoRefresh.Jitter = "10m"
+	if got := c.AutoRefreshInterval(); got != time.Hour {
+		t.Fatalf("interval 1h — хочу 1h, got %v", got)
+	}
+	if got := c.AutoRefreshJitter(); got != 10*time.Minute {
+		t.Fatalf("jitter 10m — хочу 10m, got %v", got)
+	}
+	// мусор и неположительные значения = дефолт (семантика Dur)
+	c.Subscription.AutoRefresh.Interval = "garbage"
+	c.Subscription.AutoRefresh.Jitter = "-5m"
+	if got := c.AutoRefreshInterval(); got != SubRefreshDefaultInterval {
+		t.Fatalf("interval garbage — дефолт, got %v", got)
+	}
+	if got := c.AutoRefreshJitter(); got != SubRefreshDefaultJitter {
+		t.Fatalf("jitter -5m — дефолт, got %v", got)
+	}
+}
+
+func TestAutoRefreshZeroValueIsDisabled(t *testing.T) {
+	// нулевое значение секции = выключено: легаси-поведение без конфига
+	var c Config
+	if c.Subscription.AutoRefresh.Enabled {
+		t.Fatal("нулевая секция auto_refresh должна быть выключенной")
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("нулевой конфиг валиден (легаси): %v", err)
 	}
 }
