@@ -46,6 +46,12 @@ func TestPushSubscriptionState_HappyPathAtomicSwapAnd0600(t *testing.T) {
 	if !strings.Contains(swap, `chmod 600 /opt/etc/kgate/subscribe-state.json`) {
 		t.Fatalf("swap без chmod 600 — состояние с токеном может стать world-readable: %q", swap)
 	}
+	// порядок: chmod ДО mv (P3-3 фикс-волны 19.12) — chmod ПОСЛЕ mv оставлял
+	// окно world-readable state между mv и chmod; подстрока совпадает при
+	// обоих порядках, поэтому регрессию ловит только индексный пин
+	if chmodIdx, mvIdx := strings.Index(swap, `chmod 600 /opt/etc/kgate/subscribe-state.json`), strings.Index(swap, `mv -f`); chmodIdx < 0 || mvIdx < 0 || chmodIdx > mvIdx {
+		t.Fatalf("chmod 600 обязан идти ДО mv (иначе окно world-readable state с токеном): %q", swap)
+	}
 	// запись только в .new, голой записи конечного файла нет
 	for _, s := range tr.scripts {
 		if strings.Contains(s, `cat > /opt/etc/kgate/subscribe-state.json `) ||
