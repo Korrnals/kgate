@@ -20,6 +20,15 @@ before:
     # and requires it empty before its own builds; the ipk is attached via
     # release.extra_files)
     - make -s ipk VERSION={{.Version}} DIST_DIR=.goreleaser-ipk IPK_DIR=.goreleaser-ipk
+    # mipsel ipk (KN-1810 / MT7621 legacy): a release carries artifacts for
+    # BOTH architectures (roadmap canon 17.12 — the team builds, the owner
+    # runs the KN-1810 field test). Same .goreleaser-ipk/ slot.
+    - make -s ipk-mipsel VERSION={{.Version}} DIST_DIR=.goreleaser-ipk
+    # train cosign pubkey = release asset (policy >=1.17.0: consumers verify
+    # .sig without the maintainer). Fail-loud: no COSIGN_KEY -> no build.
+    # The cluster conveyor always has the key (k8s Secret); a local publish
+    # run without it refuses honestly instead of shipping a keyless release.
+    - sh -c 'set -e; test -n "${COSIGN_KEY:-}" || { echo "FATAL: COSIGN_KEY not set — train cosign pubkey unavailable, refusing to build a publishable release" >&2; exit 1; }; cosign public-key --key "$COSIGN_KEY" > .goreleaser-ipk/cosign.pub'
 
 builds:
   - id: kgate
@@ -83,6 +92,7 @@ release:
     See [CHANGELOG.md](https://github.com/Korrnals/kgate/blob/main/CHANGELOG.md) for details.
   extra_files:
     - glob: .goreleaser-ipk/*.ipk
+    - glob: .goreleaser-ipk/cosign.pub
 
 changelog:
   use: git

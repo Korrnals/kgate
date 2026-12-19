@@ -54,16 +54,19 @@ git pull && make build             # в каталоге клона репози
 | `kgate_<ver>_linux_arm64.tar.gz` | демон/клиент на роутере (внутри — бинарь `kgate` + `kgate.1`, man-исходник) |
 | `kgate_<ver>_linux_amd64.tar.gz` | CLI оператора (то же содержимое) |
 | `kgate_<ver>-1_aarch64-3.10.ipk` | установка через `opkg install`; самодостаточен: `kgate` + `sing-box` + init/ndm-скрипты + шаблоны конфигов + rulesets + CA-пул |
+| `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` | то же для legacy mipsel (KN-1810 / MT7621, Entware mipselsf-k3.4) |
 | `checksums-sha256.txt` | sha256 всех артефактов; `kgate update` проверяет по нему и отказывается ставить несовпавший архив |
 | `sbom.spdx.json` | SBOM релиза (SPDX) |
 | `<архив>.sig`, `<архив>.asc` | подписи конвейера для каждого архива |
+| `cosign.pub` | публичный cosign-ключ подписи этого поезда — потребитель проверяет `.sig` без мейнтейнера (с ≥ 1.17.0) |
 
 С 1.2.0 релизы собираются goreleaser'ом (репо-конфиг `.goreleaser.yaml`):
 архивы `kgate_<ver>_linux_<arch>.tar.gz` (+ подписи `.sig`/`.asc` от
 конвейера), индекс `checksums-sha256.txt`, ipk прикладывается к релизу
 автоматически. В релизах ≤ 1.1.1 схема была другой: голые бинари
 `kgate-<ver>-linux-<arch>` + `SHA256SUMS` + `cosign.pub` +
-`gpg-release.pub.asc` — эти имена больше не выпускаются.
+`gpg-release.pub.asc`; до v1.17.0 эти имена не выпускались — с v1.17.0
+`cosign.pub` возвращается как ассет релиза (таблица ключей ниже).
 
 ### Особенности версий
 
@@ -91,14 +94,27 @@ sha256sum -c --ignore-missing checksums-sha256.txt
 ```
 
 К каждому архиву конвейер прикладывает подписи (файлы `.sig` и `.asc` в
-ассетах релиза); проверка подписи:
+ассетах релиза); публичный cosign-ключ подписи публикуется ассетом
+`cosign.pub` того же релиза (с ≥ 1.17.0). Проверка подписи:
 
 ```bash
 # GPG-подпись архива (detached)
-gpg --verify kgate_1.5.0_linux_arm64.tar.gz.asc kgate_1.5.0_linux_arm64.tar.gz
-# cosign-bundle (ключ публикации — у мейнтейнера; в релизах ≤ 1.1.1 публиковался как cosign.pub)
-cosign verify-blob --key cosign.pub --bundle kgate_1.5.0_linux_arm64.tar.gz.sig kgate_1.5.0_linux_arm64.tar.gz
+gpg --verify kgate_1.17.0_linux_arm64.tar.gz.asc kgate_1.17.0_linux_arm64.tar.gz
+# cosign-bundle (ключ публикации — ассет cosign.pub этого же релиза)
+cosign verify-blob --key cosign.pub --bundle kgate_1.17.0_linux_arm64.tar.gz.sig kgate_1.17.0_linux_arm64.tar.gz
 ```
+
+### Ключи подписи по поездам
+
+| Поезд | cosign `cosign.pub` (fpr = sha256 DER публичной части) | gpg (fpr, uid) |
+|---|---|---|
+| **v1.17.0** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
+| ≤ v1.16.x | не публиковался. v1.16.x — аварийные ручные релизы без `.sig`/`.asc`; `.sig` v1.15.0 исполнен ключом `4ce385d0…09b9c7`, публичная часть которого не сохранялась — проверить нечем (суммы остаются рабочим минимумом) | тот же `7382EC25…A15145` (подписывал `.asc` v1.14.0 и v1.15.0) |
+
+Cosign-ключ поезда v1.17.0 — тот же, что подписывал v1.14.0
+(верифицирован 19.12). Контроль при каждом поезде: фингерпринт живого
+ключа конвейера снимается из кластерного Secret и сверяется с этой
+таблицей ДО сборки (fail-loud, несовпадение = поезд не выходит).
 
 ## ⏪ Откат версии
 
@@ -116,6 +132,9 @@ git checkout vX.Y.Z && make build && ./kgate deploy
 
 - SemVer; несовместимые изменения конфига — только через заметки в релизе
 - артефакты всегда сопровождаются: `checksums-sha256.txt` + подписи архивов
+  (`.sig` cosign + `.asc` gpg); pub-ключ cosign публикуется ассетом
+  `cosign.pub`, фингерпринт ключа поезда фиксируется в разделе
+  «Верификация артефактов» до сборки поезда
 - релизы публикуются через релизный конвейер (сборка → подпись → GitHub Release)
 
 ## 👉 См. также
