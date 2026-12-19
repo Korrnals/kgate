@@ -405,6 +405,21 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
 }
 
+// entryTunnelDegraded — сигнал fast-path автообновления подписки
+// (subscribe_refresh.go): количественный порог деградации ТЕКУЩЕГО входа
+// набран (3 подряд). Читается только из тика (сериализовано tickMu —
+// те же горутины, что мутируют fo). Нюанс fallback-слоя осознан: пока
+// reality спасает трафик, fo.fails держится у порога только на деградации
+// обоих транспортов — т.е. fast-path срабатывает на ПОДЛИННОЙ смерти
+// туннеля, а не на рабочем фолбэке.
+func (d *Daemon) entryTunnelDegraded() bool {
+	fo := d.entryFO
+	if fo == nil {
+		return false // фейловер не активен (нет tun.entry_failover) — сигнала нет
+	}
+	return fo.fails >= entryFailThreshold
+}
+
 // entryFOState — ленивая инициализация состояния (без локов: обращения
 // сериализованы — tunTick идёт под tickMu и из стартовой фазы Run).
 func (d *Daemon) entryFOState() *entryFOState {

@@ -215,7 +215,11 @@ func TestSubscribeRefresh_HappyAdopt(t *testing.T) {
 		t.Fatalf("проба должна идти по route.final (sub-proxy): %v", env.probeCalls)
 	}
 
-	env.tick() // наблюдение: зелёная → adopt
+	env.tick() // наблюдение #1: зелёная — стрик 2, adopt ЕЩЁ НЕ зафиксирован
+	if st := envState(t, env); st.LastResult == "adopted" {
+		t.Fatal("adopt после ОДНОЙ зелёной пробы — гейт от флапа в окне прогрева не работает")
+	}
+	env.tick() // наблюдение #2: вторая зелёная подряд → adopt
 	if st := envState(t, env); st == nil || st.LastResult != "adopted" ||
 		len(st.Nodes) != 1 || st.Nodes[0] != "sub-NodeA" || st.FeedHash == "stale" || st.FailStreak != 0 {
 		t.Fatalf("adopt не зафиксирован честно: %+v", st)
@@ -317,19 +321,23 @@ func TestSubscribeRefresh_CheckFailRemovesNewNoSwap(t *testing.T) {
 	}
 }
 
-// health-gate: красная проба применённого конфига = регрессия → откат,
-// прежний конфиг байт-в-байт, рестарт дважды (swap + rollback).
+// health-gate, матрица green→red: проба ДО свопа живая, ПОСЛЕ мёртвая =
+// регрессия применённого фида → откат, прежний конфиг байт-в-байт,
+// рестарт дважды (swap + rollback).
 func TestSubscribeRefresh_HealthRedRollback(t *testing.T) {
 	env := newRefreshEnv(t, nil)
 	env.payloads = []string{refreshFeedA}
 	env.probeResp = func(i int) (int, []byte, error) {
-		return 504, []byte(`{"message":"Timeout"}`), nil
+		if i == 0 { // проба ДО свопа: прежний конфиг жив
+			return 200, []byte(`{"delay":10}`), nil
+		}
+		return 504, []byte(`{"message":"Timeout"}`), nil // ПОСЛЕ: мёртв
 	}
 	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
 	env.tick()
 	env.waitFetch(t)
 	env.tick() // apply: swap + restart (пока без пробы)
-	env.tick() // наблюдение: красная → откат
+	env.tick() // наблюдение: красная при живой базе → откат
 	live, _ := os.ReadFile(env.livePath)
 	if string(live) != liveConfigFixture {
 		t.Fatal("откат вернул НЕ байт-в-байт прежний конфиг")
@@ -354,6 +362,68 @@ func TestSubscribeRefresh_HealthRedRollback(t *testing.T) {
 	// (зелёная ветка покрыта HappyAdopt)
 	if len(env.probeCalls) == 0 {
 		t.Fatal("проба egress не вызывалась")
+	}
+}
+
+// матрица red→red (ратифицировано — кейс ротации HYST-058): прежний конфиг
+// мёртв ДО свопа, применённый мёртв ПОСЛЕ — регрессии нет, конфиг
+// СОХРАНЯЕТСЯ (откат возвращал бы причину), громкий лог, рестарт один.
+func TestSubscribeRefresh_MatrixRedToRedKeeps(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	env.payloads = []string{refreshFeedA}
+	env.probeResp = func(i int) (int, []byte, error) {
+		return 504, []byte(`{"message":"Timeout"}`), nil // и ДО, и ПОСЛЕ — мёртв
+	}
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	env.tick()
+	env.waitFetch(t)
+	env.tick() // apply: swap + restart
+	env.tick() // наблюдение: красная при мёртвой базе → keep
+	live, _ := os.ReadFile(env.livePath)
+	if !strings.Contains(string(live), "sub-NodeA") {
+		t.Fatal("red→red обязан СОХРАНИТЬ применённый конфиг (кейс ротации), а не откатить")
+	}
+	if env.restarts != 1 {
+		t.Fatalf("keep не должен рестартовать повторно: %d", env.restarts)
+	}
+	st := envState(t, env)
+	if st.LastResult != "kept-degraded" || len(st.Nodes) != 1 || st.Nodes[0] != "sub-NodeA" {
+		t.Fatalf("red→red keep не зафиксирован: %+v", st)
+	}
+	keptLogged := false
+	for _, l := range env.logs {
+		if strings.Contains(l, "регрессии нет, конфиг оставлен") {
+			keptLogged = true
+		}
+	}
+	if !keptLogged {
+		t.Fatalf("громкий лог keep (red→red) отсутствует: %v", env.logs)
+	}
+}
+
+// adopt требует стрик зелёных: одна зелёная не фиксирует (флап в окне
+// прогрева), две подряд — фиксируют.
+func TestSubscribeRefresh_AdoptNeedsGreenStreak(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	env.payloads = []string{refreshFeedA}
+	env.probeResp = func(i int) (int, []byte, error) {
+		if i == 2 { // вторая проба наблюдения — флап: красная
+			return 504, []byte(`{"message":"Timeout"}`), nil
+		}
+		return 200, []byte(`{"delay":42}`), nil // pre-swap + первая наблюдения — зелёные
+	}
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	env.tick()
+	env.waitFetch(t)
+	env.tick() // apply
+	env.tick() // наблюдение #1: зелёная (стрик 1/2)
+	env.tick() // наблюдение #2: красная — стрик оборван; green→red при живой базе → откат
+	if env.d.subRF.pending != nil {
+		t.Fatal("стрик должен оборваться красной пробой")
+	}
+	live, _ := os.ReadFile(env.livePath)
+	if string(live) != liveConfigFixture {
+		t.Fatal("флап в окне наблюдения (был жив до свопа) обязан откатить")
 	}
 }
 
@@ -488,4 +558,106 @@ func TestMaskedSubURLHidesPathAndQuery(t *testing.T) {
 			t.Fatalf("maskedSubURL(%q) = %q, хочу %q", in, got, want)
 		}
 	}
+}
+
+// ---- backoff + fast-path (коммит 4, ратифицировано TL 19.12) ----
+
+// экспоненциальный backoff планового цикла: 2^streak, cap 24h; сброс по успеху.
+func TestSubscribeRefresh_BackoffGrowsAndCaps(t *testing.T) {
+	d := &Daemon{cfg: &model.Config{}, subRF: &subRefreshState{}}
+	d.cfg.Subscription.AutoRefresh.Interval = "30m"
+	d.subRandFn = func() float64 { return 0 } // jitter детерминированно нулевой
+	base := time.Unix(1766000000, 0)
+
+	// streak 0 — базовый интервал (+jitter 0)
+	if got := d.subNextAttempt(base); !got.Equal(base.Add(30 * time.Minute)) {
+		t.Fatalf("streak 0: %v, хочу %v", got.Sub(base), 30*time.Minute)
+	}
+	// streak 1..3: ×2 ×4 ×8
+	for streak, mult := range map[int]time.Duration{1: 2, 2: 4, 3: 8} {
+		d.subRF.failStreak = streak
+		want := time.Duration(mult) * 30 * time.Minute
+		if got := d.subNextAttempt(base); got.Sub(base) != want {
+			t.Fatalf("streak %d: %v, хочу %v", streak, got.Sub(base), want)
+		}
+	}
+	// cap 24h: streak 4 (×16 = 8h) и streak 10 — оба ≤ 24h
+	d.subRF.failStreak = 4
+	if got := d.subNextAttempt(base); got.Sub(base) > 24*time.Hour {
+		t.Fatalf("streak 4 превысил cap: %v", got.Sub(base))
+	}
+	d.subRF.failStreak = 10
+	if got := d.subNextAttempt(base); got.Sub(base) > 24*time.Hour {
+		t.Fatalf("streak 10 превысил cap: %v", got.Sub(base))
+	}
+	// interval больше cap: множитель не обнуляет паузу (min 1)
+	d.cfg.Subscription.AutoRefresh.Interval = "48h"
+	d.subRF.failStreak = 2
+	if got := d.subNextAttempt(base); got.Sub(base) < 48*time.Hour {
+		t.Fatalf("interval > cap: пауза сожралась (%v), хочу ≥ базового интервала", got.Sub(base))
+	}
+}
+
+// fast-path (HYST-058): туннель деградировал по порогу entry-failover —
+// внеплановый фетч раньше планового срока, но не чаще min-gap 15m.
+func TestSubscribeRefresh_FastPathOnTunnelDegradation(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	env.payloads = []string{refreshFeedA, refreshFeedA}
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-NodeA"}, FeedHash: feedHashA(t)})
+	env.tick() // плановый цикл #1: фетч
+	env.waitFetch(t)
+	env.tick() // consume: no-change (hash совпадает) — рестартов нет
+	if env.restarts != 0 || env.fetches != 1 {
+		t.Fatalf("подготовка цикла сломана: fetches=%d restarts=%d", env.fetches, env.restarts)
+	}
+	// nextAttempt теперь далеко (30m); деградация НЕ набрана — фетча нет
+	env.now = env.now.Add(10 * time.Minute)
+	env.tick()
+	if env.fetches != 1 {
+		t.Fatalf("фетч без деградации и без срока: fetches=%d", env.fetches)
+	}
+	// деградация набрана, но прошло < 15m с последнего фетча — gap держит
+	env.d.entryFO = &entryFOState{fails: entryFailThreshold}
+	env.now = env.now.Add(2 * time.Minute) // 12m с последнего фетча
+	env.tick()
+	if env.fetches != 1 {
+		t.Fatalf("fast-path проигнорировал min-gap: fetches=%d", env.fetches)
+	}
+	// прошло ≥ 15m — внеплановый фетч состоялся
+	env.now = env.now.Add(16 * time.Minute) // 28m с последнего фетча
+	env.tick()
+	env.waitFetch(t)
+	if env.fetches != 2 {
+		t.Fatalf("fast-path не сработал после min-gap: fetches=%d", env.fetches)
+	}
+}
+
+// entryTunnelDegraded — юнит сигнала: nil-фейловер = нет сигнала, порог — есть.
+func TestEntryTunnelDegraded(t *testing.T) {
+	d := &Daemon{}
+	if d.entryTunnelDegraded() {
+		t.Fatal("nil entryFO обязан давать false (фейловер не активен)")
+	}
+	d.entryFO = &entryFOState{fails: entryFailThreshold - 1}
+	if d.entryTunnelDegraded() {
+		t.Fatal("порог не набран — деградации нет")
+	}
+	d.entryFO = &entryFOState{fails: entryFailThreshold}
+	if !d.entryTunnelDegraded() {
+		t.Fatal("порог набран — деградация должна сигнализироваться")
+	}
+}
+
+// feedHashA — хэш фида теста (change detection без рестарта).
+func feedHashA(t *testing.T) string {
+	t.Helper()
+	nodes, err := subscribe.Parse([]byte(refreshFeedA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := subscribe.NodesFeedHash(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }

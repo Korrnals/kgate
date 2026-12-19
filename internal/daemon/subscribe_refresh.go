@@ -60,14 +60,24 @@ const (
 	// subFetchTimeout — таймаут фетча демона: короче лаптопного 60s, чтобы
 	// окно горутины не задерживало SIGTERM/gracefulRestore дольше минуты.
 	subFetchTimeout = 30 * time.Second
-	// subAdoptGreenStreak — зелёных проб egress ПОДРЯД для adopt (коммит 3
-	// = 1; коммит 4 поднимает до 2 в матрице было/стало).
-	subAdoptGreenStreak = 1
+	// subAdoptGreenStreak — зелёных проб egress ПОДРЯД для adopt (гейт от
+	// единичного флапа в окне прогрева движка; матрица красных — не стриком,
+	// а сравнением было/стало, см. subscribeObserveTick).
+	subAdoptGreenStreak = 2
 	// subObserveDeadlineTicks — тик-лимит наблюдения post-swap: если за окно
 	// (~1 мин при тике 15s) канал наблюдения так и не ответил (infra),
 	// вердикт «проверить нечем» — конфиг оставлен с громким логом (check
 	// прошёл, recycle подтверждён; откат по неопровержимой инфре = churn).
 	subObserveDeadlineTicks = 4
+	// subFastPathGap — min-gap внепланового refresh по деградации туннеля
+	// (ратифицировано: fast-path «туннель деградировал + enabled + min-gap
+	// 15m → refresh»): окно ротации HYST-058 сжимается до минут независимо
+	// от планового интервала; backoff на fast-path не действует (деградация
+	// срочнее экономии фетчей), gap — единственный ограничитель.
+	subFastPathGap = 15 * time.Minute
+	// subBackoffCap — потолок экспоненциального backoff планового цикла
+	// (interval × 2^min(fail_streak, 4), cap 24h).
+	subBackoffCap = 24 * time.Hour
 )
 
 // subSwapPending — пост-свопное наблюдение (конфиг уже применён и движок
@@ -96,6 +106,8 @@ type subRefreshState struct {
 
 	// ---- tick-only (tickMu сериализует с остальными reconciler'ами) ----
 	nextAttempt time.Time       // ноль = «пора» (первый цикл на первом тике)
+	lastAttempt time.Time       // момент старта ПОСЛЕДНЕГО фетча (min-gap fast-path)
+	failStreak  int             // зеркало state.FailStreak (инициализация на старте; бэкофф планового цикла)
 	pending     *subSwapPending // наблюдение post-swap (nil = нет)
 	probeEP     string          // кеш отвечающего clash-bind (паттерн fo.probeEP)
 	warned      map[string]bool // log-once per состояние (паттерн ksWarnOnce)
@@ -126,6 +138,11 @@ func (d *Daemon) subscribeRefreshStart(logger func(string)) {
 		return
 	}
 	d.subRF = &subRefreshState{}
+	// fail_streak переживает рестарт демона (state — источник): бэкофф
+	// проваленного цикла не обнуляется перезапуском процесса
+	if st, err := subscribe.ReadRouterState(d.subStatePath()); err == nil && st != nil {
+		d.subRF.failStreak = st.FailStreak
+	}
 	logger(fmt.Sprintf("subscribe: автообновление включено (интервал %v + jitter до %v; URL %s)",
 		d.cfg.AutoRefreshInterval(), d.cfg.AutoRefreshJitter(), maskedSubURL(d.subURL())))
 }
@@ -171,8 +188,17 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 		}
 	}
 
-	// 3) планирование: срок подошёл (или ни разу не фетчили) → фетч
-	if !fetching && (sr.nextAttempt.IsZero() || !now.Before(sr.nextAttempt)) {
+	// 3) планирование: плановый срок подошёл (или ни разу не фетчили) — либо
+	// fast-path: туннель деградировал по количественному порогу entry-failover
+	// (ратифицировано; HYST-058: reissue кладёт auth-fail'ом старые креды —
+	// внеплановый refresh подтягивает новые без ноутбука), не чаще subFastPathGap
+	due := !fetching && (sr.nextAttempt.IsZero() || !now.Before(sr.nextAttempt))
+	fast := !fetching && d.entryTunnelDegraded() &&
+		(sr.lastAttempt.IsZero() || now.Sub(sr.lastAttempt) >= subFastPathGap)
+	if due || fast {
+		if fast && !due {
+			logger("subscribe: туннель деградировал (порог entry-failover) — внеплановый refresh (min-gap " + subFastPathGap.String() + ")")
+		}
 		url := d.subURL()
 		if url == "" {
 			sr.warnOnce(logger, "nourl", "subscribe: нет URL подписки (ни в state, ни в yaml) — цикл пропущен")
@@ -180,19 +206,33 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 			return
 		}
 		sr.nextAttempt = d.subNextAttempt(now)
+		sr.lastAttempt = now
 		d.subscribeFetchAsync(url)
 	}
 }
 
-// subNextAttempt — плановый срок следующей попытки: now + interval + jitter
-// (jitter добавляется РАВНОМЕРНО 0..jitter — размазывание ритмов; коммит 4
-// добавит множитель backoff по fail_streak).
+// subNextAttempt — срок следующей ПЛАНОВОЙ попытки: now + effectiveInterval +
+// jitter (равномерно 0..jitter). effectiveInterval = interval × 2^min(fail_streak, 4),
+// cap 24h — экспоненциальный backoff подряд неудачных циклов (fetch/parse/
+// merge/check/health), сброс по adopt/no-change; fast-path деградации от
+// бэкоффа НЕ зависит (срочнее экономии фетчей, ограничен min-gap).
 func (d *Daemon) subNextAttempt(now time.Time) time.Time {
+	interval := d.cfg.AutoRefreshInterval()
+	eff := interval
+	if d.subRF.failStreak > 0 {
+		// экспоненциально: ×2^streak (стрик выше 4 не наращивает), cap 24h;
+		// cap никогда не укорачивает паузу НИЖЕ базового интервала
+		// (interval > cap у оператора = осознанная редкость циклов)
+		eff = interval * time.Duration(1<<min(d.subRF.failStreak, 4))
+		if eff > interval && eff > subBackoffCap {
+			eff = max(subBackoffCap, interval)
+		}
+	}
 	jitter := time.Duration(0)
 	if max := d.cfg.AutoRefreshJitter(); max > 0 {
 		jitter = time.Duration(d.subRand() * float64(max))
 	}
-	return now.Add(d.cfg.AutoRefreshInterval() + jitter)
+	return now.Add(eff + jitter)
 }
 
 func (d *Daemon) subRand() float64 {
@@ -340,6 +380,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		// (доктрина «рестарт только при изменении»; фетч при этом честно
 		// зафиксирован: last_attempt обновлён, fail_streak сброшен)
 		st.FailStreak = 0
+		sr.failStreak = 0
 		st.LastAttempt = rfc3339(now)
 		st.LastResult = "no-change"
 		d.subWriteState(logger, st)
@@ -430,9 +471,16 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		len(nodes), maskedSubURL(st.URL), preTag))
 }
 
-// subscribeObserveTick — проба egress применённого конфига (коммит 3 —
-// простой гейт: 1 зелёная → adopt; красная → откат; infra → окно; коммит 4
-// заменит на матрицу было/стало со стриком 2).
+// subscribeObserveTick — проба egress применённого конфига, матрица
+// было/стало (ратифицирована TL 19.12):
+//
+//	green→green (2 подряд) → adopt;
+//	green→red  — регрессия против прежнего состояния → ОТКАТ немедленно;
+//	red→red / база неизвестна (off/infra до свопа) → СОХРАНИТЬ новый конфиг
+//	с громким логом (кейс ротации HYST-058: старый конфиг auth-dead — откат
+//	возвращал бы причину);
+//	infra post-swap — окно наблюдения; за пределами окна — keep (check прошёл,
+//	recycle подтверждён; откат по неопровержимой инфре = churn).
 func (d *Daemon) subscribeObserveTick(logger func(string), now time.Time) {
 	sr := d.subRF
 	p := sr.pending
@@ -450,13 +498,23 @@ func (d *Daemon) subscribeObserveTick(logger func(string), now time.Time) {
 	case entryProbeAlive:
 		p.greens++
 		if p.greens >= subAdoptGreenStreak {
-			logger("subscribe: проба egress зелёная (" + why + ") — конфиг подписки подтверждён")
+			logger("subscribe: проба egress зелёная " + fmt.Sprint(p.greens) + " раза подряд (" + why + ") — конфиг подписки подтверждён")
 			d.subscribeRecordAdopt(logger, now)
 		}
 	case entryProbeDead:
-		// коммит 3: красная проба = регрессия → откат (коммит 4 уточнит
-		// матрицей было/стало: красная ДО свопа — кейс ротации, сохранить)
-		d.subscribeRollback(logger, now, why)
+		if p.preVerdict == entryProbeAlive {
+			// green→red: прежний конфиг был жив, применённый мёртв —
+			// регрессия фида, откат немедленно
+			logger("subscribe: egress был жив ДО свопа, мёртв ПОСЛЕ (" + why + ") — регрессия применённого фида")
+			d.subscribeRollback(logger, now, why)
+			return
+		}
+		// red→red или база неизвестна (проба до свопа не ответила/тег не
+		// нашёлся): регрессии НЕТ — прежний конфиг и сам был мёртв или
+		// неверифицируем. Откат возвращал бы причину (кейс ротации) —
+		// применённый фид сохраняется, громко.
+		logger("subscribe: egress мёртв после свопа (" + why + "), проба до свопа: " + p.preDetail + " — регрессии нет, конфиг оставлен (кейс ротации: старый конфиг и есть причина красной пробы)")
+		d.subscribeRecordKept(logger, now, "kept-degraded")
 	case entryProbeInfra:
 		if p.ticks >= subObserveDeadlineTicks {
 			// канал наблюдения не ответил за всё окно: вердикта нет —
@@ -484,6 +542,7 @@ func (d *Daemon) subscribeRecordAdopt(logger func(string), now time.Time) {
 	st.Nodes = p.nodes
 	st.FeedHash = p.feedHash
 	st.FailStreak = 0
+	sr.failStreak = 0
 	st.LastAttempt = rfc3339(now)
 	st.LastSuccess = rfc3339(now)
 	st.LastResult = "adopted"
@@ -512,9 +571,10 @@ func (d *Daemon) subscribeRecordKept(logger func(string), now time.Time, result 
 	sr.pending = nil
 }
 
-// subscribeRollback — ЗДОРОВЬЕ НЕ ПОДТВЕРЖДЕНО: вернуть config.json.pre-refresh,
-// перезапустить движок, громкий лог + fail_streak. Конфиг, который дал красную
-// пробу, считается регрессией (коммит 3; коммит 4 уточнит матрицей).
+// subscribeRollback — green→red (регрессия применённого фида): вернуть
+// config.json.pre-refresh, перезапустить движок, громкий лог + fail_streak.
+// Красная проба при мёртвой/неверифицируемой базе (red→red) сюда НЕ доходит —
+// матрица сохраняет новый конфиг (кейс ротации).
 func (d *Daemon) subscribeRollback(logger func(string), now time.Time, why string) {
 	sr := d.subRF
 	backup, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig + ".pre-refresh")
@@ -541,11 +601,13 @@ func (d *Daemon) subscribeRollback(logger func(string), now time.Time, why strin
 }
 
 // subscribeCycleFailed — отложенный цикл: конфиг/движок не тронуты (или
-// вернулись к прежним), fail_streak растёт, факт в состоянии.
+// вернулись к прежним), fail_streak растёт (state + зеркало для бэкоффа),
+// факт в состоянии.
 func (d *Daemon) subscribeCycleFailed(logger func(string), now time.Time, why string) {
+	d.subRF.failStreak++
 	st, err := subscribe.ReadRouterState(d.subStatePath())
 	if err == nil && st != nil {
-		st.FailStreak++
+		st.FailStreak = d.subRF.failStreak
 		st.LastAttempt = rfc3339(now)
 		st.LastResult = "failed"
 		d.subWriteState(logger, st)
