@@ -101,7 +101,10 @@ func (b *ndmBreaker) gate() (sentinel string, blocked bool) {
 		return s, true
 	}
 	if b.left <= 0 {
-		s := fmt.Sprintf("ERR(ndm budget исчерпан (%d вызовов на тик) — вызов отложен до следующего тика)", ndmBudgetPerTick)
+		// Формулировка честная по ОБЕИМ аудиториям (волна-13): reconcile-пути
+		// (тик/health) действительно повторят на следующем тике, HTTP-звонок —
+		// НЕТ (никто его не повторит за оператора) — потому «повтори вручную».
+		s := fmt.Sprintf("ERR(ndm budget исчерпан (%d вызовов на тик) — вызов не выполнялся; reconcile-пути повторят на следующем тике, интерактивные пробы повтори вручную)", ndmBudgetPerTick)
 		b.mu.Unlock()
 		return s, true
 	}
