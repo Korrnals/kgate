@@ -626,10 +626,31 @@ func TestPassthrough_DeployHouse_RuntimeFallbackIdempotent(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "идемпотентно") || !strings.Contains(logBuf.String(), RuntimeTagFallback) {
 		t.Fatalf("нет громкой строки «идемпотентно»: лог = %q", logBuf.String())
 	}
-	// тело в результате — из КОПИИ (копия не тронута, live не перезаливает)
+	// тело в результате — из КОПИИ (копия не тронута, live не перезаливает).
+	// ЧЕСТНАЯ ОГОВОРКА (мр-10 W12b-QA): uuid-assert НЕдискриминативен по
+	// построению — при идентичной паре live несёт тот же uuid «apply-uuid»,
+	// что и копия, т.е. value-пин не различает «тело из копии» и «тело из
+	// live»; семантика «копия не перезаливается» реально охраняется
+	// RuntimeFallbackDiverges (различающееся тело → fail-loud «расхождение
+	// версий», тихой перезаписи телом live нет). Здесь пин — регресс-сторож
+	// формы результата, не дискриминативный эксперимент.
 	tags := ptOutboundTags(t, out)
 	if tags[RuntimeTagFallback]["uuid"] != "apply-uuid" {
 		t.Fatalf("reality-out перекроен телом из live (копия должна остаться нетронутой): %+v", tags[RuntimeTagFallback])
+	}
+	// route.final — из КОПИИ (мр-10 W12b-QA): копия несёт «hy2-out», live —
+	// «reality-out» (перепонтировано фолбэком). Без пина будущий «merge
+	// route из live» прошёл бы зелёным, а фолбэк не ре-армился бы с копии.
+	var rt struct {
+		Route struct {
+			Final string `json:"final"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out, &rt); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Route.Final != "hy2-out" {
+		t.Fatalf("route.final = %q, хочу \"hy2-out\" из копии (route из live пере-залился — фолбэк не ре-армится с копии)", rt.Route.Final)
 	}
 	// (б) второй деплой тем же ручным аутбаундом: выход (а) снова как
 	// копия против того же live → no-op успех, НЕ rc=1 (W12-design F2)
@@ -1214,5 +1235,190 @@ func TestParseHysteria2_PortHopping_UnbracketedColonHostRejected(t *testing.T) {
 				t.Fatalf("case %d: ошибка эхоит часть URI (%q): %v", i, secret, msg)
 			}
 		}
+	}
+}
+
+// ---- микро-раунд-10 (финальный пин-слайс, волна-12b) ----
+
+// TestMergeLive_Passthrough_TagCollisionIdenticalBodyKept — идемпотент-ветка
+// carve-out на fresh-node коллизии (мр-10 W12b-docs+quality+design, P2):
+// requirements.md:54 дополнен исключением — глубоко идентичное тело
+// live-vs-merged (порядок JSON-ключей не важен) = no-op keep, НЕ отмена;
+// потери контента нет (повторный apply того же фида при потерянном/пустом
+// prevNodes). Различающееся тело при той же коллизии — отдельный
+// fail-loud-путь («переименуйте», TestMergeLive_Passthrough_TagCollisionFails).
+func TestMergeLive_Passthrough_TagCollisionIdenticalBodyKept(t *testing.T) {
+	nodes, err := Parse([]byte("vless://u9@n9.example:443#Exit-9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// первый apply: merged = скелет + узел sub-Exit-9 + селектор
+	first, _, err := MergeLive(nil, ptSkeleton, nodes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+	// повторный apply того же фида при ПОТЕРЯННОМ состоянии (prevNodes
+	// пуст): узел живого конфига не классифицирован owned → коллизия с
+	// тегом свежей подписки; тело глубоко идентично (тот же парс) →
+	// идемпотент-Kept, не «переименуйте и повторите»
+	merged, res, err := MergeLive(first, ptSkeleton, nodes, nil)
+	if err != nil {
+		t.Fatalf("идентичная пара live-vs-свежий узел уронила apply (carve-out requirements.md:54 не доставлен): %v", err)
+	}
+	if !containsTag(res.Kept, "sub-Exit-9") {
+		t.Fatalf("идемпотентный узел не в Kept: Kept = %v, Skipped = %v", res.Kept, res.Skipped)
+	}
+	if !strings.Contains(logBuf.String(), "идемпотентно") || !strings.Contains(logBuf.String(), "sub-Exit-9") {
+		t.Fatalf("нет громкой строки «идемпотентно»: лог = %q", logBuf.String())
+	}
+	tags := ptOutboundTags(t, merged)
+	if tags["sub-Exit-9"]["uuid"] != "u9" {
+		t.Fatalf("узел sub-Exit-9 перекроен: %+v", tags["sub-Exit-9"])
+	}
+}
+
+// TestOwnedTags_ExactComposition — пин СОСТАВА множества kgate-owned
+// (мр-10 W12b-QA P3-3: прежний recognize-пин был membership-only — ловил
+// только удаление тега из списка; список kgateRuntimeTags снесён
+// ре-ворком d148cef, единственный источник классификации — ownedTags).
+// Расширение скелетного набора лишним тегом молча уводит операторские
+// аутбаунды с этим тегом в Skipped; новый runtime-тег ВНЕ набора уходит в
+// сторону Kept (безопасное направление). AST-нога скана
+// entry_fallback/entry_failover на outbound-тег-константы отклонена как
+// недёшево-избыточная: списка больше нет, источник тега фолбэка —
+// константа subscribe.RuntimeTagFallback с компиляционным алиасом демона
+// (fallbackOutbound, расхождение = ошибка компиляции).
+func TestOwnedTags_ExactComposition(t *testing.T) {
+	owned := ownedTags(nil)
+	if len(owned) != 3 {
+		t.Fatalf("скелетный набор kgate-owned разросся (%v) — лишний тег молча уведёт операторские аутбаунды в Skipped", owned)
+	}
+	for _, tg := range []string{legacyTag, selectorTag, directTag} {
+		if !owned[tg] {
+			t.Fatalf("скелетный тег %q выпал из ownedTags — классификация владельческих тегов слепа", tg)
+		}
+	}
+	if owned[RuntimeTagFallback] {
+		t.Fatal("reality-out классифицирован kgate-owned — против requirements.md:54 (операторский, идемпотент-Kept)")
+	}
+	withPrev := ownedTags([]string{"sub-Old"})
+	if len(withPrev) != 4 || !withPrev["sub-Old"] {
+		t.Fatalf("prevNodes не вошли в ownedTags: %v", withPrev)
+	}
+}
+
+// TestPassthrough_CopyOnlyReported — не-скелетный тег merged-копии,
+// отсутствующий в живом конфиге (оператор вывел reality-out из живого
+// конфига), попадает в отчёт CopyOnly и в громкую строку CopyOnlyNotice —
+// «никаких тихих перезаписей» (мр-10 W12b-sec): деплой молча ре-заливал
+// выведенный тег из apply-копии. Скелетные теги (sub-proxy/direct) и узлы
+// свежего фида (freshTags на MergeLive-пути) в отчёт не попадают.
+func TestPassthrough_CopyOnlyReported(t *testing.T) {
+	// apply-копия несёт reality-out; живой конфиг — нет (оператор вывел)
+	copyCfg := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"}
+  ],
+  "route": {"final": "sub-proxy", "rules": []},
+  "inbounds": []
+}`)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"}
+  ],
+  "route": {"final": "sub-proxy", "rules": []},
+  "inbounds": []
+}`)
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+	_, res, err := Passthrough(live, copyCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.CopyOnly) != 1 || res.CopyOnly[0] != RuntimeTagFallback {
+		t.Fatalf("CopyOnly = %v, хочу [reality-out] (скелетные теги и живущие в live — не CopyOnly)", res.CopyOnly)
+	}
+	notice := res.CopyOnlyNotice()
+	if notice == "" || !strings.Contains(notice, RuntimeTagFallback) || !strings.Contains(notice, "отсутствующие в живом конфиге") {
+		t.Fatalf("громкая строка CopyOnly не называет тег/класс: %q", notice)
+	}
+	// MergeLive-путь: узлы свежего фида исключены (freshTags) — узел,
+	// отсутствующий в live, не попадает в CopyOnly (спама нет)
+	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveWithoutNode := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"}
+  ],
+  "route": {"final": "sub-proxy", "rules": []},
+  "inbounds": []
+}`)
+	_, resFresh, err := MergeLive(liveWithoutNode, ptSkeleton, nodes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resFresh.CopyOnly) != 0 {
+		t.Fatalf("узел свежего фида (freshTags) попал в CopyOnly — спам на каждом apply: %v", resFresh.CopyOnly)
+	}
+}
+
+// TestPassthrough_SkippedUnchangedDiscriminated — кри-волф канала потери
+// (мр-10 W12b-sec): kgate-owned с идентичным телом live-vs-merged (direct
+// переносится в merged из скелета байт-в-байт) — в SkippedUnchanged
+// (штатная замена, агрегатная строка потребителя); различающееся тело
+// (ручная правка оператора) остаётся в SkippedChanged — настоящая потеря.
+func TestPassthrough_SkippedUnchangedDiscriminated(t *testing.T) {
+	merged := ptMerged(t) // direct {"type":"direct","tag":"direct"} из скелета
+	identical := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["direct"], "default": "direct"}
+  ],
+  "route": {"final": "sub-proxy", "rules": []},
+  "inbounds": []
+}`)
+	_, res, err := Passthrough(identical, merged, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsTag(res.Skipped, directTag) {
+		t.Fatalf("direct не в Skipped: %v", res.Skipped)
+	}
+	if !containsTag(res.SkippedUnchanged, directTag) {
+		t.Fatalf("идентичное тело direct не распознано штатной заменой: SkippedUnchanged = %v", res.SkippedUnchanged)
+	}
+	if changed := res.SkippedChanged(); containsTag(changed, directTag) {
+		t.Fatalf("кри-волф: идентичный direct в SkippedChanged (настоящая потеря): %v", changed)
+	}
+	// различающееся тело (ручная правка direct) — настоящая потеря
+	handEdited := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct", "domain_resolver": "198.51.100.53"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["direct"], "default": "direct"}
+  ],
+  "route": {"final": "sub-proxy", "rules": []},
+  "inbounds": []
+}`)
+	_, res2, err := Passthrough(handEdited, merged, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsTag(res2.SkippedUnchanged, directTag) {
+		t.Fatalf("правленый direct классифицирован штатной заменой — потеря замаскирована: %v", res2.SkippedUnchanged)
+	}
+	if changed := res2.SkippedChanged(); !containsTag(changed, directTag) {
+		t.Fatalf("правленый direct не в SkippedChanged (настоящая потеря): %v", changed)
 	}
 }

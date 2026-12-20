@@ -692,6 +692,50 @@ type PassthroughResult struct {
 	Detours []string // теги аутбаундов, у которых снесён висячий detour
 	Members []string // теги аутбаундов, у которых почищен member-список selector/urltest
 	Skipped []string // kgate-owned теги живого конфига, НЕ перенесённые (заменялись свежим парсом/скелетом) — правки оператора по этим тегам теряются, поэтому отчёт
+
+	// SkippedUnchanged — подмножество Skipped с глубоко идентичным телом
+	// live-vs-merged (outboundsEqual): замена ШТАТНАЯ, правке оператора
+	// нечего терять. Потребители отчёта печатают для них одну агрегатную
+	// строку вместо per-tag «потеря» — иначе каждый refresh-цикл кричал бы
+	// о потере на рутинных тегах (direct переносится в merged из
+	// live-скелета байт-в-байт): кри-волф канала потери (мр-10 W12b-sec).
+	SkippedUnchanged []string
+	// CopyOnly — НЕ-скелетные теги merged-копии, отсутствующие в живом
+	// конфиге (и не узлы свежего фида — freshTags на refresh-пути): копия
+	// вернёт их в загружаемый конфиг БЕЗ passthrough-переноса — оператор,
+	// выведший тег из живого конфига (например удалил reality-out), тихо
+	// получил бы его обратно; «никаких тихих перезаписей» — громкая строка
+	// CopyOnlyNotice (мр-10 W12b-sec). Отсортирован для детерминизма.
+	CopyOnly []string
+}
+
+// SkippedChanged — Skipped минус SkippedUnchanged: теги с НАСТОЯЩЕЙ потерей
+// тела (различается с merged или тег не пережил merge вовсе). Потребители
+// отчёта печатают per-tag «потерю» только по этому списку.
+func (r PassthroughResult) SkippedChanged() []string {
+	var out []string
+	for _, tg := range r.Skipped {
+		unchanged := false
+		for _, u := range r.SkippedUnchanged {
+			if u == tg {
+				unchanged = true
+				break
+			}
+		}
+		if !unchanged {
+			out = append(out, tg)
+		}
+	}
+	return out
+}
+
+// CopyOnlyNotice — громкая строка отчёта для CopyOnly-тегов («никаких тихих
+// перезаписей», мр-10 W12b-sec); пустой список = пустая строка (не спам).
+func (r PassthroughResult) CopyOnlyNotice() string {
+	if len(r.CopyOnly) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("в merged-копии есть не-скелетные теги, отсутствующие в живом конфиге (%d): %q — деплой вернёт их в конфиг из копии (выведенный оператором аутбаунд переедет обратно; если выведен намеренно — обнови копию: kgate subscribe apply)", len(r.CopyOnly), r.CopyOnly)
 }
 
 // ownedTags — множество kgate-владельческих тегов: скелетные константы
@@ -730,8 +774,8 @@ func ownedTags(prevNodes []string) map[string]bool {
 //     тело из apply-копии (deploy.Files — Passthrough напрямую) =
 //     «расхождение версий … ручная сверка» (ручная правка после apply не
 //     разрешается автоматически); тело из свежей подписки (MergeLive) =
-//     «коллизия тега … переименуйте аутбаунд» (requirements.md:54,
-//     контракт без изменений);
+//     «коллизия тега … переименуйте аутбаунд» (requirements.md:54;
+//     контракт дополнен идемпотент-исключением — мр-10);
 //   - outbound живого конфига без тега — fail-loud (владение не
 //     классифицировать);
 //   - висячий detour операторского аутбаунда (ссылка на тег, не переживший
@@ -796,6 +840,13 @@ func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[stri
 			// парсом/скелетом, но ручная правка оператора по этому тегу
 			// теряется — факт в отчёт (молча нельзя)
 			res.Skipped = append(res.Skipped, tg)
+			// дискриминация кри-волфа (мр-10 W12b-sec): тело live == телу
+			// merged → замена штатная, потребитель отчёта печатает одну
+			// агрегатную строку, не per-tag «потерю»; различается → тег
+			// остаётся в SkippedChanged с настоящей строкой потери
+			if mb, inMerged := mergedByTag[tg]; inMerged && outboundsEqual(om, mb) {
+				res.SkippedUnchanged = append(res.SkippedUnchanged, tg)
+			}
 			continue
 		}
 		if seen[tg] {
@@ -863,6 +914,20 @@ func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[stri
 		res.Kept = append(res.Kept, tg)
 		obs = append(obs, om)
 	}
+	// CopyOnly (мр-10 W12b-sec): не-скелетные теги merged, которых нет в
+	// живом конфиге. Исключения: владельческие (скелет+prevNodes — owned),
+	// теги, живущие в live (seen), узлы свежего фида (freshTags — на
+	// refresh-пути каждый новый узел отсутствовал бы в live и строка
+	// спамила бы). Оставшееся = контент копии, который молча вернётся в
+	// загружаемый конфиг мимо passthrough — оператор обязан увидеть
+	// громкую строку (CopyOnlyNotice), не тишину.
+	for tg := range mergedByTag {
+		if owned[tg] || seen[tg] || freshTags[tg] {
+			continue
+		}
+		res.CopyOnly = append(res.CopyOnly, tg)
+	}
+	sort.Strings(res.CopyOnly)
 	cfg["outbounds"] = obs
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	return out, res, err
