@@ -19,14 +19,23 @@ import (
 // ndmcWedgeText — полевая форма текста ошибки ndmc (окно деградации ndm-core
 // 20.12 17:05–17:45: непустой вывод при нулевой ssh-ошибке, в поле — одна
 // строка ~196Б), развёрнутая в клин-блок из ровно ndmMinConfigLines строк
-// (микро-раунд-9 P2, W11-QA). Зачем развёртка: односторонняя фикстура
-// (1 строка) маскировалась ПОРОГОМ — content=1 < 100, гвард отвергал её
-// пороговой ногой ещё до сигнатуры, поэтому регистро-векторы (ToUpper/mixed)
-// не ловили откат ToLower из ndmcGuardErrorHit (сюит зелёный — finding
-// волны-11). 100 строк порог ПРОХОДЯТ, и единственным reject-путём при
-// лживом rc=0 остаётся сигнатурная нога — регистро-векторы дискриминативны
-// в обе стороны (снятие ToLower красит и матрицу, и обёртку).
-var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket (101 retries)\n", 100)
+// (микро-раунд-9 P2, W11-QA; развёртка ОТ КОНСТАНТЫ — мр-10 W12b-QA N-3:
+// захардкоженная 100 при подъёме порога молча возвращала маскировку W11 —
+// клин переставал доходить до порога и векторы слепли). Зачем развёртка:
+// односторонняя фикстура (1 строка) маскировалась ПОРОГОМ — content=1 <
+// ndmMinConfigLines, гвард отвергал её пороговой ногой ещё до сигнатуры,
+// поэтому регистро-векторы (ToUpper/mixed) не ловили откат ToLower из
+// ndmcGuardErrorHit (сюит зелёный — finding волны-11). Порог строк клин
+// ПРОХОДИТ, и единственным reject-путём при лживом rc=0 остаётся
+// сигнатурная нога — регистро-векторы дискриминативны в обе стороны
+// (снятие ToLower красит и матрицу, и обёртку).
+var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket (101 retries)\n", ndmMinConfigLines)
+
+// belowThresholdLines — вектор «порог-1» (мр-10 W12b-QA N-3): строка на
+// единицу НИЖЕ порога обязана отвергаться пороговой ногой — пин точного
+// значения ndmMinConfigLines от константы (подъём порога красит вектор,
+// без обновления пинов маскировка невозможна молча).
+var belowThresholdLines = strings.Repeat("param value option\n", ndmMinConfigLines-1)
 
 // fieldRouteTable — полевой рендер `show ip route` (зонд микро-раунда-7,
 // 20.12 18:06 UTC, здоровое окно, pty-канал): ТАБЛИЧНАЯ форма — шапка
@@ -67,7 +76,7 @@ const fieldRouteTableClean = "==================================================
 // провал попытки (3 попытки — 2 ретрая, бэкофф 2s/4s), команда уходит с
 // хвостом `; echo "NDMC_RC=$?"` (rc той же инвокации).
 func TestReadStateValidated_ContentGuard(t *testing.T) {
-	hundredLines := strings.Repeat("param value option\n", 100)
+	thresholdLines := strings.Repeat("param value option\n", ndmMinConfigLines)
 
 	t.Run("матрица validNDMShowSample (конфиг-форма, ndmShapeConfig явно)", func(t *testing.T) {
 		// Обёртка validNDMSample снесена (микро-раунд-8 W10-design, prod-dead):
@@ -87,8 +96,8 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 			{"регистр клин-текста не важен (единый registry)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
 			{"нет маркера — недоверенный (чей-то текст)", "ip route 0.0.0.0/0 ISP\n", false},
 			{"короткий текст без секций и без смысла", "hello\nworld\nNDMC_RC=0\n", false},
-			{"99 строк без секций — ниже порога", strings.Repeat("param value option\n", 99) + "NDMC_RC=0\n", false},
-			{"100 строк — порог", hundredLines + "NDMC_RC=0\n", true},
+			{"порог-1 строк без секций — ниже порога", belowThresholdLines + "NDMC_RC=0\n", false},
+			{"порог строк — ровно ndmMinConfigLines", thresholdLines + "NDMC_RC=0\n", true},
 			{"мини-конфиг с ndm-секцией", "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", true},
 			{"спуфинг маркера из тела — последний побеждает", "NDMC_RC=0\nip route 0.0.0.0/0 ISP\nNDMC_RC=1\n", false},
 		}

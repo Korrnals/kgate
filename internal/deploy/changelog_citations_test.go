@@ -1,0 +1,155 @@
+package deploy
+
+// changelog_citations_test — механическая нога пина CHANGELOG-цитат вида
+// «файл.go:N» (мр-10 W12b, P3: цитата «dnshosts.go:315» трижды попадала в
+// TL-копилку «заявлен — не доставлен», реальный вызов readStateValidated
+// уехал на :382 — строки выше выросли, цитата молча устарела).
+//
+// Минимально-работающая версия (обоснование): скан ВСЕХ цитат
+// имя.go:N в секции [Unreleased] (незакрытые буллеты описывают ТЕКУЩЕЕ
+// пин-дерево); каждая обязанность:
+//  (а) состоять в пин-таблице ниже — новая цитата красит с инструкцией
+//      «добавь (файл, строка, код-токен) после проверки на диске»
+//      (fail-closed против неконтролируемого роста);
+//  (б) резолвиться: файл с таким basename существует в репо и строка NNN
+//      несёт ожидаемый код-токен (дрейф строк/переименование красит).
+// Полнотекстовая семантика «цитата указывает ровно на то, о чём буллет»
+// потребовала бы AST-пина на каждый вызов — таблица (basename, строка,
+// подстрока) ловит тот же класс дрейфа дешевле и детерминированно;
+// скобочный пин ranged-цитаты lifecycle-карты (что ВСЕ сайты внутри
+// N-M) остаётся за AST-ногой micro_w6_test.go — здесь проверяется только
+// якорь начала.
+//
+// Исторические цитаты (entry_failover.go:280-445 / :280-454) — значения,
+// НАМЕРЕННО сохранённые по старым деревьям (волна-5 и раунд-7; раунд-8
+// буллет после мр-10 честно помечает их устаревание) — в таблице помечены
+// historical и с диска не резолвятся; актуальная граница 304-478 пинится
+// отдельно.
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// changelogCitePin — пин-таблица цитат текущего дерева: basename → строка →
+// обязательная подстрока этой строки.
+var changelogCitePin = map[string]map[int]string{
+	"dnshosts.go":     {382: "readStateValidated("},
+	"dnsupstreams.go": {202: "readStateValidated("},
+	"policies.go":     {249: "readState(", 402: "bare readState"},
+	"dnshealth.go":    {404: "func (m *dnsHealthMonitor) warnOnce"},
+	"routes.go":       {278: "func (e *routeEngine) warnOnce"},
+	"entry_failover.go": {
+		304: "API отвечает не-200", // якорь начала ranged-цитаты 304-478 (скобка — AST-нога micro_w6)
+	},
+}
+
+// changelogHistoricalCites — исторические значения, намеренно не с
+// текущего дерева (см. шапку).
+var changelogHistoricalCites = map[string]string{
+	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+}
+
+func TestChangelogGoLineCitationsResolve(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "CHANGELOG.md"))
+	if err != nil {
+		t.Fatalf("CHANGELOG.md не читается: %v", err)
+	}
+	text := string(raw)
+	start := strings.Index(text, "## [Unreleased]")
+	if start < 0 {
+		t.Fatal("секция [Unreleased] не найдена")
+	}
+	rest := text[start:]
+	if end := strings.Index(rest[1:], "\n## ["); end >= 0 {
+		rest = rest[:end+1]
+	}
+	citeRE := regexp.MustCompile(`([A-Za-z0-9_]+\.go):(\d+)`)
+	seen := map[string]int{}
+	for _, m := range citeRE.FindAllStringSubmatch(rest, -1) {
+		key := m[1] + ":" + m[2]
+		seen[key]++
+		if _, hist := changelogHistoricalCites[key]; hist {
+			continue
+		}
+		lines, ok := changelogCitePin[m[1]]
+		if !ok {
+			t.Fatalf("цитата %s в [Unreleased] не в пин-таблице — проверь на диске и добавь (basename → строка → код-токен) в changelogCitePin (или в historical)", key)
+		}
+		want, ok := lines[atoi(m[2])]
+		if !ok {
+			t.Fatalf("цитата %s: строка не запинена в changelogCitePin — проверь на диске, обнови таблицу", key)
+		}
+		if !changelogLineCarries(t, m[1], atoi(m[2]), want) {
+			t.Fatalf("цитата %s не резолвится: строка %s не несёт %q — цитата устарела (класс «dnshosts.go:315→:382»), обнови CHANGELOG", key, m[2], want)
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("цитат имя.go:N в [Unreleased] не найдено — скан слеп (регресс формата)")
+	}
+	// обратная нога: каждая не-историческая запись таблицы обязана
+	// реально цитироваться (молча исчезнувшая цитата = дрейф буллета)
+	for base, lines := range changelogCitePin {
+		for n := range lines {
+			key := base + ":" + strconv.Itoa(n)
+			if seen[key] == 0 {
+				t.Fatalf("пин-таблица ждёт цитату %s — в [Unreleased] её нет (молча исчезла?)", key)
+			}
+		}
+	}
+}
+
+// changelogLineCarries — резолв basename по всему репо (цитаты в
+// CHANGELOG пишутся без путей): цитата засчитана, если ХОТЯ бы один
+// файл с таким basename несёт want на строке n (1-based).
+func changelogLineCarries(t *testing.T, base string, n int, want string) bool {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	found := false
+	matched := false
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // нечитаемое место — не повод ронять резолв
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != base {
+			return nil
+		}
+		found = true
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil
+		}
+		ls := strings.Split(string(raw), "\n")
+		if n <= len(ls) && strings.Contains(ls[n-1], want) {
+			matched = true
+			return fs.SkipAll // WalkDir вернёт nil — matched несёт исход
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("обход репо для %s сорвался: %v", base, err)
+	}
+	if !found {
+		t.Fatalf("файл %s в репо не найден — цитаты CHANGELOG указывают в пустоту", base)
+	}
+	return matched
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return -1 // регулярка гарантирует цифры; -1 уйдёт в «не резолвится»
+	}
+	return n
+}
