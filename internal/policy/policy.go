@@ -436,8 +436,16 @@ func ParseSegmentBindings(runCfg string) map[string]string {
 // ansiRE strips terminal escape sequences from ndmc output: on a live
 // Keenetic every line can carry a `\x1b[K` (erase-to-EOL) prefix, which
 // otherwise blinds both config parsers and makes the plan re-apply verbs on
-// an already-converged state. Covers full CSI forms (`\x1b[0m`, `\x1b[2J`, …).
-var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+// an already-converged state. Covers full CSI forms (`\x1b[0m`, `\x1b[2J`, …),
+// private-mode CSI (`\x1b[?25h` — cursor-show; `[?` прежде оставался в тексте),
+// OSC (`\x1b]0;title\x07` и ST-терминатор `\x1b\\`) и голый reset `\x1bc`.
+// Волна-6/7 W7-sec: StripANSI — НЕСУЩИЙ для концевого якоря NS35-счётчика
+// cleanliness-гейта и для truncateForLog: непокрытая ESC-форма в хвосте
+// образца — fail-open направление (якорь `[[:space:]]*$` слепнет), поэтому
+// расширение класса — не косметика.
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]` +
+	`|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)` +
+	`|\x1bc`)
 
 // StripANSI removes ANSI escape sequences — run it before any parsing of
 // ndmc show-output (truth table 08.11, field probe on 192.168.1.1).

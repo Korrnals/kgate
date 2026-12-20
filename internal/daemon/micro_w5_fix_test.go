@@ -20,21 +20,28 @@ import (
 // отказ без HTTP-вызова (прежде `err == nil && …` пропускала ../x%zz:
 // u пустая → условие ложно). Векторы пина: `../x%zz`, `a/b%zz`, `a/b%2`
 // (инвалид-escape-класс волны-5), `a%2fb` (lowercase-escape декодируется в
-// слэш), `%2e%2e%2fx`, `..%2F` (хвостовая), `a/b` (сырой слэш). Легитимные
-// слэш-free %-теги едут: `sub%20name`, `100%25` (декод в «100%»).
+// слэш), `%2e%2e%2fx`, `..%2F` (хвостовая), `a/b` (сырой слэш).
+// Волна-6/7 W6-sec: backslash-класс (`..%5Cx` — декод в «..\x», посредник с
+// нормализацией \→/ собирает тот же traversal; сырой `..\x`; `a%5cb`) и
+// контроль-байтовый класс (`%0d%0aEvil` — request-splitting через
+// декодирующего посредника; `a%0db`; сырой CRLF; 0x7f-формы). Легитимные
+// слэш-free %-теги едут: `sub%20name` (пробел — легитимен), `100%25`
+// (декод в «100%»), `a-b_c.d`.
 func TestProbeDelayURL_TraversalFailClosed(t *testing.T) {
 	const ep = "http://127.0.0.1:9090"
 	for _, tag := range []string{
 		"../x%zz", "a/b%zz", "a/b%2", // невалидный %-escape — класс находки волны-5
 		"a%2fb", "%2e%2e%2fx", "..%2F", // декод-в-слэш: lowercase / встроенный / хвостовой
 		"a/b", "/", // сырой слэш
+		"..%5Cx", "a%5cb", `..\x`, `a\b`, // backslash-класс — волна-6/7 W6-sec
+		"%0d%0aEvil", "a%0db", "a\r\nb", "a%7fb", "\x7ftag", // контроль-байты / request-splitting
 	} {
 		u, reason := probeDelayURL(ep, tag)
 		if u != "" || reason == "" {
 			t.Fatalf("тег %q прошёл traversal-барьер: url=%q reason=%q", tag, u, reason)
 		}
 	}
-	for _, tag := range []string{"sub%20name", "100%25"} {
+	for _, tag := range []string{"sub%20name", "100%25", "a-b_c.d"} {
 		u, reason := probeDelayURL(ep, tag)
 		if u == "" || reason != "" {
 			t.Fatalf("легитимный слэш-free %%-тег отвергнут: tag=%q url=%q reason=%q", tag, u, reason)

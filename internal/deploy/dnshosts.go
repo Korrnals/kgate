@@ -189,6 +189,112 @@ func (r *Runner) readState(cmd string) (string, bool) {
 	return readStateRetrying(r.ssh.ptyRun, cmd)
 }
 
+// ---- контент-гвард show-чтений (каскад волна-6/7 P2 + аддендум W6-sec) ----
+// Полевой кейс волны-5 (окна деградации ndm-core 20.12 17:05–17:45): ndmc по
+// ЛЮБОМУ каналу отдаёт ~196-байтный текст ошибки «unable to connect …
+// (N retries)» с нулевой transport-ошибкой — старый readState принимал его
+// как валидный образец, и греп-счётчики на тексте ошибки давали 0 →
+// ложный зелёный cleanliness-гейт при живом осиротевшем мосте. Гвард
+// поднят на уровень readState (аддендум W6-sec), а не внутрь
+// cleanlinessGateScript: ОБА потребителя — гейт И структурный свип —
+// наследуют валидацию. Нечитаемое/невалидное = провал попытки (тот же
+// ретрай 2s/4s, что у транспорта) → громкая строка потребителя.
+// policy-таблица и /32-свип остаются на голом readState (вне дельт
+// волны-6/7 — кандидаты следующего состава).
+const (
+	// ndmcRCMarker — маркер-строка, прикладываемая к выводу ТОЙ ЖЕ
+	// ssh-инвокацией (`; echo "NDMC_RC=$?"`): exit-код ndmc едет в образце.
+	// Канон маркер-строки — FetchLiveSingBoxConfig (маркер состояния в
+	// выводе; вывод без маркера = сбой транспорта). Регистр верхний —
+	// не путается с пин-грепом «ndmc» по рендеру гейта.
+	ndmcRCMarker = "NDMC_RC="
+	// ndmcGuardErrorSig — registry-набор сигнатур текста ошибки ndmc
+	// (полевой кейс волны-5):Defense-in-depth против лживого/нормализующего
+	// посредника, маскирующего rc.
+	ndmcGuardErrorSig = `unable to connect|retries`
+	// ndmSectionSig — признак настоящего ndm show-вывода: top-level строка
+	// ndm-секции (`ip route`, `ip name-server`, `system …`, `interface …`).
+	ndmSectionSig = `^(ip |name-server|system |interface |nat |access-list |url-filter |components |opkg )`
+	// ndmMinConfigLines — минимальный порог строк здорового running-config
+	// (полевой замер волны-5: 19406 байт / 692 строк; текст ошибки ~196
+	// байт / 2-3 строки). Форма порога: «≥100 строк ИЛИ ≥1 ndm-секция» —
+	// OR-форма защищает легитимные мини-конфиги от ложного отказа
+	// (безмостовой one-liner тест-фикстуры, минималистичная прошивка),
+	// текст ошибки валит ОБЕ ноги. Остаточный риск: клип здорового конфига
+	// до секционной строки гвард не ловит (клип = транспортная аномалия,
+	// канон ptyRun + поле-проба волны-5: A/B байт-идентичны).
+	ndmMinConfigLines = 100
+)
+
+var (
+	ndmcGuardErrRE = regexp.MustCompile(ndmcGuardErrorSig)
+	ndmSectionRE   = regexp.MustCompile(ndmSectionSig)
+	ndmcRCLineRE   = regexp.MustCompile(`^NDMC_RC=[0-9]+$`)
+)
+
+// validNDMSample — контент-гвард образца show-вывода (ВХОД уже StripANSI).
+// Валиден = (а) есть хвостовая маркер-строка NDMC_RC=<цифры> (последняя
+// побеждает — echo прикладывается последним, спуфинг из тела отстаёт),
+// (б) rc == 0, (в) нет сигнатуры ошибки ndmc, (г) порог конфига:
+// ≥ndmMinConfigLines содержательных строк ИЛИ ≥1 ndm-секция.
+func validNDMSample(stripped string) bool {
+	lines := strings.Split(stripped, "\n")
+	rc := ""
+	content := 0
+	sections := 0
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if ndmcRCLineRE.MatchString(t) {
+			rc = strings.TrimPrefix(t, ndmcRCMarker) // последняя маркер-строка
+			continue
+		}
+		content++
+		if ndmSectionRE.MatchString(t) {
+			sections++
+		}
+	}
+	if rc == "" {
+		return false // маркера нет — образец недоверенный (чей-то текст без rc)
+	}
+	if rc != "0" {
+		return false // show отклонён ndm — текст ошибки образцом не служит
+	}
+	if ndmcGuardErrRE.MatchString(stripped) {
+		return false // сигнатура ошибки при лживом rc=0 (нормализующий посредник)
+	}
+	return content >= ndmMinConfigLines || sections >= 1
+}
+
+// readStateValidatedRetrying — readStateRetrying с контент-гвардом: команда
+// дополняется `; echo "NDMC_RC=$?"` (exit-код ndmc прикладывается той же
+// инвокацией), пустой вывод, ошибка ssh ИЛИ невалидный по гварду образец =
+// провал попытки (тот же ретрай 2s/4s). Возвращает сырой вывод (гвард
+// валидировал StripANSI-форму; вызывающий стрипает сам — канон вызова).
+func readStateValidatedRetrying(fetch func(string) (string, error), cmd string) (string, bool) {
+	marked := cmd + `; echo "` + ndmcRCMarker + `$?"`
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+		out, err := fetch(marked)
+		if err != nil || !validNDMSample(policy.StripANSI(out)) {
+			continue
+		}
+		return out, true
+	}
+	return "", false
+}
+
+// readStateValidated — чтение show-состояния с контент-гвардом (см. блок
+// выше): текст ошибки ndmc, образец без маркера и «конфиг» без секций
+// громко валят стадию, а не грепаются до нуля.
+func (r *Runner) readStateValidated(cmd string) (string, bool) {
+	return readStateValidatedRetrying(r.ssh.ptyRun, cmd)
+}
+
 // DNSHosts — декларативная стадия: считает дельту по живому running-config и
 // исполняет ТОЛЬКО недостающие bind-вербы, затем один save (если было что
 // писать). Вызывается сразу после Policies().

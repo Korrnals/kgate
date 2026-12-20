@@ -375,7 +375,7 @@ func TestDestroyWiring_BarriersAndBridgeSweep(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\n", nil // осиротевший мост
+			return "ip name-server 192.168.1.1:5354\nNDMC_RC=0\n", nil // осиротевший мост + rc-маркер (контент-гвард волны-6/7)
 		}
 		return "", nil
 	}}
@@ -453,9 +453,10 @@ dns:
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			// безмостовый конфиг (не пустой: пустой = провал попытки readState
-			// с бэкоффом 6с — свипу хватает «мостов нет»)
-			return "ip route 0.0.0.0/0 ISP\n", nil
+			// безмостовый конфиг (не пустой и с rc-маркером: пустой/без
+			// маркера = провал попытки readStateValidated с бэкоффом 6с —
+			// свипу хватает «мостов нет»)
+			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
 		}
 		return "", nil
 	}}
@@ -498,9 +499,9 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\x1b[K\n", nil
+			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\n", nil
+			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
 		}
 		return "", nil
 	}}
@@ -537,9 +538,9 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server fd00::1:5354\n", nil
+			return "ip name-server fd00::1:5354\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\n", nil
+			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
 		}
 		return "", nil
 	}}
@@ -569,8 +570,11 @@ func TestDestroyWiring_BlindSweepFailLoud(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
-		case script == `ndmc -c "show running-config"`:
-			return "", errTestSSH{} // нечитаемый running-config: 3 попытки
+		case strings.Contains(script, "show running-config"):
+			// нечитаемый running-config: 3 попытки у КАЖДОГО потребителя
+			// (матч по Contains: команды несут хвост `; echo "NDMC_RC=$?"`
+			// контент-гварда волны-6/7)
+			return "", errTestSSH{}
 		}
 		return "", nil
 	}}
@@ -578,6 +582,15 @@ func TestDestroyWiring_BlindSweepFailLoud(t *testing.T) {
 	out := captureStdout(t, r.Destroy)
 	if !strings.Contains(out, "слепой свип мостов запрещён") {
 		t.Fatalf("нет громкой строки fail-loud:\n%s", out)
+	}
+	// волна-6/7 P2 (зеркальная нога cleanliness-гейта, по образцу свипа):
+	// тот же нечитаемый RC валит и гейт громкой строкой — гейт НЕ рендерится
+	// (никакого leftover= в скриптах), failures растут
+	if !strings.Contains(out, "слепой cleanliness-гейт запрещён") {
+		t.Fatalf("гейт не отработал громкой строкой по нечитаемому running-config:\n%s", out)
+	}
+	if strings.Contains(strings.Join(tr.scripts, "\n"), "leftover=") {
+		t.Fatalf("гейт отрендерился по нечитаемому running-config:\n%s", strings.Join(tr.scripts, "\n"))
 	}
 	if r.Failures() == 0 {
 		t.Fatal("нечитаемый running-config обязан красить destroy (failures=0)")
@@ -604,9 +617,9 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\x1b[K\n", nil
+			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\n", nil
+			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
 		}
 		return "", nil
 	}}
@@ -697,7 +710,7 @@ func TestDestroyWiring_MixedSweepSkippedAdvisory(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\nip name-server fd00::1:5354\n", nil
+			return "ip name-server 192.168.1.1:5354\nip name-server fd00::1:5354\nNDMC_RC=0\n", nil
 		}
 		return "", nil
 	}}
