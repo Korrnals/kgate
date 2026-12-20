@@ -72,29 +72,26 @@ func DNSHostsPlan(runCfg string, want map[string]string) []dnsVerb {
 	return plan
 }
 
-// dnsFqdnRE — ndm-безопасная форма fqdn (беллист; ПОЛНЫЙ БЛИЗНЕЦ
-// model.dnsFqdnRE — она не экспортирована; при расхождении чинить ОБА в одном
-// коммите, дисциплина как у парсера running-config). Destroy-путь НЕ зовёт
-// Config.Validate (model.Load не валидирует; Validate живёт в serve и
-// apply-стадиях) — барьер на билдере unbind-скрипта последняя линия против
-// инъекции из декларации dns.hosts в root-sh (каскад волна-2 P2: fqdn с
-// $/бэктиком/кавычкой в ДВОЙНЫХ кавычках верба = command substitution от
-// root).
-var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
-
-// ndmVerbTokenOK — ndm/sh-безопасный токен destroy-вербов (класс
-// model.ndmUnsafeName, она не экспортирована; тот же charset-барьер, что
-// daemon.ndmSegTokenOK): пустое или любой sh-живой символ — отказ.
-func ndmVerbTokenOK(s string) bool {
-	return s != "" && !strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
-}
+// Барьеры билдеров unbind-скриптов — канонические обёртки model (каскад
+// волна-3, дрейф-класс): fqdn — model.DNSFqdnOK (беллист доменной формы),
+// токен — model.NdmVerbTokenOK (ndm/sh-чарсет). История: до волны-3 здесь
+// жили байт-близнецы (локальные dnsFqdnRE/ndmVerbTokenOK) с дисциплиной
+// «при расхождении чинить ОБА в одном коммите» — комментарий сохранён как
+// история; теперь единственный источник — model, twin-тест
+// TestTwinBarriers_ModelVsDeploy пинит совпадение вердиктов механически.
+// Destroy-путь НЕ зовёт Config.Validate (model.Load не валидирует; полный
+// Config.Validate — только serve-стадия, apply несёт секционные валидаторы
+// DNS/Policies.Validate + bridge-host fail-loud) — барьер на билдере
+// unbind-скрипта последняя линия против инъекции из декларации
+// dns.hosts в root-sh (каскад волна-2 P2: fqdn с $/бэктиком/кавычкой в
+// ДВОЙНЫХ кавычках верба = command substitution от root).
 
 // dnsUpstreamVerbSafe — server upstream'а проходит ndm/sh-барьер. SNI/SPKI/
 // format в no-верб НЕ рендерятся (model.RemoveVerb несёт только server и
 // port-литерал) — барьер только на server; при расширении RemoveVerb новыми
 // токенами барьер расширяется тем же коммитом.
 func dnsUpstreamVerbSafe(up model.DNSUpstream) bool {
-	return ndmVerbTokenOK(up.Server)
+	return model.NdmVerbTokenOK(up.Server)
 }
 
 // dnsUnbindScript рендерит destroy-скрипт: снимает РОВНО декларированные
@@ -111,7 +108,7 @@ func dnsUnbindScript(hosts map[string]string) string {
 	}
 	sort.Strings(fqdns)
 	for i, f := range fqdns {
-		if !dnsFqdnRE.MatchString(f) {
+		if !model.DNSFqdnOK(f) {
 			fmt.Fprintf(&b, "echo \"UNSAFE-SKIP dns-hosts: fqdn #%d вне беллиста доменной формы — верб снятия пропущен\"\n", i+1)
 			continue
 		}

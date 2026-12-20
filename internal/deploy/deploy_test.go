@@ -1,6 +1,8 @@
 package deploy
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -291,6 +293,10 @@ func TestDNSUpstreamsUnbindScript_InvalidServerSkippedLoud(t *testing.T) {
 // (parseUpstreamIDs) находит ВСЕ :5354-записи running-config независимо от
 // декларации; легаси-апстрим (голый IPv4) и чужие порты — не мосты; токен с
 // sh-живыми символами за барьер не проходит.
+// Каскад волна-3 (QA г + security): trailing-comment и indented формы
+// находятся; v6-литералы ([::1], fd00::1) — кандидаты :5354, но форма хоста
+// вне барьера → skip с ПОДСЧЁТОМ (сканер молчит, destroy-стадия кричит
+// громкой строкой, cleanliness-гейт красит остаток).
 func TestScanBridgeHosts(t *testing.T) {
 	rc := strings.Join([]string{
 		"ip name-server 192.168.1.1:5354",  // мост
@@ -299,19 +305,38 @@ func TestScanBridgeHosts(t *testing.T) {
 		"dns-proxy tls upstream one.one.one.one 853",
 		"ip route 0.0.0.0/0 ISP",
 	}, "\n")
-	if got := scanBridgeHosts(rc); len(got) != 1 || got[0] != "192.168.1.1" {
-		t.Fatalf("свип: got %v, want [192.168.1.1]", got)
+	got, skipped := scanBridgeHosts(rc)
+	if len(got) != 1 || got[0] != "192.168.1.1" || skipped != 0 {
+		t.Fatalf("свип: got %v skipped=%d, want [192.168.1.1] skipped=0", got, skipped)
 	}
 	// несколько мостов (смена host между деплоями без cleanup) — все, отсортированно
-	multi := scanBridgeHosts("ip name-server 192.168.1.2:5354\nip name-server 192.168.1.1:5354\n")
+	multi, _ := scanBridgeHosts("ip name-server 192.168.1.2:5354\nip name-server 192.168.1.1:5354\n")
 	if len(multi) != 2 || multi[0] != "192.168.1.1" || multi[1] != "192.168.1.2" {
 		t.Fatalf("мульти-свип: %v", multi)
 	}
-	if got := scanBridgeHosts("ip name-server evil';x:5354\n"); len(got) != 0 {
-		t.Fatalf("инъекция из running-config прошла барьер: %v", got)
+	evil, skipped := scanBridgeHosts("ip name-server evil';x:5354\n")
+	if len(evil) != 0 || skipped != 1 {
+		t.Fatalf("инъекция из running-config: hosts=%v skipped=%d, хочу []/1", evil, skipped)
 	}
-	if got := scanBridgeHosts(""); len(got) != 0 {
+	if got, _ := scanBridgeHosts(""); len(got) != 0 {
 		t.Fatalf("пустой running-config дал хосты: %v", got)
+	}
+	// trailing-comment и indented формы записи парсятся (Fields по TrimSpace)
+	// — ручная чужая запись моста не ускользает от свипа из-за формы строки
+	commented, _ := scanBridgeHosts(strings.Join([]string{
+		"  ip name-server 10.0.0.8:5354   # ручной мост, чужая запись",
+		"\tip name-server 10.0.0.9:5354",
+	}, "\n"))
+	if len(commented) != 2 || commented[0] != "10.0.0.8" || commented[1] != "10.0.0.9" {
+		t.Fatalf("comment/indent формы потеряны: %v", commented)
+	}
+	// v6-формы: skip без рендера, кандидаты посчитаны (свип v4 не меняется)
+	v6, v6skipped := scanBridgeHosts(strings.Join([]string{
+		"ip name-server fd00::1:5354",
+		"ip name-server [::1]:5354",
+	}, "\n"))
+	if len(v6) != 0 || v6skipped != 2 {
+		t.Fatalf("v6-кандидаты: hosts=%v skipped=%d, хочу []/2", v6, v6skipped)
 	}
 }
 
@@ -324,8 +349,9 @@ func TestDNSBridgeSweepScript(t *testing.T) {
 	}
 }
 
-// Каскад волна-2 P2b: wiring destroy-уровня (путь main.go load() → New →
-// Destroy; прежние пины звали билдеры напрямую). Испорченная декларация
+// Каскад волна-2 P2b: wiring destroy-уровня (Config строится НАПРЯМУЮ —
+// load-нога покрыта отдельным TestDestroyWiring_YamlLegLoadNewDestroy,
+// волна-3). Испорченная декларация
 // (evil fqdn, evil server, host невалиден) + чужой мост в running-config:
 // барьеры билдеров держат ВЕСЬ журнал скриптов, осиротевший мост снимается
 // структурно независимо от декларации, громкие маркеры доезжают до скриптов
@@ -385,5 +411,169 @@ func TestDestroyWiring_BarriersAndBridgeSweep(t *testing.T) {
 	// структурный свип: чужой мост снят при невалидной декларации
 	if !strings.Contains(joined, `ndmc -c 'no ip name-server 192.168.1.1:5354'`) {
 		t.Fatalf("осиротевший мост не снят структурно:\n%s", joined)
+	}
+}
+
+// Волна-3 (docs F2 + security F2): wiring-тест досылает yaml-ногу — полный
+// путь yaml-файла → model.Load → New → Destroy с evil-токенами В YAML
+// (комментарий теста волны-2 заявлял «load() → New → Destroy», а строил
+// Config напрямую; CHANGELOG говорит тем же языком — теперь это честно).
+// model.Load НЕ валидирует (только дефолты) — evil-токены доходят до
+// барьеров билдеров, и те обязаны держать весь журнал скриптов.
+func TestDestroyWiring_YamlLegLoadNewDestroy(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "kgate.yaml")
+	yamlSrc := `host: router.local
+server_ip: 192.0.2.10
+dns:
+  hosts:
+    "good.abyss.lab": "192.168.1.10"
+    "$(touch /tmp/pwn)": "192.168.1.11"
+  upstreams:
+    - server: "1.1.1.1"
+      proto: dot
+    - server: "8.8.8.8'; reboot'"
+      proto: udp
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := model.Load(yamlPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Load не валидирует — evil-токены дошли до барьеров (пин честности пути)
+	if c.DNS.Hosts["$(touch /tmp/pwn)"] != "192.168.1.11" {
+		t.Fatalf("evil fqdn не дочитался из yaml: %v", c.DNS.Hosts)
+	}
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			// безмостовый конфиг (не пустой: пустой = провал попытки readState
+			// с бэкоффом 6с — свипу хватает «мостов нет»)
+			return "ip route 0.0.0.0/0 ISP\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	captureStdout(t, r.Destroy)
+
+	joined := strings.Join(tr.scripts, "\n")
+	for _, evil := range []string{"touch /tmp/pwn", "8.8.8.8'", "reboot'"} {
+		if strings.Contains(joined, evil) {
+			t.Fatalf("yaml-токен %q протёк в destroy-скрипты:\n%s", evil, joined)
+		}
+	}
+	if !strings.Contains(joined, `ndmc -c "no ip host good.abyss.lab"`) ||
+		!strings.Contains(joined, `ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'`) {
+		t.Fatalf("валидные unbind-вербы потеряны:\n%s", joined)
+	}
+	if got := strings.Count(joined, "UNSAFE-SKIP"); got < 2 {
+		t.Fatalf("громких skip-строк %d, хочу ≥ 2 (evil fqdn + evil server):\n%s", got, joined)
+	}
+}
+
+// Волна-3 (design): cleanliness-гейт :5354. Свип снял v4-мост → гейт внизу
+// встречает чистый конфиг (grep дал бы 0); счётчик name-server35 в гейте
+// пинится тремя строками. v6-форма (`ip name-server fd00::1:5354`) свипом НЕ
+// снимается (форма хоста вне барьера; достижимость ndm-формы —
+// [unverified-hypothesis]): декларационного верба на неё нет, свип-стадия
+// кричит громкой строкой «N candidate … не свипается», «мостов нет» НЕ
+// печатается, а гейт на таком остатке красит (grep дал бы 1 → step ✗).
+func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local"
+	c.ServerIP = "192.0.2.10"
+
+	// 1) v4-мост снят свипом; гейт несёт счётчик :5354
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			return "ip name-server 192.168.1.1:5354\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	captureStdout(t, r.Destroy)
+	joined := strings.Join(tr.scripts, "\n")
+	if !strings.Contains(joined, `ndmc -c 'no ip name-server 192.168.1.1:5354'`) {
+		t.Fatalf("v4-мост не снят свипом:\n%s", joined)
+	}
+	gate := ""
+	for _, s := range tr.scripts {
+		if strings.Contains(s, "leftover=") {
+			gate = s
+		}
+	}
+	for _, want := range []string{
+		`NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354" || true)`,
+		`echo "leftover=$LEFT pins=$PINS name-server35=$NS35"`,
+		`test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`,
+	} {
+		if gate == "" || !strings.Contains(gate, want) {
+			t.Fatalf("в cleanliness-гейте нет %q:\n%s", want, gate)
+		}
+	}
+
+	// 2) v6-остаток: свип скипнулся — громкая строка вместо «мостов нет»,
+	// верба снятия на v6-форму нет
+	r2 := New(c, false)
+	tr2 := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			return "ip name-server fd00::1:5354\n", nil
+		}
+		return "", nil
+	}}
+	r2.ssh = tr2
+	out := captureStdout(t, r2.Destroy)
+	joined2 := strings.Join(tr2.scripts, "\n")
+	if !strings.Contains(out, "candidate :5354-записей не свипается") {
+		t.Fatalf("нет громкой строки о нессипанных :5354-кандидатах:\n%s", out)
+	}
+	if strings.Contains(out, "записей-мостов dns-in в running-config нет") {
+		t.Fatalf("«мостов нет» напечатано при живых кандидатах:\n%s", out)
+	}
+	if strings.Contains(joined2, "no ip name-server fd00") {
+		t.Fatalf("v6-форма отрендерилась в верб вопреки барьеру:\n%s", joined2)
+	}
+}
+
+// Волна-3 (QA б): свип fail-loud — running-config нечитается за 3 попытки
+// (транспорт отвечает ошибкой) → failures растут, громкая строка «слепой свип
+// запрещён», вербов свипа нет (destroy не продолжает вслепую).
+func TestDestroyWiring_BlindSweepFailLoud(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local"
+	c.ServerIP = "192.0.2.10"
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case script == `ndmc -c "show running-config"`:
+			return "", errTestSSH{} // нечитаемый running-config: 3 попытки
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	out := captureStdout(t, r.Destroy)
+	if !strings.Contains(out, "слепой свип мостов запрещён") {
+		t.Fatalf("нет громкой строки fail-loud:\n%s", out)
+	}
+	if r.Failures() == 0 {
+		t.Fatal("нечитаемый running-config обязан красить destroy (failures=0)")
+	}
+	joined := strings.Join(tr.scripts, "\n")
+	if strings.Contains(joined, "structural dns-in bridge sweep") {
+		t.Fatalf("свип отработал по нечитаемому running-config:\n%s", joined)
 	}
 }

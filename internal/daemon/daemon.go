@@ -1387,7 +1387,7 @@ type Status struct {
 	DNS string `json:"dns"`
 	// Failover — тикет 4697e8f6 (ночной инцидент 20.12): состояние фейловера
 	// hy2-входа видно в статусе, не только в логе. Словарь (5 значений,
-	// entry_failover.go failoverStatusField / docs/admin/
+	// entry_failover.go failoverStatusField / docs/api/
 	// endpoints-status-verify.md): off (tun.entry_failover пуст) | off:
 	// single (один вход — инертно: свитч сам в себя вырожден) | hy2-out
 	// (канонический тег, проблем нет) | remap: <тег> (канонический outbound

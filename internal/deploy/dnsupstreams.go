@@ -70,12 +70,21 @@ func parseUpstreamIDs(runCfg string) []string {
 // его udp-server — голый IPv4 без порта (порт-форма у udp только у моста,
 // порт 5354 зарезервирован стеком; чужая РУЧНАЯ name-server-запись на :5354
 // будет снята — порт принадлежит мосту). Токен из running-config в sh-верб
-// рендерится только после ndmVerbTokenOK и без двоеточий в host-части —
+// рендерится только после model.NdmVerbTokenOK и без двоеточий в host-части —
 // defense-in-depth поверх доверия к рендеру ndm. Порядок — сортированный,
 // дубликаты схлопнуты (детерминизм destroy-скрипта).
-func scanBridgeHosts(runCfg string) []string {
+//
+// Возврат: (hosts, skipped). Кандидаты :5354 (последний `:` — порт-сплит)
+// считаются ДО барьера; skipped = кандидаты, ушедшие в skip из-за барьера.
+// IPv6-форма хоста (двоеточие в host-части) skip-ается МОЛЧА — ndm-форма
+// достижимости v6-записи не подтверждена ([unverified-hypothesis]), свип
+// v4-формы не меняется; чтобы это не стало немым окном, destroy-стадия при
+// «кандидаты были, все в skip» кричит громкой строкой (и cleanliness-гейт
+// :5354 внизу всё равно красит остаток).
+func scanBridgeHosts(runCfg string) ([]string, int) {
 	var hosts []string
 	seen := map[string]bool{}
+	skipped := 0
 	for _, id := range parseUpstreamIDs(runCfg) {
 		rest := strings.TrimPrefix(id, "udp:")
 		if rest == id {
@@ -89,8 +98,9 @@ func scanBridgeHosts(runCfg string) []string {
 		if port != strconv.Itoa(model.DNSInboundPort) {
 			continue
 		}
-		if !ndmVerbTokenOK(host) || strings.Contains(host, ":") {
-			continue // барьер: токен с sh-живыми символами/двоеточиями не рендерится
+		if !model.NdmVerbTokenOK(host) || strings.Contains(host, ":") {
+			skipped++ // барьер: токен с sh-живыми символами/двоеточиями не рендерится
+			continue
 		}
 		if !seen[host] {
 			seen[host] = true
@@ -98,7 +108,7 @@ func scanBridgeHosts(runCfg string) []string {
 		}
 	}
 	sort.Strings(hosts)
-	return hosts
+	return hosts, skipped
 }
 
 // dnsBridgeSweepScript — destroy-скрипт структурного снятия мостов:

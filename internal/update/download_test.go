@@ -470,6 +470,49 @@ func TestRequestRange_SpanOverflow_MisalignedRestart(t *testing.T) {
 	}
 }
 
+// --- end<have (волна-3 QA в), unit: 206 объявил спан, ЗАКАНЧИВАЮЩИЙСЯ ДО
+// нашего offset (`bytes 0-<have-2>` при have>0) — misaligned-ветка: тело не
+// потребляется, файл не тронут, off=0 (рестарт с нуля на следующей попытке).
+// До пина удаление guard'а end<have не ломало ни один тест.
+func TestRequestRange_EndBelowHave_MisalignedRestart(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-30/*") // end=30 < have=32
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[:1024]) // rogue body, never consumed by the client
+	}))
+	defer srv.Close()
+
+	have := int64(32)
+	dst := filepath.Join(t.TempDir(), "end-below-have.bin")
+	prefix := content[:have]
+	if err := os.WriteFile(dst, prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	off, err := requestRange(context.Background(), srv.Client(), srv.URL, dst, have, nil)
+	if err == nil {
+		t.Fatal("Content-Range с end<have должен дать ошибку")
+	}
+	if off != 0 {
+		t.Fatalf("end<have ветка обязана вернуть off=0, получила %d", off)
+	}
+	if !retryable(err) {
+		t.Fatalf("end<have ответ должен быть retryable (рестарт с нуля): %v", err)
+	}
+	if !strings.Contains(err.Error(), "рестарт с нуля") {
+		t.Fatalf("ошибка не из misaligned-ветки: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, prefix) {
+		t.Fatalf("файл изменён end<have веткой: %d байт вместо %d", len(got), len(prefix))
+	}
+}
+
 // --- over-delivery (микро-волна-2 п.3), unit: 206 объявил спан N, тело
 // доставило N+K чистым EOF — излишек НЕ доверенный: файл обрезается до
 // have+span, попытка сгорает (retryable), возвращённый offset = have+span
@@ -1039,6 +1082,10 @@ func TestParseContentRange(t *testing.T) {
 		// mirror-сервер с end=MaxInt64: парсер обязан принять (guard от
 		// переполнения span = end-have+1 живёт в requestRange, не здесь)
 		{"bytes 0-9223372036854775807/*", 0, math.MaxInt64, -1, true},
+		// инвертированный спан (end<start): парсер СИНТАКСИЧЕСКИЙ — принимает,
+		// семантический guard end<have в requestRange отвечает misaligned
+		// (волна-3 QA в: до пина удаление guard'а не ломало ни один тест)
+		{"bytes 10-5/*", 10, 5, -1, true},
 		{"bytes 51200-199999/200000", 51200, 199999, 200000, true},
 		{"bytes 51200/200000", 0, 0, 0, false},
 		{"garbage", 0, 0, 0, false},

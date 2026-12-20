@@ -843,13 +843,15 @@ echo "pins removed"`
 	// tls/https — тот же структурный близнец, no-форма идемпотентна
 	if len(r.c.DNS.Upstreams) > 0 {
 		// destroy читает декларацию БЕЗ Config.Validate (model.Load не
-		// валидирует; Validate зовётся только в serve и apply-стадиях) —
-		// барьер инъекции стоит НА БИЛДЕРАХ unbind-скриптов (dnshosts.go):
-		// fqdn — беллист dnsFqdnRE, upstream-server — ndmVerbTokenOK,
-		// невалидный host рвёт quoting sh (каскад security P2) и потому
-		// мост-верб на нём пропускается с громкой echo-строкой (не тихо).
-		// Осиротевший мост (host валиден на apply, испорчен позже) снимает
-		// структурный свип ШАГОМ НИЖЕ — независимо от декларации.
+		// валидирует; полный Config.Validate — только serve-стадия, apply
+		// несёт секционные валидаторы DNS/Policies.Validate + bridge-host
+		// fail-loud) — барьер инъекции стоит НА БИЛДЕРАХ unbind-скриптов
+		// (dnshosts.go): fqdn — беллист model.DNSFqdnOK, upstream-server —
+		// model.NdmVerbTokenOK, невалидный host рвёт quoting sh (каскад
+		// security P2) и потому мост-верб на нём пропускается с громкой
+		// echo-строкой (не тихо). Осиротевший мост (host валиден на apply,
+		// испорчен позже) снимает структурный свип ШАГОМ НИЖЕ — независимо
+		// от декларации.
 		bridgeHost, err := r.c.DNSBridgeHost()
 		if err != nil {
 			bridgeHost = ""
@@ -860,13 +862,17 @@ echo "pins removed"`
 	// при валидном host и испорченный в декларации ПОСЛЕ apply, декларационным
 	// вербом не снимается — свип читает running-config каноническим парсером
 	// (scanBridgeHosts → parseUpstreamIDs) и снимает ВСЕ :5354-записи
-	// независимо от декларации; cleanliness-гейт их не грепает, без свипа
-	// destroy отчитался бы чистым при живом осиротевшем мосте на LAN
+	// независимо от декларации; cleanliness-гейт :5354 внизу красит остаток.
+	// «Кандидаты были — все ушли в skip» (форма хоста вне барьера, напр.
+	// v6-литерал) кричит громко (каскад волна-3 security): молча отчитаться
+	// «мостов нет» нельзя
 	fmt.Println("→ destroy: структурный свип мостов dns-in")
 	if rc, ok := r.readState(`ndmc -c "show running-config"`); !ok {
 		r.failures++
 		fmt.Printf("  %s running-config не читается за 3 попытки — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
-	} else if hosts := scanBridgeHosts(policy.StripANSI(rc)); len(hosts) == 0 {
+	} else if hosts, skipped := scanBridgeHosts(policy.StripANSI(rc)); len(hosts) == 0 && skipped > 0 {
+		fmt.Printf("  %s %d candidate :5354-записей не свипается (форма хоста вне барьера) — проверь руками: ndmc -c \"show running-config\" | grep 5354\n", r.mark(false), skipped)
+	} else if len(hosts) == 0 {
 		fmt.Printf("  %s записей-мостов dns-in в running-config нет\n", r.mark(true))
 	} else {
 		r.step(fmt.Sprintf("структурное снятие мостов dns-in: %s", strings.Join(hosts, ", ")), dnsBridgeSweepScript(hosts))
@@ -897,8 +903,12 @@ echo "ndm objects removed"`)
 	r.step("system configuration save (фиксация удаления)", `ndmc -c "system configuration save" && echo saved`)
 
 	fmt.Println("→ destroy: контроль чистоты")
-	// скрипт сам валидирует счётчик (test -eq 0): при остатках step поставит ✗
-	// и напечатает leftover=N с отступом
+	// скрипт сам валидирует счётчики (test -eq 0): при остатках step поставит ✗
+	// и напечатает leftover=N с отступом. name-server35 — cleanliness-гейт
+	// мостов dns-in (каскад волна-3 design): осиротевший мост, который свип
+	// НЕ снял (форма хоста вне барьера, свип скипнулся, v6-форма), красит
+	// destroy здесь — остаток `name-server <host>:5354` в running-config
+	// недопустим, порт принадлежит мосту
 	r.step("следы kgate в running-config (ожидаем 0)", `command -v ndmc >/dev/null || { echo "ndmc not found"; exit 1; }
 RC=$(ndmc -c "show running-config" 2>&1) || { echo "ndmc query FAILED"; exit 1; }
 [ -n "$RC" ] || { echo "running-config query EMPTY — blind gate запрещён"; exit 1; }
@@ -906,7 +916,8 @@ RQ=$(ndmc -c "show ip route" 2>&1) || { echo "ip route query FAILED"; exit 1; }
 [ -n "$RQ" ] || { echo "ip route query EMPTY — blind gate запрещён"; exit 1; }
 LEFT=$(printf '%s\n' "$RC" | grep -cE "Proxy0|VPN-TV|VPN-Laptops-Phones|DIRECT-NOVPN|(^|[[:space:]])policy VPN([[:space:]]|$)|(^|[[:space:]])policy NO-VPN([[:space:]]|$)" || true)
 PINS=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32 .*ISP" || true)
-echo "leftover=$LEFT pins=$PINS"
-test "$LEFT" -eq 0 -a "$PINS" -eq 0`)
+NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354" || true)
+echo "leftover=$LEFT pins=$PINS name-server35=$NS35"
+test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`)
 	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
 }

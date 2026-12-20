@@ -473,12 +473,23 @@ func (d *Daemon) entryProbeEndpointList() []string {
 // тег образует чистый dot-сегмент только когда сам тег — «..»/«.» (слэши и
 // «../» ВНУТРИ тега уходят в %2F, т.е. остаются ВНУТРИ одного URL-сегмента —
 // безопасно и отправляется). Такой тег — локальный infra-отказ без
-// HTTP-вызова; возвращает ("" , причина).
+// HTTP-вызова; возвращает ("" , причина). Второй барьер (волна-3) — теги,
+// чья %-декодированная форма «.»/«..» («%2e»/«%2e%2e»): однократное
+// декодирование сегмента нормализующим посредником вернёт dot-сегмент.
 func probeDelayURL(ep, tag string) (string, string) {
 	esc := url.PathEscape(tag)
 	if esc == ".." || esc == "." {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
 			" — dot-сегмент пути, проба не отправляется (fail-closed)"
+	}
+	// %-decode харден (каскад волна-3 quality): тег, чья %-декодированная
+	// форма — «.»/«..» (буквально «%2e»/«%2e%2e»: PathEscape экранирует % в
+	// %25, но однократное декодирование сегмента нормализующим посредником
+	// возвращает dot-сегмент — тот же класс, что выше). Fail-closed так же —
+	// локальный infra-отказ без HTTP-вызова.
+	if u, err := url.PathUnescape(tag); err == nil && (u == "." || u == "..") {
+		return "", "probe: тег outbound " + truncateForLog(tag) +
+			" декодируется в dot-сегмент пути (%2e-форма), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
@@ -677,6 +688,10 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			// возврата канона уходил без advisory; семантика выровнена с
 			// blocked/remap: log-once per эпизод)
 			fo.clearWarn("remap-ring")
+			// cfg-read пере-вооружается на успехе чтения (каскад волна-3
+			// design: ключ без clearWarn — второй эпизод нечитаемого конфига
+			// после восстановления уходил без advisory)
+			fo.clearWarn("cfg-read")
 			d.setFoNote("")
 			return ob.Server, true
 		}
@@ -704,6 +719,9 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
 		}
 		fo.effTag = ob.Tag
+		// успех чтения живого конфига — cfg-read advisory пере-вооружён
+		// (симметрия с канон-веткой выше, каскад волна-3 design)
+		fo.clearWarn("cfg-read")
 		return ob.Server, true
 	default:
 		names := make([]string, 0, len(cands))
