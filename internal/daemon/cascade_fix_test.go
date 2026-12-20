@@ -1194,6 +1194,31 @@ func TestGoldenConfig_RealSingBoxCheck(t *testing.T) {
 	}
 }
 
+// TestGoldenConfig_DetourMatrix_RealSingBoxCheck — sibling под тем же env-
+// гейтом KGATE_SINGBOX_BIN: волна DevWave-20.12 внесла в генерат два шипа —
+// выделенную relay-гранулу в голове матрицы и dns-in на LAN-хосте (мост
+// ndnproxy). По отдельности golden-пробы их не покрывали (сегменты без
+// detour / detour без сегментов) — здесь оба валидируются реальным check'ом
+// ОДНОЙ конфигурацией (одна доп. инвокация бинарa).
+func TestGoldenConfig_DetourMatrix_RealSingBoxCheck(t *testing.T) {
+	bin := os.Getenv("KGATE_SINGBOX_BIN")
+	if bin == "" {
+		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
+	}
+	out, err := buildTunSingBoxConfigFull(testSkeleton(t), []tunSegmentInput{baseSeg()}, detourUps(), tunMTU, testBridgeHost)
+	if err != nil {
+		t.Fatalf("генерация detour+матрица: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, out, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := sh(shQuote(bin) + " check -c " + shQuote(path))
+	if strings.HasPrefix(check, "ERR(") {
+		t.Fatalf("detour+матрица (relay-гранула + dns-in на %s) отвергнуты sing-box check: %s", testBridgeHost, check)
+	}
+}
+
 // ---- P2-7 (Code-F4): restore снимает OUTPUT-правило по РЕАЛЬНОМУ listen-порту ----
 
 func TestDNSDirectIptablesScript_CustomListenPort(t *testing.T) {

@@ -519,13 +519,15 @@ func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
 	var lastErr error
 	// тег пробы = фактический тег живого конфига (entryResolveOutbound:
 	// ремап при переименовании merge-ом); "" = канон (прямые вызовы entryProbe
-	// в тестах без предшествующего резолва)
+	// в тестах без предшествующего резолва). Тег из ЖИВОГО конфига — при
+	// ремапе произвольный тег подписки: PathEscape обязателен (каскад
+	// DevWave-20.12 P2: пробел/слэш/? в теге ломали URL-путь пробы).
 	tag := fo.effTag
 	if tag == "" {
 		tag = entryProbeOutbound
 	}
 	for _, ep := range order {
-		target := ep + "/proxies/" + tag + "/delay?timeout=" +
+		target := ep + "/proxies/" + url.PathEscape(tag) + "/delay?timeout=" +
 			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
 		status, b, err := get(target, timeout)
 		if err != nil {
@@ -699,10 +701,17 @@ func (d *Daemon) foNoteSnapshot() string {
 }
 
 // failoverStatusField — словарь Status.Failover: off (фича выключена
-// декларацией) | hy2-out (канон, проблем нет) | remap: <тег> | blocked: <причина>.
+// декларацией) | off: single (один вход — фича инертна: свитч сам в себя
+// вырожден, тик выходит на WARN «single» до резолва; канон «hy2-out» лгал бы
+// о здоровье) | hy2-out (канон, проблем нет) | remap: <тег> | blocked:
+// <причина>. Префиксная совместимость словаря: «off: single» читается
+// клиентом словаря как off-класс.
 func (d *Daemon) failoverStatusField() string {
 	if d.cfg == nil || len(d.cfg.Tun.EntryFailover) == 0 {
 		return "off"
+	}
+	if len(d.cfg.Tun.EntryFailover) == 1 {
+		return "off: single"
 	}
 	if note := d.foNoteSnapshot(); note != "" {
 		return note
