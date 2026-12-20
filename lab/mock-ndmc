@@ -16,6 +16,7 @@ LOG="${KGATE_MOCK_LOG:-/tmp/kgate-mock.log}"
 mkdir -p "$STATE"
 POL="$STATE/policies"
 HOT="$STATE/hotspot.txt"
+ROUTES="$STATE/routes"
 # fixture (по design'у): VPN-TV на tv, DIRECT-NOVPN на pc, segment-привязка
 # DIRECT-NOVPN на Bridge2 (SMART, access point — двухсловный ключ!), offline
 # host stale-offline с VPN-Laptops-Phones (привязка переживает offline),
@@ -89,7 +90,34 @@ case "$CMD" in
 		echo "OK"
 		;;
 	*"show ip route")
-		printf '        0.0.0.0/0          -> default via 192.168.1.1 dev eth0\n'
+		# FIELD-FORM render (field probe micro-round-7, healthy router:
+		# table header + bare-IP rows, NOT config-form sections — the
+		# generic config guard used to reject this healthy render).
+		# /32 ISP pin rows come from the shim's routes state (pin verbs
+		# below), so the matrix pin-visibility rows check real state.
+		echo "================================================================================"
+		echo "Destination         Gateway          Interface                        F  Metric"
+		echo "================================================================================"
+		echo "0.0.0.0/0           0.0.0.0          Proxy0                           U  1000"
+		if [ -f "$ROUTES" ]; then
+			while read -r r; do
+				[ -n "$r" ] && printf '%-19s %-16s %-32s U  1000\n' "$r/32" "198.51.100.1" "ISP"
+			done < "$ROUTES"
+		fi
+		;;
+	*"no ip route "*)
+		n=${CMD##*no ip route }
+		n=${n% ISP}
+		grep -vxF "$n" "$ROUTES" > "$ROUTES.tmp" 2>/dev/null
+		[ $? -ne 2 ] && mv "$ROUTES.tmp" "$ROUTES"
+		echo "OK"
+		;;
+	*ip\ route\ *\ ISP)
+		n=${CMD#*ip route }
+		n=${n% ISP}
+		[ -f "$ROUTES" ] || : > "$ROUTES"
+		grep -qxF "$n" "$ROUTES" 2>/dev/null || echo "$n" >> "$ROUTES"
+		echo "OK"
 		;;
 	*) echo "OK" ;;
 esac

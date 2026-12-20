@@ -279,7 +279,7 @@ func (r *Runner) Policies() {
 	rc, ipPolicy, baselineRaw, resultRaw := "", "", "", ""
 	if rc, ipPolicy, baselineRaw, resultRaw, _ = r.readPolicyState(); rc == "" && ipPolicy == "" {
 		r.failures++
-		fmt.Printf("  %s чтение живого состояния (running-config, baseline, deploy.result): не удалось за 3 попытки — транспорт или ndmc перегружены\n", r.mark(false))
+		fmt.Printf("  %s чтение живого состояния (running-config, baseline, deploy.result): не удалось за 3 попытки (2 ретрая, бэкофф 2s/4s) — транспорт или ndmc перегружены\n", r.mark(false))
 		return
 	}
 
@@ -399,6 +399,14 @@ func (r *Runner) Policies() {
 	if r.failures != before {
 		fmt.Printf("  %s применение с отказами — baseline не записан (успешные ключи перепроверятся следующим деплоем)\n", r.warnMark())
 	} else if applied > 0 {
+		// bare readState — остаточный класс (микро-раунд-7 перечисляет все
+		// такие места в dnshosts.go, блок контент-гварда). Известный дефект
+		// poisoned-baseline (кандидат гварда следующего состава): клин на
+		// ЭТОМ пост-чтении → LiveSnapshot пуст → nextBaseline пишет
+		// «absent»-состояние в baseline → writeBaselineIfChanged персистит
+		// отравленный baseline → следующий деплой тихо ревертирует ручное
+		// состояние. (Барьер миграции: стадия выше уже на readStateValidated,
+		// но ЭТО чтение — отдельный заход, вне дельты раунда.)
 		post, ok := r.readState(`ndmc -c "show running-config"`)
 		if !ok {
 			fmt.Printf("  %s пост-чтение running-config не удалось — baseline не записан (следующий деплой перепроверит дрейф)\n", r.warnMark())
@@ -507,19 +515,34 @@ func (r *Runner) writeDeployResult(dr bindings.DeployResult, prev bindings.Deplo
 	r.upload(data, `mkdir -p /opt/etc/kgate && cat > `+resultPath, "запись deploy.result (отказы ndm последнего деплоя)")
 }
 
+// ndmcAckWedgeFailed — клин-осведомлённая нога ack-ов (аддендум W8-quality,
+// микро-раунд-7): в окне клина ndm-core верб/show отдаёт текст «unable to
+// connect … (N retries)» при rc=0 ssh и БЕЗ error[/system failed — прежние
+// сигнатуры ack принимали клин за успех: applied++ зелёная строка → save
+// ack-ился → деплой ЗЕЛЁНЫЙ при ничем не применённых декларациях. Registry
+// тот же, что у контент-гварда show-чтений (ndmcGuardErrorSig, dnshosts.go).
+func ndmcAckWedgeFailed(out string) bool {
+	return ndmcGuardErrRE.MatchString(strings.ToLower(out))
+}
+
 // ndmcVerbFailed — вербальная поверхность отказа: ndmc в tty отдаёт rc=0
 // даже на invalid-вербах, ошибка видна только текстом (error[...], "system
-// failed", "no such command"). Тот же паттерн, что ndmcSaveFailed.
+// failed", "no such command") плюс клин-текст ndm-core (ndmcAckWedgeFailed).
+// Тот же паттерн, что ndmcSaveFailed.
 func ndmcVerbFailed(out string) bool {
 	o := strings.ToLower(out)
-	return strings.Contains(o, "error[") || strings.Contains(o, "system failed") || strings.Contains(o, "no such command")
+	return strings.Contains(o, "error[") || strings.Contains(o, "system failed") ||
+		strings.Contains(o, "no such command") || ndmcAckWedgeFailed(o)
 }
 
 // ndmcSaveFailed — ndmc-сбой может прийти и вербальной поверхностью
-// ("system failed"), не только exit-кодом ssh (та же гигиена, что у демона).
+// ("system failed"), не только exit-кодом ssh, плюс клин-текст ndm-core
+// (в его тексте слова «error» нет — потому отдельная нога; та же гигиена,
+// что у демона).
 func ndmcSaveFailed(out string) bool {
 	o := strings.ToLower(out)
-	return strings.Contains(o, "system failed") || strings.Contains(o, "error")
+	return strings.Contains(o, "system failed") || strings.Contains(o, "error") ||
+		ndmcAckWedgeFailed(o)
 }
 
 // verbReasonLimit — предел причины в рунах (не байтах): байтовая обрезка

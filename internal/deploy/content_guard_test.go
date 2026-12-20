@@ -20,13 +20,45 @@ import (
 // ndm-core 20.12 17:05–17:45): непустой вывод при нулевой ssh-ошибке.
 var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket ", 4) + "(101 retries)\n"
 
-// TestReadStateValidated_ContentGuard — матрица гварда (валидность образца)
-// + обёртка end-to-end: невалидный образец = провал попытки (3 ретрая),
-// команда уходит с хвостом `; echo "NDMC_RC=$?"` (rc той же инвокации).
+// fieldRouteTable — полевой рендер `show ip route` (зонд микро-раунда-7,
+// 20.12 18:06 UTC, здоровое окно, pty-канал): ТАБЛИЧНАЯ форма — шапка
+// «===…=== / Destination Gateway Interface F Metric», данные — bare-IP
+// строки (default через Proxy0, LAN-сети, /32-пины ISP). Публичные адреса
+// ISP владельца заменены на TEST-NET (RFC 5737) с сохранением формы —
+// sha формы (не адресов) фиксируется: 11 строк данных, 0 ndm-секций, 1197Б
+// в поле. Прежние фикстуры «ip route 0.0.0.0/0 ISP» повторяли неверную веру
+// в конфиг-форму RQ — общий гвард по ним отвергал ЗДОРОВЫЙ рендер.
+const fieldRouteTable = "================================================================================\n" +
+	"Destination         Gateway          Interface                        F  Metric\n" +
+	"================================================================================\n" +
+	"0.0.0.0/0           0.0.0.0          Proxy0                           U  1000\n" +
+	"10.42.0.0/24        192.168.1.72     Home                             U  1000\n" +
+	"10.54.1.0/30        0.0.0.0                                           U  1000\n" +
+	"203.0.113.185/32    198.51.100.1     ISP                              U  1000\n" +
+	"198.51.100.0/24     0.0.0.0          ISP                              U  1000\n" +
+	"203.0.113.84/32     198.51.100.1     ISP                              U  1000\n" +
+	"192.168.1.0/24      0.0.0.0          Home                             U  1000\n" +
+	"192.168.2.0/24      0.0.0.0          Bridge1                          U  1000\n" +
+	"192.168.3.0/24      0.0.0.0          Bridge2                          U  1000\n" +
+	"198.51.100.4/32     198.51.100.1     ISP                              U  1000\n" +
+	"198.51.100.5/32     198.51.100.1     ISP                              U  1000\n"
+
+// fieldRouteTableClean — post-sweep форма (после снятия /32 ISP-пинов):
+// PINS=0, гейт зелёный — честный рендер чистого роутера в момент гейта.
+const fieldRouteTableClean = "================================================================================\n" +
+	"Destination         Gateway          Interface                        F  Metric\n" +
+	"================================================================================\n" +
+	"0.0.0.0/0           0.0.0.0          Proxy0                           U  1000\n" +
+	"192.168.1.0/24      0.0.0.0          Home                             U  1000\n"
+
+// TestReadStateValidated_ContentGuard — матрица гварда (валидность образца,
+// обе формы: конфиг + табличная) + обёртка end-to-end: невалидный образец =
+// провал попытки (3 попытки — 2 ретрая, бэкофф 2s/4s), команда уходит с
+// хвостом `; echo "NDMC_RC=$?"` (rc той же инвокации).
 func TestReadStateValidated_ContentGuard(t *testing.T) {
 	hundredLines := strings.Repeat("param value option\n", 100)
 
-	t.Run("матрица validNDMSample", func(t *testing.T) {
+	t.Run("матрица validNDMSample (конфиг-форма)", func(t *testing.T) {
 		cases := []struct {
 			name string
 			s    string
@@ -48,13 +80,51 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("пер-командная форма: полевой табличный рендер RQ (микро-раунд-7)", func(t *testing.T) {
+		// ЗДОРОВЫЙ полевой рендер обязан проходить гвард СВОЕЙ команды:
+		// прежде общий конфиг-порог его отвергал (11 строк данных, 0
+		// ndm-секций) — destroy кричал красным на здоровом роутере.
+		if !validNDMShowSample(fieldRouteTable+"NDMC_RC=0\n", ndmShapeRouteTable) {
+			t.Fatalf("полевой табличный рендер не проходит форму show ip route (регрессия P2)")
+		}
+		// …и отвергается конфиг-формой — это и есть прежний ложный красный
+		// (таблица не несёт ndm-секций и короче порога 100 строк)
+		if validNDMSample(fieldRouteTable + "NDMC_RC=0\n") {
+			t.Fatalf("таблица прошла конфиг-форму — общий гвард вернулся (регрессия P2)")
+		}
+		// клин-текст и пустая таблица формой не служат
+		if validNDMShowSample(ndmcWedgeText+"NDMC_RC=0\n", ndmShapeRouteTable) {
+			t.Fatalf("клин-текст принят табличной формой")
+		}
+		headerOnly := fieldRouteTableClean[:strings.Index(fieldRouteTableClean, "0.0.0.0/0")]
+		if validNDMShowSample(headerOnly+"NDMC_RC=0\n", ndmShapeRouteTable) {
+			t.Fatalf("шапка без строк данных принята (0 строк данных)")
+		}
+		// конфиг-форма НЕ проходит как таблица (форма по команде, не общий знаменатель)
+		if validNDMShowSample("ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", ndmShapeRouteTable) {
+			t.Fatalf("конфиг-форма принята табличной формой команды")
+		}
+	})
+
+	t.Run("registry команд → форма", func(t *testing.T) {
+		if got := ndmShapeForCmd(`ndmc -c "show ip route"`); got != ndmShapeRouteTable {
+			t.Fatalf("show ip route → %v, хочу табличную", got)
+		}
+		if got := ndmShapeForCmd(`ndmc -c "show running-config"`); got != ndmShapeConfig {
+			t.Fatalf("show running-config → %v, хочу конфиг-форму", got)
+		}
+		if got := ndmShapeForCmd("unknown-show"); got != ndmShapeConfig {
+			t.Fatalf("незнакомая команда → %v, хочу консервативную конфиг-форму", got)
+		}
+	})
+
 	t.Run("обёртка: валидный образец — одна попытка, маркер-эхо в команде", func(t *testing.T) {
 		var got []string
 		fetch := func(cmd string) (string, error) {
 			got = append(got, cmd)
 			// ANSI-poison фикстуры волны-5: StripANSI ДО гварда — обязанность
 			// обёртки (сырой маркер с \x1b-хвостом не матчился бы)
-			return "ip route 0.0.0.0/0 ISP\x1b[K\nNDMC_RC=0\x1b[K\n", nil
+			return fieldRouteTable + "\x1b[KNDMC_RC=0\x1b[K\n", nil
 		}
 		out, ok := readStateValidatedRetrying(fetch, `ndmc -c "show ip route"`)
 		if !ok {
@@ -71,7 +141,7 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("обёртка: текст ошибки ndmc — провал попытки, 3 ретрая (честные 6с)", func(t *testing.T) {
+	t.Run("обёртка: текст ошибки ndmc — провал попытки: 3 попытки (2 ретрая, бэкофф 2s/4s)", func(t *testing.T) {
 		attempts := 0
 		fetch := func(cmd string) (string, error) {
 			attempts++
@@ -84,6 +154,57 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 			t.Fatalf("невалидный образец обязан дать 3 попытки, было %d", attempts)
 		}
 	})
+
+	t.Run("обёртка: RQ в клине (форма=текст ошибки) — тоже провал попытки", func(t *testing.T) {
+		attempts := 0
+		fetch := func(cmd string) (string, error) {
+			attempts++
+			return ndmcWedgeText + "NDMC_RC=0\n", nil
+		}
+		if _, ok := readStateValidatedRetrying(fetch, `ndmc -c "show ip route"`); ok {
+			t.Fatalf("клин-текст принят табличной формой")
+		}
+		if attempts != 3 {
+			t.Fatalf("3 попытки, было %d", attempts)
+		}
+	})
+}
+
+// TestDeclarativeStages_WedgeReadFailsLoud — миграция декларативных стадий
+// на readStateValidated (микро-раунд-7, аддендум W8-quality P2): в окне
+// клина ndm-core голый readState принимал клин-текст → план на пустом парсе
+// = ПОЛНЫЙ дельта-apply → вербы ack-ались ndmcVerbFailed (клин не содержит
+// error[/system failed) → applied++ зелёная строка → save ack-ился →
+// деплой ЗЕЛЁНЫЙ при ничем не применённых декларациях. Теперь клин = провал
+// попытки гварда → стадия краснеет громко, ВЕРБОВ НОЛЬ (и save нет).
+func TestDeclarativeStages_WedgeReadFailsLoud(t *testing.T) {
+	c := &model.Config{}
+	c.DNS.Hosts = map[string]string{"host.abyss.lab": "192.168.1.10"}
+	c.DNS.Upstreams = []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoUDP}}
+	r := New(c, false)
+	verbs := 0
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		// verb-форма билдеров — одинарные кавычки; save — двойные
+		if strings.Contains(script, "ndmc -c '") || strings.Contains(script, "system configuration save") {
+			verbs++
+		}
+		return ndmcWedgeText + "NDMC_RC=0\n", nil
+	}}
+	r.ssh = tr
+	out := captureStdout(t, r.DNSHosts)
+	if !strings.Contains(out, "план на нечитаемом состоянии запрещён") {
+		t.Fatalf("DNSHosts не отработал громкой строкой по клину:\n%s", out)
+	}
+	out2 := captureStdout(t, r.DNSUpstreams)
+	if !strings.Contains(out2, "план на нечитаемом состоянии запрещён") {
+		t.Fatalf("DNSUpstreams не отработал громкой строкой по клину:\n%s", out2)
+	}
+	if verbs != 0 {
+		t.Fatalf("на клине стадия обязана молчать вербами, было %d:\n%s", verbs, strings.Join(tr.scripts, "\n"))
+	}
+	if r.Failures() != 2 {
+		t.Fatalf("обе стадии обязаны красить (failures=%d)", r.Failures())
+	}
 }
 
 // TestCleanlinessGate_FullRenderShellExec — полный рендер cleanliness-гейта
@@ -120,7 +241,7 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
+			return fieldRouteTableClean + "NDMC_RC=0\n", nil // полевой табличный рендер (микро-раунд-7)
 		}
 		return "", nil
 	}}
@@ -154,10 +275,11 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		t.Fatalf("NS35 не сосчитал leftover:\n%s", out)
 	}
 
-	// (б-2) чистый рендер: exit 0, счётчики 0/0/0.
+	// (б-2) чистый рендер: exit 0, счётчики 0/0/0 (образцы честных форм:
+	// конфиг-форма RC без следов kgate + пост-sweep таблица RQ без пинов).
 	cleanGate, err := cleanlinessGateScript(
-		"ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n",
-		"ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n")
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		fieldRouteTableClean+"NDMC_RC=0\n")
 	if err != nil {
 		t.Fatalf("чистый рендер упал: %v", err)
 	}
@@ -169,12 +291,30 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		t.Fatalf("счётчики чистого гейта не 0/0/0:\n%s", out)
 	}
 
+	// (б-3) PINS-счётчик на ПОЛЕВОЙ табличной форме (микро-раунд-7, пин
+	// «живости» грепа против полевого рендера — прежде фикстура RQ была
+	// конфиг-формой и счётчик на ней не проверялся): полная таблица несёт
+	// 4 строки «/32 … ISP» → pins=4, гейт красный.
+	pinsGate, err := cleanlinessGateScript(
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		fieldRouteTable+"NDMC_RC=0\n")
+	if err != nil {
+		t.Fatalf("полевой рендер упал: %v", err)
+	}
+	code, out = runGate(t, pinsGate)
+	if code == 0 {
+		t.Fatalf("гейт с /32 ISP-пинами полевой таблицы обязан быть красным:\n%s", out)
+	}
+	if !strings.Contains(out, "pins=4") {
+		t.Fatalf("PINS не досчитал 4 полевых пина:\n%s", out)
+	}
+
 	// (в) метасимвол-образец: evil$(touch …) живёт в квотированном heredoc'е —
 	// shell его НЕ исполняет; счётчик красит (NS35=1), файла нет.
 	evilPath := filepath.Join(t.TempDir(), "x")
 	evilGate, err := cleanlinessGateScript(
 		"ip name-server evil$(touch "+evilPath+"):5354\nNDMC_RC=0\n",
-		"ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n")
+		fieldRouteTableClean+"NDMC_RC=0\n")
 	if err != nil {
 		t.Fatalf("evil-рендер упал: %v", err)
 	}
