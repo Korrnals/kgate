@@ -16,9 +16,17 @@ import (
 	"kgate/internal/model"
 )
 
-// ndmcWedgeText — полевая форма текста ошибки ndmc (~200Б, окно деградации
-// ndm-core 20.12 17:05–17:45): непустой вывод при нулевой ssh-ошибке.
-var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket ", 4) + "(101 retries)\n"
+// ndmcWedgeText — полевая форма текста ошибки ndmc (окно деградации ndm-core
+// 20.12 17:05–17:45: непустой вывод при нулевой ssh-ошибке, в поле — одна
+// строка ~196Б), развёрнутая в клин-блок из ровно ndmMinConfigLines строк
+// (микро-раунд-9 P2, W11-QA). Зачем развёртка: односторонняя фикстура
+// (1 строка) маскировалась ПОРОГОМ — content=1 < 100, гвард отвергал её
+// пороговой ногой ещё до сигнатуры, поэтому регистро-векторы (ToUpper/mixed)
+// не ловили откат ToLower из ndmcGuardErrorHit (сюит зелёный — finding
+// волны-11). 100 строк порог ПРОХОДЯТ, и единственным reject-путём при
+// лживом rc=0 остаётся сигнатурная нога — регистро-векторы дискриминативны
+// в обе стороны (снятие ToLower красит и матрицу, и обёртку).
+var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket (101 retries)\n", 100)
 
 // fieldRouteTable — полевой рендер `show ip route` (зонд микро-раунда-7,
 // 20.12 18:06 UTC, здоровое окно, pty-канал): ТАБЛИЧНАЯ форма — шапка
@@ -72,7 +80,11 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}{
 			{"текст ошибки ndmc + rc=1 — не образец", ndmcWedgeText + "NDMC_RC=1\n", false},
 			{"сигнатура ошибки при лживом rc=0", ndmcWedgeText + "NDMC_RC=0\n", false},
-			{"регистр клин-текста не важен (единый registry, микро-раунд-8)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
+			// Вектор регистра (микро-раунд-8, дискриминативность —
+			// микро-раунд-9 P2/W11-QA): клин-блок = 100 строк = порог, пороговая
+			// нога ПРОПУСКАЕТ, и при снятом ToLower «UNABLE TO CONNECT…101
+			// RETRIES» прошёл бы гвард целиком (red-check раунда-9 это ловил).
+			{"регистр клин-текста не важен (единый registry)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
 			{"нет маркера — недоверенный (чей-то текст)", "ip route 0.0.0.0/0 ISP\n", false},
 			{"короткий текст без секций и без смысла", "hello\nworld\nNDMC_RC=0\n", false},
 			{"99 строк без секций — ниже порога", strings.Repeat("param value option\n", 99) + "NDMC_RC=0\n", false},
@@ -181,9 +193,16 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 	// матчил ndmcGuardErrRE в сыром регистре — «Unable to connect…» проходил
 	// гвард чтений при том же тексте, отклонённом ack-ногой. Теперь одна
 	// нога ndmcGuardErrorHit — регистр не важен на readStateValidated-канале.
+	// Микс регистра (микро-раунд-9 P2, W11-QA): ОБЕ альтернативы сигнатуры
+	// подняты на КАЖДОЙ строке — прежний Replace(...,1) поднимал первую
+	// строку из четырёх, 3 lowercase «unable to connect» + lowercase
+	// «retries» матчились сырой альтернацией в нижнем регистре, и откат
+	// ToLower оставался зелёным (фикстура недискриминативна). Клин-блок =
+	// порог (100 строк), пороговая нога пропускает — subtest режет снятие
+	// ToLower напрямую.
 	t.Run("обёртка: регистр клин-текста не важен (единый registry)", func(t *testing.T) {
 		attempts := 0
-		mixed := strings.Replace(ndmcWedgeText, "unable to connect", "Unable to connect", 1)
+		mixed := strings.NewReplacer("unable to connect", "Unable to connect", "retries", "Retries").Replace(ndmcWedgeText)
 		fetch := func(cmd string) (string, error) {
 			attempts++
 			return mixed + "NDMC_RC=0\n", nil
