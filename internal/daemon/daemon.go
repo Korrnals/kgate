@@ -1447,9 +1447,23 @@ func (d *Daemon) dnsStatusField() string {
 // healthyDNSUpstreams — здоровые апстримы для генератора sing-box (nil =
 // не управляем или здоровых нет — dns-блок скелета не трогается,
 // fail-current).
+//
+// DNS-TUN (детур-режим, тикет 0a756639): генератор кормится ДЕКЛАРАЦИЕЙ, а
+// не probe-gated healthy-списком. Причина — bootstrap-deadlock: dns-in
+// слушает только в сгенерённом конфиге, а единственная честная проба
+// detour-апстрима (по заявленному пути) идёт через dns-in — probe-gating не
+// даст блоку родиться (та же red→red петля, что у subscribe-bootstrap), и
+// прямой пробой detour-сервер в поле всё равно мёртв (ТСПУ) — детур ради
+// того и заводится. Здоровье цепи живёт в мониторинге: проба detour-апстримов
+// = цепь dns-in→туннель→апстрим (status degraded/dead), кэш sing-box
+// optimistic/serve-stale переживает смерть цепи до 3d. Декларация статична —
+// dns-блок не дышит вслед за пробами (компромисс kgate-015 только крепче).
 func (d *Daemon) healthyDNSUpstreams() []model.DNSUpstream {
 	if d.dnsH == nil {
 		return nil
+	}
+	if d.cfg.DNS.DetourMode() {
+		return model.OrderedUpstreams(d.cfg.DNS.Upstreams)
 	}
 	return d.dnsH.healthyList()
 }

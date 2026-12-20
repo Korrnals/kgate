@@ -753,6 +753,41 @@ const (
 // порт требует.
 const dnsDotDefaultPort = 853
 
+// DNS-TUN (детур-режим, тикет 0a756639): sing-box DNS inbound становится
+// LAN-апстримом ndnproxy, а апстримы резолвятся через туннель (detour).
+// Порты-исключения, занятые стеком: 53 (ndnproxy), 1080/1081/1090 (mixed/
+// redirect/relay), 5399 (dns.aaaa-фильтр), 40500/40501 (ndm-side stubby-
+// бридж — вне kgate-кода), 9443/8443 (kgate API/panel), 9090 (clash_api).
+// Выбран 5354: мнемоника семейства 53, только loopback-bind, свободен на
+// Keenetic (5353 занята mDNS — соседство не путать); dport ≠ 53 — OUTPUT
+// SBREDIRECT-правило пробу не матчит (анти-петля dnsprobe сохраняется).
+const (
+	// DNSDetourTunnel — значение поля DNSUpstream.Detour: запросы к апстриму
+	// идут через туннельный outbound sing-box (Dial Fields detour).
+	DNSDetourTunnel = "tunnel"
+	// DNSInboundListen — bind LAN-DNS-слушателя: только loopback (клиенты
+	// приходят через ndnproxy, наружу порт не слушается).
+	DNSInboundListen = "127.0.0.1"
+	// DNSInboundPort — порт direct-inbound dns-in генерённого конфига.
+	DNSInboundPort = 5354
+)
+
+// DNSInboundAddr — форма addr:port для ndm-верба моста и проб цепи (var:
+// конкатенация с strconv не const — функция от порта).
+var DNSInboundAddr = DNSInboundListen + ":" + strconv.Itoa(DNSInboundPort)
+
+// DNSInboundID — канонический ID моста ndnproxy→sing-box в running-config
+// (форма parseDNSUpstreamIDs/parseUpstreamIds: `ip name-server 127.0.0.1:5354`
+// читается как "udp:127.0.0.1:5354"). Легаси udp-апстрим коллизии иметь не
+// может: его server — голый IPv4 без порта.
+func DNSInboundID() string { return DNSProtoUDP + ":" + DNSInboundAddr }
+
+// DNSInboundAddVerb / DNSInboundRemoveVerb — вербы моста: ndnproxy pointing
+// на dns-in. Порт-форма `ip name-server <addr>:<port>` — прецедент ndm
+// (ndnproxy-бридж 127.0.0.1:40500 живого сетапа).
+func DNSInboundAddVerb() string    { return "ip name-server " + DNSInboundAddr }
+func DNSInboundRemoveVerb() string { return "no " + DNSInboundAddVerb() }
+
 // DNSUpstream — один декларативный DNS-апстрим (kgate-015):
 //
 //	udp: server = IPv4-литерал — верб `ip name-server <ip>`;
@@ -780,6 +815,7 @@ type DNSUpstream struct {
 	SPKI     string `yaml:"spki,omitempty"`     // dot/doh: пин SPKI (base64 SHA-256)
 	On       string `yaml:"on,omitempty"`       // probe-hint: в верб НЕ рендерится (ndm 5.01.C отвергает on у глобального tls/https upstream — поле 16.12)
 	Format   string `yaml:"format,omitempty"`   // doh: dnsm | json
+	Detour   string `yaml:"detour,omitempty"`   // "" = direct (легаси); "tunnel" = через туннельный outbound sing-box (DNS-TUN, тикет 0a756639); при tunnel server обязан быть IP-литералом
 }
 
 // EffPort — фактический порт DoT (дефолт 853 при незаданном).
@@ -877,6 +913,25 @@ func (h DNSHealth) Params() (probeInterval, timeout time.Duration, degradedMs in
 // Managed — секция dns.upstreams непуста: kgate управляет апстримами ndnproxy.
 func (d *DNS) Managed() bool { return len(d.Upstreams) > 0 }
 
+// DetourMode — DNS-TUN (дизайн B, тикет 0a756639): хоть один декларированный
+// апстрим ходит через туннель. В этом режиме kgate владеет dns-блоком sing-box
+// ЦЕЛИКОМ (серверы с detour + LAN-мост dns-in + cache/optimistic), а
+// ndnproxy-поверхность ndm сводится к единственной записи-мосту
+// `ip name-server 127.0.0.1:<DNSInboundPort>` — dot/doh-вербы ndm в этом
+// режиме не генерятся (апстримы ndm не ходят).
+func (d *DNS) DetourMode() bool { return DetourModeOf(d.Upstreams) }
+
+// DetourModeOf — детур-режим по слайсу апстримов (генератор/health-монитор
+// работают со здоровым подмножеством, а не с декларацией целиком).
+func DetourModeOf(ups []DNSUpstream) bool {
+	for _, up := range ups {
+		if up.Detour == DNSDetourTunnel {
+			return true
+		}
+	}
+	return false
+}
+
 // OrderedUpstreams — апстримы в порядке приоритета (priority по убыванию,
 // равные — в порядке декларации). Единый порядок для healthy-списка
 // (remediation) и dns-блока sing-box (configgen).
@@ -966,7 +1021,34 @@ func (d *DNS) Validate() error {
 				return fmt.Errorf("%s: format %q — разрешены dnsm|json", what, up.Format)
 			}
 			if up.Port != 0 {
-				return fmt.Errorf("%s: у doh-апстрима нет поля port — порт часть URL", what)
+				return fmt.Errorf("%s: у doh-апстрима нет поля port — порт часть URL (задано %d)", what, up.Port)
+			}
+		}
+		// detour (DNS-TUN, тикет 0a756639): enum ""|"tunnel"; tunnel требует
+		// IP-литерал — detour-сервер, чей server — домен, резолвился бы
+		// доменным резолвером движка, а тот сам резолвится этим же блоком
+		// (петля bootstrap DNS: генератор держит только IP-литералы,
+		// domain_resolver в генерённый конфиг не тащится).
+		switch up.Detour {
+		case "", DNSDetourTunnel:
+		default:
+			return fmt.Errorf("%s: detour %q — разрешены \"\" (direct, легаси) | %q", what, up.Detour, DNSDetourTunnel)
+		}
+		if up.Detour == DNSDetourTunnel {
+			switch up.Proto {
+			case DNSProtoDOT:
+				if net.ParseIP(up.Server) == nil {
+					return fmt.Errorf("%s: detour=%s требует IP-литерал в server, %q — домен даёт петлю bootstrap (detour-сервер резолвится этим же dns-блоком)", what, DNSDetourTunnel, up.Server)
+				}
+			case DNSProtoDOH:
+				host := ""
+				if u, perr := url.Parse(up.Server); perr == nil {
+					host = u.Hostname()
+				}
+				if host == "" || net.ParseIP(host) == nil {
+					return fmt.Errorf("%s: detour=%s требует IP-литерал в host URL, %q — домен даёт петлю bootstrap (detour-сервер резолвится этим же dns-блоком)", what, DNSDetourTunnel, up.Server)
+				}
+			default: // udp — server уже обязан быть IPv4-литералом (ветка выше)
 			}
 		}
 		if up.SNI != "" && !dnsFqdnRE.MatchString(up.SNI) {
