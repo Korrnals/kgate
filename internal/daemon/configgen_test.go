@@ -84,14 +84,28 @@ func baseSeg() tunSegmentInput {
 	}
 }
 
+// rulesWithSource — правила, чей source_ip_cidr СОДЕРЖИТ src (сегментные
+// гранулы несут loopback релея + подсеть — список из 2 значений; /32
+// устройства — одиночное значение). Точную форму списка пин-ят строгие
+// ассерты конкретных тестов (RelayLoopbackSource, DeviceOverride).
 func rulesWithSource(v tunConfigView, src string) []tunRule {
 	var out []tunRule
 	for _, r := range v.Route.Rules {
-		if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == src {
-			out = append(out, r)
+		for _, s := range r.SourceIPCIDR {
+			if s == src {
+				out = append(out, r)
+				break
+			}
 		}
 	}
 	return out
+}
+
+// isLoopbackSegmentRule — точная форма сегментного правила: source_ip_cidr
+// ровно [127.0.0.0/8, cidr] (loopback первым — порядок рендера пин-ится:
+// одинаковый вход = одинаковый конфиг).
+func isLoopbackSegmentRule(r tunRule, cidr string) bool {
+	return len(r.SourceIPCIDR) == 2 && r.SourceIPCIDR[0] == relayLoopbackCIDR && r.SourceIPCIDR[1] == cidr
 }
 
 func ruleIndex(v tunConfigView, match func(tunRule) bool) int {
@@ -280,9 +294,10 @@ func TestBuildTunConfig_TCPSegmentNetworkRules(t *testing.T) {
 	if !sawUDPDirect {
 		t.Errorf("не-завёрнутый протокол (udp) не уведён в direct: %v", gr)
 	}
-	// ru-ось ДО общего category-ru→direct (ADR-0002 п.14)
+	// ru-ось ДО общего category-ru→direct (ADR-0002 п.14); матрица опознаётся
+	// по ЛЮБОМУ source_ip_cidr (сегментные правила: loopback + подсеть)
 	matIdx := ruleIndex(v, func(r tunRule) bool {
-		return len(r.SourceIPCIDR) == 1 && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
+		return len(r.SourceIPCIDR) > 0 && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
 	})
 	globIdx := ruleIndex(v, func(r tunRule) bool {
 		return len(r.SourceIPCIDR) == 0 && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
@@ -376,7 +391,7 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == "192.168.1.50/32"
 	})
 	segIdx := ruleIndex(v, func(r tunRule) bool {
-		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == seg.CIDR4s[0]
+		return isLoopbackSegmentRule(r, seg.CIDR4s[0])
 	})
 	if devIdx < 0 || segIdx < 0 || devIdx > segIdx {
 		t.Fatalf("/32 устройства (idx %d) обязано стоять СТРОЖЕ сегментного (idx %d) — выше по порядку", devIdx, segIdx)
@@ -384,6 +399,79 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 	dr := v.Route.Rules[devIdx]
 	if dr.Outbound != "hy2-out" || len(dr.Network) != 0 || len(dr.RuleSet) != 0 {
 		t.Errorf("ru=tunnel устройство: хочу голый catch-all в tun, получено %+v", dr)
+	}
+}
+
+// TestBuildTunConfig_RelayLoopbackSource — relay-путь (ADR-0001, ADR-0002
+// п.8): релей loopback-only, весь его трафик — LAN-клиенты tun2socks и
+// роутер-локальные потоки — входит в sing-box с source 127.0.0.1. Сегментные
+// правила обязаны нести loopback рядом с подсетью (иначе матрица мертва на
+// relay-пути: RU-класс уходил бы в route.final вместо direct — находка
+// DevWave-20.12). /32-оверрайд устройства loopback НЕ несёт: sing-box не
+// атрибуцирует relay-трафик устройству (SOCKS несёт только назначение), а
+// loopback в первом /32-правиле перехватил бы весь relay-путь (first match
+// wins). Голый loopback без подсети сегмента запрещён.
+func TestBuildTunConfig_RelayLoopbackSource(t *testing.T) {
+	seg := baseSeg()
+	seg.Devices = []tunDeviceInput{{
+		MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.1.50",
+		Protocols: "all", Split: "geo", RU: model.RUTunnel,
+	}}
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	var segGeo, segGeoDirect int
+	for _, r := range v.Route.Rules {
+		if isLoopbackSegmentRule(r, seg.CIDR4s[0]) {
+			if len(r.RuleSet) > 0 {
+				segGeo++
+				if r.Outbound == directOutbound {
+					segGeoDirect++
+				}
+			}
+		}
+		if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == relayLoopbackCIDR {
+			t.Errorf("голый loopback-источник без подсети запрещён: %+v", r)
+		}
+	}
+	if segGeo != 2 {
+		t.Errorf("сегментных правил с [loopback, подсеть]: %d, хочу 2 (geoPair при geo/direct/all):\n%s", segGeo, out)
+	}
+	if segGeoDirect != 2 {
+		t.Errorf("loopback-гео-правила обязаны вести в direct (RU relay-пути): %d из 2:\n%s", segGeoDirect, out)
+	}
+	// устройство: РОВНО [IP/32] — без loopback (иначе first match wins
+	// перехватил бы весь relay-путь политикой первого устройства)
+	dev := 0
+	for _, r := range v.Route.Rules {
+		if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == "192.168.1.50/32" {
+			dev++
+		}
+	}
+	if dev != 1 {
+		t.Errorf("/32-правил устройства: %d, хочу 1 (точный источник, без loopback):\n%s", dev, out)
+	}
+	// loopback-гео-правило матрицы стоит ДО глобального category-ru→direct:
+	// relay-трафик ru:direct сегмента матчится матрицей, а не глобалью
+	matIdx := ruleIndex(v, func(r tunRule) bool {
+		return isLoopbackSegmentRule(r, seg.CIDR4s[0]) && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
+	})
+	globIdx := ruleIndex(v, func(r tunRule) bool {
+		return len(r.SourceIPCIDR) == 0 && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
+	})
+	if matIdx < 0 || globIdx < 0 || matIdx > globIdx {
+		t.Errorf("loopback-матрица (idx %d) обязана стоять ДО глобального category-ru (idx %d)", matIdx, globIdx)
+	}
+	// идемпотентность с loopback: пересборка из сгенерированного не плодит
+	// копий (чистка артефактов по наличию source_ip_cidr)
+	gen2, err := buildTunSingBoxConfig(out, []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("перегенерация из сгенерированного: %v", err)
+	}
+	if !bytes.Equal(out, gen2) {
+		t.Fatalf("пересборка с loopback не идемпотентна")
 	}
 }
 
@@ -666,7 +754,7 @@ func TestResolveTunSegments_MultiSubnet(t *testing.T) {
 	v := unmarshalGen(t, out)
 	for _, want := range []string{"192.168.1.0/24", "192.168.9.0/24"} {
 		if ruleIndex(v, func(r tunRule) bool {
-			return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == want
+			return isLoopbackSegmentRule(r, want)
 		}) < 0 {
 			t.Errorf("подсеть %s не попала в матрицу", want)
 		}

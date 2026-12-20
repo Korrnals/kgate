@@ -17,10 +17,12 @@ package daemon
 // Route-матрица — 5-осевая (ADR-0002 п.14): policy×ipv6×protocols×split×ru.
 // Ядро заводит подсеть VPN-сегмента в tun целиком (route-engine kgate-008),
 // протокольная и гео-дифференциация — правилами sing-box: source_ip_cidr
-// (сегмент-подсеть; устройство — MAC→IP по ndm host-таблице) × network
-// (tcp/udp; не-завёрнутый протокол → direct) × geoip/geosite (ось split;
-// ru-ось — direct|tunnel). ICMP правил не имеет: sing-box не маршрутизирует
-// ICMP per-outbound, ICMP следует за осью all на уровне ядра.
+// (сегмент-подсеть + loopback релея 127.0.0.0/8 — relay-путь входит с
+// source 127.0.0.1; устройство — MAC→IP по ndm host-таблице, /32 без
+// loopback) × network (tcp/udp; не-завёрнутый протокол → direct) ×
+// geoip/geosite (ось split; ru-ось — direct|tunnel). ICMP правил не имеет:
+// sing-box не маршрутизирует ICMP per-outbound, ICMP следует за осью all
+// на уровне ядра.
 
 import (
 	"bytes"
@@ -67,6 +69,17 @@ const (
 	// RU-класс целей: rule_set-теги скелета (ADR-0002 п.14, ось ru).
 	geositeRURuleSet = "geosite-category-ru"
 	geoipRURuleSet   = "geoip-ru"
+
+	// relayLoopbackCIDR — источник relay-пути (ADR-0001, ADR-0002 п.8):
+	// релей биндится ТОЛЬКО на loopback (relayLoopbackAddr fail-closed), и
+	// весь его трафик — LAN-клиенты ndm Proxy0/tun2socks и роутер-локальные
+	// потоки — входит в sing-box (mixed :1080) с source 127.0.0.1. Сегментное
+	// source-условие без loopback на этом пути никогда не матчится (RU-класс
+	// уходил бы в route.final вместо direct — находка DevWave-20.12). В /32
+	// оверрайды устройств loopback НЕ входит: sing-box не атрибуцирует
+	// relay-трафик устройству (SOCKS несёт только назначение), а loopback в
+	// первом /32-правиле перехватил бы весь relay-путь (first match wins).
+	relayLoopbackCIDR = "127.0.0.0/8"
 
 	// DNS-TUN (дизайн B, тикет 0a756639): LAN-мост sing-box DNS inbound.
 	dnsInboundTag = "dns-in"
@@ -517,26 +530,28 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 // tunMatrixRules — правила матрицы: сначала per-узловые оверрайды (/32 —
 // СТРОЖЕ сегментных, выше по порядку: sing-box — first match wins), затем
 // сегментные — ПО ВСЕМ подсетям сегмента (каскад P2: source_ip_cidr несёт
-// полный слайс подсетей одним правилом). Порядок внутри групп
-// детерминирован (IP/MASC — дрейф DHCP не меняет форму конфига без изменения
-// гранул).
+// полный слайс подсетей одним правилом). Сегментная гранула несёт loopback
+// рядом с подсетью (relayLoopbackCIDR: relay-путь входит с source 127.0.0.1),
+// узловая /32 — только точный IP (relay-трафик устройству не атрибуцируется).
+// Порядок внутри групп детерминирован (IP/MASC — дрейф DHCP не меняет форму
+// конфига без изменения гранул).
 func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	var rules []map[string]any
 	for _, seg := range sortSegments(segs) {
 		for _, dev := range sortDevices(seg.Devices) {
-			rules = append(rules, tunGranuleRules(dev.IP+"/32", dev.Protocols, dev.Split, dev.RU, tunnelTag)...)
+			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag)...)
 		}
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, cidr := range seg.CIDR4s {
-			rules = append(rules, tunGranuleRules(cidr, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
+			rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR, cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
 		}
 	}
 	return rules
 }
 
-// tunGranuleRules — правила одной гранулы (узел /32 или сегмент-подсеть),
-// ADR-0002 п.14:
+// tunGranuleRules — правила одной гранулы (узел /32 или сегмент-подсеть с
+// loopback релея, см. tunMatrixRules), ADR-0002 п.14:
 //   - ось protocols: завернутый протокол идёт по split/ru; не-завёрнутый →
 //     direct (отдельное network-правило);
 //   - ось split=off: гео-правил гранулы нет — всё в tun (в т.ч. RU-класс);
@@ -545,9 +560,9 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 //   - ось split=geo + ru=direct: geosite-category-ru / geoip-ru → direct;
 //   - ICMP: правил не генерится — следует за осью all на уровне ядра
 //     (sing-box не маршрутизирует ICMP per-outbound).
-func tunGranuleRules(src, protocols, split, ru, tunnelTag string) []map[string]any {
+func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag string) []map[string]any {
 	wrapped := func(network string) map[string]any {
-		r := map[string]any{"source_ip_cidr": []string{src}}
+		r := map[string]any{"source_ip_cidr": srcs}
 		if protocols != model.ProtocolsAll {
 			r["network"] = []string{network}
 		}
@@ -556,13 +571,13 @@ func tunGranuleRules(src, protocols, split, ru, tunnelTag string) []map[string]a
 	}
 	direct := func(network string) map[string]any {
 		return map[string]any{
-			"source_ip_cidr": []string{src},
+			"source_ip_cidr": srcs,
 			"network":        []string{network},
 			"outbound":       directOutbound,
 		}
 	}
 	geo := func(rs string) map[string]any {
-		r := map[string]any{"source_ip_cidr": []string{src}, "rule_set": []string{rs}}
+		r := map[string]any{"source_ip_cidr": srcs, "rule_set": []string{rs}}
 		if protocols != model.ProtocolsAll {
 			r["network"] = []string{protocols}
 		}
