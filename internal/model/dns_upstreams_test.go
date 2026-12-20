@@ -37,6 +37,10 @@ func TestDNSUpstreamsValidate(t *testing.T) {
 		{"proto мусор", DNSUpstream{Server: "1.1.1.1", Proto: "quic"}},
 		{"udp не IPv4", DNSUpstream{Server: "dns.google", Proto: DNSProtoUDP}},
 		{"udp IPv6", DNSUpstream{Server: "2606:4700:4700::1111", Proto: DNSProtoUDP}},
+		// mapped-IPv6 для udp отвергнут РАНЬШЕ To4-гейта — барьером двоеточий
+		// на non-doh server: в верб ip name-server протечь не может
+		// (пин семантики, каскад волны-1 P3 — без правки кода)
+		{"udp mapped-IPv6", DNSUpstream{Server: "::ffff:203.0.113.9", Proto: DNSProtoUDP}},
 		{"udp shell-токен", DNSUpstream{Server: "1.1.1.1; reboot", Proto: DNSProtoUDP}},
 		{"udp лишний port", DNSUpstream{Server: "1.1.1.1", Proto: DNSProtoUDP, Port: 5353}},
 		{"udp лишний format", DNSUpstream{Server: "1.1.1.1", Proto: DNSProtoUDP, Format: "json"}},

@@ -790,7 +790,12 @@ const (
 // running-config рендерится байт-в-байт). Мост живёт на адресе роутера
 // (host:): sing-box dns-in слушает на нём же — один источник истины, ни
 // iptables, ни Discovery. Внешний вид риска: порт открыт на LAN-интерфейсе
-// (равнозначно ndnproxy-пути; WAN не биндится — адрес LAN).
+// (равнозначно ndnproxy-пути; WAN не биндится — адрес LAN). IPv4-mapped IPv6
+// (::ffff:192.0.2.1, полноформенный 0:0:0:0:0:ffff:c000:201) канонизируется
+// в dotted-quad (каскад волны-1 P2): ndm формы с двоеточиями не принимает —
+// тот же класс «invalid IP address». Локальность адреса НЕ валидируется
+// (принимается любой routable-литерал, напр. 203.0.113.9): класс адреса
+// ловит bind движка — громкий отказ на старте dns-in.
 func (c *Config) DNSBridgeHost() (string, error) {
 	h := strings.TrimSpace(c.Host)
 	ip := net.ParseIP(h)
@@ -804,7 +809,13 @@ func (c *Config) DNSBridgeHost() (string, error) {
 	case ip.IsUnspecified():
 		return "", fmt.Errorf("dns.detour: host %q — 0.0.0.0 не годится для верба моста: ndm требует конкретный адрес роутера", h)
 	}
-	return h, nil
+	// Канонизация IPv4-mapped IPv6 (::ffff:192.0.2.1 → 192.0.2.1, полно-
+	// форменный 0:0:0:0:0:ffff:c000:201 → тот же dotted-quad): гейт выше её
+	// пропускает (To4()!=nil; loopback/unspecified Go проверяет по To4-виду —
+	// ::ffff:127.0.0.1 уже отвергнут выше), но сырая строка с двоеточиями в
+	// вербе = ndm-класс «invalid IP address». Отказы оставляют исходную
+	// строку в диагностике нетронутой.
+	return ip.To4().String(), nil
 }
 
 // DNSInboundAddr — форма addr:port моста для валидированного host
