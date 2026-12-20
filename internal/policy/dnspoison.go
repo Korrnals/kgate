@@ -20,9 +20,20 @@
 //     dns-секция ядо): шипить все-ядо = шторм без изменений.
 //
 // «Чистый» = не матчит ни один маркер registry PoisonUpstreams. Гuard стоит
-// на всех поверхностях сборки/пуша движкового конфига: рендер-выход
-// configgen (daemon), deploy Files перед pushSubscriptionConfig, PushConfig
-// (CLI apply), subscribe-refresh демона.
+// на всех поверхностях сборки/пуша движкового конфига — КАРТА ПОВЕРХНОСТЕЙ
+// (агрегатный source-scan пин волны-15 сверяет дерево с этой картой):
+//  1. рендер-выход configgen (daemon, configgen.go);
+//  2. deploy Files перед pushSubscriptionConfig (deploy/deploy.go);
+//  3. PushConfig (CLI apply, deploy/deploy.go);
+//  4. subscribe-refresh демона (daemon/subscribe_refresh.go);
+//  5. state-load dns-health монитора (hotfix4, daemon/dnshealth.go —
+//     poisonFreeUpstreams; механизм другой: отказ при загрузке монитором,
+//     не вырез перед записью).
+//
+// Новый путь записи движкового конфига обязан идти через гвард-поверхности
+// карты: новый прямой call-site (или потеря/перенос существующего) меняет
+// состав и красит пин; путь, обходящий гвард целиком, ловит ревью/каскад —
+// карта якорит состав для diff-only ревью.
 package policy
 
 import (
@@ -132,6 +143,16 @@ func poisonDNSHit(entry map[string]any) *PoisonMarker {
 // незаданном — та же семантика DoT-дефолта; udp — 53; doh — 0, решают
 // SNI-маркеры); sni — предъявленное TLS-имя ("" у udp). Возврат: (имя
 // маркера, true) при попадании, ("", false) — чистый. Реестр не мутирует.
+//
+// Граница шва, честно (волна-15): doh-декларации — порт гварда = 0
+// (URL-производный порт dial'а не восстанавливается) — маркеры с порт-ногой
+// (2/3) doh-форму не видят, SNI-маркер 1 ловит; движение яд-IP по
+// doh-декларации закрыто движковыми гвардями эшелоном ниже (санитайзер
+// поверхностей записи, карта в шапке файла). Контракт шва (design F1):
+// маркеры реестра выражаются тройкой server/port/sni — шов видит только эти
+// ноги; новое поле PoisonMarker вне тройки красит пин состава
+// TestPoisonRegistry_MarkersPinned и требует осознанного обновления шва
+// (иначе новая нога молча не матчится через state-load гвард).
 func IsPoisonUpstream(server string, port int, sni string) (string, bool) {
 	// server_port строго float64: poisonDNSHit парсит JSON-форму (float64),
 	// целочисленная форма порт не читает — шов обязан говорить на том же
