@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -426,6 +427,205 @@ func TestDownloadShort206SpanMismatchBurnsAttempt(t *testing.T) {
 	}
 }
 
+// --- span overflow (микро-волна-2 п.2): mirror Content-Range
+// "bytes 0-9223372036854775807/*" при have=0 — end-have+1 wraps в
+// отрицательный span, которым гейт недокачки отключил бы сам себя. Обязан
+// классифицироваться malformed → misaligned-ветка: retryable, off=0, файл не
+// тронут, тело не потреблено.
+func TestRequestRange_SpanOverflow_MisalignedRestart(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-9223372036854775807/*")
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[:1024]) // rogue body, never consumed by the client
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "overflow.bin")
+	prefix := content[:32]
+	if err := os.WriteFile(dst, prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	off, err := requestRange(context.Background(), srv.Client(), srv.URL, dst, 0, nil)
+	if err == nil {
+		t.Fatal("переполненный Content-Range должен дать ошибку")
+	}
+	if off != 0 {
+		t.Fatalf("overflow-ветка обязана вернуть off=0, получила %d", off)
+	}
+	if !retryable(err) {
+		t.Fatalf("overflow-ответ должен быть retryable (рестарт с нуля): %v", err)
+	}
+	if !strings.Contains(err.Error(), "рестарт с нуля") {
+		t.Fatalf("ошибка не из misaligned-ветки: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, prefix) {
+		t.Fatalf("файл изменён overflow-веткой: %d байт вместо %d", len(got), len(prefix))
+	}
+}
+
+// --- over-delivery (микро-волна-2 п.3), unit: 206 объявил спан N, тело
+// доставило N+K чистым EOF — излишек НЕ доверенный: файл обрезается до
+// have+span, попытка сгорает (retryable), возвращённый offset = have+span
+// (следующий Range не продолжит с загрязнённого offset).
+func TestRequestRange_OverDeliveryTruncatesToSpan(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	span := int64(len(content) / 2) // объявленный спан N
+	extra := 4096                   // K байт сверх спана
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", span-1, len(content)))
+		w.WriteHeader(http.StatusPartialContent)
+		// no Content-Length → chunked framing: N+K bytes, clean terminating chunk
+		w.Write(content[:span])
+		w.Write(mkContent(extra))
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "over.bin")
+	off, err := requestRange(context.Background(), srv.Client(), srv.URL, dst, 0, nil)
+	if err == nil {
+		t.Fatal("перепоставка не должна засчитываться как успех")
+	}
+	if !retryable(err) {
+		t.Fatalf("перепоставка должна оставаться retryable-классом: %v", err)
+	}
+	if !strings.Contains(err.Error(), "ПЕРЕЛИЛО") || !strings.Contains(err.Error(), "обрезан") {
+		t.Fatalf("ошибка не называет перепоставку и обрезку: %v", err)
+	}
+	if off != span {
+		t.Fatalf("offset после обрезки %d, хочу have+span=%d (чистый offset для следующего Range)", off, span)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content[:span]) {
+		t.Fatalf("файл после обрезки %d байт, хочу ровно %d байт объявленного спана", len(got), span)
+	}
+}
+
+// --- over-delivery (микро-волна-2 п.3), интеграционно: попытка сгорела,
+// файл ровно N байт, СЛЕДУЮЩИЙ запрос уходит с Range have+N (capture
+// ranged[]) и докачивает честный 206 — итог байт-точный.
+func TestDownload_OverDeliveryTruncatesAndResumes(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	total := int64(len(content))
+	span := total / 2 // N
+	var mu sync.Mutex
+	var reqs int
+	var ranged []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		rng := r.Header.Get("Range")
+		if rng != "" {
+			ranged = append(ranged, rng)
+		}
+		mu.Unlock()
+		if n == 1 {
+			// rogue 206: спан N, тело N+K chunked чистым EOF
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", span-1, total))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(content[:span])
+			w.Write(mkContent(4096))
+			w.(http.Flusher).Flush()
+			return
+		}
+		off := int64(0)
+		fmt.Sscanf(rng, "bytes=%d-", &off)
+		cr, cl := contentRange(off, total-1, total)
+		w.Header().Set("Content-Range", cr)
+		w.Header().Set("Content-Length", cl)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[off:])
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "over-resume.bin")
+	got, err := downloadArchive(srv.URL, dst, nil)
+	if err != nil {
+		t.Fatalf("downloadArchive после перепоставки: %v", err)
+	}
+	if got != total {
+		t.Fatalf("итоговый размер %d, ждали %d", got, total)
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatalf("файл после перепоставки+resume не совпал с оригиналом (%d байт)", len(body))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса (перепоставка + resume), было %d", reqs)
+	}
+	wantRange := fmt.Sprintf("bytes=%d-", span)
+	if len(ranged) != 1 || ranged[0] != wantRange {
+		t.Fatalf("Range-запросы: %v, ждали [%s] — resume обязан идти от have+span (обрезка)", ranged, wantRange)
+	}
+}
+
+// --- plain 200 with Content-Length (микро-волна-2 п.4): тело короче
+// заявленного CL, закрытое чистым EOF (здесь — hand-made response через
+// RoundTripper: реальный http-транспорт при CL-фрейминге даёт
+// ErrUnexpectedEOF, тест целенаправленно изолирует ветку гейта). Попытка
+// обязана сгореть retryable «недокачано», а не уезжать в SHA-гейт как
+// «sha256 не совпал». Chunked-200 без CL принципиально недетектируем на
+// HTTP-слое — там честный backstop по-прежнему SHA-гейт.
+func TestRequestRange_200ShortContentLengthBurns(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(48 * 1024)
+	short := content[:len(content)-1024]
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        http.Header{},
+			ContentLength: int64(len(content)),                  // заявлено N
+			Body:          io.NopCloser(bytes.NewReader(short)), // доставлено N-K, чистый EOF
+		}, nil
+	})
+	hc := &http.Client{Transport: rt}
+
+	dst := filepath.Join(t.TempDir(), "short200.bin")
+	off, err := requestRange(context.Background(), hc, "http://golden.local/x", dst, 0, nil)
+	if err == nil {
+		t.Fatal("короткий 200 не должен засчитываться как успех")
+	}
+	if !retryable(err) {
+		t.Fatalf("короткий 200 должен быть retryable-классом (не sha-fatal): %v", err)
+	}
+	if !strings.Contains(err.Error(), "Content-Length") || !strings.Contains(err.Error(), "недокачано") {
+		t.Fatalf("ошибка не называет CL-недокачку: %v", err)
+	}
+	if off != int64(len(short)) {
+		t.Fatalf("offset %d, хочу %d (доставленные байты валидны, resume продолжит с них)", off, len(short))
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, short) {
+		t.Fatalf("на диске %d байт, хочу доставленные %d", len(got), len(short))
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // --- 416 on resume (offset beyond the content — the release was replaced):
 // the attempt returns retryable with off=0, the next request goes out
 // WITHOUT Range, the file restarts with O_TRUNC — exactly 3 requests and a
@@ -536,6 +736,11 @@ func TestDownloadBudgetInterruptsBackoffSleep(t *testing.T) {
 // (600ms against stallTimeout=1s) over a >2s body must NOT trip the watchdog
 // — exactly one request, no retry, byte-exact result. Guards against false
 // positives; thresholds stay put.
+//
+// TIMING-SENSITIVE (микро-волна-2 п.11): запас 1.67× (пауза 600ms против
+// watchdog 1s, тело >2s). При флаке — НЕ поднимать пороги молча: тест в
+// карантин + тикет на пересмотр запаса (детекция столла в поле дороже
+// стен-тайма теста).
 func TestDownloadWatchdogToleratesSlowChunks(t *testing.T) {
 	fastTimings(t) // stallTimeout = 1s
 	chunk := 8 * 1024
@@ -831,6 +1036,9 @@ func TestParseContentRange(t *testing.T) {
 	}{
 		{"bytes 1024-2047/4096", 1024, 2047, 4096, true},
 		{"bytes 0-99/*", 0, 99, -1, true},
+		// mirror-сервер с end=MaxInt64: парсер обязан принять (guard от
+		// переполнения span = end-have+1 живёт в requestRange, не здесь)
+		{"bytes 0-9223372036854775807/*", 0, math.MaxInt64, -1, true},
 		{"bytes 51200-199999/200000", 51200, 199999, 200000, true},
 		{"bytes 51200/200000", 0, 0, 0, false},
 		{"garbage", 0, 0, 0, false},

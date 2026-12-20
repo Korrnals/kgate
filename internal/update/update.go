@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -439,9 +440,12 @@ func downloadAttempt(ctx context.Context, url, path string, have int64, progress
 // and only when the body delivers the full announced span: a chunked answer
 // cut short by a clean EOF must count as a burned attempt, not as success
 // (otherwise the refusal surfaces only at the SHA gate as a misleading
-// "sha256 не совпал" — the file is truncated, not corrupt). A plain 200
-// (server ignores ranges) or a 416 (offset beyond content — the release was
-// replaced) restarts from byte 0 on the next attempt; a misaligned/malformed
+// "sha256 не совпал" — the file is truncated, not corrupt); an over-long
+// chunked answer is truncated back to the announced span for the same reason
+// (the extra bytes are untrusted and would poison the next Range offset). A
+// plain 200 (server ignores ranges) verifies against its Content-Length when
+// one is declared; a 416 (offset beyond content — the release was replaced)
+// restarts from byte 0 on the next attempt; a misaligned/malformed
 // Content-Range returns a retryable error immediately, its body unconsumed
 // and the file untouched (pouring a partial 206 body over the prefix would
 // only corrupt it). The final SHA256 gate in applyUpdate is unaffected.
@@ -468,7 +472,13 @@ func requestRange(ctx context.Context, hc *http.Client, url, path string, have i
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
 		start, end, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
-		if !ok || start != have || end < have {
+		// end-have >= MaxInt64: span = end-have+1 wrapped in a mirror header
+		// like "bytes 0-9223372036854775807/*" (have=0, end=MaxInt64) into a
+		// negative — the span>=0 gate below would silently disable itself;
+		// malformed, same handling as misaligned (микро-волна-2 п.2).
+		// Subtractive form on purpose: `end > MaxInt64-have` misses the
+		// have==0 edge (end == MaxInt64), where the +1 itself overflows.
+		if !ok || start != have || end < have || end-have >= math.MaxInt64 {
 			// misaligned/malformed Content-Range: the body can be trusted
 			// neither as the promised remainder nor as full content —
 			// return without consuming it and without touching the file;
@@ -536,10 +546,33 @@ func requestRange(ctx context.Context, hc *http.Client, url, path string, have i
 		// without this check the attempt counts as SUCCESS, downloadArchive
 		// returns without a retry and the truncation surfaces only at the
 		// SHA gate as a misleading "sha256 не совпал — файл удалён".
+		// Over-delivery (chunked body LONGER than the announced span) is the
+		// mirror lie: bytes beyond the span are untrusted, so the file is
+		// truncated back to have+span and the attempt burns — otherwise the
+		// next Range resume would continue from a polluted offset
+		// (микро-волна-2 п.3).
 		if delivered := pw.done - have; delivered != span {
+			if delivered > span {
+				if terr := os.Truncate(path, have+span); terr != nil {
+					// local fs trouble: the disk state is untrustworthy —
+					// fatal, the SHA gate would catch it anyway
+					return pw.done, fatalWrap(fmt.Errorf("обрезка излишка до объявленного спана: %w", terr))
+				}
+				return have + span, fmt.Errorf("HTTP 206: получено %d байт при объявленном спане %d (Content-Range) — тело ПЕРЕЛИЛО спан, излишек обрезан до %d, попытка не засчитана",
+					delivered, span, have+span)
+			}
 			return pw.done, fmt.Errorf("HTTP 206: получено %d из %d байт объявленного спана (Content-Range) — недокачано, попытка не засчитана",
 				delivered, span)
 		}
+	} else if resp.ContentLength > 0 && pw.done != resp.ContentLength {
+		// Plain 200 with Content-Length framing: a body cut short by a clean
+		// EOF must burn the attempt too, not sneak into the SHA gate as a
+		// misleading "sha256 не совпал" (микро-волна-2 п.4). A chunked 200
+		// without Content-Length is fundamentally undetectable at the HTTP
+		// layer (no declared size to compare) — the SHA gate stays the honest
+		// backstop for that class.
+		return pw.done, fmt.Errorf("HTTP 200: получено %d из %d байт (Content-Length) — недокачано, попытка не засчитана",
+			pw.done, resp.ContentLength)
 	}
 	return pw.done, nil
 }
