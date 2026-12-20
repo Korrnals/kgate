@@ -213,6 +213,23 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			if perr := sess.RequestPty("dumb", 200, 500, nil); perr != nil {
 				return "", fmt.Errorf("ssh pty request: %w", perr)
 			}
+			// per-call watchdog (hotfix3 P2, поле 20.12: ndmc в D-state не
+			// отвечает вечно — CLI висел 12+ мин с 0 байт): попытка рвётся по
+			// sess.Close (размораживает Run), ретрай-цикл readState(Validated)
+			// отрабатывает её как обычную ошибку транспорта (3 попытки).
+			done := make(chan error, 1)
+			go func() { done <- sess.Run(script) }()
+			select {
+			case runErr = <-done:
+				return buf.String(), runErr
+			case <-time.After(ndmcPtyCallTimeout):
+				sess.Close()
+				select {
+				case <-done: // Run вернулся после разрыва — горутина прибрана
+				case <-time.After(5 * time.Second): // страховка от вечного канала
+				}
+				return "", fmt.Errorf("ndmc не ответил за %v (pty-чтение; D-state/клин ndm-core) — попытка прервана watchdog", ndmcPtyCallTimeout)
+			}
 		}
 		runErr = sess.Run(script)
 		return buf.String(), runErr

@@ -52,6 +52,7 @@ import (
 	"syscall"
 	"time"
 
+	"kgate/internal/policy"
 	"kgate/internal/subscribe"
 )
 
@@ -496,6 +497,22 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	if err != nil {
 		d.subscribeCycleFailed(logger, now, "merge: "+err.Error())
 		return
+	}
+	// DNS-POISON ИНВАРИАНТ (hotfix3, аддендум-4 TL): daemon-refresh —
+	// поверхность «яд возвращается при каждом apply» (MergeLive несёт
+	// dns-секцию скелета as-is; полевой инцидент 20.12: DoT 77.88.8.8:853
+	// SNI dns.yandex.ru при серте *.dot.dns.yandex.net = x509 mismatch
+	// каждого обмена = шторм health-проб). Санитизация: poison вырезается,
+	// dns.final/ссылки → первый чистый апстрим; все-ядо секция = цикл
+	// провален громко (шипить все-ядо = шторм без изменений).
+	if clean, rep, perr := policy.SanitizeDNSPoison(merged); perr != nil {
+		d.subscribeCycleFailed(logger, now, "dns-инвариант: "+perr.Error())
+		return
+	} else if rep.Poisoned() {
+		merged = clean
+		for _, l := range rep.LoudLines() {
+			logger("subscribe refresh dns-инвариант: " + l)
+		}
 	}
 	// отчёт passthrough громко логируется — третий прод-потребитель наряду
 	// с deploy.Files и CLI apply (контракт «каждый Skipped громко

@@ -22,12 +22,18 @@ import (
 type fakeTransport struct {
 	scripts   []string
 	respond   func(script string) (string, error)
-	uploadErr error // не nil: upload-транспорт сломан (тесты провала передачи)
-	ptyCalls  int   // число ptyRun-вызовов: пин «чтение через pty»
+	uploadErr error         // не nil: upload-транспорт сломан (тесты провала передачи)
+	ptyCalls  int           // число ptyRun-вызовов: пин «чтение через pty»
+	uploads   [][]byte      // тела upload-ов по порядку (dns-инвариант hotfix3: пин санитизации перед пушем)
+	blockRun  chan struct{} // не nil: run() висит до закрытия (watchdog-тесты ndmStep)
 }
 
 func (f *fakeTransport) run(script string) (string, error) {
 	f.scripts = append(f.scripts, script)
+	if f.blockRun != nil {
+		<-f.blockRun // зависший транспорт: per-call watchdog ndmStep (hotfix3 P2)
+		return "", nil
+	}
 	if f.respond != nil {
 		return f.respond(script)
 	}
@@ -41,6 +47,7 @@ func (f *fakeTransport) ptyRun(script string) (string, error) {
 
 func (f *fakeTransport) upload(data []byte, remoteCmd string) error {
 	f.scripts = append(f.scripts, remoteCmd) // upload-команда в общем журнале: пины mkdir/rollback видят её
+	f.uploads = append(f.uploads, data)
 	return f.uploadErr
 }
 
