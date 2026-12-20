@@ -337,7 +337,14 @@ func (r *Runner) Files() {
 					}
 					b = nb
 					if len(res.Kept) > 0 {
-						fmt.Printf("      passthrough: %d операторских аутбаундов из живого конфига (%s)\n", len(res.Kept), strings.Join(res.Kept, ", "))
+						// %q (не %s-join) — log-spoofing-гигиена, мр-10 W12b
+						fmt.Printf("      passthrough: %d операторских аутбаундов из живого конфига (%q)\n", len(res.Kept), res.Kept)
+					}
+					if notice := res.CopyOnlyNotice(); notice != "" {
+						// не-скелетные теги копии, которых нет в живом конфиге:
+						// «никаких тихих перезаписей» (мр-10 W12b-sec) — оператор,
+						// выведший тег (например reality-out), видит громкую строку
+						fmt.Printf("      %s %s\n", r.warnMark(), notice)
 					}
 					for _, tg := range res.Detours {
 						fmt.Printf("      %s у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверьте конфиг\n", r.warnMark(), tg)
@@ -345,7 +352,12 @@ func (r *Runner) Files() {
 					for _, tg := range res.Members {
 						fmt.Printf("      %s у операторского аутбаунда %q почищен member-список (умершие члены убраны) — проверьте конфиг\n", r.warnMark(), tg)
 					}
-					for _, tg := range res.Skipped {
+					if len(res.SkippedUnchanged) > 0 {
+						// кри-волф канала потери (мр-10 W12b-sec): идентичное
+						// тело = штатная замена, одна агрегатная строка
+						fmt.Printf("      passthrough: kgate-owned аутбаунды заменены штатно, тело живого без изменений (%d): %q\n", len(res.SkippedUnchanged), res.SkippedUnchanged)
+					}
+					for _, tg := range res.SkippedChanged() {
 						fmt.Printf("      %s аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", r.warnMark(), tg)
 					}
 				}
