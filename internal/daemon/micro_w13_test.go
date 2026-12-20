@@ -11,7 +11,11 @@ package daemon
 //  2. reboot идёт мимо шлюза d.ndm() СОЗНАТЕЛЬНО (перегрузка не должна
 //     откладываться брейкером) — пин формы вызова: рефактор-«унификация»
 //     через d.ndm() даёт тихий restart-loop (sentinel съедает вызов, handler
-//     всё равно os.Exit(0) — демон перезапустился, роутер НЕТ).
+//     всё равно os.Exit(0) — демон перезапустился, роутер НЕТ);
+//  3. (волна-14) сентинел "spawn pending" в daemon.go ровно один —
+//     детерминированный пин единой формы ERR(sh timeout …): spawn pending:
+//     …, под которую написана докс-строка operations.md; Contains-пин в
+//     runtime-тесте сознательно НЕ добавляется (flake-маска).
 
 import (
 	"os"
@@ -55,5 +59,16 @@ func TestAPIReboot_NdmcBypassPin(t *testing.T) {
 	}
 	if n := strings.Count(s, `d.ndmc("system reboot")`); n != 1 {
 		t.Fatalf("вызовов d.ndmc(\"system reboot\") = %d, want ровно 1 (сознательное исключение мимо breaker'а, обоснование в комментарии handler'а)", n)
+	}
+}
+
+// TestMicroW13_SpawnPendingSentinelOnce — сентинел "spawn pending"
+// встречается в daemon.go ровно один раз: вариативные формулировки снятия
+// по дедлайну размыли бы докс-строку operations.md (grep-префикс оператора
+// обязан вести в одну форму ERR(sh timeout …): spawn pending: …).
+func TestMicroW13_SpawnPendingSentinelOnce(t *testing.T) {
+	s := w13DaemonSource(t)
+	if n := strings.Count(s, "spawn pending"); n != 1 {
+		t.Fatalf("вхождений \"spawn pending\" в daemon.go = %d, want ровно 1 (единая форма сентинела: спавн не успел стартовать к дедлайну — докс operations.md привязана к одной строке)", n)
 	}
 }

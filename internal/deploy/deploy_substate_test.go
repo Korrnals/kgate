@@ -162,13 +162,38 @@ func TestFilesUntarScript_RuleSetsFailLoud(t *testing.T) {
 // DoT/feed-производных апстримов; (2) SanitizeDNSPoison над скелетом —
 // байт-в-байт no-op; (3) copy-строка в filesUntarScript остаётся условной
 // ([ -s … ] — живой/подписочный конфиг не перетирать); (4) waiver-комментарий
-// на месте. Мутация «скелет обзавёлся DoT-апстримом» красит (1)/(2) — и это
+// на месте. Волна-14: (5) условная нога — при наличии gitignored
+// local/etc/sing-box/config.json (локальный make payload несёт его, Makefile
+// выбирает ETC_DIR wildcard'ом) тот же dns-инвариант проверяется над ним.
+// Мутация «скелет обзавёлся DoT-апстримом» красит (1)/(2)/(5) — и это
 // сигнал вернуть гвард в filesUntarScript (см. waiver в deploy.go).
 func TestBootstrapSkeleton_NoFeedDNS(t *testing.T) {
 	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
 	if err != nil {
 		t.Fatalf("скелет payload (examples/etc/sing-box/config.json) не читается: %v", err)
 	}
+	checkSkeletonNoFeedDNS(t, "examples/etc", skel)
+	if localSkel, lerr := os.ReadFile("../../local/etc/sing-box/config.json"); lerr == nil {
+		checkSkeletonNoFeedDNS(t, "local/etc", localSkel)
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("local/etc/sing-box/config.json есть, но не читается: %v", lerr)
+	}
+	script := filesUntarScript()
+	copyLine := `if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi`
+	if !strings.Contains(script, copyLine) {
+		t.Fatalf("bootstrap-копия config.json перестала быть условной ([ -s … ] — живой/подписочный конфиг не перетирать):\n%s", script)
+	}
+	if !strings.Contains(script, "WAIVER (волна-13)") || !strings.Contains(script, "верни сюда гвард") {
+		t.Fatalf("waiver-комментарий у bootstrap-копии исчез — пятая поверхность конфига снова без honest-маркировки:\n%s", script)
+	}
+}
+
+// checkSkeletonNoFeedDNS — общая часть TestBootstrapSkeleton_NoFeedDNS для
+// обоих источников payload-скелета (repo-owned examples/etc и gitignored
+// local/etc при наличии): dns-серверы есть, ни один не DoT (tls/dot) и не
+// ядовитый yandex-эндпоинт 77.88.8.8; SanitizeDNSPoison — байт-в-байт no-op.
+func checkSkeletonNoFeedDNS(t *testing.T, origin string, skel []byte) {
+	t.Helper()
 	var cfg struct {
 		DNS struct {
 			Servers []struct {
@@ -180,35 +205,52 @@ func TestBootstrapSkeleton_NoFeedDNS(t *testing.T) {
 		} `json:"dns"`
 	}
 	if err := json.Unmarshal(skel, &cfg); err != nil {
-		t.Fatalf("скелет payload не парсится: %v", err)
+		t.Fatalf("скелет %s не парсится: %v", origin, err)
 	}
 	if len(cfg.DNS.Servers) == 0 {
-		t.Fatalf("скелет payload без dns-серверов — форма скелета изменилась, переосмысли waiver и пин")
+		t.Fatalf("скелет %s без dns-серверов — форма скелета изменилась, переосмысли waiver и пин", origin)
 	}
 	for _, sv := range cfg.DNS.Servers {
 		if sv.Type == "tls" || sv.Type == "dot" {
-			t.Fatalf("скелет payload обзавёлся DoT-апстримом %q — bootstrap-копия стала feed-поверхностью, верни гвард SanitizeDNSPoison в filesUntarScript: %+v", sv.Tag, sv)
+			t.Fatalf("скелет %s обзавёлся DoT-апстримом %q — bootstrap-копия стала feed-поверхностью, верни гвард SanitizeDNSPoison в filesUntarScript: %+v", origin, sv.Tag, sv)
 		}
 		if sv.Server == "77.88.8.8" {
-			t.Fatalf("в скелете payload ядовитый yandex-эндпоинт 77.88.8.8 — верни гвард SanitizeDNSPoison в filesUntarScript: %+v", sv)
+			t.Fatalf("в скелете %s ядовитый yandex-эндпоинт 77.88.8.8 — верни гвард SanitizeDNSPoison в filesUntarScript: %+v", origin, sv)
 		}
 	}
 	clean, rep, err := policy.SanitizeDNSPoison(skel)
 	if err != nil {
-		t.Fatalf("скелет payload отклонён dns-инвариантом: %v", err)
+		t.Fatalf("скелет %s отклонён dns-инвариантом: %v", origin, err)
 	}
 	if rep.Poisoned() {
-		t.Fatalf("скелет payload распознан как poison — верни гвард в filesUntarScript: %+v", rep)
+		t.Fatalf("скелет %s распознан как poison — верни гвард в filesUntarScript: %+v", origin, rep)
 	}
 	if string(clean) != string(skel) {
-		t.Fatalf("SanitizeDNSPoison перекодировал скелет payload — ждём байт-в-байт no-op")
+		t.Fatalf("SanitizeDNSPoison перекодировал скелет %s — ждём байт-в-байт no-op", origin)
 	}
-	script := filesUntarScript()
-	copyLine := `if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi`
-	if !strings.Contains(script, copyLine) {
-		t.Fatalf("bootstrap-копия config.json перестала быть условной ([ -s … ] — живой/подписочный конфиг не перетирать):\n%s", script)
+}
+
+// TestBootstrapSkeleton_PayloadReleaseExamplesEtc — source-scan пин (стиль
+// micro_w13): релизный payload-release жёстко несёт ETC_DIR=examples/etc
+// (якорь в рецепте). Waiver bootstrap-копии (пятая поверхность МИМО
+// SanitizeDNSPoison) верен только для repo-owned скелета без feed-DNS:
+// релиз, собранный из developer-конфига local/etc (реальные креды, возможный
+// DoT), молча нарушил бы и секрет-гигиену, и dns-инвариант.
+func TestBootstrapSkeleton_PayloadReleaseExamplesEtc(t *testing.T) {
+	mk, err := os.ReadFile("../../Makefile")
+	if err != nil {
+		t.Fatalf("Makefile не читается: %v", err)
 	}
-	if !strings.Contains(script, "WAIVER (волна-13)") || !strings.Contains(script, "верни сюда гвард") {
-		t.Fatalf("waiver-комментарий у bootstrap-копии исчез — пятая поверхность конфига снова без honest-маркировки:\n%s", script)
+	s := string(mk)
+	iRecipe := strings.Index(s, "payload-release:")
+	if iRecipe < 0 {
+		t.Fatalf("рецепт payload-release не найден в Makefile — пин устарел, переосмысли якорь")
+	}
+	block := s[iRecipe:]
+	if iNext := strings.Index(s[iRecipe:], "payload-common:"); iNext >= 0 {
+		block = s[iRecipe : iRecipe+iNext]
+	}
+	if !strings.Contains(block, "ETC_DIR=examples/etc") {
+		t.Fatalf("в payload-release-рецепте нет якоря ETC_DIR=examples/etc — релизный payload ушёл с жёсткого repo-owned скелета: waiver bootstrap-копии (deploy.go filesUntarScript) больше не верен, верни якорь или переосмысли waiver и пин")
 	}
 }
