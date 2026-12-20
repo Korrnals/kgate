@@ -7,6 +7,7 @@ package daemon
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -17,8 +18,14 @@ import (
 
 // testSkeleton — shipped-шаблон из examples (тот же скелет, что кладёт deploy
 // на чистый роутер; подписочный merge отличается только outbounds/final).
+// Дисковая нога verifyRuleSets (eb5fe082) здесь НЕДЕЙСТВИТЕЛЬНА: шаблон несёт
+// роутерные пути (/opt/etc/sing-box/rulesets/*.srs), которых на dev/CI нет —
+// без сеама тесты зависели бы от содержимого хоста. Диск — отдельная ось,
+// покрытая TestVerifyRuleSets_DiskFiles и end-to-end подветками там же.
 func testSkeleton(t *testing.T) []byte {
 	t.Helper()
+	ruleSetDiskProbe = func(string) (int64, error) { return 1, nil }
+	t.Cleanup(func() { ruleSetDiskProbe = prodRuleSetDiskProbe })
 	b, err := os.ReadFile("../../examples/etc/sing-box/config.json")
 	if err != nil {
 		t.Fatalf("шаблон examples/etc/sing-box/config.json: %v", err)
@@ -489,6 +496,124 @@ func TestBuildTunConfig_IdempotentRebuild(t *testing.T) {
 	if !bytes.Equal(gen1, gen2) {
 		t.Fatalf("пересборка не идемпотентна:\n--- gen1 ---\n%s\n--- gen2 ---\n%s", gen1, gen2)
 	}
+}
+
+// ---- дисковая нога verifyRuleSets (ночной инцидент 20.12, тикет eb5fe082):
+// sing-box с отсутствующим/пустым .srs СТАРТУЕТ — правило матчит ничего,
+// трафик молча уходит не туда. Генерация обязана падать ДО записи конфига.
+// Файлы живут только на роутере — диск через сеам ruleSetDiskProbe. ----
+
+// ruleSetDiskTestSetup — подменяет сеам на карту путь→(размер, ошибка).
+func ruleSetDiskTestSetup(t *testing.T, files map[string]struct {
+	size int64
+	err  error
+}) {
+	t.Helper()
+	old := ruleSetDiskProbe
+	ruleSetDiskProbe = func(path string) (int64, error) {
+		if f, ok := files[path]; ok {
+			return f.size, f.err
+		}
+		return 0, fmt.Errorf("нет такого файла: %s", path)
+	}
+	t.Cleanup(func() { ruleSetDiskProbe = old })
+}
+
+func TestVerifyRuleSets_DiskFiles(t *testing.T) {
+	const p1 = "/opt/etc/sing-box/rulesets/geosite-category-ru.srs"
+	const p2 = "/opt/etc/sing-box/rulesets/geoip-ru.srs"
+	skel := func(extra map[string]any) map[string]any {
+		rs := []any{
+			map[string]any{"type": "local", "tag": geositeRURuleSet, "format": "binary", "path": p1},
+			map[string]any{"type": "local", "tag": geoipRURuleSet, "format": "binary", "path": p2},
+		}
+		route := map[string]any{"rule_set": rs}
+		for k, v := range extra {
+			route[k] = v
+		}
+		return map[string]any{"route": route}
+	}
+	need := []string{geositeRURuleSet, geoipRURuleSet}
+
+	t.Run("все файлы на диске — ок", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, map[string]struct {
+			size int64
+			err  error
+		}{p1: {size: 100}, p2: {size: 200}})
+		if err := verifyRuleSets(skel(nil)["route"].(map[string]any), need); err != nil {
+			t.Fatalf("валидная пара файл+тег не должна падать: %v", err)
+		}
+	})
+
+	t.Run("файл отсутствует — error с тегом и путём", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, map[string]struct {
+			size int64
+			err  error
+		}{p1: {size: 100}}) // p2 нет
+		err := verifyRuleSets(skel(nil)["route"].(map[string]any), need)
+		if err == nil {
+			t.Fatal("отсутствующий .srs обязан валить генерацию (fail-closed)")
+		}
+		if !strings.Contains(err.Error(), geoipRURuleSet) || !strings.Contains(err.Error(), p2) {
+			t.Errorf("ошибка обязана называть тег и путь: %v", err)
+		}
+	})
+
+	t.Run("файл нулевого размера — error", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, map[string]struct {
+			size int64
+			err  error
+		}{p1: {size: 100}, p2: {size: 0}})
+		if err := verifyRuleSets(skel(nil)["route"].(map[string]any), need); err == nil {
+			t.Fatal("пустой .srs обязан валить генерацию (правило матчит ничего)")
+		}
+	})
+
+	t.Run("local без path — fail-closed", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, nil)
+		route := map[string]any{"rule_set": []any{
+			map[string]any{"type": "local", "tag": geositeRURuleSet},
+		}}
+		if err := verifyRuleSets(route, []string{geositeRURuleSet}); err == nil {
+			t.Fatal("local-объявление без path обязано падать (не проверить = не собирать)")
+		}
+	})
+
+	t.Run("объявления без type (легаси-фикстуры) — диск не проверяется", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, nil) // на диске НЕТ файлов — и не должно
+		route := map[string]any{"rule_set": []any{
+			map[string]any{"tag": geositeRURuleSet}, map[string]any{"tag": geoipRURuleSet},
+		}}
+		if err := verifyRuleSets(route, need); err != nil {
+			t.Fatalf("не-local объявления не должны идти в дисковую проверку: %v", err)
+		}
+	})
+
+	t.Run("end-to-end: buildTunSingBoxConfig падает на отсутствующем файле", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, map[string]struct {
+			size int64
+			err  error
+		}{p1: {size: 100}}) // p2 отсутствует
+		b, _ := json.Marshal(skel(nil))
+		seg := baseSeg() // Split=geo, RU=direct — geo-матрица нужна
+		if _, err := buildTunSingBoxConfig(b, []tunSegmentInput{seg}, tunMTU); err == nil {
+			t.Fatal("конфиг с отсутствующим .srs не должен собираться (до записи на диск)")
+		} else if !strings.Contains(err.Error(), "eb5fe082") {
+			t.Errorf("ошибка обязана нести ссылку на тикет-контекст: %v", err)
+		}
+	})
+
+	t.Run("end-to-end: непустые файлы — конфиг собирается", func(t *testing.T) {
+		ruleSetDiskTestSetup(t, map[string]struct {
+			size int64
+			err  error
+		}{p1: {size: 100}, p2: {size: 200}})
+		b, _ := json.Marshal(skel(nil))
+		seg := baseSeg()
+		if _, err := buildTunSingBoxConfig(b, []tunSegmentInput{seg}, tunMTU); err != nil {
+			t.Fatalf("валидная конфигурация не должна падать: %v", err)
+		}
+	})
 }
 
 func TestBuildTunConfig_FailClosed(t *testing.T) {

@@ -261,7 +261,14 @@ func (r *Runner) Files() {
 			}
 		}
 	}
-	r.step("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", filesUntarScript())
+	// fail-loud (ночной инцидент 20.12, тикет eb5fe082): провал распаковки —
+	// в т.ч. тихо потерянные .srs rule_sets — оставляет роутер с «живым»
+	// sing-box, чьи правила матчат ничего, и трафик молча уходит не туда.
+	// Продолжать деплой с полурастворённым стеком запрещено: любой провал
+	// стадии = deploy FAIL.
+	if err := r.stepErr("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", filesUntarScript()); err != nil {
+		r.fatal(fmt.Sprintf("распаковка/раскладка провалена (%v) — деплой прерван: стек недокомплектован, правила могли остаться без rule_sets (fail-loud)", err))
+	}
 	r.step("opkg-зависимости (iptables, openssh-server)", `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -2`)
 }
 
@@ -280,7 +287,25 @@ mkdir -p /opt/etc/sing-box/rulesets
 # sing-box конфиг: НЕ перетираем существующий (им может управлять kgate subscribe
 # или руки оператора); на чистом роутере кладём шаблон из payload
 if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi
-cp -f root/opt/etc/sing-box/rulesets/*.srs /opt/etc/sing-box/rulesets/ 2>/dev/null
+# rulesets — FAIL-LOUD (ночной инцидент 20.12, тикет eb5fe082): проглоченная
+# ошибка копии оставляла роутер без .srs — sing-box стартовал, правило матчило
+# ничего, трафик молча уходил не туда. Каждая ошибка копии — явный error с
+# именем файла; после копии — верификация НА ДИСКЕ (существует, не пуст,
+# байт-в-байт равен источнику, пока /tmp/px ещё не убран); любой провал = FAIL.
+if ! ls root/opt/etc/sing-box/rulesets/*.srs >/dev/null 2>&1; then
+  echo "FATAL: в payload нет .srs rule_sets (root/opt/etc/sing-box/rulesets/) — деплой прерван, отсутствующие rule_sets = молчаливая неверная маршрутизация"; exit 1
+fi
+for f in root/opt/etc/sing-box/rulesets/*.srs; do
+  cp -f "$f" /opt/etc/sing-box/rulesets/ || { echo "FATAL: копия rule_set не удалась: $f"; exit 1; }
+done
+for f in root/opt/etc/sing-box/rulesets/*.srs; do
+  d="/opt/etc/sing-box/rulesets/${f##*/}"
+  [ -s "$d" ] || { echo "FATAL: rule_set отсутствует/пуст на диске: $d"; exit 1; }
+  if command -v cmp >/dev/null 2>&1; then
+    cmp -s "$f" "$d" || { echo "FATAL: rule_set не совпадает с источником (битая копия): $d"; exit 1; }
+  fi
+done
+echo "rulesets: скопировано и проверено на диске: $(ls root/opt/etc/sing-box/rulesets/*.srs | wc -l) файл(ов)"
 cp -f root/opt/etc/ssh/authorized_keys /opt/etc/ssh/authorized_keys.new
 grep -q "^sshd:" /opt/etc/passwd || cat root/opt/etc/passwd >> /opt/etc/passwd
 # ssh-ключи: НИКОГДА не затирать существующие — релизный payload несёт

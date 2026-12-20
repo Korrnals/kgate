@@ -614,20 +614,173 @@ func TestEntryFailover_CurrentNotInList_InertWarn(t *testing.T) {
 	}
 }
 
-func TestEntryFailover_NoHy2Outbound_Warn(t *testing.T) {
-	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
-	// подписочный merge: hy2-out переименован — outbound не опознан
-	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub-proxy","server":"203.0.113.20","server_port":443}],"route":{"final":"sub-proxy"}}`
-	if err := os.WriteFile(h.cfgPath, []byte(skel), 0600); err != nil {
+// ---- ремап тега туннельного outbound (ночной инцидент 20.12, тикет
+// 4697e8f6): подписочный merge переименовал hy2-out — прежний фейловер
+// молчал вечно. Матрица: канон на месте / переименован+однозначный кандидат
+// (ремап) / ноль кандидатов (blocked) / несколько (blocked со списком). ----
+
+// entryFODriverConfig — драйвер с ЗАДАННЫМ живым конфигом (матрица ремапа).
+func entryFODriverConfig(t *testing.T, liveConfig string, entries ...string) (*Daemon, *entryFOHarness) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(liveConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
+	cfg := &model.Config{}
+	cfg.Daemon.SingBoxConfig = cfgPath
+	cfg.Tun.EntryFailover = entries
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), intentPath: filepath.Join(dir, "intent")}
+	d.entryAliveFn = func() bool { return true }
+	restarts := 0
+	d.entryRestartFn = func() error { restarts++; return nil }
+	h := &entryFOHarness{
+		logs:     &logcap{},
+		restarts: &restarts,
+		probeN:   new(int),
+		clock:    time.Unix(1_800_000_000, 0),
+		cfgPath:  cfgPath,
+	}
+	d.entryNowFn = func() time.Time { return h.clock }
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
+		*h.probeN++
+		return 0, nil, fmt.Errorf("probe not scripted")
+	}
+	return d, h
+}
+
+func TestEntryFailover_TagExists_NoRemap(t *testing.T) {
+	d, h := entryFODriver(t, "203.0.113.20", "203.0.113.20", "198.51.100.10")
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
+		*h.probeN++
+		return probeOK()
+	}
+	h.step(d)
+	if *h.probeN == 0 {
+		t.Fatal("канонический тег на месте — проба обязана идти")
+	}
+	if h.logs.has("РЕМАП") || h.logs.has("ЗАБЛОКИРОВАН") {
+		t.Fatalf("ремап/блокировка на валидном конфиге не допустимы: %v", h.logs.lines)
+	}
+	// проба бьёт по каноническому тегу
+	if st := d.failoverStatusField(); st != entryProbeOutbound {
+		t.Fatalf("failover status = %q, хочу канон %q", st, entryProbeOutbound)
+	}
+}
+
+func TestEntryFailover_TagRenamed_UniqueCandidate_Remap(t *testing.T) {
+	// подписочный merge: hy2-out переименован в sub-proxy, кандидат один
+	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub-proxy","server":"203.0.113.20","server_port":443}],"route":{"final":"sub-proxy"}}`
+	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
+	var probedURL string
+	scriptProbe(d, func() (int, []byte, error) {
+		return probeOK()
+	})
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
+		*h.probeN++
+		probedURL = u
+		return probeOK()
+	}
+	h.step(d)
+	if *h.probeN == 0 {
+		t.Fatal("однозначный кандидат — проба обязана идти по ремапнутому тегу")
+	}
+	if !strings.Contains(probedURL, "/proxies/sub-proxy/delay") {
+		t.Fatalf("проба бьёт не по ремапнутому тегу: %s", probedURL)
+	}
+	if !h.logs.has("РЕМАП") || !h.logs.has("sub-proxy") {
+		t.Fatalf("нет громкого лога ремапа с тегом: %v", h.logs.lines)
+	}
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "remap: sub-proxy") {
+		t.Fatalf("failover status = %q, хочу remap: sub-proxy …", st)
+	}
+	// деградация ремапнутого входа доходит до свитча server (токен server
+	// не зависит от тега) — фейловер действительно работает
+	for i := 0; i < 8 && !h.logs.has("переключено на 198.51.100.10"); i++ {
+		scriptProbe(d, func() (int, []byte, error) { return probeFail("timeout") })
+		h.advance(d, 2*time.Minute) // cooldown 60s чистый между шагами
+		h.step(d)
+	}
+	if !h.logs.has("переключено на 198.51.100.10") {
+		t.Fatalf("кольцо не сработало на ремапнутом outbound: %v", h.logs.lines)
+	}
+	b, err := os.ReadFile(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"server": "198.51.100.10"`) {
+		t.Fatalf("server в живом конфиге не переключён: %s", b)
+	}
+}
+
+func TestEntryFailover_TagRenamed_ZeroCandidates_Blocked(t *testing.T) {
+	// туннельного outbound нет вовсе: только direct (server пуст)
+	skel := `{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	h.step(d)
 	if *h.probeN != 0 {
-		t.Fatal("без опознанного outbound пробовать нечего")
+		t.Fatal("ноль кандидатов — пробовать нечего")
 	}
-	if !h.logs.has("не опознан") {
-		t.Fatalf("нет WARN: %v", h.logs.lines)
+	if !h.logs.has("ЗАБЛОКИРОВАН") {
+		t.Fatalf("нет громкой блокировки: %v", h.logs.lines)
+	}
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
+		t.Fatalf("failover status = %q, хочу blocked: …", st)
+	}
+}
+
+func TestEntryFailover_TagRenamed_MultipleCandidates_BlockedWithList(t *testing.T) {
+	skel := `{"outbounds":[
+		{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443},
+		{"type":"vless","tag":"sub-b","server":"198.51.100.10","server_port":443}
+	],"route":{"final":"sub-a"}}`
+	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
+	h.step(d)
+	if *h.probeN != 0 {
+		t.Fatal("несколько кандидатов — однозначного ремапа нет, пробовать нечего")
+	}
+	if !h.logs.has("ЗАБЛОКИРОВАН") || !h.logs.has("sub-a") || !h.logs.has("sub-b") {
+		t.Fatalf("блокировка обязана называть ВСЕХ кандидатов списком: %v", h.logs.lines)
+	}
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
+		t.Fatalf("failover status = %q, хочу blocked: …", st)
+	}
+}
+
+func TestEntryFailover_UnreadableConfig_Blocked(t *testing.T) {
+	d, h := entryFODriverConfig(t, "не-json", "203.0.113.20", "198.51.100.10")
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
+	h.step(d)
+	if *h.probeN != 0 {
+		t.Fatal("нечитаемый конфиг — пробовать нечего")
+	}
+	if !h.logs.has("нечитаем") {
+		t.Fatalf("нет громкого WARN о нечитаемом конфиге: %v", h.logs.lines)
+	}
+}
+
+func TestEntryFailover_RemapClears_WhenCanonicalReturns(t *testing.T) {
+	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub-proxy","server":"203.0.113.20","server_port":443}],"route":{"final":"sub-proxy"}}`
+	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
+	h.step(d)
+	if !h.logs.has("РЕМАП") {
+		t.Fatalf("ремап не случился: %v", h.logs.lines)
+	}
+	// деплой/refresh вернул канонический тег — ремап снимается громко
+	canonical := fmt.Sprintf(`{"outbounds":[{"type":"hysteria2","tag":"hy2-out","server":"203.0.113.20","server_port":443}],"route":{"final":"hy2-out"}}`)
+	if err := os.WriteFile(h.cfgPath, []byte(canonical), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if !h.logs.has("ремап на sub-proxy снят") {
+		t.Fatalf("нет лога снятия ремапа: %v", h.logs.lines)
+	}
+	if st := d.failoverStatusField(); st != entryProbeOutbound {
+		t.Fatalf("failover status = %q, хочу канон после возврата тега", st)
 	}
 }
 

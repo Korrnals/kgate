@@ -132,6 +132,12 @@ type Daemon struct {
 	// ленивая инициализация в entryFailoverTick (байт-в-байт: пустой список =
 	// ни состояния, ни активности).
 	entryFO *entryFOState
+	// foNote — статусная заметка фейловера для Status.Failover (тикет 4697e8f6:
+	// деградация видима в /api/v1/status, не только в логе). Пишет только
+	// тиковая горутина (entryResolveOutbound), читает HTTP-статус — отдельный
+	// мьютекс, НЕ tickMu (status() зовётся без него).
+	foNoteMu sync.Mutex
+	foNote   string
 	// Сеамы фейловера (nil = прод; тесты подменяют пробу/время/рестарт/живость
 	// — детерминированная state machine без реального HTTP и спавна):
 	entryProbeBases   []string         // базы clash API для перебора (nil/пусто = прод d.clashEndpoints(): 127.0.0.1 + 192.168.1.1)
@@ -1379,6 +1385,14 @@ type Status struct {
 	// dns.upstreams пуста) | starting (проб не было). ТОЛЬКО в конце
 	// структуры: панель/mTLS-клиенты читают JSON как есть (совместимость).
 	DNS string `json:"dns"`
+	// Failover — тикет 4697e8f6 (ночной инцидент 20.12): состояние фейловера
+	// hy2-входа видно в статусе, не только в логе. Словарь: off (tun.
+	// entry_failover пуст) | hy2-out (канонический тег, проблем нет) |
+	// remap: <тег> (канонический outbound переименован merge-ом, фейловер
+	// работает по фактическому) | blocked: <причина> (фейловер остановлен
+	// громко — ноль/несколько кандидатов, конфиг нечитаем). ТОЛЬКО в конце
+	// структуры (совместимость, как DNS выше).
+	Failover string `json:"failover"`
 }
 
 func (d *Daemon) status() Status {
@@ -1432,6 +1446,7 @@ func (d *Daemon) status() Status {
 		Tun:        tunState,
 		KillSwitch: killSwitch,
 		DNS:        d.dnsStatusField(),
+		Failover:   d.failoverStatusField(),
 	}
 }
 

@@ -65,6 +65,13 @@ const (
 	p50Window      = 9               // глубина окна латентностей для p50
 	ndnProbeBudget = 2 * time.Second // таймаут ndnproxy-пробы (spec п. 2b)
 	ndnDeadStreak  = 2               // подряд провалов ndnproxy-пробы → degraded (ndnproxy dead) (каскад-2)
+
+	// upBackoffCap — ПОТОЛОК backoff-паузы в раундах (ночной инцидент
+	// 20.12, тикет fd-шторма: мёртвый DoT-апстрим пробовался КАЖДЫЙ раунд
+	// вечно — ретрай без ограничения держал fd-пол демона на пиках 89%).
+	// При дефолтном интервале 60s потолок = одна проба в ~16 минут на
+	// стабильно мёртвый апстрим.
+	upBackoffCap = 15
 )
 
 // upstreamState — state-машина одного апстрима (владелец — ключ в
@@ -79,6 +86,31 @@ type upstreamState struct {
 	ringI     int
 	lats      []time.Duration // последние успешные латентности (окно p50)
 	lastLat   time.Duration   // латентность последней пробы (0 = не было)
+	// skipRounds — раунды backoff до СЛЕДУЮЩЕЙ пробы мёртвого апстрима
+	// (экспоненциально от fails, потолок upBackoffCap; сброс успешной
+	// пробой). Владелец — единственная горутина run()/round(): пишется и
+	// читается только в ней (пробная фаза декрементирует, фаза применения —
+	// выставляет), другие горутины поля не касаются.
+	skipRounds int
+}
+
+// upstreamBackoffSkip — пауза (в раундах) после пробы dead-апстрима:
+// экспоненциально от глубины fails, с потолком. До dead-порога паузы нет —
+// state-машина детектирует смерть за те же 3 пробы, что и прежде. Чистая
+// функция формулы — тесты пинят рост/сброс/потолок без монитора.
+func upstreamBackoffSkip(fails int) int {
+	if fails < deadStreak {
+		return 0
+	}
+	shift := fails - deadStreak
+	if shift > 30 {
+		shift = 30 // страховка от сдвигового переполнения — потолок ниже всё равно режет
+	}
+	s := 1 << uint(shift)
+	if s > upBackoffCap {
+		s = upBackoffCap
+	}
+	return s
 }
 
 // step — один результат пробы через машину (чистые переходы по spec п. 2c).
@@ -240,6 +272,13 @@ func (m *dnsHealthMonitor) stop() { m.stopOnce.Do(func() { close(m.stopCh) }) }
 // последовательные пробы не делят слабый CPU роутера на горутины. Пробы
 // (секунды) идут БЕЗ mu — status()/healthyList() не ждут раунд; под mu —
 // только запись результатов и ndm-вербы remediation (быстрые pty-вызовы).
+//
+// BACKOFF (ночной инцидент 20.12, тикет fd-шторма): dead-апстрим пробуется
+// НЕ каждый раунд — экспоненциальная пауза (upstreamBackoffSkip) съедается
+// раундами молчания и сбрасывается успешной пробой. Горутина run() одна:
+// чтение/декремент skipRounds в пробной фазе и запись в фазе применения —
+// без mu безопасны (чужие горутины поле не трогают), state-машина и
+// remediation не изменены.
 func (m *dnsHealthMonitor) round() {
 	type probeRes struct {
 		up  model.DNSUpstream
@@ -248,6 +287,10 @@ func (m *dnsHealthMonitor) round() {
 	}
 	results := make([]probeRes, 0, len(m.ups))
 	for _, up := range m.ups {
+		if st, ok := m.st[up.ID()]; ok && st.skipRounds > 0 {
+			st.skipRounds-- // пауза: раунд молчания вместо пробы (fd-шторм 20.12)
+			continue
+		}
 		lat, err := m.probeFn(up, m.probeTimeout)
 		results = append(results, probeRes{up: up, ok: err == nil, lat: lat})
 	}
@@ -264,6 +307,20 @@ func (m *dnsHealthMonitor) round() {
 		st.step(r.ok, r.lat, m.degradedMs)
 		if st.state != st.prevState {
 			m.logger("dns-health: " + r.up.ID() + " " + st.prevState + " → " + st.state + " " + st.detail())
+		}
+		// backoff-учёт: dead и снова провалился — пауза до следующей пробы
+		// растёт экспоненциально; успешная проба паузу сбрасывает. Лог — на
+		// смене УРОВНЯ паузы (частота сама затухает: чем глубже backoff,
+		// тем реже пробы и логи).
+		if !r.ok && st.fails >= deadStreak {
+			skip := upstreamBackoffSkip(st.fails)
+			if skip != st.skipRounds {
+				m.logger("dns-health: " + r.up.ID() + " dead: пробы с backoff — пауза " + strconv.Itoa(skip) + " раунд(ов) (экспоненциально, потолок " + strconv.Itoa(upBackoffCap) + " при " + m.probeInterval.Round(time.Second).String() + " интервале)")
+			}
+			st.skipRounds = skip
+		} else if r.ok && st.skipRounds > 0 {
+			st.skipRounds = 0
+			m.logger("dns-health: " + r.up.ID() + " backoff сброшен (проба успешна)")
 		}
 	}
 	if nerr == nil {

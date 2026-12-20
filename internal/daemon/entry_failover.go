@@ -85,6 +85,7 @@ type entryFOState struct {
 	awaitGreen bool            // свитч был: ждём первую зелёную пробу нового входа («поднялся, hy2 OK»)
 	started    bool            // стартовая проверка пинов выполнена (один раз)
 	probeEP    string          // закешированный отвечающий bind clash API ("" = нет — перебор с начала списка)
+	effTag     string          // фактический тег туннельного outbound живого конфига ("" = ещё не резолвился; канон entryProbeOutbound, ремап — entryResolveOutbound)
 	warned     map[string]bool // log-once per состояние (паттерн pinWarned)
 	// Fallback-слой (entry_fallback.go): активный транспорт правил + возврат.
 	fallbackMode      string // hy2 | reality — куда указывают правила (детект на бут)
@@ -172,10 +173,9 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		// деградаций и свитчей на живом-собственной-спасалке процессе
 		return
 	}
-	cur := d.entryCurrentServer()
-	if cur == "" {
-		fo.warnOnce(logger, "cur", "entry-failover: в живом конфиге нет outbound "+entryProbeOutbound+" с server — текущий вход не опознан, фейловер молчит (подписочный merge переименовал тег?)")
-		return
+	cur, ok := d.entryResolveOutbound(fo, logger)
+	if !ok {
+		return // громкий WARN уже отлогирован (blocked-состояние, не молчаливая деградация)
 	}
 	pos := -1
 	for i, e := range entries {
@@ -517,8 +517,15 @@ func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
 		}
 	}
 	var lastErr error
+	// тег пробы = фактический тег живого конфига (entryResolveOutbound:
+	// ремап при переименовании merge-ом); "" = канон (прямые вызовы entryProbe
+	// в тестах без предшествующего резолва)
+	tag := fo.effTag
+	if tag == "" {
+		tag = entryProbeOutbound
+	}
 	for _, ep := range order {
-		target := ep + "/proxies/" + entryProbeOutbound + "/delay?timeout=" +
+		target := ep + "/proxies/" + tag + "/delay?timeout=" +
 			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
 		status, b, err := get(target, timeout)
 		if err != nil {
@@ -582,13 +589,19 @@ func truncateForLog(s string) string {
 	return s
 }
 
-// entryCurrentServer — текущий server туннельного outbound (entryProbeOutbound)
-// из ЖИВОГО конфига (источник истины после возможного свитча и деплоя).
-// Пусто = outbound не опознан (вызывающий WARN-ит и молчит).
-func (d *Daemon) entryCurrentServer() string {
+// entryLiveOutbound — один outbound живого конфига (для резолвера тега).
+type entryLiveOutbound struct {
+	Tag    string
+	Server string
+}
+
+// entryLiveOutbounds — все outbound'ы живого конфига (тег + server).
+// Нечитаемый/нераспознаваемый конфиг = ошибка (фейловер на нём блокируется
+// громко, не молча: молчаливая деградация — корень тикета 4697e8f6).
+func (d *Daemon) entryLiveOutbounds() ([]entryLiveOutbound, error) {
 	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
-		return ""
+		return nil, err
 	}
 	var sb struct {
 		Outbounds []struct {
@@ -597,14 +610,104 @@ func (d *Daemon) entryCurrentServer() string {
 		} `json:"outbounds"`
 	}
 	if json.Unmarshal(b, &sb) != nil {
-		return ""
+		return nil, fmt.Errorf("живой конфиг %s не распознан как JSON с outbounds", d.cfg.Daemon.SingBoxConfig)
 	}
+	out := make([]entryLiveOutbound, 0, len(sb.Outbounds))
 	for _, ob := range sb.Outbounds {
-		if ob.Tag == entryProbeOutbound {
-			return ob.Server
+		out = append(out, entryLiveOutbound{Tag: ob.Tag, Server: ob.Server})
+	}
+	return out, nil
+}
+
+// entryResolveOutbound — тег и server туннельного outbound для фейловера;
+// фактический тег пишется в fo.effTag (проба бьёт по НЕМУ, не по канону).
+// Канон — entryProbeOutbound. Его нет (подписочный merge переименовал тег —
+// ночной инцидент 20.12, тикет 4697e8f6: фейловер молчал вечно) — fail-loud
+// + честный ремап: единственный outbound с server = взять его; ноль или
+// несколько кандидатов = фейловер ЗАБЛОКИРОВАН громко (со списком), молча
+// деградировать запрещено правилом продукта.
+func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (string, bool) {
+	obs, err := d.entryLiveOutbounds()
+	if err != nil {
+		fo.warnOnce(logger, "cfg-read", "entry-failover: ЗАБЛОКИРОВАН — живой конфиг нечитаем ("+err.Error()+")")
+		d.setFoNote("blocked: живой конфиг нечитаем")
+		return "", false
+	}
+	// 1) канонический тег с сервером
+	for _, ob := range obs {
+		if ob.Tag == entryProbeOutbound && ob.Server != "" {
+			if fo.effTag != "" && fo.effTag != entryProbeOutbound {
+				logger("entry-failover: тег " + entryProbeOutbound + " вернулся в живой конфиг — ремап на " + fo.effTag + " снят")
+			}
+			fo.effTag = entryProbeOutbound
+			fo.clearWarn("remap")
+			fo.clearWarn("blocked")
+			d.setFoNote("")
+			return ob.Server, true
 		}
 	}
-	return ""
+	// 2) кандидаты: outbound'ы с непустым server (direct не несёт server и
+	// не попадает; туннельных узлов в подписочном доме может быть сколько
+	// угодно — однозначность решает, а не догадка)
+	var cands []entryLiveOutbound
+	for _, ob := range obs {
+		if ob.Server != "" && ob.Tag != "" {
+			cands = append(cands, ob)
+		}
+	}
+	switch {
+	case len(cands) == 0:
+		fo.warnOnce(logger, "blocked", "entry-failover: ЗАБЛОКИРОВАН — в живом конфиге нет ни outbound "+entryProbeOutbound+", ни одного outbound с server (тег переименован или туннельный outbound исчез) — конфиг/подписку проверить; молча деградировать фейловер не будет")
+		d.setFoNote("blocked: нет outbound с server (канон " + entryProbeOutbound + " отсутствует)")
+		return "", false
+	case len(cands) == 1:
+		ob := cands[0]
+		if fo.effTag != ob.Tag {
+			logger("entry-failover: outbound " + entryProbeOutbound + " в живом конфиге НЕТ (подписочный merge переименовал тег?) — РЕМАП на единственный туннельный outbound: тег " + ob.Tag + " (server " + ob.Server + "); проба и правка server продолжают работать")
+			fo.warnOnce(logger, "remap-ring", "entry-failover: при ремапе проверь tun.entry_failover — если текущий server "+ob.Server+" вне списка, кольцо инертно (WARN «вне tun.entry_failover») и работает fast-path автообновления подписки")
+			fo.clearWarn("blocked")
+			d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
+		}
+		fo.effTag = ob.Tag
+		return ob.Server, true
+	default:
+		names := make([]string, 0, len(cands))
+		for _, ob := range cands {
+			names = append(names, ob.Tag+" ("+ob.Server+")")
+		}
+		fo.warnOnce(logger, "blocked", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а кандидатов с server несколько: "+strings.Join(names, ", ")+" — однозначного ремапа нет, приведи тег туннеля в конфиге/подписке")
+		d.setFoNote(fmt.Sprintf("blocked: %d кандидатов с server, однозначного нет", len(cands)))
+		return "", false
+	}
+}
+
+// ---- статусная поверхность (Status.Failover, тикет 4697e8f6: деградация
+// фейловера должна быть видима в /api/v1/status, не только в логе) ----
+// Отдельный мьютекс: status() зовётся из HTTP-горутин БЕЗ tickMu, а пишет
+// заметку только тиковая горутина (entryResolveOutbound из tunTick).
+
+func (d *Daemon) setFoNote(note string) {
+	d.foNoteMu.Lock()
+	d.foNote = note
+	d.foNoteMu.Unlock()
+}
+
+func (d *Daemon) foNoteSnapshot() string {
+	d.foNoteMu.Lock()
+	defer d.foNoteMu.Unlock()
+	return d.foNote
+}
+
+// failoverStatusField — словарь Status.Failover: off (фича выключена
+// декларацией) | hy2-out (канон, проблем нет) | remap: <тег> | blocked: <причина>.
+func (d *Daemon) failoverStatusField() string {
+	if d.cfg == nil || len(d.cfg.Tun.EntryFailover) == 0 {
+		return "off"
+	}
+	if note := d.foNoteSnapshot(); note != "" {
+		return note
+	}
+	return entryProbeOutbound
 }
 
 // entryRewriteServer — точечная правка живого конфига: token "server": "<old>"
