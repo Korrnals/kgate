@@ -39,6 +39,7 @@ import (
 // changelogCitePin — пин-таблица цитат текущего дерева: basename → строка →
 // обязательная подстрока этой строки.
 var changelogCitePin = map[string]map[int]string{
+	"main.go":         {171: "func printPassthroughReport("},
 	"dnshosts.go":     {382: "readStateValidated("},
 	"dnsupstreams.go": {202: "readStateValidated("},
 	"policies.go":     {249: "readState(", 402: "bare readState"},

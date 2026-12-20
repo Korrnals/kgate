@@ -6,12 +6,14 @@ package main
 // исполнение rollback без --print на не-роутере — громкий отказ.
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"kgate/internal/model"
+	"kgate/internal/subscribe"
 )
 
 func TestRoutesRollbackCommandExists(t *testing.T) {
@@ -113,5 +115,75 @@ func TestServeConfigValidationContract(t *testing.T) {
 	err := c.Validate()
 	if err == nil {
 		t.Fatal("битый конфиг обязан отклоняться валидацией (serve отказывает в старте)")
+	}
+}
+
+// captureStdout — перехват stdout на время fn (ассерты консольного UX);
+// паттерн internal/deploy/deploy_ndm_test.go.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		io.Copy(&sb, r) //nolint:errcheck // читаем до закрытия writer
+		done <- sb.String()
+	}()
+	fn()
+	w.Close()
+	os.Stdout = orig
+	return <-done
+}
+
+// TestPrintPassthroughReport_Form — пин формы отчёта CLI-пути apply
+// (printPassthroughReport, deployCmd RunE): канон микро-раунда-10,
+// эталоны internal/daemon (TestSubscribeRefresh_PassthroughReportLogged)
+// и internal/deploy (Files). Kept и агрегат штатных замен — %q-экранированы
+// (log-spoofing-гигиена); per-tag «потеря» ровно для SkippedChanged
+// (кри-волф канала потери: тег из SkippedUnchanged не кричит); Detours/
+// Members — per-tag. Ноги дискриминации тел (идентичное/правленое) пиннуты
+// на subscribe-слое (TestPassthrough_SkippedUnchangedDiscriminated) —
+// здесь пинится только форма вывода третьего прод-потребителя.
+func TestPrintPassthroughReport_Form(t *testing.T) {
+	res := subscribe.PassthroughResult{
+		Kept:             []string{"reality-out"},
+		Skipped:          []string{"direct", "sub-old", "sub-proxy"},
+		SkippedUnchanged: []string{"direct"},
+		Detours:          []string{"dead-ref"},
+		Members:          []string{"sub-proxy"},
+	}
+	out := captureStdout(t, func() { printPassthroughReport(res) })
+	if !strings.Contains(out, `операторские аутбаунды сохранены (1): ["reality-out"]`) {
+		t.Fatalf("Kept-строка без %q-экранирования (log-spoofing-гигиена): %q", "reality-out", out)
+	}
+	if !strings.Contains(out, `kgate-owned аутбаунды заменены штатно, тело живого без изменений (1): ["direct"]`) {
+		t.Fatalf("агрегатная строка штатных замен отсутствует или не %q-экранирована: %q", "direct", out)
+	}
+	if n := strings.Count(out, "потеряна"); n != 2 {
+		t.Fatalf("per-tag «потеря» ожидается ровно для SkippedChanged (sub-old, sub-proxy), в выводе %d: %q", n, out)
+	}
+	if !strings.Contains(out, `"sub-old"`) || !strings.Contains(out, `"sub-proxy"`) {
+		t.Fatalf("настоящие потери не %q-экранированы: %q", "sub-old/sub-proxy", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "потеряна") && strings.Contains(l, `"direct"`) {
+			t.Fatalf("кри-волф: «потеря» для неизменённого тела direct: %s", l)
+		}
+	}
+	if !strings.Contains(out, `снесён висячий detour`) || !strings.Contains(out, `"dead-ref"`) {
+		t.Fatalf("Detours-строка потеряна или без %q: %q", "dead-ref", out)
+	}
+	if !strings.Contains(out, `почищен member-список`) || !strings.Contains(out, `"sub-proxy"`) {
+		t.Fatalf("Members-строка потеряна или без %q: %q", "sub-proxy", out)
+	}
+
+	// пустой отчёт обязан молчать (спам = кри-волф; эталон NoKeptNoSpam)
+	if empty := captureStdout(t, func() { printPassthroughReport(subscribe.PassthroughResult{}) }); empty != "" {
+		t.Fatalf("пустой PassthroughResult обязан печатать ноль строк: %q", empty)
 	}
 }
