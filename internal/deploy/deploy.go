@@ -909,8 +909,15 @@ echo "ndm objects removed"`)
 	r.step("system configuration save (фиксация удаления)", `ndmc -c "system configuration save" && echo saved`)
 
 	fmt.Println("→ destroy: контроль чистоты")
-	// скрипт сам валидирует счётчики (test -eq 0): при остатках step поставит ✗
-	// и напечатает leftover=N с отступом. name-server35 — cleanliness-гейт
+	// PTY-канон для cleanliness-гейта (каскад волна-5 P2): образцы RC/RQ
+	// читаются КАНОНИЧЕСКИ через readState (pty + 3 ретрая — тот же канал,
+	// что структурный свип выше), а не ndmc-внутри-скрипта: без tty ndmc
+	// клипует хвост running-config (канон ssh.go), и гейт на клипнутом
+	// образце был бы ложно зелёным при живом осиротевшем мосте за точкой
+	// клипа. StripANSI до рендера: ANSI-хвост слепил бы концевой якорь
+	// `[[:space:]]*$` (остаток после :5354 не матчился бы). Скрипт сам
+	// валидирует счётчики (test -eq 0): при остатках step поставит ✗ и
+	// напечатает leftover=N с отступом. name-server35 — cleanliness-гейт
 	// мостов dns-in (каскад волна-3 design): осиротевший мост, который свип
 	// НЕ снял (форма хоста вне барьера, свип скипнулся, v6-форма), красит
 	// destroy здесь — остаток `name-server <host>:5354` в running-config
@@ -918,15 +925,49 @@ echo "ndm objects removed"`)
 	// (каскад волна-4): соседняя чужая запись `...:53546` или v6 с хвостом-
 	// гекстетом (`fd00::5354:1`) иначе давали ложное краснение — дисциплина
 	// якорения как у счётчика LEFT.
-	r.step("следы kgate в running-config (ожидаем 0)", `command -v ndmc >/dev/null || { echo "ndmc not found"; exit 1; }
-RC=$(ndmc -c "show running-config" 2>&1) || { echo "ndmc query FAILED"; exit 1; }
+	rc, okRC := r.readState(`ndmc -c "show running-config"`)
+	rq, okRQ := r.readState(`ndmc -c "show ip route"`)
+	if !okRC || !okRQ {
+		r.failures++
+		fmt.Printf("  %s running-config/ip route не читаются за 3 попытки — слепой cleanliness-гейт запрещён; проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false))
+	} else if gate, err := cleanlinessGateScript(policy.StripANSI(rc), policy.StripANSI(rq)); err != nil {
+		r.failures++
+		fmt.Printf("  %s cleanliness-гейт не рендерится (%v) — проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false), err)
+	} else {
+		r.step("следы kgate в running-config (ожидаем 0)", gate)
+	}
+	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
+}
+
+// cleanlinessGateScript рендерит cleanliness-гейт destroy по pty-fed
+// образцам (каскад волна-5 P2): счётчики LEFT/PINS/NS35 считает shell, а
+// сами образцы въезжают квотированными heredoc'ами ('EOF' — контент
+// shell'ом НЕ расширяется, инъекция из running-config исключена). Делимитер
+// — не ndm-рендер форма; коллизия (строка буквально «KGATE_*_EOF» в
+// образце) отсекается fail-loud проверкой ниже, а не молчаливой клипацией
+// heredoc. StripANSI — обязанность вызывающего (см. комментарий на вызове).
+// Пустой образец сквозь readState не проходит (пустой = провал попытки),
+// shell-проверка [ -n ] оставлена дешёвым предохранителем blind-гейта.
+func cleanlinessGateScript(rc, rq string) (string, error) {
+	delim := []struct{ name, sample string }{{"KGATE_RC_EOF", rc}, {"KGATE_RQ_EOF", rq}}
+	for _, d := range delim {
+		if strings.Contains(d.sample, d.name) {
+			return "", fmt.Errorf("образец %s содержит строку-делимитер", d.name)
+		}
+	}
+	return `RC=$(cat <<'KGATE_RC_EOF'
+` + rc + `
+KGATE_RC_EOF
+)
 [ -n "$RC" ] || { echo "running-config query EMPTY — blind gate запрещён"; exit 1; }
-RQ=$(ndmc -c "show ip route" 2>&1) || { echo "ip route query FAILED"; exit 1; }
+RQ=$(cat <<'KGATE_RQ_EOF'
+` + rq + `
+KGATE_RQ_EOF
+)
 [ -n "$RQ" ] || { echo "ip route query EMPTY — blind gate запрещён"; exit 1; }
 LEFT=$(printf '%s\n' "$RC" | grep -cE "Proxy0|VPN-TV|VPN-Laptops-Phones|DIRECT-NOVPN|(^|[[:space:]])policy VPN([[:space:]]|$)|(^|[[:space:]])policy NO-VPN([[:space:]]|$)" || true)
 PINS=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32 .*ISP" || true)
 NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354[[:space:]]*$" || true)
 echo "leftover=$LEFT pins=$PINS name-server35=$NS35"
-test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`)
-	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
+test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`, nil
 }
