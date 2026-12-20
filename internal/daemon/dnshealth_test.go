@@ -701,3 +701,99 @@ func TestDNSHealth_BackoffResetsOnSuccess(t *testing.T) {
 		t.Fatalf("после 10 успехов state=%s skip=%d — хочу healthy/0 (восстановление 2 подряд)", state, skip)
 	}
 }
+
+// TestDNSHealth_BackoffLogOnLevelChange — лог backoff на СМЕНЕ УРОВНЯ паузы
+// (каскад DevWave-20.12, п.5a: прежнее сравнение нового уровня с остатком
+// skipRounds всегда давало «неравно» — строка на КАЖДОЙ dead-пробе).
+// Уровни 1→2→4→8→15 логируются по одному разу, на потолке строка одна;
+// сброс успешной пробой пере-вооружает лог — новая серия провалов логирует
+// уровень 1 заново.
+func TestDNSHealth_BackoffLogOnLevelChange(t *testing.T) {
+	logs := &logcap{}
+	cfg := &model.Config{Host: testBridgeHost, DNS: model.DNS{Upstreams: backoffTestUps()}}
+	m := newDNSHealthMonitor(cfg, func(string) string { return "" }, logs.add)
+	fail := true
+	m.probeFn = func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
+		if up.Server == "77.88.8.8" && fail {
+			return 0, fmt.Errorf("dot handshake: мёртв")
+		}
+		return 5 * time.Millisecond, nil
+	}
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return time.Millisecond, nil }
+	// серия до потолка и dead-проба НА нём (по симуляции уровней: пробы на
+	// раундах 1,2,3,5,8,13,22,38,54 — уровни 1,2,4,8,15,15; 60 покрывают всё)
+	for i := 0; i < 60; i++ {
+		m.round()
+	}
+	for _, lvl := range []string{"пауза 1 раунд", "пауза 2 раунд", "пауза 4 раунд", "пауза 8 раунд", "пауза 15 раунд"} {
+		if c := logs.count(lvl); c != 1 {
+			t.Fatalf("уровень %q залогирован %d раз, хочу ровно 1 (лог на смене уровня): %v", lvl, c, logs.lines)
+		}
+	}
+	if c := logs.count("пауза"); c != 5 {
+		t.Fatalf("строк backoff-паузы %d, хочу 5 (уровни 1,2,4,8,15; на потолке одна): %v", c, logs.lines)
+	}
+	// успех сбрасывает паузу и пере-вооружает лог уровня
+	fail = false
+	for i := 0; i < 20; i++ {
+		m.round()
+	}
+	if c := logs.count("backoff сброшен"); c != 1 {
+		t.Fatalf("строк сброса backoff %d, хочу 1: %v", c, logs.lines)
+	}
+	// новая серия провалов: уровень 1 логируется ЗАНОВО
+	fail = true
+	for i := 0; i < 5; i++ {
+		m.round()
+	}
+	if c := logs.count("пауза 1 раунд"); c != 2 {
+		t.Fatalf("после сброса новая серия обязана логировать уровень 1 заново (сейчас %d): %v", c, logs.lines)
+	}
+}
+
+// TestDNSHealth_InvalidBridgeHost_FailClosed — монитор с невалидным host
+// декларации (каскад DevWave-20.12, QA-дыра 8a): bridgeHost="" → прод-проба
+// detour-цепи невозможна с ошибкой класса «мост dns-in не разрешён», раунд
+// не дёргает прод-сокет и ndm (ни show, ни вербов remediation), FAIL-LOUD
+// сидит на warnOnce("bridge-host").
+func TestDNSHealth_InvalidBridgeHost_FailClosed(t *testing.T) {
+	logs := &logcap{}
+	cfg := &model.Config{Host: "127.0.0.1", DNS: model.DNS{Upstreams: detourUps()}}
+	verbs, shows := 0, 0
+	m := newDNSHealthMonitor(cfg, func(cmd string) string {
+		if strings.Contains(cmd, "show running-config") {
+			shows++
+			return ""
+		}
+		verbs++
+		return ""
+	}, logs.add)
+	m.ndnFn = func(time.Duration) (time.Duration, error) { return time.Millisecond, nil }
+	if m.bridgeHost != "" {
+		t.Fatalf("loopback host обязан оставить bridgeHost пустым, получен %q", m.bridgeHost)
+	}
+	// прод-probeFn: честный отказ класса «мост не разрешён», без прод-сокета
+	if _, err := m.probeFn(detourUps()[0], time.Second); err == nil || !strings.Contains(err.Error(), "мост dns-in не разрешён") {
+		t.Fatalf("probeFn обязан отказать классом «мост dns-in не разрешён», получено: %v", err)
+	}
+	// раунды на отказе пробы: state-машина доезжает до dead, ndm не тронут
+	for i := 0; i < 4; i++ {
+		m.round()
+	}
+	if verbs != 0 || shows != 0 {
+		t.Errorf("remediation при bridgeHost=\"\" не должна трогать ndm (вербов %d, show %d)", verbs, shows)
+	}
+	if !m.warned["bridge-host"] || !logs.has("host декларации не даёт валидного адреса моста") {
+		t.Errorf("нет warnOnce bridge-host / FAIL-LOUD строки: %v", logs.lines)
+	}
+	m.mu.Lock()
+	st, ok := m.st[detourUps()[0].ID()]
+	var state string
+	if ok {
+		state = st.state
+	}
+	m.mu.Unlock()
+	if !ok || state != upDead {
+		t.Errorf("после 4 раундов отказов пробы состояние %q (ok=%v), хочу dead", state, ok)
+	}
+}

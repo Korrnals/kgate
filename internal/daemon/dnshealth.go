@@ -93,6 +93,13 @@ type upstreamState struct {
 	// читается только в ней (пробная фаза декрементирует, фаза применения —
 	// выставляет), другие горутины поля не касаются.
 	skipRounds int
+	// lastSkip — уровень паузы, УЖЕ отлогированный: лог backoff — на СМЕНЕ
+	// уровня, не на каждой dead-пробе (каскад DevWave-20.12: прежнее
+	// сравнение с остатком skipRounds всегда давало 0≠skip — строка на
+	// каждой dead-пробе). Владелец — та же единственная горутина
+	// run()/round(); сброс успешной пробой — новая серия провалов логирует
+	// уровень 1 заново.
+	lastSkip int
 }
 
 // upstreamBackoffSkip — пауза (в раундах) после пробы dead-апстрима:
@@ -323,17 +330,30 @@ func (m *dnsHealthMonitor) round() {
 		}
 		// backoff-учёт: dead и снова провалился — пауза до следующей пробы
 		// растёт экспоненциально; успешная проба паузу сбрасывает. Лог — на
-		// смене УРОВНЯ паузы (частота сама затухает: чем глубже backoff,
-		// тем реже пробы и логи).
+		// СМЕНЕ УРОВНЯ паузы (lastSkip: на потолке строка одна, частота сама
+		// затухает — чем глубже backoff, тем реже пробы и логи).
+		// TRADEOFF (каскад DevWave-20.12): backoff ограничивает живость
+		// обнаружения ВОССТАНОВЛЕНИЯ — оживший апстрим замечается не раньше
+		// чем через skipRounds×probe_interval (потолок ≈15×60s ≈ 16 мин);
+		// СМЕРТЬ детектируется как прежде (3 пробы подряд — до порога
+		// backoff не действует).
 		if !r.ok && st.fails >= deadStreak {
 			skip := upstreamBackoffSkip(st.fails)
-			if skip != st.skipRounds {
+			if skip != st.lastSkip {
 				m.logger("dns-health: " + r.up.ID() + " dead: пробы с backoff — пауза " + strconv.Itoa(skip) + " раунд(ов) (экспоненциально, потолок " + strconv.Itoa(upBackoffCap) + " при " + m.probeInterval.Round(time.Second).String() + " интервале)")
 			}
 			st.skipRounds = skip
-		} else if r.ok && st.skipRounds > 0 {
-			st.skipRounds = 0
-			m.logger("dns-health: " + r.up.ID() + " backoff сброшен (проба успешна)")
+			st.lastSkip = skip
+		} else if r.ok {
+			// сброс backoff-эпизода: проба выполняется ТОЛЬКО на нулевом
+			// остатке skipRounds (пауза съедена раундами молчания), поэтому
+			// признак живого эпизода — lastSkip, не skipRounds (прежнее
+			// условие skipRounds>0 было недостижимо — строка не писалась
+			// никогда); ровно одна строка на эпизод
+			if st.lastSkip > 0 {
+				m.logger("dns-health: " + r.up.ID() + " backoff сброшен (проба успешна)")
+			}
+			st.lastSkip = 0 // новая серия провалов начнёт лог с уровня 1
 		}
 	}
 	if nerr == nil {

@@ -173,6 +173,19 @@ func TestConfigGen_DNSBlock_NoHealthyFailCurrent(t *testing.T) {
 	}
 }
 
+// Fail-closed гранулы detour-режима (каскад DevWave-20.12, QA-дыра 8b):
+// detour-апстримы с ПУСТЫМ bridgeHost (host декларации не валиден/не задан)
+// не собираются вовсе — отказ ДО записи конфига, с named-причиной.
+func TestConfigGen_Detour_EmptyBridgeHost_FailClosed(t *testing.T) {
+	_, err := buildTunSingBoxConfigFull(testSkeleton(t), nil, detourUps(), tunMTU, "")
+	if err == nil {
+		t.Fatal("detour-апстримы с пустым bridgeHost обязаны валить генерацию (fail-closed)")
+	}
+	if !strings.Contains(err.Error(), "пуст адрес моста") {
+		t.Fatalf("ошибка обязана называть причину (пуст адрес моста): %v", err)
+	}
+}
+
 // ride-along решение: рестарт только когда изменилось НЕ только dns.
 func TestTunDnsOnlyDiff(t *testing.T) {
 	cur := []byte("a")

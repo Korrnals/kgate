@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -567,6 +568,12 @@ func TestEntryFailover_SingleEntry_InertWarn(t *testing.T) {
 	if h.logs.count("переключаться некуда") != n {
 		t.Fatal("WARN не log-once")
 	}
+	// статус честен: инертная фича не отчитывается каноном «hy2-out»
+	// (читался бы как «здоров») — off-класс «off: single» (каскад
+	// DevWave-20.12, п.7)
+	if st := d.failoverStatusField(); st != "off: single" {
+		t.Fatalf("failover status = %q, хочу \"off: single\" (инертная фича не должна выглядеть здоровым каноном)", st)
+	}
 }
 
 func TestEntryFailover_EngineDead_NoProbe(t *testing.T) {
@@ -781,6 +788,114 @@ func TestEntryFailover_RemapClears_WhenCanonicalReturns(t *testing.T) {
 	}
 	if st := d.failoverStatusField(); st != entryProbeOutbound {
 		t.Fatalf("failover status = %q, хочу канон после возврата тега", st)
+	}
+}
+
+// TestEntryProbe_TagPathEscaped — тег из живого конфига (при ремапе —
+// произвольный тег подписки) обязан экранироваться в URL-пути пробы
+// (каскад DevWave-20.12, п.6 P2 security: пробел/слэш в теге ломали путь).
+func TestEntryProbe_TagPathEscaped(t *testing.T) {
+	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub proxy/1","server":"203.0.113.20","server_port":443}],"route":{"final":"sub proxy/1"}}`
+	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
+	var got string
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
+		*h.probeN++
+		got = u
+		return probeOK()
+	}
+	h.step(d)
+	if *h.probeN == 0 {
+		t.Fatal("однозначный кандидат — проба обязана идти")
+	}
+	want := "/proxies/" + url.PathEscape("sub proxy/1") + "/delay"
+	if !strings.Contains(got, want) {
+		t.Fatalf("в URL пробы нет экранированного тега %q: %s", want, got)
+	}
+	if strings.Contains(got, "/proxies/sub proxy/1/") {
+		t.Fatalf("сырой тег попал в URL-путь: %s", got)
+	}
+}
+
+// TestEntryFailover_Reremap_NewUniqueCandidate — смена единственного
+// кандидата (подписка обновилась: тег A → тег B): ремап переезжает ГРОМКО
+// на нового кандидата, warnOnce("remap-ring") НЕ повторяется — log-once
+// на жизнь процесса (каскад DevWave-20.12, QA-дыра 9a).
+func TestEntryFailover_Reremap_NewUniqueCandidate(t *testing.T) {
+	skelA := `{"outbounds":[{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443}],"route":{"final":"sub-a"}}`
+	d, h := entryFODriverConfig(t, skelA, "203.0.113.20", "198.51.100.10")
+	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
+	h.step(d)
+	if !h.logs.has("РЕМАП на единственный туннельный outbound") || !h.logs.has("sub-a") {
+		t.Fatalf("первый ремап не отлогирован: %v", h.logs.lines)
+	}
+	if c := h.logs.count("при ремапе проверь tun.entry_failover"); c != 1 {
+		t.Fatalf("ring-warn первого ремапа %d, хочу 1", c)
+	}
+	// подписка сменила тег: единственный кандидат теперь sub-b
+	skelB := strings.ReplaceAll(skelA, "sub-a", "sub-b")
+	if err := os.WriteFile(h.cfgPath, []byte(skelB), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if !h.logs.has("РЕМАП на единственный туннельный outbound") || !h.logs.has("sub-b") {
+		t.Fatalf("переезд ремапа на нового кандидата не отлогирован громко: %v", h.logs.lines)
+	}
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "remap: sub-b") {
+		t.Fatalf("failover status = %q, хочу remap: sub-b …", st)
+	}
+	if c := h.logs.count("при ремапе проверь tun.entry_failover"); c != 1 {
+		t.Fatalf("ring-warn повторился на re-ремапе (%d) — нарушен log-once", c)
+	}
+}
+
+// TestEntryFailover_BlockedClears_WhenCanonicalReturns — blocked (несколько
+// кандидатов) → конфиг починили к канону → статус вернулся в hy2-out,
+// blocked снят и ПЕРЕ-ВООРУЖЁН: повторная поломка логируется заново
+// (каскад DevWave-20.12, QA-дыра 9b — RemapClears покрывал только
+// remap→canonical).
+func TestEntryFailover_BlockedClears_WhenCanonicalReturns(t *testing.T) {
+	multi := `{"outbounds":[
+		{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443},
+		{"type":"vless","tag":"sub-b","server":"198.51.100.10","server_port":443}
+	],"route":{"final":"sub-a"}}`
+	d, h := entryFODriverConfig(t, multi, "203.0.113.20", "198.51.100.10")
+	probes := 0
+	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
+		probes++
+		return probeOK()
+	}
+	h.step(d)
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
+		t.Fatalf("failover status = %q, хочу blocked: …", st)
+	}
+	if probes != 0 {
+		t.Fatal("blocked — пробовать нечего")
+	}
+	// конфиг починили к канону: blocked снят, статус снова канон, проба идёт
+	canonical := `{"outbounds":[{"type":"hysteria2","tag":"hy2-out","server":"203.0.113.20","server_port":443}],"route":{"final":"hy2-out"}}`
+	if err := os.WriteFile(h.cfgPath, []byte(canonical), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if st := d.failoverStatusField(); st != entryProbeOutbound {
+		t.Fatalf("failover status = %q, хочу канон %q после починки конфига", st, entryProbeOutbound)
+	}
+	if probes == 0 {
+		t.Fatal("после возврата канона проба обязана идти")
+	}
+	// конфиг снова сломался — blocked пере-вооружён и логируется заново
+	if err := os.WriteFile(h.cfgPath, []byte(multi), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
+		t.Fatalf("failover status = %q, хочу снова blocked: … при повторной поломке", st)
+	}
+	if c := h.logs.count("ЗАБЛОКИРОВАН"); c != 2 {
+		t.Fatalf("blocked-WARN %d, хочу 2 (пере-вооружение после починки): %v", c, h.logs.lines)
 	}
 }
 
