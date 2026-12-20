@@ -563,10 +563,12 @@ func (e *routeEngine) plan(logger func(string)) (routePlan, error) {
 	return routePlan{tables: tables, rules: rules, segs: resolved}, nil
 }
 
-// ndmSegTokenOK — ndm-безопасный токен сегмента для rollback-вербов
-// (тот же charset-барьер, что model.ndmUnsafeName — она не экспортирована).
+// ndmSegTokenOK — ndm-безопасный токен сегмента для rollback-вербов.
+// Каскад волна-3 (дрейф-класс): тело было байт-идентично deploy.ndmVerbTokenOK
+// (класс model.ndmUnsafeName) — мигрировано на каноническую model.NdmVerbTokenOK;
+// имя-обёртка оставлено (семантика сегмента rollback-вербов читается на месте).
 func ndmSegTokenOK(s string) bool {
-	return s != "" && !strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+	return model.NdmVerbTokenOK(s)
 }
 
 // ifaceTokenOK — защита-in-depth: iface-id приходит из вывода ndmc

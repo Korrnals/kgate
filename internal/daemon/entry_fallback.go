@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"syscall"
@@ -111,8 +110,15 @@ func (d *Daemon) fallbackProbe(fo *entryFOState) (fallbackProbeVerdict, string) 
 	}
 	var lastErr error
 	for _, ep := range order {
-		target := ep + "/proxies/" + fallbackOutbound + "/delay?timeout=" +
-			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
+		// каскад волна-3 quality: третий дом сборки probe-URL сведён к общему
+		// билдеру probeDelayURL (tag-константа reality-out; цель gstatic-204 —
+		// внутри билдера, QueryEscape-форма совпадала байт-в-байт); dot-барьер
+		// на тег не нужен — fallbackOutbound литерал, но билдер даёт единую
+		// форму для всех домов проб
+		target, probeReason := probeDelayURL(ep, fallbackOutbound)
+		if probeReason != "" {
+			return fallbackInfra, probeReason
+		}
 		status, b, err := get(target, timeout)
 		if err != nil {
 			lastErr = err
