@@ -14,7 +14,10 @@ package deploy
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -177,6 +180,8 @@ func TestBootstrapSkeleton_NoFeedDNS(t *testing.T) {
 		checkSkeletonNoFeedDNS(t, "local/etc", localSkel)
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		t.Fatalf("local/etc/sing-box/config.json есть, но не читается: %v", lerr)
+	} else {
+		t.Logf("local/etc/sing-box/config.json нет — условная нога пропущена")
 	}
 	script := filesUntarScript()
 	copyLine := `if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi`
@@ -252,5 +257,96 @@ func TestBootstrapSkeleton_PayloadReleaseExamplesEtc(t *testing.T) {
 	}
 	if !strings.Contains(block, "ETC_DIR=examples/etc") {
 		t.Fatalf("в payload-release-рецепте нет якоря ETC_DIR=examples/etc — релизный payload ушёл с жёсткого repo-owned скелета: waiver bootstrap-копии (deploy.go filesUntarScript) больше не верен, верни якорь или переосмысли waiver и пин")
+	}
+}
+
+// TestPoisonGuardSurfaces_AggregatePin — агрегатный source-scan пин карты
+// поверхностей dns-гвара (волна-15, design F2; стиль micro_w13 — якоря в
+// исходнике, без исполнения прод-кода). КАРТА ПОВЕРХНОСТЕЙ живёт в шапке
+// internal/policy/dnspoison.go; пин сверяет дерево с картой:
+//  1. ровно 4 вызова policy.SanitizeDNSPoison( вне _test.go — configgen.go,
+//     subscribe_refresh.go, deploy.go ×2 (состав поверхностей 1-4);
+//  2. ровно один вызов poisonFreeUpstreams( — из newDNSHealthMonitor
+//     (поверхность 5, state-load гвард hotfix4);
+//  3. якорь «КАРТА ПОВЕРХНОСТЕЙ» в dnspoison.go на месте.
+//
+// НОВЫЙ прямой call-site гварда (или потеря/перенос существующего) меняет
+// состав и красит пин — карта обязана быть обновлена осознанно; путь,
+// обходящий гвард целиком, пином структурно не ловится (его закрывают
+// diff-only ревью/каскад по якорю карты). Пин робаст к запуску из main-tree:
+// wt/.git исключаются из обхода.
+func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
+	root := "../.."
+	sanitize := map[string]int{}
+	poisonFree := map[string]int{}
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "wt", "vendor", "node_modules":
+				if p != root {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		s := string(b)
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		if n := strings.Count(s, "policy.SanitizeDNSPoison("); n > 0 {
+			sanitize[rel] = n
+		}
+		if n := strings.Count(s, "poisonFreeUpstreams("); n > 0 {
+			poisonFree[rel] = n
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("обход дерева не удался: %v", walkErr)
+	}
+	// (1) состав поверхностей санитизации 1-4: configgen, subscribe_refresh,
+	// deploy ×2 — любой новый/перенесённый call-site красит.
+	wantSanitize := map[string]int{
+		"internal/daemon/configgen.go":         1,
+		"internal/daemon/subscribe_refresh.go": 1,
+		"internal/deploy/deploy.go":            2,
+	}
+	if !reflect.DeepEqual(sanitize, wantSanitize) {
+		t.Fatalf("состав call-site'ов policy.SanitizeDNSPoison( разошёлся с картой поверхностей (dnspoison.go, КАРТА ПОВЕРХНОСТЕЙ): got %v, want %v — новый путь записи движкового конфига обязан идти через гвард, карту обнови осознанно", sanitize, wantSanitize)
+	}
+	// (2) поверхность 5: state-load гвард — ровно decl+1 вызов, вызов из
+	// newDNSHealthMonitor (не из стороннего места).
+	wantPoisonFree := map[string]int{"internal/daemon/dnshealth.go": 2}
+	if !reflect.DeepEqual(poisonFree, wantPoisonFree) {
+		t.Fatalf("состав вхождений poisonFreeUpstreams( разошёлся с картой поверхностей: got %v, want %v (decl + единственный вызов в newDNSHealthMonitor — поверхность 5, state-load)", poisonFree, wantPoisonFree)
+	}
+	dh, err := os.ReadFile("../../internal/daemon/dnshealth.go")
+	if err != nil {
+		t.Fatalf("dnshealth.go не читается: %v", err)
+	}
+	iMonitor := strings.Index(string(dh), "func newDNSHealthMonitor(")
+	iCall := strings.Index(string(dh), "poisonFreeUpstreams(cfg.DNS.Upstreams")
+	if iMonitor < 0 || iCall < 0 || iCall < iMonitor {
+		t.Fatalf("вызов poisonFreeUpstreams( ушёл из newDNSHealthMonitor (или декларация переехала): monitor=%d call=%d — поверхность 5 карты обязана оставаться в конструкторе монитора", iMonitor, iCall)
+	}
+	// (3) якорь карты поверхностей в шапке dnspoison.go.
+	dp, err := os.ReadFile("../../internal/policy/dnspoison.go")
+	if err != nil {
+		t.Fatalf("dnspoison.go не читается: %v", err)
+	}
+	if !strings.Contains(string(dp), "КАРТА ПОВЕРХНОСТЕЙ") {
+		t.Fatalf("якорь «КАРТА ПОВЕРХНОСТЕЙ» исчез из шапки dnspoison.go — карта поверхностей гвара потеряна, этот пин потерял спецификацию")
 	}
 }
