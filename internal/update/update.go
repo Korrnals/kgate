@@ -1,6 +1,8 @@
 // Package update implements the `kgate update` self-update flow:
 // GitHub Releases API -> version compare -> download the platform archive
-// -> sha256 verify -> atomic replace of the running binary -> (on the
+// (long-budget body read, stall watchdog, Range resume, retry — sized for
+// slow/flapping channels, ticket db3185a6) -> sha256 verify over the
+// assembled file -> atomic replace of the running binary -> (on the
 // router) restart of the S99kgate service.
 // Pure net/http over TLS: no curl/wget dependency.
 package update
@@ -8,6 +10,7 @@ package update
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,6 +26,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,6 +38,34 @@ const repo = "Korrnals/kgate"
 // (checksum.name_template in .goreleaser.yaml). Integrity is mandatory:
 // without it the download is refused.
 const checksumAsset = "checksums-sha256.txt"
+
+// Timing and retry knobs of the update flow. Package-level vars (not consts)
+// so tests can shrink them; the product defaults are sized for the field case
+// of ticket db3185a6: a ~40MB archive over a <5Mbit/s flapping channel
+// (≈64s+ of pure transfer) must go through — a blanket 30s deadline is what
+// killed it.
+var (
+	// apiTimeout bounds service requests (GitHub API metadata, the tiny
+	// checksum file); bodies here are kilobytes.
+	apiTimeout = 30 * time.Second
+	// downloadBudget is the overall wall-clock budget of one archive
+	// download (all attempts and resumes inside one `kgate update` run);
+	// 40MB fits down to a ~180kbit/s channel.
+	downloadBudget = 30 * time.Minute
+	// stallTimeout is how long the body may deliver no bytes before the
+	// attempt is abandoned (a flapping channel leaves a dead connection
+	// that would otherwise block io.Copy for minutes).
+	stallTimeout = 20 * time.Second
+	// downloadMaxAttempts: one full attempt plus retries on retryable
+	// failures (network/timeout/stall/5xx/429). Range-resume keeps every
+	// retry cheap.
+	downloadMaxAttempts = 3
+	// exponential backoff between attempts: base, 2×, 4×… capped at max.
+	backoffBase = 2 * time.Second
+	backoffMax  = 30 * time.Second
+	// progressEvery throttles stderr progress lines.
+	progressEvery = 2 * time.Second
+)
 
 // Release mirrors the fields of GET /repos/{repo}/releases/latest we need.
 type Release struct {
@@ -131,19 +164,20 @@ func poolFromFile(path string) *x509.CertPool {
 	return pool
 }
 
-// clients returns HTTP clients in fallback order: the default Go client
-// (honours SSL_CERT_FILE and system stores, incl. firmware /etc/ssl/certs)
-// first, then explicit CA files shipped with the ipk or installed by Entware —
-// a safety net for firmware builds without a system cert directory.
-func clients() []*http.Client {
-	mk := func(pool *x509.CertPool) *http.Client {
+// transports builds one Transport per cert store in fallback order: the
+// default Go store (honours SSL_CERT_FILE and system stores, incl. firmware
+// /etc/ssl/certs) first, then explicit CA files shipped with the ipk or
+// installed by Entware — a safety net for firmware builds without a system
+// cert directory.
+func transports() []*http.Transport {
+	mk := func(pool *x509.CertPool) *http.Transport {
 		tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
 		if pool != nil {
 			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 		}
-		return &http.Client{Transport: tr, Timeout: 30 * time.Second}
+		return tr
 	}
-	var list []*http.Client
+	var list []*http.Transport
 	list = append(list, mk(nil))
 	for _, p := range []string{"/opt/etc/kgate/ca-bundle.crt", "/opt/etc/ssl/cert.pem"} {
 		if pool := poolFromFile(p); pool != nil {
@@ -153,11 +187,36 @@ func clients() []*http.Client {
 	return list
 }
 
+// apiClients returns clients for service requests (GitHub API, checksum
+// file): kilobyte bodies, a blanket Timeout is safe here.
+func apiClients() []*http.Client {
+	var list []*http.Client
+	for _, tr := range transports() {
+		list = append(list, &http.Client{Transport: tr, Timeout: apiTimeout})
+	}
+	return list
+}
+
+// downloadClients returns clients for the archive download — deliberately
+// WITHOUT Client.Timeout. A blanket deadline covers the body read and is
+// exactly what killed slow-channel updates (ticket db3185a6: "context
+// deadline exceeded (Client.Timeout or context cancellation while reading
+// body)" at ~40MB on <5Mbit/s). The download is bounded instead by its
+// request context (downloadBudget) and the stall watchdog (stallTimeout),
+// both in downloadArchive.
+func downloadClients() []*http.Client {
+	var list []*http.Client
+	for _, tr := range transports() {
+		list = append(list, &http.Client{Transport: tr})
+	}
+	return list
+}
+
 // fetch streams url to w trying each client in turn (a TLS failure on the
 // system store falls back to the shipped CA bundle).
 func fetch(url string, w io.Writer) (int64, error) {
 	var lastErr error
-	for _, hc := range clients() {
+	for _, hc := range apiClients() {
 		resp, err := hc.Get(url)
 		if err != nil {
 			lastErr = err
@@ -180,6 +239,410 @@ func fetch(url string, w io.Writer) (int64, error) {
 		lastErr = errors.New("нет доступных HTTP-клиентов")
 	}
 	return 0, lastErr
+}
+
+// ---- archive download: long budget, stall watchdog, Range resume, retry ----
+
+// fatalError marks a download failure that must NOT be retried (HTTP 4xx
+// other than 429, local file errors, malformed responses).
+type fatalError struct{ err error }
+
+func (e *fatalError) Error() string { return e.err.Error() }
+func (e *fatalError) Unwrap() error { return e.err }
+
+func fatalf(format string, a ...any) error { return &fatalError{fmt.Errorf(format, a...)} }
+
+func fatalWrap(err error) error { return &fatalError{err} }
+
+// retryable reports whether the download loop may try again on err.
+func retryable(err error) bool {
+	var fe *fatalError
+	return !errors.As(err, &fe)
+}
+
+// progressFn receives (bytes on disk, total size); total <= 0 means unknown.
+type progressFn func(done, total int64)
+
+// stallReader wraps a response body and timestamps every byte it delivers.
+// Without it a flapping channel leaves io.Copy blocked on a dead connection
+// for minutes (TCP keepalive is far too slow to matter here).
+type stallReader struct {
+	r    io.Reader
+	last atomic.Int64 // unix-nano of the last delivered byte
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// watch aborts the request (cancel) when no body byte arrives within
+// timeout. The returned flag reports that a stall fired; the returned func
+// stops the watcher (detection granularity: timeout/4).
+func (s *stallReader) watch(timeout time.Duration, cancel context.CancelFunc) (stalled *atomic.Bool, stop func()) {
+	stalled = &atomic.Bool{}
+	done := make(chan struct{})
+	var once sync.Once
+	stop = func() { once.Do(func() { close(done) }) }
+	go func() {
+		interval := timeout / 4
+		if interval <= 0 {
+			interval = time.Millisecond
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, s.last.Load())) > timeout {
+					stalled.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return stalled, stop
+}
+
+// writerOnly hides the underlying *os.File's io.ReaderFrom fast-path so that
+// io.CopyBuffer actually loops through the stall-wrapped reader.
+type writerOnly struct{ io.Writer }
+
+// progressWriter counts copied bytes (offset from the resumed prefix
+// included) and throttles progress callbacks: a report goes out when
+// progressEvery elapsed OR ≥5% of total moved since the previous one.
+// Write errors (local fs) are fatal — re-downloading cannot fix a disk.
+type progressWriter struct {
+	w        io.Writer
+	fn       progressFn
+	done     int64 // bytes on disk
+	total    int64 // <=0 unknown
+	lastAt   time.Time
+	lastDone int64
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if n > 0 {
+		p.done += int64(n)
+		p.maybeProgress()
+	}
+	if err != nil {
+		return n, fatalWrap(fmt.Errorf("запись в файл: %w", err))
+	}
+	return n, nil
+}
+
+func (p *progressWriter) maybeProgress() {
+	if p.fn == nil {
+		return
+	}
+	if p.total > 0 && p.done-p.lastDone >= p.total/20 {
+		p.report()
+		return
+	}
+	if time.Since(p.lastAt) >= progressEvery {
+		p.report()
+	}
+}
+
+func (p *progressWriter) report() {
+	p.lastAt = time.Now()
+	p.lastDone = p.done
+	p.fn(p.done, p.total)
+}
+
+// parseContentRange parses a Content-Range header "bytes N-M/total"
+// (the canonical form uses a space, "bytes=N-M/total" is tolerated; total
+// may be "*").
+func parseContentRange(h string) (start, end, total int64, ok bool) {
+	h = strings.TrimSpace(h)
+	if len(h) >= 5 && strings.EqualFold(h[:5], "bytes") {
+		h = h[5:]
+	}
+	h = strings.TrimLeft(h, "= \t")
+	slash := strings.IndexByte(h, '/')
+	if slash < 0 {
+		return 0, 0, 0, false
+	}
+	span := strings.SplitN(h[:slash], "-", 2)
+	if len(span) != 2 {
+		return 0, 0, 0, false
+	}
+	var err error
+	start, err = strconv.ParseInt(strings.TrimSpace(span[0]), 10, 64)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	end, err = strconv.ParseInt(strings.TrimSpace(span[1]), 10, 64)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	tail := strings.TrimSpace(h[slash+1:])
+	if tail == "*" {
+		total = -1
+	} else if total, err = strconv.ParseInt(tail, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
+
+// backoffDelay maps the number of failed attempts to the pause before the
+// next one: base, 2×, 4×… capped at backoffMax.
+func backoffDelay(failedAttempts int) time.Duration {
+	d := backoffBase << (failedAttempts - 1)
+	if d <= 0 || d > backoffMax {
+		return backoffMax
+	}
+	return d
+}
+
+// downloadAttempt carries path from byte `have` (or closer) toward the end
+// using one HTTP attempt: it walks the client fallback list while requests
+// fail to establish (TLS-store failures); once a response starts moving
+// bytes, any failure is handed back to the retry loop of downloadArchive.
+// Returns the bytes now on disk.
+func downloadAttempt(ctx context.Context, url, path string, have int64, progress progressFn) (int64, error) {
+	var lastErr error
+	for _, hc := range downloadClients() {
+		if ctx.Err() != nil {
+			return have, fmt.Errorf("бюджет скачивания исчерпан: %w", ctx.Err())
+		}
+		off, err := requestRange(ctx, hc, url, path, have, progress)
+		if err == nil {
+			return off, nil
+		}
+		if off != have || !retryable(err) {
+			// bytes moved or the failure is permanent: the retry/resume
+			// loop decides
+			return off, err
+		}
+		lastErr = err // never established: try the next cert fallback
+	}
+	if lastErr == nil {
+		lastErr = errors.New("нет доступных HTTP-клиентов")
+	}
+	return have, lastErr
+}
+
+// requestRange performs one request that should append the remainder of url
+// to path starting at byte `have`.
+//
+// Resume contract: with have > 0 a Range request is sent and only a 206
+// whose Content-Range starts exactly at `have` may be appended to the file;
+// a plain 200 (server ignores ranges), a misaligned/malformed Content-Range
+// or a 416 (offset beyond content — the release was replaced) restarts from
+// byte 0. The final SHA256 gate in applyUpdate is unaffected by any of this.
+func requestRange(ctx context.Context, hc *http.Client, url, path string, have int64, progress progressFn) (int64, error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return have, fatalWrap(err)
+	}
+	resume := have > 0
+	if resume {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(have, 10)+"-")
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return have, err // transport-level: retryable, nothing appended yet
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusPartialContent:
+		start, _, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != have {
+			// misaligned/malformed Content-Range: the on-disk prefix
+			// can't be trusted — restart from byte 0
+			resume = false
+		}
+	case resp.StatusCode == http.StatusOK:
+		resume = false // server ignored the Range header: full content ahead
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		// offset beyond the content — the release was replaced; retry
+		// from scratch (the next attempt re-requests without Range)
+		return 0, fmt.Errorf("HTTP 416: дообнение с offset %d невозможно", have)
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return have, fmt.Errorf("HTTP %d", resp.StatusCode)
+	case resp.StatusCode >= 400:
+		return have, fatalf("HTTP %d при скачивании", resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return have, fatalf("неожиданный HTTP-статус %d", resp.StatusCode)
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if !resume {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		have = 0
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		return have, fatalWrap(err)
+	}
+
+	total := resp.ContentLength // on 206 this is the REMAINING length
+	if total > 0 {
+		total += have
+	}
+
+	sr := &stallReader{r: resp.Body}
+	sr.last.Store(time.Now().UnixNano())
+	stalled, stop := sr.watch(stallTimeout, cancel)
+	defer stop()
+
+	pw := &progressWriter{w: writerOnly{f}, done: have, total: total, fn: progress, lastAt: time.Now()}
+	_, copyErr := io.CopyBuffer(pw, sr, make([]byte, 64<<10))
+	stallFired := stalled.Load()
+	closeErr := f.Close()
+	if stallFired {
+		if copyErr != nil {
+			return pw.done, fmt.Errorf("канал простаивал > %v (последняя ошибка чтения: %v)", stallTimeout, copyErr)
+		}
+		return pw.done, fmt.Errorf("канал простаивал > %v", stallTimeout)
+	}
+	if copyErr != nil {
+		// network read errors stay retryable; local fs write errors were
+		// wrapped into fatalError by progressWriter
+		return pw.done, copyErr
+	}
+	if closeErr != nil {
+		return pw.done, fatalWrap(fmt.Errorf("закрытие файла: %w", closeErr))
+	}
+	return pw.done, nil
+}
+
+// downloadArchive fetches url into path: at most downloadMaxAttempts HTTP
+// attempts with exponential backoff; after any mid-body network failure the
+// next attempt resumes from the bytes already on disk (Range resume). The
+// caller's SHA256 gate over the assembled file is the final arbiter.
+func downloadArchive(url, path string, fn progressFn) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), downloadBudget)
+	defer cancel()
+	have := int64(0)
+	var lastErr error
+	for attempt := 1; attempt <= downloadMaxAttempts; attempt++ {
+		if attempt > 1 {
+			time.Sleep(backoffDelay(attempt - 1))
+		}
+		off, err := downloadAttempt(ctx, url, path, have, fn)
+		have = off
+		if err == nil {
+			return have, nil
+		}
+		lastErr = err
+		if !retryable(err) {
+			return have, err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return have, fmt.Errorf("скачивание не уложилось в бюджет %v (последняя ошибка: %w)", downloadBudget, lastErr)
+	}
+	return have, fmt.Errorf("после %d попыток: %w", downloadMaxAttempts, lastErr)
+}
+
+// sha256File hashes a file from disk. After a resumed multi-connection
+// download a streaming hash state can't be trusted — the assembled file is
+// the single source of truth for the integrity gate.
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func shortSha(s string) string {
+	if len(s) > 12 {
+		s = s[:12]
+	}
+	return s + "…"
+}
+
+// stderrProgress renders throttled progress lines (percent + bytes) to
+// stderr, leaving stdout for the verdict messages.
+func stderrProgress(done, total int64) {
+	mb := func(b int64) string {
+		return strconv.FormatFloat(float64(b)/(1<<20), 'f', 1, 64)
+	}
+	if total > 0 {
+		pct := 100 * done / total
+		if pct > 100 {
+			pct = 100
+		}
+		fmt.Fprintf(os.Stderr, "  скачивание: %d%% (%s из %s МБ)\n", pct, mb(done), mb(total))
+		return
+	}
+	fmt.Fprintf(os.Stderr, "  скачивание: %s МБ\n", mb(done))
+}
+
+// applyUpdate fetches the checksum file, downloads the archive (resume +
+// retry via downloadArchive), verifies sha256 over the assembled file and
+// atomically swaps the packaged binary over exe. Integrity is mandatory and
+// unchanged by the resume machinery: any checksum trouble aborts before
+// extraction/install.
+func applyUpdate(exe string, rel *Release, asset *Asset, progress progressFn) error {
+	sumsAsset := rel.assetByName(checksumAsset)
+	if sumsAsset == nil {
+		return fatalf("в релизе нет %s — целостность проверить нельзя, установка отменена", checksumAsset)
+	}
+	var sumsBuf strings.Builder
+	if _, err := fetch(sumsAsset.URL, &sumsBuf); err != nil {
+		return fmt.Errorf("не могу скачать %s: %w", checksumAsset, err)
+	}
+	want := wantedSha([]byte(sumsBuf.String()), asset.Name)
+	if want == "" {
+		return fatalf("в %s нет строки для %s — установка отменена", checksumAsset, asset.Name)
+	}
+
+	// download to a temp file next to the target (same fs => atomic rename)
+	tmp := filepath.Join(filepath.Dir(exe), ".kgate-update.tmp")
+	os.Remove(tmp)
+	n, err := downloadArchive(asset.URL, tmp, progress)
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("скачивание: %w", err)
+	}
+	fmt.Printf("скачано %d байт\n", n)
+	if got, err := sha256File(tmp); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("подсчёт sha256: %w", err)
+	} else if got != want {
+		os.Remove(tmp)
+		return fatalf("sha256 не совпал (ожидалось %s, получено %s) — файл удалён", shortSha(want), shortSha(got))
+	}
+
+	// unpack the binary and atomically swap it in
+	bin := filepath.Join(filepath.Dir(exe), ".kgate-new.tmp")
+	os.Remove(bin)
+	if err := extractMember(tmp, "kgate", bin); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("распаковка: %w", err)
+	}
+	os.Remove(tmp)
+	if err := os.Rename(bin, exe); err != nil {
+		os.Remove(bin)
+		return fmt.Errorf("замена бинарника: %w", err)
+	}
+	return nil
 }
 
 // wantedSha extracts the checksum line for name from goreleaser's
@@ -237,7 +700,7 @@ func latestRelease() (*Release, error) {
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	var lastErr error
-	for _, hc := range clients() {
+	for _, hc := range apiClients() {
 		resp, err := hc.Do(req)
 		if err != nil {
 			lastErr = err
@@ -303,58 +766,10 @@ func Run(appVersion string) int {
 	}
 	fmt.Printf("обновление: %s → %s (%s, %d байт)\n", appVersion, rel.TagName, asset.Name, asset.Size)
 
-	// integrity: refuse to install anything without a matching checksum
-	sumsAsset := rel.assetByName(checksumAsset)
-	if sumsAsset == nil {
-		fmt.Printf("FAIL: в релизе нет %s — целостность проверить нельзя, установка отменена\n", checksumAsset)
-		return 1
-	}
-	var sumsBuf strings.Builder
-	if _, err := fetch(sumsAsset.URL, &sumsBuf); err != nil {
-		fmt.Println("FAIL: не могу скачать", checksumAsset+":", err)
-		return 1
-	}
-	want := wantedSha([]byte(sumsBuf.String()), asset.Name)
-	if want == "" {
-		fmt.Printf("FAIL: в %s нет строки для %s — установка отменена\n", checksumAsset, asset.Name)
-		return 1
-	}
-
-	// download to a temp file next to the target (same fs => atomic rename)
-	tmp := filepath.Join(filepath.Dir(exe), ".kgate-update.tmp")
-	os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
+	// download (resume/retry), checksum-verify and atomic swap — integrity
+	// is mandatory: no matching checksum, no install.
+	if err := applyUpdate(exe, rel, asset, stderrProgress); err != nil {
 		fmt.Println("FAIL:", err)
-		return 1
-	}
-	hash := sha256.New()
-	n, err := fetch(asset.URL, io.MultiWriter(f, hash))
-	closeErr := f.Close()
-	if err != nil || closeErr != nil {
-		os.Remove(tmp)
-		fmt.Println("FAIL: скачивание:", firstErr(err, closeErr))
-		return 1
-	}
-	fmt.Printf("скачано %d байт\n", n)
-	if got := hex.EncodeToString(hash.Sum(nil)); got != want {
-		os.Remove(tmp)
-		fmt.Printf("FAIL: sha256 не совпал (ожидалось %s, получено %s) — файл удалён\n", want[:12]+"…", got[:12]+"…")
-		return 1
-	}
-
-	// unpack the binary and atomically swap it in
-	bin := filepath.Join(filepath.Dir(exe), ".kgate-new.tmp")
-	os.Remove(bin)
-	if err := extractMember(tmp, "kgate", bin); err != nil {
-		os.Remove(tmp)
-		fmt.Println("FAIL: распаковка:", err)
-		return 1
-	}
-	os.Remove(tmp)
-	if err := os.Rename(bin, exe); err != nil {
-		os.Remove(bin)
-		fmt.Println("FAIL: замена бинарника:", err)
 		return 1
 	}
 	fmt.Printf("обновлено: %s (%s)\n", rel.TagName, exe)
@@ -401,13 +816,4 @@ exit 1`)
 		fmt.Println("новая версия установлена; перезапусти сервис/процесс вручную (на этом хосте S99kgate нет).")
 	}
 	return 0
-}
-
-func firstErr(errs ...error) error {
-	for _, e := range errs {
-		if e != nil {
-			return e
-		}
-	}
-	return nil
 }
