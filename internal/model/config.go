@@ -439,6 +439,14 @@ func ndmUnsafeName(s string) bool {
 	return s == "" || strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
 }
 
+// NdmVerbTokenOK — канонический ndm/sh-барьер токена ЧУЖИХ sh-вербов
+// (unbind-скрипты destroy-стадии, rollback-сегменты демона): пустое или
+// любой sh-живой символ — отказ. Определена как отрицание ndmUnsafeName
+// (формы байт-эквивалентны); до волны-3 пакеты держали свои байт-близнецы
+// (deploy.ndmVerbTokenOK, daemon.ndmSegTokenOK) с той же дисциплиной
+// «чинить ОБА» — теперь единый источник, twin-тест пинит вердикты.
+func NdmVerbTokenOK(s string) bool { return !ndmUnsafeName(s) }
+
 // checkAxes проверяет перечисления осей routing-матрицы (ADR-0002 п. 1, 14).
 // Пустая ось = дефолт (protocols=all, split=geo, ru=direct) или inherit
 // (ipv6) — валидна; ipv6Axis передаётся "" для устройств (оси нет).
@@ -792,7 +800,9 @@ const (
 // running-config рендерится байт-в-байт). Мост живёт на адресе роутера
 // (host:): sing-box dns-in слушает на нём же — один источник истины, ни
 // iptables, ни Discovery. Внешний вид риска: порт открыт на LAN-интерфейсе
-// (равнозначно ndnproxy-пути; WAN не биндится — адрес LAN). IPv4-mapped IPv6
+// (равнозначно ndnproxy-пути; WAN не биндится при декларированном LAN-адресе;
+// локальность не валидируется — декларированный собственный WAN-литерал
+// роутера забиндится, см. configuration.md). IPv4-mapped IPv6
 // (::ffff:192.0.2.1, полноформенный 0:0:0:0:0:ffff:c000:201) канонизируется
 // в dotted-quad (каскад волны-1 P2): ndm формы с двоеточиями не принимает —
 // тот же класс «invalid IP address». Локальность адреса НЕ валидируется
@@ -995,6 +1005,14 @@ func OrderedUpstreams(ups []DNSUpstream) []DNSUpstream {
 // метасимволы и shell-токены отсечены самим charset'ом — тот же дух, что
 // в Policies.Validate).
 var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+// DNSFqdnOK — канонический барьер ndm-безопасной fqdn-формы (беллист
+// dnsFqdnRE). Экспортирована для барьеров чужих sh-вербов (deploy
+// unbind-скрипты destroy-стадии): до волны-3 там жил байт-близнец с
+// дисциплиной «чинить ОБА в одном коммите» — теперь единый источник,
+// twin-тест deploy-пакета пинит совпадение вердиктов на общей таблице
+// векторов (evil/valid).
+func DNSFqdnOK(fqdn string) bool { return dnsFqdnRE.MatchString(fqdn) }
 
 // spkiRE — форма SPKI-пина: base64 SHA-256 SubjectPublicKeyInfo — ровно
 // 43 символа base64 + '=' (32 байта → 44 символа с одним паддингом).
