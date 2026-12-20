@@ -1,0 +1,245 @@
+package daemon
+
+// ndm_budget_test — дискриминативные тесты слайса ndm-budget (карта
+// 86666d63; поле 20.12, зонд 21.12):
+//
+//  1. budget на окно тика — сверх лимита вызовы зарезаны sentinel'ом БЕЗ
+//     спавна; rearmTick открывает новое окно;
+//  2. backoff при недоступности core — ERR-поверхность открывает окно
+//     (уровень 1 = 1мин), в окне — sentinel без спавна, после окна — проба;
+//     второй подряд клин = уровень 2 = 2мин (×2 до потолка);
+//  3. сброс серии успешным/verb-отказным ответом — живой core не держит
+//     окно, уровень не копится;
+//  4. sh() — таймаут возвращает ERR-поверхность детерминированно, дерево
+//     умирает и репается; нормальный путь не затронут.
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"kgate/internal/model"
+)
+
+// wedgeOut — ERR-поверхность клина: ровно то, что ndmc-вызов возвращает при
+// wedged core (ptyRun timeout → реквизиция). Префикс «ERR(» — сигнатура
+// ndmCoreUnavailable.
+const wedgeOut = "ERR(ndmc не завершился за 30s (реквизирован по PTY hangup: wait))"
+const breakerOpenPrefix = "ERR(ndm core недоступен: circuit-breaker открыт до "
+const budgetPrefix = "ERR(ndm budget исчерпан"
+
+func TestNDMBreaker_BudgetGateAndRearm(t *testing.T) {
+	d := New(&model.Config{})
+	calls := 0
+	d.ndmcFn = func(string) string { calls++; return "ok" }
+
+	// окно с бюджетом 2: два вызова доходят, третий — sentinel БЕЗ спавна
+	d.ndmBr.left = 2
+	if out := d.ndm("show clock"); out != "ok" {
+		t.Fatalf("вызов в бюджете = %q, want ok", out)
+	}
+	if out := d.ndm("show clock"); out != "ok" {
+		t.Fatalf("последний вызов бюджета = %q, want ok", out)
+	}
+	out := d.ndm("show clock")
+	if !strings.HasPrefix(out, budgetPrefix) {
+		t.Fatalf("вызов сверх бюджета = %q, want %s…-sentinel", out, budgetPrefix)
+	}
+	if calls != 2 {
+		t.Fatalf("спавнов = %d, want 2 (sentinel не должен доходить до core)", calls)
+	}
+
+	// новое окно тика — бюджет восстановлен
+	d.ndmBr.rearmTick()
+	if out := d.ndm("show clock"); out != "ok" || calls != 3 {
+		t.Fatalf("после rearmTick: out=%q calls=%d, want ok/3", out, calls)
+	}
+}
+
+func TestNDMBreaker_WedgeBackoffWindow(t *testing.T) {
+	d := New(&model.Config{})
+	now := time.Unix(1_700_000_000, 0)
+	d.ndmBr.nowFn = func() time.Time { return now }
+	calls := 0
+	d.ndmcFn = func(string) string { calls++; return wedgeOut }
+
+	// первый клин: вызов ДОходит до core, окно уровня 1 = 1 минута
+	if out := d.ndm("show ip hotspot"); out != wedgeOut {
+		t.Fatalf("клин обязан дойти до core в ERR-поверхности, got %q", out)
+	}
+	if d.ndmBr.level != 1 {
+		t.Fatalf("level = %d, want 1", d.ndmBr.level)
+	}
+	if want := now.Add(ndmBackoffBase); !d.ndmBr.openUntil.Equal(want) {
+		t.Fatalf("openUntil = %v, want %v (уровень 1 = база)", d.ndmBr.openUntil, want)
+	}
+
+	// в окне: sentinel, спавна нет
+	out := d.ndm("show ip hotspot")
+	if !strings.HasPrefix(out, breakerOpenPrefix) {
+		t.Fatalf("вызов в окне backoff = %q, want breaker-sentinel", out)
+	}
+	if calls != 1 {
+		t.Fatalf("спавнов = %d, want 1 (окно должно короткозамыкать БЕЗ спавна)", calls)
+	}
+
+	// окно истекло: проба проходит; второй подряд клин = уровень 2 = 2 минуты
+	now = now.Add(ndmBackoffBase + time.Second)
+	if out := d.ndm("show ip hotspot"); out != wedgeOut {
+		t.Fatalf("после окна вызов обязан дойти до core, got %q", out)
+	}
+	if d.ndmBr.level != 2 {
+		t.Fatalf("level = %d, want 2", d.ndmBr.level)
+	}
+	if want := now.Add(2 * ndmBackoffBase); !d.ndmBr.openUntil.Equal(want) {
+		t.Fatalf("openUntil = %v, want %v (уровень 2 = база×2)", d.ndmBr.openUntil, want)
+	}
+}
+
+func TestNDMBreaker_BackoffCapAtMax(t *testing.T) {
+	d := New(&model.Config{})
+	now := time.Unix(1_700_000_000, 0)
+	d.ndmBr.nowFn = func() time.Time { return now }
+	d.ndmcFn = func(string) string { return wedgeOut }
+
+	// серия клинов (по одному на итерацию, окно уходит часом вперёд):
+	// окно растёт ×2, но не выше потолка
+	for i := 1; i <= 6; i++ {
+		if out := d.ndm("v"); out != wedgeOut {
+			t.Fatalf("клин %d обязан дойти до core, got %q", i, out)
+		}
+		want := ndmBackoffBase << uint(i-1)
+		if want <= 0 || want > ndmBackoffMax {
+			want = ndmBackoffMax
+		}
+		if got := d.ndmBr.openUntil.Sub(now); got != want {
+			t.Fatalf("окно после клина %d = %v, want %v", i, got, want)
+		}
+		now = now.Add(time.Hour)
+	}
+	if d.ndmBr.openUntil.Sub(now.Add(-time.Hour)) != ndmBackoffMax {
+		t.Fatalf("окно после 6 клинов = %v, want потолок %v", d.ndmBr.openUntil.Sub(now.Add(-time.Hour)), ndmBackoffMax)
+	}
+}
+
+func TestNDMBreaker_SuccessResetsLevel(t *testing.T) {
+	d := New(&model.Config{})
+	now := time.Unix(1_700_000_000, 0)
+	d.ndmBr.nowFn = func() time.Time { return now }
+	answers := []string{wedgeOut, "ok", wedgeOut}
+	i := 0
+	d.ndmcFn = func(string) string { out := answers[i]; i++; return out }
+
+	// клин → окно → истекло → успех сбрасывает серию → новый клин снова база
+	if out := d.ndm("v"); out != wedgeOut {
+		t.Fatalf("первый вызов = клин, got %q", out)
+	}
+	now = now.Add(ndmBackoffBase + time.Second)
+	if out := d.ndm("v"); out != "ok" {
+		t.Fatalf("после окна = успех, got %q", out)
+	}
+	if d.ndmBr.level != 0 || !d.ndmBr.openUntil.IsZero() {
+		t.Fatalf("успех обязан сбросить серию: level=%d openUntil=%v", d.ndmBr.level, d.ndmBr.openUntil)
+	}
+	if out := d.ndm("v"); out != wedgeOut {
+		t.Fatalf("новый клин после сброса, got %q", out)
+	}
+	if d.ndmBr.level != 1 {
+		t.Fatalf("level = %d, want 1 (серия была сброшена успехом)", d.ndmBr.level)
+	}
+	if want := now.Add(ndmBackoffBase); !d.ndmBr.openUntil.Equal(want) {
+		t.Fatalf("окно после сброса = %v, want база %v", d.ndmBr.openUntil, want)
+	}
+}
+
+func TestNDMBreaker_VerbRejectionDoesNotTrip(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return "[C] ndm: Cli::Main: system failed [0x7405602]" }
+	for i := 0; i < 10; i++ {
+		if out := d.ndm("ip route 1.2.3.4 table"); out == "" {
+			t.Fatalf("отказ верба обязан проходить как есть (живой core)")
+		}
+	}
+	if d.ndmBr.level != 0 || !d.ndmBr.openUntil.IsZero() {
+		t.Fatalf("отказ ВЕРБА — не клин: живой core ответил; level=%d openUntil=%v", d.ndmBr.level, d.ndmBr.openUntil)
+	}
+}
+
+func TestNDMBreaker_CmdRejectedDoesNotTrip(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return `ERR(ndmc: cmd rejected, '$'/backtick not allowed: "x$y")` }
+	for i := 0; i < 5; i++ {
+		_ = d.ndm("v$x")
+	}
+	if d.ndmBr.level != 0 || !d.ndmBr.openUntil.IsZero() {
+		t.Fatalf("cmd rejected — баг вызывающего, не клин core: level=%d openUntil=%v", d.ndmBr.level, d.ndmBr.openUntil)
+	}
+}
+
+func TestNDMBreaker_ZeroValuePassesThrough(t *testing.T) {
+	// демон без New() (барометр тестов) — breaker не режет вызовы
+	d := &Daemon{cfg: &model.Config{}}
+	calls := 0
+	d.ndmcFn = func(string) string { calls++; return "ok" }
+	for i := 0; i < 100; i++ {
+		if out := d.ndm("v"); out != "ok" {
+			t.Fatalf("нулевой breaker обязан пропускать: вызов %d вернул %q", i, out)
+		}
+	}
+	if calls != 100 {
+		t.Fatalf("спавнов = %d, want 100 (нулевое значение = passthrough)", calls)
+	}
+}
+
+// --- sh(): таймаут + детерминированная зачистка дерева ---
+
+func TestSh_Timeout_KillsTreeAndReaps(t *testing.T) {
+	old := shTimeout
+	shTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { shTimeout = old })
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sh.pid")
+	// $$ — pid sh; sleep держит дерево живым: прежний sh() висел бы навсегда
+	script := fmt.Sprintf("echo $$ > %s; sleep 60", shQuote(pidFile))
+	start := time.Now()
+	out := sh(script)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("sh() вернулся через %v — таймаут не работает (норма: ~shTimeout)", took)
+	}
+	if !strings.HasPrefix(out, "ERR(sh timeout") {
+		t.Fatalf("out = %q, want ERR(sh timeout …)-поверхность", out)
+	}
+
+	// дерево умерло И отрепано: pid sh исчез из /proc (зомби имел бы /proc)
+	pidB, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidB)))
+	if err != nil {
+		t.Fatalf("pid parse: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); os.IsNotExist(err) {
+			return // убит и отрепан — детерминированная зачистка доказана
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sh pid %d жив спустя 3s после таймаута — групповой kill/репа не сработали (утечка дерева)", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSh_NormalPathUnaffected(t *testing.T) {
+	if out := sh("echo ok"); out != "ok" {
+		t.Fatalf("нормальный путь сломан: %q, want ok", out)
+	}
+	if out := sh("exit 3"); !strings.HasPrefix(out, "ERR(") {
+		t.Fatalf("ненулевой exit обязан дать ERR-поверхность, got %q", out)
+	}
+}

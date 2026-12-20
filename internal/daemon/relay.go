@@ -61,8 +61,10 @@ const udpPeerGraceTimeout = 15 * time.Second
 // relayLogSample — сэмпл per-connection lifecycle-строк релея (поле 16.12:
 // «cmd=N x:y -> upstream accepted» писались на КАЖДОЕ соединение —
 // thousands/hour, kgate.log 466MB за месяц). Каждая N-я строка логируется
-// (пульс живости), ОШИБКИ и «первый пакет сессии» (ndm-tcp first frame —
-// диагностика kgate-004) идут мимо сэмплера всегда.
+// (пульс живости). Поле 20.12: «ndm-tcp first frame» тоже ушёл под сэмпл —
+// ресинк-флуд ndm-клиента (каждый LAN DNS/NTP флоу при ресинке, пик
+// 1073 строк/мин, kgate.log 15.8MB/день) — это lifecycle-шум, не ошибка.
+// ОШИБКИ (не-SOCKS5 клиент, отказ upstream) идут мимо сэмплера всегда.
 const relayLogSample = 100
 
 // relayAcceptTempBudget — бюджет ПОДРЯД временных ошибок accept (тикет
@@ -583,7 +585,7 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 
 	// kgate-004 session state: the client leg is dual-path (RFC UDP socket
 	// or ndm UDP-over-TCP framing inside the control conn)
-	s := &udpSession{conn: conn, uc: uc, sbAddr: sbAddr, logl: logl}
+	s := &udpSession{conn: conn, uc: uc, sbAddr: sbAddr, logl: logl, life: life}
 
 	// control-conn reader: for the ndm client this is the DATA transport;
 	// for RFC clients it is just the liveness anchor (RFC: closing the TCP
@@ -653,6 +655,7 @@ type udpSession struct {
 	uc     *net.UDPConn
 	sbAddr *net.UDPAddr
 	logl   func(string)
+	life   func(string) // сэмплер lifecycle-строк (first-frame под сэмплом, поле 20.12)
 
 	mu         sync.Mutex
 	kind       int          // peerNone / peerUDP / peerNDM
@@ -697,11 +700,19 @@ func (s *udpSession) readControlFrames() {
 		}
 		first := s.lockNDMPeer(meta, n)
 		if first {
-			s.logl(fmt.Sprintf("udp: ndm-tcp first frame %dB (sport=%d -> dst %s:%d)",
+			line := fmt.Sprintf("udp: ndm-tcp first frame %dB (sport=%d -> dst %s:%d)",
 				n,
 				binary.BigEndian.Uint16(meta[4:6]),
 				net.IP(meta[0:4]).String(),
-				binary.BigEndian.Uint16(meta[6:8])))
+				binary.BigEndian.Uint16(meta[6:8]))
+			// Поле 20.12: first-frame — lifecycle-шум ресинк-флуда (1073
+			// строк/мин), под сэмплером; nil-life (нет конструктора сессии) —
+			// прямой лог, как прежде.
+			if s.life != nil {
+				s.life(line)
+			} else {
+				s.logl(line)
+			}
 		}
 		frame := make([]byte, 10+n)
 		frame[0], frame[1], frame[2], frame[3] = 0, 0, 0, 1 // RSV FRAG ATYP=IPv4

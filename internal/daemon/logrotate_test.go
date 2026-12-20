@@ -240,8 +240,10 @@ func readRelayLog(t *testing.T, d *Daemon) string {
 
 // TestRelayVerbosity_NoiseSampled_DiagnosticsKept — ядро поля 16.12:
 // lifecycle-шум («cmd=N … upstream accepted») уходит в сэмпл, а диагностика
-// инцидентов остаётся: ошибки (не-SOCKS5 клиент) и первый пакет ndm-сессии
-// (kgate-004) логируются всегда, мимо сэмплера.
+// инцидентов остаётся: ошибки (не-SOCKS5 клиент) логируются всегда, мимо
+// сэмплера. Поле 20.12 (карта 86666d63): первый пакет ndm-сессии тоже под
+// сэмплом — ресинк-флуд ndm-клиента писал 1073 строк/мин
+// («udp: ndm-tcp first frame»), kgate.log 15.8MB/день.
 func TestRelayVerbosity_NoiseSampled_DiagnosticsKept(t *testing.T) {
 	m := startMockSingbox(t)
 	relayAddr, d := startSampledRelay(t, m.serveAddr, 2) // сэмпл 1/2 — детерминизм
@@ -279,13 +281,32 @@ func TestRelayVerbosity_NoiseSampled_DiagnosticsKept(t *testing.T) {
 		t.Fatal("ошибка протокола потеряна — сэмплер не должен резать error-строки")
 	}
 
-	// (4) первый пакет ndm-сессии — всегда (диагностика kgate-004)
+	// (4) ndm-сессия: сэмплер 1/2, seq = 3 (два предыдущих life-события) —
+	// «cmd=5 … udp associate» (seq3, нечётный) пишется, «ndm-tcp first frame»
+	// (seq4, чётный) — НЕТ (поле 20.12: first-frame — lifecycle-шум)
 	conn := associateCmd5(t, relayAddr)
 	if _, err := conn.Write(ndmFrame([4]byte{8, 8, 8, 8}, 5353, 53, []byte("diag"))); err != nil {
 		t.Fatalf("ndm frame write: %v", err)
 	}
-	await(t, m.udpFrames, "ndm frame at upstream") // first-frame-строка пишется ДО отправки upstream
-	if !strings.Contains(readRelayLog(t, d), "udp: ndm-tcp first frame") {
-		t.Fatal("первый пакет ndm-сессии потерян — диагностика kgate-004 разрушена")
+	await(t, m.udpFrames, "ndm frame at upstream") // first-frame-строка потребляется ДО отправки upstream
+	if n := strings.Count(readRelayLog(t, d), "-> udp associate"); n != 1 {
+		t.Fatalf("associate-строк = %d, want 1 (seq3 — нечётный, пишется)", n)
+	}
+	if n := strings.Count(readRelayLog(t, d), "udp: ndm-tcp first frame"); n != 0 {
+		t.Fatalf("first-frame-строк = %d, want 0 — first-frame под сэмплом (поле 20.12, ресинк-флуд)", n)
+	}
+
+	// (5) вторая ndm-сессия: associate (seq5) пишется, first-frame (seq6) — нет;
+	// контракт сэмпла не зависит от счётчика сессий
+	conn2 := associateCmd5(t, relayAddr)
+	if _, err := conn2.Write(ndmFrame([4]byte{9, 9, 9, 9}, 1111, 53, []byte("diag2"))); err != nil {
+		t.Fatalf("ndm frame write #2: %v", err)
+	}
+	await(t, m.udpFrames, "ndm frame at upstream #2")
+	if n := strings.Count(readRelayLog(t, d), "-> udp associate"); n != 2 {
+		t.Fatalf("associate-строк = %d, want 2 (seq5 — нечётный)", n)
+	}
+	if n := strings.Count(readRelayLog(t, d), "udp: ndm-tcp first frame"); n != 0 {
+		t.Fatalf("first-frame-строк = %d, want 0 (первый пакет — под сэмплом всегда)", n)
 	}
 }
