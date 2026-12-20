@@ -428,8 +428,11 @@ mkdir -p /opt/etc/sing-box/rulesets
 # 192.168.1.1, feed-производного dns нет; все feed-пути движкового конфига
 # гвардятся SanitizeDNSPoison на 4 поверхностях (рендер configgen, deploy
 # Files, PushConfig, subscribe-refresh). Форма скелета запинена тестом
-# TestBootstrapSkeleton_NoFeedDNS (deploy_substate_test.go). Если payload
-# однажды начнёт регенерироваться с DoT/feed-апстримами — верни сюда гвард.
+# TestBootstrapSkeleton_NoFeedDNS (deploy_substate_test.go). Исключение —
+# локальный make payload (НЕ release): он несёт local/etc при наличии,
+# dns-форму local/etc красит условная нога того же теста. Если payload
+# однажды начнёт регенерироваться с DoT/feed-апстримами —
+# верни сюда гвард.
 if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi
 # rulesets — FAIL-LOUD (ночной инцидент 20.12, тикет eb5fe082): проглоченная
 # ошибка копии оставляла роутер без .srs — sing-box стартовал, правило матчило
