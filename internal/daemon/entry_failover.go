@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-445 — карта волны-5 ошибочно звала entry_fallback.go)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-454 — карта волны-5 ошибочно звала entry_fallback.go)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
@@ -71,24 +71,37 @@ package daemon
 //	sysctl                    killswitch эпизод            применение sysctl сошлось (sysctls.go)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 280-445): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:280-445), не в
+// файл+семейство без границ ЛИБО точный диапазон 280-454): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:280-454 — правка
+// микро-раунда-7 остановилась за 9 строк: fb-infra:450, fbdead:454), не в
 // entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
 // (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce
 // на «remap» нет ни в одном файле; remap-адвизори — это setFoNote-строка
 // статуса, см. абзац ниже). Clear-сторона карты тоже под механическим
-// тестом (микро-раунд-7): каждый clearWarn/clearWarnPrefix/ksClearWarn/
-// ksClearWarnPrefix обязан бить по armed-ключу или префиксу семейства —
+// тестом (микро-раунд-7; семантика прод — микро-раунд-8): каждый
+// clearWarn/clearWarnPrefix/ksClearWarn/ksClearWarnPrefix обязан бить по
+// armed-ключу — ПОЛНЫЕ литералы clearWarn/ksClearWarn матчатся ТОЧНО
+// (прод удаляет точный ключ: типографский clearWarn("pin") мимо armed
+// «pin:<entry>» красит), префикс семейства — только для *Prefix-методов и
+// конкатенаций («pin:"+entry»: статически виден лишь литеральный префикс) —
 // дефект класса «remap» (clear по никогда не armed) краснит тест.
 //
 // Вне карты — соседние log-once семейства со СВОИМИ receiver'ами и своей
 // жизненной дисциплиной (карта покрывает только entryFO и killswitch;
-// перечень полный, микро-раунд-7): dnsHealthMonitor.warnOnce/clearWarn
-// (dnshealth.go), routeEngine.warnOnce/clearWarn (routes.go),
-// subRefreshState.warnOnce/clearWarn (subscribe_refresh.go), pinWarned
-// (daemon.go — семейство сверок пинов). Объявление warn-семейства на новом
-// receiver-типе вне этого списка краснит механический guard
-// (TestLifecycleMap_CoversAllWarnKeys).
+// перечень полный, микро-раунд-7; анкеры/объём — микро-раунд-8):
+// dnsHealthMonitor.warnOnce/clearWarn (dnshealth.go:404/:412, 21 вызов
+// warnOnce), routeEngine.warnOnce/clearWarn (routes.go:278/:286, 17
+// вызовов), subRefreshState.warnOnce/clearWarn (subscribe_refresh.go),
+// pinWarned (daemon.go — семейство сверок пинов). Контракт семейного
+// guard'а (TestLifecycleMap_CoversAllWarnKeys) — ДВЕ механические ноги
+// (микро-раунд-8): (1) warn-методы канонических имён warnOnce/ksWarnOnce/
+// clearWarn/clearWarnPrefix/ksClearWarn/ksClearWarnPrefix — НОВОЕ имя
+// метода не считается семейством (сначала расширь guard и этот список);
+// (2) состояние семейства — поле struct'а map[string]bool с warn в ИМЕНИ
+// ПОЛЯ (warned/ksKillWarned/pinWarned — naming-конвенция): детекция по
+// состоянию не зависит от имён методов, новое семейство не ускользает
+// переименованием. Тип с warn-методом или warn-состоянием вне этого
+// списка краснит guard.
 //
 // Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,
 // «blocked: <причина>») — статус-поверхность, на success-выходах
@@ -603,8 +616,14 @@ func probeDelayURL(ep, tag string) (string, string) {
 	// класс Trojan Source/overlong-обходов). Прежняя форма `err == nil && …`
 	// на невалидном escape проходила мимо (u пустая → условие ложно).
 	// Причина наблюдаема (микро-раунд-7 W8-design): в сообщение входит
-	// перечень СРАБОТАВШИХ классов в порядке условий (traversalClasses).
-	// Локальный infra-отказ без HTTP-вызова.
+	// перечень СРАБОТАВШИХ классов (traversalClasses). Атрибуция честна на
+	// всех классах (микро-раунд-8 W10-design): «декодируется со слэшем ИЛИ
+	// попадает под traversal-барьер (сработавшие классы: …)» — для
+	// slash-free классов (%0d%0aEvil, x%zz, %c0%af — слэша нет ни в raw,
+	// ни в декоде) утверждение о декоде со слэшем не прозвучит как факт,
+	// при этом пин-подстрока «декодируется со слэшем» живёт ДОСЛОВНО в
+	// каждой причине (волна-4/5 тесты). Локальный infra-отказ без
+	// HTTP-вызова.
 	u, uerr := url.PathUnescape(tag)
 	if uerr != nil ||
 		strings.ContainsAny(u, "/\\") || strings.ContainsAny(tag, "/\\") ||
@@ -613,8 +632,8 @@ func probeDelayURL(ep, tag string) (string, string) {
 		// «декодируется со слэшем» — пин волны-4/5 (entry_failover_test,
 		// micro_w2) — подстрока сохранена ДОСЛОВНО при расширении класса
 		return "", "probe: тег outbound " + truncateForLog(tag) +
-			" декодируется со слэшем (traversal-барьер: " + traversalClasses(tag, u, uerr) +
-			"), проба не отправляется (fail-closed)"
+			" декодируется со слэшем ИЛИ попадает под traversal-барьер (сработавшие классы: " +
+			traversalClasses(tag, u, uerr) + "), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
@@ -634,10 +653,14 @@ func hasControlBytes(s string) bool {
 }
 
 // traversalClasses — наблюдаемость причины отказа traversal-барьера
-// (микро-раунд-7 W8-design): перечень СРАБОТАВШИХ классов в порядке условий
-// барьера (слэш/обратный слэш → контроль-байты → %-escape → не-UTF-8 декод).
-// Сама подстрока-пин «декодируется со слэшем» живёт в базовой фразе
-// (волна-4/5 тесты) и от перечня классов не зависит.
+// (микро-раунд-7 W8-design): перечень СРАБОТАВШИХ классов. Порядок в
+// перечне: слэш/обратный слэш → контроль-байты → невалидная %-escape →
+// не-UTF-8 декод. НЕ «в порядке условий барьера» (микро-раунд-8:
+// формулировка синхронизирована с фактом — прежде коммент лжал): в условии
+// барьера invalid-escape-нога (uerr) проверяется ПЕРВОЙ, а в перечне стоит
+// предпоследней; перечень наблюдательный, не приоритетный. Подстрока-пин
+// «декодируется со слэшем» живёт в базовой фразе (волна-4/5 тесты) и от
+// перечня классов не зависит.
 func traversalClasses(tag, decoded string, decodeErr error) string {
 	var c []string
 	if strings.Contains(decoded, "/") {

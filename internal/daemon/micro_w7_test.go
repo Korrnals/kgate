@@ -4,7 +4,8 @@ package daemon
 // (пин против дрейфа к ручному перечислению причин), boundary-векторы и
 // bidi/zero-width руны truncateForLog (класс Trojan Source log-spoofing),
 // overlong-UTF-8 нога traversal-барьера (%c0%af) и наблюдаемость причины
-// (сработавшие классы в порядке условий).
+// (сработавшие классы; порядок перечня ≠ порядок условий — синхронизировано
+// с фактом микро-раундом-8, см. traversalClasses).
 
 import (
 	"strings"
@@ -82,9 +83,13 @@ func utf8Count(s string) int {
 // TestProbeDelayURL_OverlongUTF8AndReasonClasses — «%c0%af» несёт валидные
 // %-escape, декод C0 AF — не слэш и не контроль-байт, но НЕ валидный UTF-8
 // (overlong «/»): посредник с C0AF-нормализацией собирает traversal —
-// fail-closed. Причина наблюдаема: перечислены сработавшие классы в порядке
-// условий; пин-подстрока «декодируется со слэшем» живёт во ВСЕХ причинах
-// дословно (волна-4/5 тесты).
+// fail-closed. Причина наблюдаема: перечислены сработавшие классы (порядок
+// перечня ≠ порядок условий — invalid-escape проверяется первой, в перечне
+// стоит предпоследней; см. traversalClasses); пин-подстрока «декодируется
+// со слэшем» живёт во ВСЕХ причинах дословно (волна-4/5 тесты; формулировка
+// «…ИЛИ попадает под traversal-барьер» — микро-раунд-8: атрибуция не лжёт
+// на slash-free классах). Вектор %c0%af — в общем класс-цикле причин
+// (микро-раунд-8 W10-QA: overlong-причина тоже несёт пин-подстроку).
 func TestProbeDelayURL_OverlongUTF8AndReasonClasses(t *testing.T) {
 	const ep = "http://127.0.0.1:9090"
 
@@ -103,6 +108,7 @@ func TestProbeDelayURL_OverlongUTF8AndReasonClasses(t *testing.T) {
 		{"..%5Cx", "обратный слэш в декоде"},
 		{"%0d%0aEvil", "контроль-байты"},
 		{"../x%zz", "невалидная %-escape-форма"},
+		{"%c0%af", "не-UTF-8 декод (overlong)"}, // микро-раунд-8: overlong в класс-цикле
 	}
 	for _, tc := range cases {
 		_, reason := probeDelayURL(ep, tc.tag)
