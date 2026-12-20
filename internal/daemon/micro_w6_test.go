@@ -136,7 +136,13 @@ func lifecycleMapRows(t *testing.T, src string) map[string]bool {
 // (1) каждый ключ warnOnce/ksWarnOnce файлов семейств представлен в карте
 // (точным совпадением или префикс-строкой value-key);
 // (2) каждая строка карты backed кодом (фантомные строки — класс находки
-// «remap»: ключ никогда не armed, а clearWarn на него жил).
+// «remap»: ключ никогда не armed, а clearWarn на него жил);
+// (3) clear-сторона (микро-раунд-7): каждый clearWarn/clearWarnPrefix/
+// ksClearWarn/ksClearWarnPrefix бьёт по armed-ключу или префиксу armed-
+// семейства — clear по никогда не armed ключу невидим стороне (1)-(2);
+// (4) семейный guard (микро-раунд-7): warn-методы объявлены ТОЛЬКО на
+// известных receiver-типах; тип вне двух картовых семейств обязан быть
+// назван в scope-out шапки (перечень соседних семейств полный).
 func TestLifecycleMap_CoversAllWarnKeys(t *testing.T) {
 	files := []string{"entry_failover.go", "tun_apply.go", "sysctls.go"}
 	src, err := os.ReadFile("entry_failover.go")
@@ -186,6 +192,174 @@ func TestLifecycleMap_CoversAllWarnKeys(t *testing.T) {
 	if _, phantom := rows["remap"]; phantom {
 		t.Fatalf("фантомная строка «remap» вернулась в карту (ключ никогда не armed; remap-адвизори — setFoNote-строка)")
 	}
+
+	// (3) clear-сторона: цель clear-вызова обязана бить по armed-ключу
+	// (точный или префикс armed-семейства — «pin:<entry>» армится префиксом
+	// «pin:», clearWarnPrefix("blocked") — семейством «blocked:<причина>»)
+	for _, c := range clearKeyLiterals(t, files) {
+		armed := false
+		for k := range codeKeys {
+			if strings.HasPrefix(k, c) {
+				armed = true
+				break
+			}
+		}
+		if !armed {
+			t.Fatalf("clear-вызов по %q не бьёт ни по одному armed-ключу файлов семейств — дефект класса «remap» (clear по никогда не armed)", c)
+		}
+	}
+
+	// (4) семейный guard: receiver-типы warn-методов по всему пакету.
+	registry := map[string]string{
+		"entryFOState":     "entry_failover.go",    // entryFO — карта
+		"Daemon":           "tun_apply.go",         // killswitch (ks*-методы) — карта
+		"dnsHealthMonitor": "dnshealth.go",         // scope-out
+		"routeEngine":      "routes.go",            // scope-out
+		"subRefreshState":  "subscribe_refresh.go", // scope-out
+	}
+	mapFamilies := map[string]bool{"entryFOState": true, "Daemon": true}
+	scopeOutTypes := map[string]bool{}
+	for typ := range registry {
+		if !mapFamilies[typ] {
+			scopeOutTypes[typ] = true
+		}
+	}
+	observed := warnFamilyDecls(t)
+	for typ, file := range observed {
+		want, known := registry[typ]
+		if !known {
+			t.Fatalf("warn-метод объявлен на НОВОМ receiver-типе %q (%s) — расширь карту, scope-out шапки entry_failover.go или признай семейство механически", typ, file)
+		}
+		if want != file {
+			t.Fatalf("warn-метод типа %q переехал: объявление в %s, registry ждёт %s", typ, file, want)
+		}
+		if scopeOutTypes[typ] && !strings.Contains(string(src), typ) {
+			t.Fatalf("тип %q несёт warn-семейство вне карты, но не назван в scope-out шапки entry_failover.go — перечень соседних семейств неполон", typ)
+		}
+	}
+	for typ := range registry {
+		if _, ok := observed[typ]; !ok {
+			t.Fatalf("registry ждёт warn-методы на %q — в коде не найдено (дрейф registry/кода)", typ)
+		}
+	}
+}
+
+// clearKeyLiterals — литералы (и конкат-префиксы) целей clear-вызовов:
+// clearWarn/clearWarnPrefix/ksClearWarn/ksClearWarnPrefix в файлах семейств.
+func clearKeyLiterals(t *testing.T, files []string) []string {
+	t.Helper()
+	clearNames := map[string]bool{
+		"clearWarn": true, "clearWarnPrefix": true,
+		"ksClearWarn": true, "ksClearWarnPrefix": true,
+	}
+	var out []string
+	litOf := func(e ast.Expr) (string, bool) {
+		switch v := e.(type) {
+		case *ast.BasicLit:
+			if v.Kind == token.STRING {
+				s, err := strconv.Unquote(v.Value)
+				if err == nil {
+					return s, true
+				}
+			}
+		case *ast.BinaryExpr:
+			if x, ok := v.X.(*ast.BasicLit); ok && x.Kind == token.STRING {
+				s, err := strconv.Unquote(x.Value)
+				if err == nil {
+					return s, true // префикс "prefix:" конкатенации
+				}
+			}
+		}
+		return "", false
+	}
+	fset := token.NewFileSet()
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("файл семейства %s не читается: %v", f, err)
+		}
+		file, perr := parser.ParseFile(fset, f, src, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", f, perr)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !clearNames[sel.Sel.Name] {
+				return true
+			}
+			k, ok := litOf(call.Args[0])
+			if !ok {
+				t.Fatalf("%s: цель clear-вызова не строковый литерал — clear-сторона карты не может быть механической", f)
+			}
+			out = append(out, k)
+			return true
+		})
+	}
+	return out
+}
+
+// warnFamilyDecls — receiver-типы, на которых в пакете daemon объявлены
+// warn-методы (warnOnce/ksWarnOnce/clearWarn/clearWarnPrefix/ksClearWarn/
+// ksClearWarnPrefix): type → файл объявления. Whole-package scan вместо
+// хардкода files (микро-раунд-7): новое семейство на новом типе всплывает.
+func warnFamilyDecls(t *testing.T) map[string]string {
+	t.Helper()
+	familyNames := map[string]bool{
+		"warnOnce": true, "ksWarnOnce": true,
+		"clearWarn": true, "clearWarnPrefix": true,
+		"ksClearWarn": true, "ksClearWarnPrefix": true,
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("пакет daemon не читается: %v", err)
+	}
+	out := map[string]string{}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(e.Name())
+		if err != nil {
+			t.Fatalf("%s не читается: %v", e.Name(), err)
+		}
+		file, perr := parser.ParseFile(fset, e.Name(), src, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", e.Name(), perr)
+		}
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || !familyNames[fd.Name.Name] {
+				continue
+			}
+			if fd.Recv == nil || len(fd.Recv.List) == 0 {
+				t.Fatalf("%s: функция %s без receiver — warn-семейство обязано жить на типе-носителе состояния", e.Name(), fd.Name.Name)
+			}
+			typ := ""
+			switch rt := fd.Recv.List[0].Type.(type) {
+			case *ast.StarExpr:
+				if id, ok := rt.X.(*ast.Ident); ok {
+					typ = id.Name
+				}
+			case *ast.Ident:
+				typ = rt.Name
+			}
+			if typ == "" {
+				t.Fatalf("%s: receiver %s не разрешается в именованный тип", e.Name(), fd.Name.Name)
+			}
+			if prev, seen := out[typ]; seen && prev != e.Name() {
+				// ks*-методы одного типа обязаны жить в одном файле (дрейф
+				// атрибуции — класс находки волны-6/7)
+				t.Fatalf("warn-методы типа %q объявлены в двух файлах: %s и %s", typ, prev, e.Name())
+			}
+			out[typ] = e.Name()
+		}
+	}
+	return out
 }
 
 // ---- волна-6/7 W7-sec: truncateForLog — ANSI, контроль-байты, руны ----

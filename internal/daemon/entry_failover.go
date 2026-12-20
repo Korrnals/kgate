@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-398 — карта волны-5 ошибочно звала entry_fallback.go)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-445 — карта волны-5 ошибочно звала entry_fallback.go)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
@@ -70,13 +70,25 @@ package daemon
 //	sysctl:read               killswitch эпизод            sysctl-буферы прочитаны (sysctls.go)
 //	sysctl                    killswitch эпизод            применение sysctl сошлось (sysctls.go)
 //
-// Атрибуция и чистка (волна-6/7): reality/fb-семейство живёт в ЭТОМ файле
-// (entry_failover.go:280-398), не в entry_fallback.go; фантомный ключ
-// «remap» снят с карты и из кода (мёртвый fo.clearWarn("remap") гасил
-// никогда не armed ключ — warnOnce на «remap» нет ни в одном файле;
-// remap-адвизори — это setFoNote-строка статуса, см. абзац ниже). Вне
-// карты: pinWarned (daemon.go — семейство сверок пинов), sr-subscribe
-// infra-window.
+// Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
+// файл+семейство без границ ЛИБО точный диапазон 280-445): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:280-445), не в
+// entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
+// (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce
+// на «remap» нет ни в одном файле; remap-адвизори — это setFoNote-строка
+// статуса, см. абзац ниже). Clear-сторона карты тоже под механическим
+// тестом (микро-раунд-7): каждый clearWarn/clearWarnPrefix/ksClearWarn/
+// ksClearWarnPrefix обязан бить по armed-ключу или префиксу семейства —
+// дефект класса «remap» (clear по никогда не armed) краснит тест.
+//
+// Вне карты — соседние log-once семейства со СВОИМИ receiver'ами и своей
+// жизненной дисциплиной (карта покрывает только entryFO и killswitch;
+// перечень полный, микро-раунд-7): dnsHealthMonitor.warnOnce/clearWarn
+// (dnshealth.go), routeEngine.warnOnce/clearWarn (routes.go),
+// subRefreshState.warnOnce/clearWarn (subscribe_refresh.go), pinWarned
+// (daemon.go — семейство сверок пинов). Объявление warn-семейства на новом
+// receiver-типе вне этого списка краснит механический guard
+// (TestLifecycleMap_CoversAllWarnKeys).
 //
 // Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,
 // «blocked: <причина>») — статус-поверхность, на success-выходах
@@ -576,26 +588,33 @@ func probeDelayURL(ep, tag string) (string, string) {
 			" декодируется в dot-сегмент пути (%2e-форма), проба не отправляется (fail-closed)"
 	}
 	// traversal-барьер (каскад волна-4; инверсия в fail-closed — волна-5 P3;
-	// backslash + контроль-байты — волна-6/7 P3 W6-sec): отказ на (а) слэше
-	// или обратном слэше в %-декодированной форме («..%2Fx» → «../x»,
-	// «..%5Cx» → «..\x»: декодирующий посредник расщепляет ОДИН сегмент в
-	// набор — traversal ИЗ /proxies на чужой роут; нормализация \→/ у
-	// посредника собирает traversal и из backslash-формы), (б) слэше/обратном
-	// слэше в сыром теге (после декода — та же расщеплённая семантика), (в)
-	// невалидной %-escape-форме («../x%zz», «a/b%2»: декодер посредника на
-	// ней не определён — сегмент-форма не доказуема) и (г) контроль-байтах
+	// backslash + контроль-байты — волна-6/7 P3 W6-sec; overlong-UTF-8 декод —
+	// микро-раунд-7 W9-sec): отказ на (а) слэше или обратном слэше в
+	// %-декодированной форме («..%2Fx» → «../x», «..%5Cx» → «..\x»:
+	// декодирующий посредник расщепляет ОДИН сегмент в набор — traversal ИЗ
+	// /proxies на чужой роут; нормализация \→/ у посредника собирает
+	// traversal и из backslash-формы), (б) слэше/обратном слэше в сыром теге,
+	// (в) невалидной %-escape-форме («x%zz», «a%2»: декодер посредника на ней
+	// не определён — сегмент-форма не доказуема), (г) контроль-байтах
 	// (<0x20 кроме пробела — легитимен в `sub%20name`-, 0x7f) в raw или
-	// decoded форме — класс %0d%0a request-splitting через декодирующего
-	// посредника. Прежняя форма `err == nil && …` на невалидном escape
-	// проходила мимо (u пустая → условие ложно). Локальный infra-отказ без
-	// HTTP-вызова.
-	if u, err := url.PathUnescape(tag); err != nil ||
+	// decoded форме и (д) декоде, НЕ являющемся валидным UTF-8
+	// («%c0%af» — валидные %-escape, декод C0 AF: не слэш и не контроль, но
+	// overlong-форма «/»; посредник с C0AF-нормализацией собирает traversal —
+	// класс Trojan Source/overlong-обходов). Прежняя форма `err == nil && …`
+	// на невалидном escape проходила мимо (u пустая → условие ложно).
+	// Причина наблюдаема (микро-раунд-7 W8-design): в сообщение входит
+	// перечень СРАБОТАВШИХ классов в порядке условий (traversalClasses).
+	// Локальный infra-отказ без HTTP-вызова.
+	u, uerr := url.PathUnescape(tag)
+	if uerr != nil ||
 		strings.ContainsAny(u, "/\\") || strings.ContainsAny(tag, "/\\") ||
-		hasControlBytes(tag) || hasControlBytes(u) {
+		hasControlBytes(tag) || hasControlBytes(u) ||
+		(uerr == nil && !utf8.ValidString(u)) {
 		// «декодируется со слэшем» — пин волны-4/5 (entry_failover_test,
-		// micro_w2) — подстрока сохранена дословно при расширении класса
+		// micro_w2) — подстрока сохранена ДОСЛОВНО при расширении класса
 		return "", "probe: тег outbound " + truncateForLog(tag) +
-			" декодируется со слэшем/обратным слэшем, несёт сырой слэш, контрольный байт или невалидную %-escape-форму (traversal-класс), проба не отправляется (fail-closed)"
+			" декодируется со слэшем (traversal-барьер: " + traversalClasses(tag, u, uerr) +
+			"), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
@@ -612,6 +631,36 @@ func hasControlBytes(s string) bool {
 		}
 	}
 	return false
+}
+
+// traversalClasses — наблюдаемость причины отказа traversal-барьера
+// (микро-раунд-7 W8-design): перечень СРАБОТАВШИХ классов в порядке условий
+// барьера (слэш/обратный слэш → контроль-байты → %-escape → не-UTF-8 декод).
+// Сама подстрока-пин «декодируется со слэшем» живёт в базовой фразе
+// (волна-4/5 тесты) и от перечня классов не зависит.
+func traversalClasses(tag, decoded string, decodeErr error) string {
+	var c []string
+	if strings.Contains(decoded, "/") {
+		c = append(c, "слэш в декоде")
+	}
+	if strings.Contains(decoded, "\\") {
+		c = append(c, "обратный слэш в декоде")
+	}
+	if strings.Contains(tag, "/") {
+		c = append(c, "сырой слэш")
+	}
+	if strings.Contains(tag, "\\") {
+		c = append(c, "сырой обратный слэш")
+	}
+	if hasControlBytes(tag) || hasControlBytes(decoded) {
+		c = append(c, "контроль-байты")
+	}
+	if decodeErr != nil {
+		c = append(c, "невалидная %-escape-форма")
+	} else if !utf8.ValidString(decoded) {
+		c = append(c, "не-UTF-8 декод (overlong)")
+	}
+	return strings.Join(c, ", ")
 }
 
 // probeURLQueryEscaped — цель delay-теста (generate 204 через outbound);
@@ -744,14 +793,22 @@ func readAllLimited(rc io.Reader, limit int64) ([]byte, error) {
 // Волна-6/7 W7-sec: ANSI-формы снимаются policy.StripANSI (ESC-хвост чужого
 // ответа прежде проезжал в лог; StripANSI с волны-6/7 — несущий и для
 // NS35-концевого якоря, см. policy.go), остаточные контроль-байты
-// (<0x20 — в т.ч. \r из CRLF — и 0x7f) выкидываются: чужой ответ не должен
-// разваливать лог-строку; обрезка по РУНАМ — прежняя s[:117] рвала UTF-8
+// (<0x20 — в т.ч. \r из CRLF — и 0x7f) и bidi/zero-width руны
+// (микро-раунд-7 W9-sec, класс Trojan Source log-spoofing: U+202A–202E —
+// вложения/переопределения направления, U+2066–2069 — изоляты,
+// U+200B–200F — zero-width и маркеры направления, U+FEFF — BOM/ZWNBSP —
+// выкидываются: чужой ответ не должен визуально переворачивать или
+// склеивать лог-строку); обрезка по РУНАМ — прежняя s[:117] рвала UTF-8
 // посередине мультибайт-руны.
 func truncateForLog(s string) string {
 	s = policy.StripANSI(s)
 	s = strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
 	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) ||
+			r == 0xfeff {
 			return -1
 		}
 		return r

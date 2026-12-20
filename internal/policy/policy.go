@@ -436,16 +436,28 @@ func ParseSegmentBindings(runCfg string) map[string]string {
 // ansiRE strips terminal escape sequences from ndmc output: on a live
 // Keenetic every line can carry a `\x1b[K` (erase-to-EOL) prefix, which
 // otherwise blinds both config parsers and makes the plan re-apply verbs on
-// an already-converged state. Covers full CSI forms (`\x1b[0m`, `\x1b[2J`, …),
-// private-mode CSI (`\x1b[?25h` — cursor-show; `[?` прежде оставался в тексте),
-// OSC (`\x1b]0;title\x07` и ST-терминатор `\x1b\\`) и голый reset `\x1bc`.
+// an already-converged state. ECMA-48 grammar (полная — микро-раунд-7
+// W8-design, прежде был частный случай `[0-9;?]*[A-Za-z]`):
+//   - CSI: `\x1b[ [param 0x30-0x3f]* [intermediate 0x20-0x2f]* [final 0x40-0x7e]`
+//     — покрывает colon-субпараметры (`\x1b[38:5:196m`), приватные префиксы
+//     (`\x1b[>c`), промежуточные байты (`\x1b[2 q`, `\x1b[!p`);
+//   - OSC и строковые DCS/SOS/PM/APC (`\x1b]`, `\x1bP`, `\x1bX`, `\x1b^`,
+//     `\x1b_`) до BEL/ST-терминатора; терминатор ОПЦИОНАЛЕН — незакрытая
+//     строка жрёт хвост до конца (fail-closed для концевых якорей: полезная
+//     нагрузка незакрытого OSC отравлена для терминала и так);
+//   - Fe-одиночные `\x1b[\x20-\x2f]*[\x30-\x7e]` (ESC 7/8/D/M/E/=/>) и
+//     голый reset `\x1bc`.
+//
 // Волна-6/7 W7-sec: StripANSI — НЕСУЩИЙ для концевого якоря NS35-счётчика
 // cleanliness-гейта и для truncateForLog: непокрытая ESC-форма в хвосте
 // образца — fail-open направление (якорь `[[:space:]]*$` слепнет), поэтому
 // расширение класса — не косметика.
-var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]` +
-	`|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)` +
-	`|\x1bc`)
+var ansiRE = regexp.MustCompile(
+	`\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]` + // CSI (полная ECMA-48)
+		`|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?` + // OSC (терминатор опционален)
+		`|\x1b[PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?` + // DCS/SOS/PM/APC
+		`|\x1bc` + // RIS (голый reset)
+		`|\x1b[\x20-\x2f]*[\x30-\x7e]`) // Fe-одиночные (ESC 7/8/D/M/E/=/>)
 
 // StripANSI removes ANSI escape sequences — run it before any parsing of
 // ndmc show-output (truth table 08.11, field probe on 192.168.1.1).

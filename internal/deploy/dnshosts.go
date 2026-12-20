@@ -199,8 +199,20 @@ func (r *Runner) readState(cmd string) (string, bool) {
 // cleanlinessGateScript: ОБА потребителя — гейт И структурный свип —
 // наследуют валидацию. Нечитаемое/невалидное = провал попытки (тот же
 // ретрай 2s/4s, что у транспорта) → громкая строка потребителя.
-// policy-таблица и /32-свип остаются на голом readState (вне дельт
-// волны-6/7 — кандидаты следующего состава).
+// Микро-раунд-7 (P2 + аддендум W8-quality): форма приемки — ПЕР-КОМАНДНАЯ
+// (полевой зонд 20.12 18:06 UTC, здоровое окно): show ip route рендерится
+// ТАБЛИЦЕЙ (bare-IP строки, шапка «Destination Gateway Interface», 11 строк
+// данных, НОЛЬ ndm-секций) — общий конфиг-порог отвергал ЗДОРОВЫЙ рендер
+// (destroy на здоровом роутере = 3 попытки бэкоффа + громкий красный всегда,
+// класс «cry-wolf»); show running-config остаётся ndm-секционной конфиг-формой
+// (поле: 20153Б/694 строк, секции ip/interface/system на месте). Декларативные
+// стадии DNSHosts/DNSUpstreams мигрированы на readStateValidated тем же
+// раундом (в окне клина голый readState принимал клин-текст → план на пустом
+// парсе = полный дельта-apply с «зелёным» ack — см. ndmcAckWedgeFailed).
+// Остаточные bare-чтения ndmc show: policies.go readPolicyState (split-сепараторы
+// fail-closed), policies.go baseline-пост (poisoned-baseline — кандидат
+// следующего состава, см. комментарий на сайте), /32-свип (shell-шаг с ndmc
+// внутри; deploy.go cat-файловые чтения — другой класс, маркерная форма).
 const (
 	// ndmcRCMarker — маркер-строка, прикладываемая к выводу ТОЙ ЖЕ
 	// ssh-инвокацией (`; echo "NDMC_RC=$?"`): exit-код ndmc едет в образце.
@@ -212,9 +224,16 @@ const (
 	// (полевой кейс волны-5):Defense-in-depth против лживого/нормализующего
 	// посредника, маскирующего rc.
 	ndmcGuardErrorSig = `unable to connect|retries`
-	// ndmSectionSig — признак настоящего ndm show-вывода: top-level строка
-	// ndm-секции (`ip route`, `ip name-server`, `system …`, `interface …`).
-	ndmSectionSig = `^(ip |name-server|system |interface |nat |access-list |url-filter |components |opkg )`
+	// ndmSectionSig — признак настоящего ndm show-вывода конфиг-формы:
+	// top-level строка ndm-секции (`ip route`, `ip name-server`, `system …`,
+	// `interface …`). Микро-раунд-7: применяется ТОЛЬКО к show running-config
+	// (и прочим конфиг-формам) — show ip route табличный, см. ndmRouteRowSig.
+	ndmSectionSig = `^(ip |name-server |system |interface |nat |access-list |url-filter |components |opkg )`
+	// ndmRouteRowSig — признак табличного рендера show ip route (полевой
+	// зонд микро-раунда-7): строка данных начинается с dotted-quad
+	// назначения с опциональным префиксом («0.0.0.0/0», «198.51.100.1/32»),
+	// за ним пробел; шапка («===…», «Destination Gateway …») строк не даёт.
+	ndmRouteRowSig = `^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]`
 	// ndmMinConfigLines — минимальный порог строк здорового running-config
 	// (полевой замер волны-5: 19406 байт / 692 строк; текст ошибки ~196
 	// байт / 2-3 строки). Форма порога: «≥100 строк ИЛИ ≥1 ndm-секция» —
@@ -226,22 +245,52 @@ const (
 	ndmMinConfigLines = 100
 )
 
+// ndmShowShape — форма приемки образца по команде (per-command acceptance,
+// микро-раунд-7 P2): здоровые рендеры РАЗНЫХ show-команд имеют разные формы,
+// общий конфиг-гвард на табличном show ip route был ложным красным.
+type ndmShowShape int
+
+const (
+	ndmShapeConfig     ndmShowShape = iota // running-config: ndm-секции/порог
+	ndmShapeRouteTable                     // show ip route: таблица bare-IP строк
+)
+
+// ndmShapeForCmd — registry команд → форма. Незнакомая команда = конфиг-форма
+// (консервативное значение по умолчанию: порог OR-форма пропускает
+// секционированные рендеры и мини-конфиги).
+func ndmShapeForCmd(cmd string) ndmShowShape {
+	if strings.Contains(cmd, "show ip route") {
+		return ndmShapeRouteTable
+	}
+	return ndmShapeConfig
+}
+
 var (
 	ndmcGuardErrRE = regexp.MustCompile(ndmcGuardErrorSig)
 	ndmSectionRE   = regexp.MustCompile(ndmSectionSig)
+	ndmRouteRowRE  = regexp.MustCompile(ndmRouteRowSig)
 	ndmcRCLineRE   = regexp.MustCompile(`^NDMC_RC=[0-9]+$`)
 )
 
-// validNDMSample — контент-гвард образца show-вывода (ВХОД уже StripANSI).
+// validNDMSample — контент-гвард образца конфиг-формы (ВХОД уже StripANSI).
 // Валиден = (а) есть хвостовая маркер-строка NDMC_RC=<цифры> (последняя
 // побеждает — echo прикладывается последним, спуфинг из тела отстаёт),
 // (б) rc == 0, (в) нет сигнатуры ошибки ndmc, (г) порог конфига:
 // ≥ndmMinConfigLines содержательных строк ИЛИ ≥1 ndm-секция.
 func validNDMSample(stripped string) bool {
+	return validNDMShowSample(stripped, ndmShapeConfig)
+}
+
+// validNDMShowSample — per-command гвард: те же маркер/rc/сигнатура-ноги для
+// всех форм, пороговая нога — по форме команды (конфиг: секции/порог;
+// таблица маршрутов: ≥1 bare-IP строка данных — здоровый рендер полевого
+// зонда = 11 строк, клин-текст = 0).
+func validNDMShowSample(stripped string, shape ndmShowShape) bool {
 	lines := strings.Split(stripped, "\n")
 	rc := ""
 	content := 0
 	sections := 0
+	rows := 0
 	for _, l := range lines {
 		t := strings.TrimSpace(l)
 		if t == "" {
@@ -255,6 +304,9 @@ func validNDMSample(stripped string) bool {
 		if ndmSectionRE.MatchString(t) {
 			sections++
 		}
+		if shape == ndmShapeRouteTable && ndmRouteRowRE.MatchString(t) {
+			rows++
+		}
 	}
 	if rc == "" {
 		return false // маркера нет — образец недоверенный (чей-то текст без rc)
@@ -265,22 +317,28 @@ func validNDMSample(stripped string) bool {
 	if ndmcGuardErrRE.MatchString(stripped) {
 		return false // сигнатура ошибки при лживом rc=0 (нормализующий посредник)
 	}
+	if shape == ndmShapeRouteTable {
+		return rows >= 1 // здоровая таблица всегда несёт ≥1 маршрут (default)
+	}
 	return content >= ndmMinConfigLines || sections >= 1
 }
 
 // readStateValidatedRetrying — readStateRetrying с контент-гвардом: команда
 // дополняется `; echo "NDMC_RC=$?"` (exit-код ndmc прикладывается той же
 // инвокацией), пустой вывод, ошибка ssh ИЛИ невалидный по гварду образец =
-// провал попытки (тот же ретрай 2s/4s). Возвращает сырой вывод (гвард
-// валидировал StripANSI-форму; вызывающий стрипает сам — канон вызова).
+// провал попытки (тот же ретрай 2s/4s — итого 3 попытки, бэкофф 2s/4s).
+// Форма приемки выбирается по команде (ndmShapeForCmd). Возвращает сырой
+// вывод (гвард валидировал StripANSI-форму; вызывающий стрипает сам —
+// канон вызова).
 func readStateValidatedRetrying(fetch func(string) (string, error), cmd string) (string, bool) {
 	marked := cmd + `; echo "` + ndmcRCMarker + `$?"`
+	shape := ndmShapeForCmd(cmd)
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
 		out, err := fetch(marked)
-		if err != nil || !validNDMSample(policy.StripANSI(out)) {
+		if err != nil || !validNDMShowSample(policy.StripANSI(out), shape) {
 			continue
 		}
 		return out, true
@@ -312,10 +370,10 @@ func (r *Runner) DNSHosts() {
 			r.mark(true), len(r.c.DNS.Hosts))
 		return
 	}
-	out, ok := r.readState(`ndmc -c "show running-config"`)
+	out, ok := r.readStateValidated(`ndmc -c "show running-config"`)
 	if !ok {
 		r.failures++
-		fmt.Printf("  %s чтение живого состояния (show running-config): не удалось за 3 попытки — транспорт или ndmc перегружены\n", r.mark(false))
+		fmt.Printf("  %s чтение живого состояния (show running-config) не удалось за 3 попытки (2 ретрая, бэкофф 2s/4s; контент-гвард: маркер NDMC_RC, rc=0, сигнатура ошибки, конфиг-форма) — план на нечитаемом состоянии запрещён (полный дельта-apply на клине = ложный зелёный), транспорт или ndmc перегружены\n", r.mark(false))
 		return
 	}
 	plan := DNSHostsPlan(policy.StripANSI(out), r.c.DNS.Hosts)

@@ -199,10 +199,10 @@ func (r *Runner) DNSUpstreams() {
 		}
 		bridgeHost = h
 	}
-	out, ok := r.readState(`ndmc -c "show running-config"`)
+	out, ok := r.readStateValidated(`ndmc -c "show running-config"`)
 	if !ok {
 		r.failures++
-		fmt.Printf("  %s чтение живого состояния (show running-config): не удалось за 3 попытки — транспорт или ndmc перегружены\n", r.mark(false))
+		fmt.Printf("  %s чтение живого состояния (show running-config) не удалось за 3 попытки (2 ретрая, бэкофф 2s/4s; контент-гвард: маркер NDMC_RC, rc=0, сигнатура ошибки, конфиг-форма) — план на нечитаемом состоянии запрещён (полный дельта-apply на клине = ложный зелёный), транспорт или ndmc перегружены\n", r.mark(false))
 		return
 	}
 	plan := DNSUpstreamsPlan(policy.StripANSI(out), r.c.DNS.Upstreams, bridgeHost)

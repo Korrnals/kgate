@@ -390,6 +390,23 @@ func TestNdmcVerbFailed(t *testing.T) {
 	}
 }
 
+// Клин-осведомлённый ack (микро-раунд-7, аддендум W8-quality): текст клина
+// ndm-core («unable to connect … (N retries)») не содержит error[/system
+// failed — прежде обе сигнатуры принимали клин за успех (applied++ зелёная
+// строка, save ack, деплой зелёный при ничем не применённых декларациях).
+func TestNdmcAckWedgeAware(t *testing.T) {
+	wedge := strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket ", 4) + "(101 retries)\n"
+	if !ndmcVerbFailed(wedge) {
+		t.Error("ndmcVerbFailed пропустил клин-текст ndm-core")
+	}
+	if !ndmcSaveFailed(wedge) {
+		t.Error("ndmcSaveFailed пропустил клин-текст ndm-core (в его тексте нет слова error)")
+	}
+	if ndmcSaveFailed("no changes required") || ndmcVerbFailed("OK") {
+		t.Error("нормальный вывод матчится как клин")
+	}
+}
+
 // Истинные формы unbind-вербов (truth table 08.11, live router).
 func TestPoliciesUnbindScriptTrueForms(t *testing.T) {
 	var p model.Policies

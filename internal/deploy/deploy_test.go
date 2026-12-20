@@ -501,7 +501,7 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
+			return fieldRouteTableClean + "NDMC_RC=0\n", nil // полевой табличный рендер (микро-раунд-7)
 		}
 		return "", nil
 	}}
@@ -540,7 +540,7 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server fd00::1:5354\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
+			return fieldRouteTableClean + "NDMC_RC=0\n", nil // полевой табличный рендер (микро-раунд-7)
 		}
 		return "", nil
 	}}
@@ -619,7 +619,7 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
-			return "ip route 0.0.0.0/0 ISP\nNDMC_RC=0\n", nil
+			return fieldRouteTableClean + "NDMC_RC=0\n", nil // полевой табличный рендер (микро-раунд-7)
 		}
 		return "", nil
 	}}
