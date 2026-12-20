@@ -1,0 +1,587 @@
+package update
+
+// download_test.go — поведенческие тесты скачивания обновления (тикет
+// db3185a6: `kgate update` падал «context deadline exceeded (Client.Timeout…)»
+// на ~40MB tar.gz при канале <5Мбит/с; директива владельца — продуктовый путь
+// обязан работать). Каждый тест сжимает тайминговые ручки пакета (fastTimings).
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fastTimings shrinks the download knobs for the test duration and restores
+// them afterwards. stallTimeout 1s: chunk pauses up to ~300ms stay healthy,
+// a deliberate silence of >1s trips the watchdog fast.
+func fastTimings(t *testing.T) {
+	t.Helper()
+	saved := struct {
+		api, budget, stall, every time.Duration
+		attempts                  int
+		base, max                 time.Duration
+	}{
+		apiTimeout, downloadBudget, stallTimeout, progressEvery,
+		downloadMaxAttempts, backoffBase, backoffMax,
+	}
+	t.Cleanup(func() {
+		apiTimeout, downloadBudget, stallTimeout, progressEvery = saved.api, saved.budget, saved.stall, saved.every
+		downloadMaxAttempts, backoffBase, backoffMax = saved.attempts, saved.base, saved.max
+	})
+	stallTimeout = 1 * time.Second
+	downloadBudget = 30 * time.Second
+	downloadMaxAttempts = 3
+	backoffBase = 10 * time.Millisecond
+	backoffMax = 50 * time.Millisecond
+	progressEvery = 200 * time.Millisecond
+}
+
+func mkContent(size int) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte(i % 251)
+	}
+	return b
+}
+
+func digest(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// mkArchive builds a tar.gz holding a single "kgate" member with content.
+func mkArchive(t *testing.T, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "kgate", Mode: 0o755, Size: int64(len(content))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func contentRange(start, end, total int64) (string, string) {
+	// Content-Length of a 206 response = the byte COUNT being sent
+	return fmt.Sprintf("bytes %d-%d/%d", start, end, total), strconv.FormatInt(end-start+1, 10)
+}
+
+// --- (a) slow body: pauses between chunks, total read time far beyond the
+// old blanket http.Client.Timeout. The control client reproduces the field
+// failure of ticket db3185a6; the new download path completes byte-exact.
+func TestDownloadSlowBodySurvives(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(256 * 1024) // 8 chunks × 32KB, 300ms pause → ~2.4s body
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		fl, _ := w.(http.Flusher)
+		for off := 0; off < len(content); off += 32 * 1024 {
+			end := off + 32*1024
+			if end > len(content) {
+				end = len(content)
+			}
+			if _, err := w.Write(content[off:end]); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	// control: the OLD shape (blanket Client.Timeout) must fail on this body
+	old := &http.Client{Timeout: 800 * time.Millisecond}
+	tmp := filepath.Join(t.TempDir(), "control.bin")
+	resp, err := old.Get(srv.URL)
+	if err == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	_ = tmp
+	if err == nil {
+		t.Fatal("контроль: blanket-timeout клиент НЕ упал на медленном теле — контроль утратил смысл")
+	}
+	if !strings.Contains(err.Error(), "Client.Timeout") {
+		t.Fatalf("контроль: ждали Client.Timeout-ошибку (как в поле), получили: %v", err)
+	}
+
+	// fixed path: no blanket deadline — the slow body completes
+	dst := filepath.Join(t.TempDir(), "slow.bin")
+	var calls int
+	var lastDone, lastTotal int64
+	n, err := downloadArchive(srv.URL, dst, func(done, total int64) {
+		calls++
+		lastDone, lastTotal = done, total
+	})
+	if err != nil {
+		t.Fatalf("downloadArchive на медленном теле: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("скачано %d байт, ждали %d", n, len(content))
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatal("содержимое после медленного скачивания не совпало с оригиналом")
+	}
+	if calls == 0 || lastDone != int64(len(content)) || lastTotal != int64(len(content)) {
+		t.Fatalf("прогресс не дошёл до конца: calls=%d last=(%d,%d), ждали (>=1,%d,%d)", calls, lastDone, lastTotal, len(content), len(content))
+	}
+}
+
+// --- (b) mid-body connection drop → retry resumes with Range: bytes=N-
+// into the same file; final content and sha256 are exact; exactly one
+// resume request was made.
+func TestDownloadResumeAfterDrop(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(200 * 1024)
+	half := len(content) / 2
+	var mu sync.Mutex
+	var ranges []string
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		mu.Lock()
+		reqs++
+		n := reqs
+		if rng != "" {
+			ranges = append(ranges, rng)
+		}
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(content[:half])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler) // kill the connection mid-body
+		}
+		off := int64(0)
+		fmt.Sscanf(rng, "bytes=%d-", &off)
+		if off == 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(content)
+			return
+		}
+		cr, cl := contentRange(off, int64(len(content)-1), int64(len(content)))
+		w.Header().Set("Content-Range", cr)
+		w.Header().Set("Content-Length", cl)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[off:])
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "resume.bin")
+	n, err := downloadArchive(srv.URL, dst, nil)
+	if err != nil {
+		t.Fatalf("downloadArchive с resume: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("итоговый размер %d, ждали %d", n, len(content))
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatalf("файл после resume отличается: %d байт против %d", len(body), len(content))
+	}
+	if digest(body) != digest(content) {
+		t.Fatal("sha256 после resume не совпал")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса (обрыв + resume), было %d", reqs)
+	}
+	wantRange := fmt.Sprintf("bytes=%d-", half)
+	if len(ranges) != 1 || ranges[0] != wantRange {
+		t.Fatalf("Range-запросы: %v, ждали [%s]", ranges, wantRange)
+	}
+}
+
+// --- resume fallback: server ignores the Range header and answers plain
+// 200 — the download must restart from scratch and stay byte-exact.
+func TestDownloadRestartWhenRangeIgnored(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(100 * 1024)
+	half := len(content) / 2
+	var mu sync.Mutex
+	var ranges []string
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		if r.Header.Get("Range") != "" {
+			ranges = append(ranges, r.Header.Get("Range"))
+		}
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(content[:half])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.Write(content) // plain 200: range support absent
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "restart200.bin")
+	if _, err := downloadArchive(srv.URL, dst, nil); err != nil {
+		t.Fatalf("downloadArchive с рестартом после 200: %v", err)
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatal("файл после рестарта не совпал с оригиналом")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса, было %d", reqs)
+	}
+	wantRange := fmt.Sprintf("bytes=%d-", half)
+	if len(ranges) != 1 || ranges[0] != wantRange {
+		t.Fatalf("Range-запросы: %v, ждали [%s]", ranges, wantRange)
+	}
+}
+
+// --- misaligned 206: a Content-Range that does not start at our offset
+// must NOT be appended — restart from byte 0, final bytes exact.
+func TestDownloadRestartOnMisaligned206(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(100 * 1024)
+	half := len(content) / 2
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(content[:half])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		// rogue 206: claims byte 0 while the client already has `half`
+		cr, cl := contentRange(0, int64(len(content)-1), int64(len(content)))
+		w.Header().Set("Content-Range", cr)
+		w.Header().Set("Content-Length", cl)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "misaligned.bin")
+	if _, err := downloadArchive(srv.URL, dst, nil); err != nil {
+		t.Fatalf("downloadArchive с несовпадающим Content-Range: %v", err)
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatal("после несовпадающего 206 файл склеен неверно (ожидали рестарт с нуля)")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса, было %d", reqs)
+	}
+}
+
+// --- stall watchdog: headers + a few bytes, then silence — the attempt is
+// abandoned within stallTimeout and the resume attempt completes quickly.
+func TestDownloadStallWatchdog(t *testing.T) {
+	fastTimings(t) // stallTimeout = 1s
+	content := mkContent(64 * 1024)
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(mkContent(16))
+			w.(http.Flusher).Flush()
+			// channel goes silent; if the client gave up, this returns early
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.Write(content)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "stall.bin")
+	start := time.Now()
+	n, err := downloadArchive(srv.URL, dst, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("stall-retry: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("итоговый размер %d, ждали %d", n, len(content))
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatal("файл после stall-retry не совпал с оригиналом")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса (столл + resume), было %d", reqs)
+	}
+	// functional bound with generous headroom: watchdog=1s, attempt 2 instant
+	if elapsed > 5*time.Second {
+		t.Fatalf("детекция столла слишком медленная: %v (stallTimeout=1s)", elapsed)
+	}
+}
+
+// --- (d) client errors must fail immediately: exactly one request, no
+// retry round, error classified non-retryable.
+func TestDownloadNoRetryOnHTTPStatus(t *testing.T) {
+	fastTimings(t)
+	for _, code := range []int{http.StatusNotFound, http.StatusForbidden} {
+		var reqs int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqs++
+			http.Error(w, "nope", code)
+		}))
+		dst := filepath.Join(t.TempDir(), "no.bin")
+		_, err := downloadArchive(srv.URL, dst, nil)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d: ждали ошибку", code)
+		}
+		if reqs != 1 {
+			t.Fatalf("HTTP %d: ждали 1 запрос (без ретраев), было %d", code, reqs)
+		}
+		if retryable(err) {
+			t.Fatalf("HTTP %d: ошибка должна быть non-retryable: %v", code, err)
+		}
+	}
+}
+
+// --- retryable server failure: a 500 is retried and the next attempt
+// completes the download.
+func TestDownloadRetriesOn5xx(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(32 * 1024)
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.Write(content)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "five.bin")
+	n, err := downloadArchive(srv.URL, dst, nil)
+	if err != nil {
+		t.Fatalf("после ретрая 500: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("итоговый размер %d, ждали %d", n, len(content))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса (500 + успех), было %d", reqs)
+	}
+}
+
+// --- (c) checksum mismatch: loud sha256 error, temp file removed, install
+// (extract/swap) never starts.
+func TestApplyUpdateHashMismatchFails(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(48 * 1024)
+	archive := mkArchive(t, content)
+	wrong := digest(mkContent(1000)) // deliberately different
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, checksumAsset):
+			fmt.Fprintf(w, "%s  kgate_9.9.9_linux_amd64.tar.gz\n", wrong)
+		case strings.HasSuffix(r.URL.Path, ".tar.gz"):
+			w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "kgate")
+	rel := &Release{TagName: "v9.9.9", Assets: []Asset{
+		{Name: "kgate_9.9.9_linux_amd64.tar.gz", URL: srv.URL + "/kgate_9.9.9_linux_amd64.tar.gz", Size: int64(len(archive))},
+		{Name: checksumAsset, URL: srv.URL + "/" + checksumAsset},
+	}}
+
+	err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), nil)
+	if err == nil {
+		t.Fatal("ожидали ошибку sha256-мисматча, получили nil")
+	}
+	if !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("ошибка без sha256-маркера: %v", err)
+	}
+	for _, name := range []string{".kgate-update.tmp", ".kgate-new.tmp", "kgate"} {
+		if _, e := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(e) {
+			t.Fatalf("%s не должен существовать после отказа по хэшу: %v", name, e)
+		}
+	}
+}
+
+// --- happy path end-to-end: mid-body drop, Range resume, matching checksum,
+// binary extracted and swapped in, temp files cleaned up.
+func TestApplyUpdateInstallsAfterResume(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024) // member payload
+	archive := mkArchive(t, content)
+	half := len(archive) / 2
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, checksumAsset) {
+			fmt.Fprintf(w, "%s  kgate_9.9.9_linux_amd64.tar.gz\n", digest(archive))
+			return
+		}
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archive)))
+			w.Write(archive[:half])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		off := int64(0)
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &off)
+		if off == 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archive)))
+			w.Write(archive)
+			return
+		}
+		cr, cl := contentRange(off, int64(len(archive)-1), int64(len(archive)))
+		w.Header().Set("Content-Range", cr)
+		w.Header().Set("Content-Length", cl)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(archive[off:])
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "kgate")
+	if err := os.WriteFile(exe, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rel := &Release{TagName: "v9.9.9", Assets: []Asset{
+		{Name: "kgate_9.9.9_linux_amd64.tar.gz", URL: srv.URL + "/kgate_9.9.9_linux_amd64.tar.gz"},
+		{Name: checksumAsset, URL: srv.URL + "/" + checksumAsset},
+	}}
+
+	if err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), nil); err != nil {
+		t.Fatalf("applyUpdate: %v", err)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("бинарник не равен member-у архива: %d байт против %d", len(got), len(content))
+	}
+	for _, leftover := range []string{".kgate-update.tmp", ".kgate-new.tmp"} {
+		if _, e := os.Stat(filepath.Join(dir, leftover)); !os.IsNotExist(e) {
+			t.Fatalf("%s остался после установки", leftover)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 2 {
+		t.Fatalf("ждали 2 запроса к архиву (обрыв + resume), было %d", reqs)
+	}
+}
+
+// --- unit: Content-Range parsing and backoff mapping.
+func TestParseContentRange(t *testing.T) {
+	cases := []struct {
+		in                string
+		start, end, total int64
+		ok                bool
+	}{
+		{"bytes 1024-2047/4096", 1024, 2047, 4096, true},
+		{"bytes 0-99/*", 0, 99, -1, true},
+		{"bytes 51200-199999/200000", 51200, 199999, 200000, true},
+		{"bytes 51200/200000", 0, 0, 0, false},
+		{"garbage", 0, 0, 0, false},
+		{"", 0, 0, 0, false},
+		{"bytes a-b/c", 0, 0, 0, false},
+	}
+	for _, c := range cases {
+		start, end, total, ok := parseContentRange(c.in)
+		if ok != c.ok || (ok && (start != c.start || end != c.end || total != c.total)) {
+			t.Fatalf("parseContentRange(%q) = (%d,%d,%d,%v), ждали (%d,%d,%d,%v)", c.in, start, end, total, ok, c.start, c.end, c.total, c.ok)
+		}
+	}
+}
+
+func TestBackoffDelay(t *testing.T) {
+	savedBase, savedMax := backoffBase, backoffMax
+	defer func() { backoffBase, backoffMax = savedBase, savedMax }()
+	backoffBase, backoffMax = 2*time.Second, 30*time.Second
+	if d := backoffDelay(1); d != 2*time.Second {
+		t.Fatalf("backoffDelay(1)=%v, ждали 2s", d)
+	}
+	if d := backoffDelay(2); d != 4*time.Second {
+		t.Fatalf("backoffDelay(2)=%v, ждали 4s", d)
+	}
+	if d := backoffDelay(10); d != 30*time.Second {
+		t.Fatalf("backoffDelay(10)=%v, ждали кап 30s", d)
+	}
+}
