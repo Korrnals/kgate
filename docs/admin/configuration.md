@@ -7,7 +7,7 @@
 
 | Секция | Кто читает | Ключевое |
 |---|---|---|
-| `host`, `ssh_*` | деплойер | адрес/порт/ключ для `deploy` (ssh-транспорт — чистый Go x/crypto/ssh: ключ из `ssh_key`, host-ключи TOFU в `~/.ssh/known_hosts`) |
+| `host`, `ssh_*` | деплойер | адрес/порт/ключ для `deploy` (ssh-транспорт — чистый Go x/crypto/ssh: ключ из `ssh_key`, host-ключи TOFU в `~/.ssh/known_hosts`). В DNS-TUN detour-режиме `host` — ещё и адрес LAN-моста ndnproxy→dns-in (верб `ip name-server <host>:5354`): обязан быть IPv4-литералом LAN-адреса роутера (не loopback/0.0.0.0/hostname — ndm loopback отвергает, error[22544486]), иначе fail-loud в `Config.Validate`/deploy; детали — [dns](dns.md#dns-tun-апстримы-через-туннель-detour-1180) |
 | `api` | клиент + демон | порт mTLS API, пути сертификатов (`~/.kgate/`) |
 | `daemon` | демон на роутере | пути, `rlimit_nofile`, `supervisor_interval`, `boot_autoup`, `api_listen`, `web_root`, `log`, `log_tz` (таймзона логов; без неё Keenetic пишет UTC), `log_max_mb` (порог ротации `log`, дефолт 50: на тике супервизора лог усекается до последних 10MB, inode сохраняется; отрицательное значение выключает ротацию), `dns_filter_listen` (адрес AAAA-фильтра, по умолчанию `:5399`) |
 | `policies` | деплойер (apply) + destroy | декларативные hotspot-привязки: `segments` (ndm-имя → политика VPN\|NO-VPN\|none — строкой или объектом с осями `ipv6`/`protocols`/`split`/`ru`), `devices` (mac+policy+оверрайды `protocols`/`split`/`ru`; оси `ipv6` на устройстве нет — минимальная единица v6-семантики сегмент), глобальный `policies.ipv6.mode: block\|tunnel`; идемпотентный apply, см. [segments-and-policies](segments-and-policies.md) |

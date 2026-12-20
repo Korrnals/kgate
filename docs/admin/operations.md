@@ -196,7 +196,7 @@ host — LAN-адрес роутера из `host:`; hijack-dns) → тунне�
 Форма моста `ip name-server <host>:5354`: ndm отвергает loopback
 (127.0.0.0/8) в `ip name-server` (error[22544486]) — только LAN-литерал.
 Полное описание —
-[dns.md](dns.md#dns-tun-апстримы-через-туннель-detour-1174).
+[dns.md](dns.md#dns-tun-апстримы-через-туннель-detour-1180).
 
 | 🔴 Симптом | 🟡 Причина | 🟢 Действие |
 |---|---|---|
