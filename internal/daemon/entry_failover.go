@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-454 — карта волны-5 ошибочно звала entry_fallback.go)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:304-478 — карта волны-5 ошибочно звала entry_fallback.go)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
@@ -71,9 +71,12 @@ package daemon
 //	sysctl                    killswitch эпизод            применение sysctl сошлось (sysctls.go)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 280-454): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:280-454 — правка
-// микро-раунда-7 остановилась за 9 строк: fb-infra:450, fbdead:454), не в
+// файл+семейство без границ ЛИБО точный диапазон 304-478): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:304-478 — правка
+// микро-раунда-7 остановилась за 9 строк: fb-infra:474, fbdead:478;
+// пересчёт по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали
+// по дереву ДО вставки +13 строк шапки раунда-8; якорь бракетится
+// механически — уехавший красит тест), не в
 // entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
 // (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce
 // на «remap» нет ни в одном файле; remap-адвизори — это setFoNote-строка
@@ -100,7 +103,15 @@ package daemon
 // (2) состояние семейства — поле struct'а map[string]bool с warn в ИМЕНИ
 // ПОЛЯ (warned/ksKillWarned/pinWarned — naming-конвенция): детекция по
 // состоянию не зависит от имён методов, новое семейство не ускользает
-// переименованием. Тип с warn-методом или warn-состоянием вне этого
+// переименованием; warn ищется во ВСЕХ именах поля (multi-name —
+// микро-раунд-9, W11-QA/design). Честная строка пределов детекции
+// (микро-раунд-9): принимается ТОЛЬКО литеральный map[string]bool —
+// named-type/alias-поле (type warnSet map[string]bool), embedded-структура
+// и var-уровень (ValueSpec) НЕ детектируются (в пакете таких нет;
+// намеренно — резолв *ast.Ident в TypeSpec дал бы непрокрытую векторами
+// механику): конверсия поля существующего семейства красит ОБРАТНУЮ ногу
+// guard'а (тип registry перестаёт быть в states), новое семейство ловит
+// нога методов (1). Тип с warn-методом или warn-состоянием вне этого
 // списка краснит guard.
 //
 // Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,

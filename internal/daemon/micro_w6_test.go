@@ -209,7 +209,12 @@ func TestLifecycleMap_CoversAllWarnKeys(t *testing.T) {
 	// только для *Prefix-методов (clearWarnPrefix("blocked") гасит семейство
 	// «blocked:<причина>») и для конкатенаций («pin:"+entry»: прод удаляет
 	// точный динамический ключ, статически виден лишь литеральный префикс).
+	// Пустой ключ префикс/конкат-ветки — явный отказ (микро-раунд-9,
+	// W11-QA): HasPrefix(х, "") всегда true — guard был бы вакуумно armed.
 	for _, c := range clearKeyLiterals(t, files) {
+		if (c.name == "clearWarnPrefix" || c.name == "ksClearWarnPrefix" || c.concat) && c.key == "" {
+			t.Fatalf("пустой ключ %s(\"\") — HasPrefix(…, \"\") всегда true: префикс/конкат-ветка clear-стороны вакуумно armed", c.name)
+		}
 		armed := false
 		for k := range codeKeys {
 			if c.name == "clearWarnPrefix" || c.name == "ksClearWarnPrefix" || c.concat {
@@ -278,6 +283,66 @@ func TestLifecycleMap_CoversAllWarnKeys(t *testing.T) {
 		if _, ok := states[typ]; !ok {
 			t.Fatalf("тип %q из registry не несёт warn-состояния map[string]bool (warn в имени поля) — naming-конвенция поля нарушена, состояние-нога guard'а ослепла", typ)
 		}
+	}
+
+	// (6) FB-якорь бракетит семейство (микро-раунд-9, W11-QA — вторая
+	// консекутивная волна с уезжающей цитатой): range-цитата шапки
+	// entry_failover.go:N-M обязана бракетить ВСЕ warn/clear-сайты ключей
+	// ranged-строки карты, а её конец — приходиться на ПОСЛЕДНИЙ сайт
+	// (строка по якорю несёт его литерал). Прежние якоря считали по дереву
+	// до вставки шапки и уезжали с каждым расширением шапки; теперь любое
+	// расхождение цитаты с пин-деревом (сдвиг, рост семейства ниже конца,
+	// переезд в entry_fallback.go) красит тест.
+	anchorRE := regexp.MustCompile(`entry_failover\.go:(\d+)-(\d+)`)
+	anchors := anchorRE.FindAllStringSubmatch(string(src), -1)
+	if len(anchors) == 0 {
+		t.Fatalf("range-цитата reality/fb-семейства исчезла из шапки entry_failover.go")
+	}
+	for _, m := range anchors[1:] {
+		if m[1] != anchors[0][1] || m[2] != anchors[0][2] {
+			t.Fatalf("range-цитаты шапки расходятся: %s-%s и %s-%s — согласуй все вхождения (строка карты и абзац атрибуции)", anchors[0][1], anchors[0][2], m[1], m[2])
+		}
+	}
+	fbStart, _ := strconv.Atoi(anchors[0][1])
+	fbEnd, _ := strconv.Atoi(anchors[0][2])
+	var rowKeys []string
+	for _, line := range strings.Split(string(src), "\n") {
+		if !strings.HasPrefix(line, "//\t") || !strings.Contains(line, "entry_failover.go:") || !strings.Contains(line, "entryFO") {
+			continue
+		}
+		left := strings.Split(strings.TrimPrefix(line, "//\t"), "entryFO")[0]
+		for _, part := range strings.Split(left, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				rowKeys = append(rowKeys, part)
+			}
+		}
+		break
+	}
+	if len(rowKeys) == 0 {
+		t.Fatalf("ключи ranged-строки карты не распознаны из шапки entry_failover.go")
+	}
+	sites := warnSitesOfKeys(t, "entry_failover.go", rowKeys)
+	maxLine, maxKey := 0, ""
+	for _, key := range rowKeys {
+		lines, ok := sites[key]
+		if !ok {
+			t.Fatalf("ключ %q ranged-строки карты не имеет ни одного warn/clear-сайта в entry_failover.go — строка карты не backed кодом", key)
+		}
+		for _, ln := range lines {
+			if ln < fbStart || ln > fbEnd {
+				t.Fatalf("сайт ключа %q на строке %d вне якоря entry_failover.go:%d-%d — цитата уехала, пересчитай по пин-дереву", key, ln, fbStart, fbEnd)
+			}
+			if ln > maxLine {
+				maxLine, maxKey = ln, key
+			}
+		}
+	}
+	if maxLine != fbEnd {
+		t.Fatalf("конец якоря %d не на последнем сайте семейства (%d, ключ %q) — якорь бракетит неточно", fbEnd, maxLine, maxKey)
+	}
+	body := strings.Split(string(src), "\n")
+	if !strings.Contains(body[maxLine-1], `"`+maxKey+`"`) {
+		t.Fatalf("строка %d (конец якоря) не содержит литерал последнего сайта %q — рассинхрон плоскинга строк", maxLine, maxKey)
 	}
 }
 
@@ -419,6 +484,12 @@ func warnFamilyDecls(t *testing.T) map[string]string {
 // не ускользает, придумав методу новое имя; naming-конвенция поля
 // (log-once-состояние обязано содержать warn в имени) декларирована в
 // шапке entry_failover.go как контракт guard'а.
+// Микро-раунд-9 (W11-QA/design): warn ищется во ВСЕХ именах поля
+// (multi-name «foo, warnedBars map[string]bool» детектируется — прежде
+// смотрели только Names[0]); пределы детекции (named-type/alias-поле,
+// embedded, var-уровень/ValueSpec — не детектируются намеренно, в пакете
+// таких нет) декларированы честной строкой в контракте шапки
+// entry_failover.go.
 func warnStateDecls(t *testing.T) map[string]string {
 	t.Helper()
 	entries, err := os.ReadDir(".")
@@ -455,9 +526,16 @@ func warnStateDecls(t *testing.T) map[string]string {
 				}
 				for _, fld := range st.Fields.List {
 					if len(fld.Names) == 0 {
-						continue
+						continue // embedded-поле — предел детекции, контракт в шапке
 					}
-					if !strings.Contains(strings.ToLower(fld.Names[0].Name), "warn") {
+					warnNamed := false
+					for _, nm := range fld.Names {
+						if strings.Contains(strings.ToLower(nm.Name), "warn") {
+							warnNamed = true
+							break
+						}
+					}
+					if !warnNamed {
 						continue
 					}
 					mt, ok := fld.Type.(*ast.MapType)
@@ -476,6 +554,58 @@ func warnStateDecls(t *testing.T) map[string]string {
 			}
 		}
 	}
+	return out
+}
+
+// warnSitesOfKeys — строки warn/clear-вызовов с ТОЧНЫМ ключом из набора
+// (файл, key → строки 1-based). AST-скан одного файла для ноги «FB-якорь
+// бракетит семейство»: имя метода из семейного набора, аргумент ключа —
+// строковый литерал (warnOnce/ksWarnOnce несут ключ вторым аргументом
+// после logger, clear-методы — первым).
+func warnSitesOfKeys(t *testing.T, file string, keys []string) map[string][]int {
+	t.Helper()
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[k] = true
+	}
+	familyNames := map[string]bool{
+		"warnOnce": true, "ksWarnOnce": true,
+		"clearWarn": true, "clearWarnPrefix": true,
+		"ksClearWarn": true, "ksClearWarnPrefix": true,
+	}
+	out := map[string][]int{}
+	fset := token.NewFileSet()
+	src, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("%s не читается: %v", file, err)
+	}
+	pf, perr := parser.ParseFile(fset, file, src, 0)
+	if perr != nil {
+		t.Fatalf("parse %s: %v", file, perr)
+	}
+	ast.Inspect(pf, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 1 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || !familyNames[sel.Sel.Name] {
+			return true
+		}
+		argIdx := 0
+		if sel.Sel.Name == "warnOnce" || sel.Sel.Name == "ksWarnOnce" {
+			if len(call.Args) < 2 {
+				return true
+			}
+			argIdx = 1
+		}
+		if lit, ok := call.Args[argIdx].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			if s, err := strconv.Unquote(lit.Value); err == nil && want[s] {
+				out[s] = append(out[s], fset.Position(lit.Pos()).Line)
+			}
+		}
+		return true
+	})
 	return out
 }
 

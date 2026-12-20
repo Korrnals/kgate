@@ -16,9 +16,17 @@ import (
 	"kgate/internal/model"
 )
 
-// ndmcWedgeText — полевая форма текста ошибки ndmc (~200Б, окно деградации
-// ndm-core 20.12 17:05–17:45): непустой вывод при нулевой ssh-ошибке.
-var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket ", 4) + "(101 retries)\n"
+// ndmcWedgeText — полевая форма текста ошибки ndmc (окно деградации ndm-core
+// 20.12 17:05–17:45: непустой вывод при нулевой ssh-ошибке, в поле — одна
+// строка ~196Б), развёрнутая в клин-блок из ровно ndmMinConfigLines строк
+// (микро-раунд-9 P2, W11-QA). Зачем развёртка: односторонняя фикстура
+// (1 строка) маскировалась ПОРОГОМ — content=1 < 100, гвард отвергал её
+// пороговой ногой ещё до сигнатуры, поэтому регистро-векторы (ToUpper/mixed)
+// не ловили откат ToLower из ndmcGuardErrorHit (сюит зелёный — finding
+// волны-11). 100 строк порог ПРОХОДЯТ, и единственным reject-путём при
+// лживом rc=0 остаётся сигнатурная нога — регистро-векторы дискриминативны
+// в обе стороны (снятие ToLower красит и матрицу, и обёртку).
+var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.socket (101 retries)\n", 100)
 
 // fieldRouteTable — полевой рендер `show ip route` (зонд микро-раунда-7,
 // 20.12 18:06 UTC, здоровое окно, pty-канал): ТАБЛИЧНАЯ форма — шапка
@@ -72,7 +80,11 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}{
 			{"текст ошибки ndmc + rc=1 — не образец", ndmcWedgeText + "NDMC_RC=1\n", false},
 			{"сигнатура ошибки при лживом rc=0", ndmcWedgeText + "NDMC_RC=0\n", false},
-			{"регистр клин-текста не важен (единый registry, микро-раунд-8)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
+			// Вектор регистра (микро-раунд-8, дискриминативность —
+			// микро-раунд-9 P2/W11-QA): клин-блок = 100 строк = порог, пороговая
+			// нога ПРОПУСКАЕТ, и при снятом ToLower «UNABLE TO CONNECT…101
+			// RETRIES» прошёл бы гвард целиком (red-check раунда-9 это ловил).
+			{"регистр клин-текста не важен (единый registry)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
 			{"нет маркера — недоверенный (чей-то текст)", "ip route 0.0.0.0/0 ISP\n", false},
 			{"короткий текст без секций и без смысла", "hello\nworld\nNDMC_RC=0\n", false},
 			{"99 строк без секций — ниже порога", strings.Repeat("param value option\n", 99) + "NDMC_RC=0\n", false},
@@ -181,9 +193,16 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 	// матчил ndmcGuardErrRE в сыром регистре — «Unable to connect…» проходил
 	// гвард чтений при том же тексте, отклонённом ack-ногой. Теперь одна
 	// нога ndmcGuardErrorHit — регистр не важен на readStateValidated-канале.
+	// Микс регистра (микро-раунд-9 P2, W11-QA): ОБЕ альтернативы сигнатуры
+	// подняты на КАЖДОЙ строке — прежний Replace(...,1) поднимал первую
+	// строку из четырёх, 3 lowercase «unable to connect» + lowercase
+	// «retries» матчились сырой альтернацией в нижнем регистре, и откат
+	// ToLower оставался зелёным (фикстура недискриминативна). Клин-блок =
+	// порог (100 строк), пороговая нога пропускает — subtest режет снятие
+	// ToLower напрямую.
 	t.Run("обёртка: регистр клин-текста не важен (единый registry)", func(t *testing.T) {
 		attempts := 0
-		mixed := strings.Replace(ndmcWedgeText, "unable to connect", "Unable to connect", 1)
+		mixed := strings.NewReplacer("unable to connect", "Unable to connect", "retries", "Retries").Replace(ndmcWedgeText)
 		fetch := func(cmd string) (string, error) {
 			attempts++
 			return mixed + "NDMC_RC=0\n", nil
@@ -336,12 +355,15 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		t.Fatalf("PINS не досчитал 4 полевых пина:\n%s", out)
 	}
 
-	// (б-4) шов PINS/trim (микро-раунд-8, W10-sec): легаси-индентированный
-	// рендер (все bare-IP строки с отступом) проходит Go-гвард по TrimSpace
+	// (б-4) шов PINS/trim (микро-раунд-8, W10-sec; полная формулировка —
+	// микро-раунд-9 W11-design+sec): легаси-индентированный рендер (все
+	// bare-IP строки с отступом) проходит Go-гвард по TrimSpace
 	// (ndmRouteRowRE на обрезанной строке), но PINS-греп column-0-якорен —
 	// PINS=0 при живых пинах = fail-open. Гейт обязан краснеть ГРОМКО:
-	// bare-IP строк по trim > 0 при нуле column-0 → exit≠0 с диагнозом
-	// «рендер с отступом — контракт column-0 нарушен».
+	// любая bare-IP строка с отступом (IPIND>0) → exit≠0 до счётчиков с
+	// диагнозом «рендер с отступом — контракт column-0 нарушен»; формулировка
+	// sed-free (grep -cE — Entware sed недоказан, прежний trim-счётчик без
+	// sed молча давал 0 и выключал шов в поле).
 	indented := "    " + strings.ReplaceAll(
 		strings.TrimRight(fieldRouteTableClean, "\n"), "\n", "\n    ") + "\n"
 	seamGate, err := cleanlinessGateScript(
@@ -356,6 +378,28 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 	}
 	if !strings.Contains(out, "контракт column-0 нарушен") {
 		t.Fatalf("диагноз column-0 не напечатан:\n%s", out)
+	}
+
+	// (б-5) гибридный рендер (микро-раунд-9 W11-sec+quality — вторая
+	// формулировка того же шва, консенсус legs): column-0 default + только
+	// индентированные /32-пины. Прежний шов [IPTRIM>0 && IPCOL0=0] пропускал
+	// (column-0 не ноль), а PINS глядел только column-0 → индентированные
+	// пины невидимы = fail-open окно частичного отступа. IPIND>0 роняет
+	// гейт ДО счётчиков; полностью column-0 рендер остаётся зелёным (б-2).
+	hybrid := fieldRouteTableClean +
+		"    203.0.113.185/32    198.51.100.1     ISP                              U  1000\n"
+	hybridGate, err := cleanlinessGateScript(
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		hybrid+"NDMC_RC=0\n")
+	if err != nil {
+		t.Fatalf("гибридный рендер упал: %v", err)
+	}
+	code, out = runGate(t, hybridGate)
+	if code == 0 {
+		t.Fatalf("гибридный рендер (column-0 default + индентированные /32) обязан ронять гейт:\n%s", out)
+	}
+	if !strings.Contains(out, "контракт column-0 нарушен") || !strings.Contains(out, "с отступом=1") {
+		t.Fatalf("диагноз гибрида column-0 не назвал индентированную строку:\n%s", out)
 	}
 
 	// (в) метасимвол-образец: evil$(touch …) живёт в квотированном heredoc'е —
