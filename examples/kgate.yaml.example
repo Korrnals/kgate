@@ -69,6 +69,9 @@ daemon:                  # секция для `kgate serve` (на роутер�
 # tun:
 #   segments:              # ndm-имена сегментов в tun data-path
 #     - Home
+#   # ПОРЯДОК ЗНАЧИМ: relay-путь роутера (127.0.0.0/8) несёт выделенная
+#   # гранула в голове матрицы sing-box с политикой ПЕРВОГО сегмента
+#   # декларации; сегментные и /32-правила — без loopback (ADR-0002, п. 15)
 #   kill_switch: strict    # strict (дефолт, fail-closed: unreachable) |
 #                          # backup (правило → ndm-таблица ISP, утечка
 #                          # домашнего IP документирована)
@@ -122,10 +125,15 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   #
 #   # --- DNS-TUN (детур-режим, detour: tunnel; 1.18.0) -------------------------
 #   # Хоть один апстрим с detour: tunnel = DNS через sing-box: LAN-мост
-#   # dns-in 127.0.0.1:5354 + hijack-dns, апстримы ходят СКВОЗЬ ТУННЕЛЬ
+#   # dns-in <host>:5354 + hijack-dns, апстримы ходят СКВОЗЬ ТУННЕЛЬ
 #   # (прямой DNS провайдер давит). detour-апстрим обязан нести IP-литерал
 #   # (петля bootstrap); ndm-поверхность сводится к мосту
-#   # `ip name-server 127.0.0.1:5354` (dot/doh-вербы ndm не генерятся).
+#   # `ip name-server <host>:5354` (dot/doh-вербы ndm не генерятся).
+#   # <host> = LAN-адрес роутера из декларации `host:` (см. шапку файла):
+#   # loopback ndm отвергает (127.0.0.0/8 в ip name-server = exit 122,
+#   # invalid IP address), поэтому `host:` обязан быть IPv4-литералом —
+#   # не loopback/0.0.0.0/hostname; иначе fail-loud в Config.Validate
+#   # и на deploy-стадии.
 #   # Пример деплой-набора:
 #   # upstreams:
 #   #   - server: 1.1.1.1
