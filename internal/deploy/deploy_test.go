@@ -349,8 +349,9 @@ func TestDNSBridgeSweepScript(t *testing.T) {
 	}
 }
 
-// Каскад волна-2 P2b: wiring destroy-уровня (путь main.go load() → New →
-// Destroy; прежние пины звали билдеры напрямую). Испорченная декларация
+// Каскад волна-2 P2b: wiring destroy-уровня (Config строится НАПРЯМУЮ —
+// load-нога покрыта отдельным TestDestroyWiring_YamlLegLoadNewDestroy,
+// волна-3). Испорченная декларация
 // (evil fqdn, evil server, host невалиден) + чужой мост в running-config:
 // барьеры билдеров держат ВЕСЬ журнал скриптов, осиротевший мост снимается
 // структурно независимо от декларации, громкие маркеры доезжают до скриптов
