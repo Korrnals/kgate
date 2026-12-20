@@ -1661,8 +1661,11 @@ func (d *Daemon) dnsHealthStart(logger func(string)) {
 	}
 	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logger)
 	go d.dnsH.run()
-	logger(fmt.Sprintf("dns-health: монитор стартовал (%d апстримов, интервал %v, timeout %v, порог degraded %dms)",
-		len(d.cfg.DNS.Upstreams), d.dnsH.probeInterval, d.dnsH.probeTimeout, d.dnsH.degradedMs))
+	// волна-15: обе цифры — декларация vs рабочий набор: при сработавшем
+	// state-load гварде (poisonFreeUpstreams) числа расходятся, и старт-строка
+	// честно показывает деградацию (N=M на чистом доме).
+	logger(fmt.Sprintf("dns-health: монитор стартовал (%d в декларации, %d в работе, интервал %v, timeout %v, порог degraded %dms)",
+		len(d.cfg.DNS.Upstreams), len(d.dnsH.ups), d.dnsH.probeInterval, d.dnsH.probeTimeout, d.dnsH.degradedMs))
 }
 
 // interfaceState — административный статус интерфейса: "up" | "down" |

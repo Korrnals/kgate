@@ -10,6 +10,7 @@ package policy
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -194,6 +195,19 @@ func TestPoisonRegistry_MarkersPinned(t *testing.T) {
 	if PoisonUpstreams[2].Name != "yandex-dot-853-bare-ip" || PoisonUpstreams[2].Server != "77.88.8.8" || PoisonUpstreams[2].Port != 853 || PoisonUpstreams[2].SNIExact != "" || PoisonUpstreams[2].SNISuffix != "" {
 		t.Fatalf("маркер 3 (bare-IP волны-13: IP+853 без SNI-требования): %+v", PoisonUpstreams[2])
 	}
+	// Контракт шва (волна-15, design F1): маркеры выражаются тройкой
+	// server/port/sni — шов IsPoisonUpstream видит только эти ноги
+	// (Name — диагностическая подпись, не нога матчинга). Поле PoisonMarker
+	// вне тройки красит пин: расширение реестра требует осознанного
+	// обновления шва — иначе новая нога молча не матчится через state-load
+	// гвард (IsPoisonUpstream скастит в poisonDNSHit только тройку).
+	allowed := map[string]bool{"Name": true, "Server": true, "Port": true, "SNIExact": true, "SNISuffix": true}
+	markerType := reflect.TypeOf(PoisonMarker{})
+	for f := 0; f < markerType.NumField(); f++ {
+		if fname := markerType.Field(f).Name; !allowed[fname] {
+			t.Fatalf("PoisonMarker несёт поле %q вне тройки server/port/sni — шов IsPoisonUpstream его не видит: маркер с такой ногой молча не матчится через state-load гвард; вырази ногу тройкой или обнови шов и этот пин осознанно", fname)
+		}
+	}
 }
 
 // IsPoisonUpstream — публичный шов реестра (hotfix4, гвард state-load
@@ -215,6 +229,8 @@ func TestIsPoisonUpstream_Seam(t *testing.T) {
 		{"голая форма 77.88.8.8:853 БЕЗ SNI (маркер 3)", "77.88.8.8", 853, "", "yandex-dot-853-bare-ip"},
 		{"bare-IP поглощает SNI-ноги на этом эндпоинте (порядок 1→2→3)", "77.88.8.8", 853, "cloudflare-dns.com", "yandex-dot-853-bare-ip"},
 		{"udp 53 — чист (маркеры 2/3 требуют 853)", "77.88.8.8", 53, "", ""},
+		{"doh на яд-IP — порт гварда 0 (URL-производный порт dial'а не восстанавливается), маркеры с порт-ногой (2/3) форму не видят — ЗАДЕКЛАРИРОВАННОЕ сужение (exotic: филд-фид doh на яд-IP; закрывается эшелоном ниже, движковыми гвардями поверхностей записи)", "77.88.8.8", 0, "", ""},
+		{"doh на яд-IP с SNI dns.yandex.ru — SNI-маркер 1 doh-форму ловит", "77.88.8.8", 0, "dns.yandex.ru", "yandex-sni-dns.yandex.ru"},
 		{"cloudflare — чист", "1.1.1.1", 853, "cloudflare-dns.com", ""},
 		{"SNI ядовит на чужом сервере — маркер 1 серверу не верит", "8.8.8.8", 853, "dns.yandex.ru", "yandex-sni-dns.yandex.ru"},
 		{"чистый SNI без адреса маркеров 2/3", "9.9.9.9", 853, "dns.quad9.net", ""},
@@ -243,6 +259,12 @@ func TestIsPoisonUpstream_EquivalentToPoisonDNSHit(t *testing.T) {
 		{"верный SNI .net — тоже poison", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "*.dot.dns.yandex.net"}}},
 		{"bare без server_name", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853)}},
 		{"bare udp:853 (тип не проверяется)", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(853)}},
+		// doh-граница шва (волна-15, задекларированное сужение): exotic —
+		// филд-фид doh на яд-IP; закрывается эшелоном ниже (санитайзер
+		// поверхностей записи движкового конфига). Порт 0 у обеих сторон —
+		// шов и poisonDNSHit обязаны дать ОДИН вердикт.
+		{"doh-форма на яд-IP (порт 0)", map[string]any{"type": "doh", "server": "77.88.8.8"}},
+		{"doh-форма на яд-IP с ядовитым SNI", map[string]any{"type": "doh", "server": "77.88.8.8", "tls": map[string]any{"server_name": "dns.yandex.ru"}}},
 		{"1.1.1.1 чист", map[string]any{"type": "tls", "server": "1.1.1.1", "server_port": float64(853), "tls": map[string]any{"server_name": "cloudflare-dns.com"}}},
 		{"udp:53 чист", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(53)}},
 	}

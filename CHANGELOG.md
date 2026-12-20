@@ -8,6 +8,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **hotfix4 poison-гвард на state-load dns-health монитора (полевой вердикт
+  21.12: второй источник x509-шторма — yaml-декларация демона, переживая все
+  чистки, вечно кормила монитор ядом)**: апстримы, загружаемые из стейта для
+  health/probe/резолва, сверяются с единым реестром PoisonUpstreams (тот же,
+  что у санитайзера hotfix3, — шов policy.IsPoisonUpstream); poison-апстрим
+  не входит в рабочий набор монитора — ноль проб/диалов и ndm-вербов, каждый
+  отказ громкая строка с именем маркера и файла-источника (Config.SourcePath);
+  все-ядо декларация — громкая честная деградация (пустой рабочий набор,
+  all-dead CRITICAL штатного пути, роутер/движок не тронуты); detour-фид
+  генератора кормится огороженным набором (raw-декларация везла яд мимо всех
+  гвардов hotfix3). Регресс-пины: эквивалентность шва policy.IsPoisonUpstream
+  с санитайзером (единая матрица вердиктов), отказ при загрузке с dial-пином
+  probeFn (ноль dial'ов к poison), all-poison деградация, detour-фид от
+  огороженного набора.
 - **каскад волна-13 — консолидированный hardening-слайс (гигиена громких
   поверхностей ndm-budget/dns-poison + операторские докс дельты)**:
   маркеры DNS-poison инварианта сверяются регистронезависимо (EqualFold —
@@ -135,7 +149,7 @@ follows [Semantic Versioning](https://semver.org/).
   попытка рвётся sess.Close, ретрай-цикл readState отрабатывает как обычную ошибку).
   Регресс-пины: инцидентная фикстура (санитизация → final=kgate-up-1), все-ядо
   fail-loud, чистый конфиг байт-в-байт, маркер-матрица (верный SNI *.dot.dns.yandex.net
-  чист; волна-13 сняла: bare-IP маркер 3 матчит любую форму на этом IP),
+  чист; волна-13 сняла: bare-IP маркер 3 матчит любую форму на этом IP:853),
   проводка гварда в Files до пуша, watchdog-вербатимы.
 - **hotfix passthrough (полевой инцидент 20.12: deploy rc=1 на files-стадии —
   «passthrough не удался: коллизия тега: операторский аутбаунд "reality-out"
@@ -221,7 +235,7 @@ follows [Semantic Versioning](https://semver.org/).
   пересчитано раундом-9 по пин-дереву с шапкой: entry_failover.go:304-478,
   fb-infra:474, fbdead:478),
   scope-out дополнен анкерами/объёмом
-  (dnsHealthMonitor.warnOnce dnshealth.go:404 — 21 вызов,
+  (dnsHealthMonitor.warnOnce dnshealth.go:461 — 21 вызов,
   routeEngine.warnOnce routes.go:278 — 17), AST clear-сторона ужесточена до
   семантики прод: полные литералы clearWarn/ksClearWarn матчатся ТОЧНЫМ
   совпадением по armed-ключу (типографский clearWarn("pin") мимо armed
