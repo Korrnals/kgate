@@ -53,6 +53,33 @@ const legacyTag = "hy2-out"     // static skeleton's tunnel tag (rewritten)
 const directTag = "direct"      // kept as-is
 const tagPrefix = "sub"         // node tag prefix
 
+// RuntimeTagFallback — тег reality-аутбаунда транспортного фолбэка
+// (vless+REALITY): демон kgate (internal/daemon/entry_fallback.go) при
+// деградации hy2-входа ПЕРЕПОНТИРУЕТ правила живого конфига на него
+// В АЙНТАЙМЕ (entry-failover). Тег появляется в живом конфиге по воле
+// kgate, а не оператора, поэтому passthrough обязан классифицировать его
+// kgate-owned (Skipped): трактовка «ручным операторским» роняла деплой
+// подписочного дома ложной «коллизией тега» (полевой инцидент 20.12:
+// живой конфиг с reality-out после перепонтирования при деградации hy2
+// против merged-копии, сохранившей тот же тег с apply-времени = fail-closed,
+// замена конфига отменена, роутер не тронут). Единственный источник тега —
+// эта константа: демон объявляет алиас fallbackOutbound =
+// subscribe.RuntimeTagFallback (расхождение = ошибка компиляции).
+const RuntimeTagFallback = "reality-out"
+
+// kgateRuntimeTags — recognize-список тегов, которые демон kgate вставляет
+// в живой конфиг В АЙНТАЙМЕ (не скелет, не узлы подписки, не оператор):
+// транспортный фолбэк entry-failover (RuntimeTagFallback). На 20.12 других
+// runtime-вставок outbounds у демона нет: entry_failover/entry_fallback
+// перепонтируют правила только между legacyTag ("hy2-out", скелетный,
+// уже owned) и RuntimeTagFallback; entryRewriteServer правит server
+// существующего аутбаунда, не создавая тегов; tun-in/dns-in — inbound-теги,
+// passthrough outbounds их не классифицирует. Расширяется ТОЛЬКО вместе с
+// новой runtime-вставкой в daemon — единый источник правды по владению
+// (deploy/apply классифицируют через Passthrough, демон — через алиас
+// константы).
+var kgateRuntimeTags = []string{RuntimeTagFallback}
+
 // serverHostFor — исходный server → ServerHost: hostname даёт непустой
 // ServerHost (цель bootstrap-резолва, resolve.go), IP-литерал — ""
 // (машинке резолвить нечего; omitempty держит JSON и фид-хэш IP-фидов
@@ -677,13 +704,19 @@ type PassthroughResult struct {
 }
 
 // ownedTags — множество kgate-владельческих тегов: скелетные константы
-// (статичный туннельный hy2-out, селектор sub-proxy, direct) + теги узлов
-// ПРОШЛОЙ подписки (prevNodes — состояние subscribe.json). Всё остальное в
+// (статичный туннельный hy2-out, селектор sub-proxy, direct), теги
+// RUNTIME-ВСТАВОК демона (kgateRuntimeTags — entry-failover переставляет
+// правила живого конфига на reality-out при деградации hy2; появление тега
+// в живом конфиге = работа kgate, не рука оператора) + теги узлов ПРОШЛОЙ
+// подписки (prevNodes — состояние subscribe.json). Всё остальное в
 // outbounds живого конфига роутера — операторское (источник истины по
 // outbounds — текущий конфиг на роутере, см. шапку internal/daemon/configgen.go)
 // и обязано переживать subscribe add/update/apply и деплой подписочного дома.
 func ownedTags(prevNodes []string) map[string]bool {
 	owned := map[string]bool{legacyTag: true, selectorTag: true, directTag: true}
+	for _, tg := range kgateRuntimeTags {
+		owned[tg] = true
+	}
 	for _, tg := range prevNodes {
 		owned[tg] = true
 	}
@@ -692,8 +725,12 @@ func ownedTags(prevNodes []string) map[string]bool {
 
 // Passthrough переносит операторские аутбаунды из живого конфига роутера
 // (live) в merged-конфиг подписки: каждый outbound, чей тег не kgate-owned,
-// дописывается к outbounds как есть — ручной reality-out переживает
-// subscribe add/update/apply и деплой подписочного дома.
+// дописывается к outbounds как есть — ручной операторский аутбаунд
+// переживает subscribe add/update/apply и деплой подписочного дома.
+// reality-out сюда НЕ входит: это runtime-вставка entry-failover демона
+// (kgateRuntimeTags), классифицируется kgate-owned → Skipped (полевой
+// инцидент 20.12: трактовка reality-out «ручным операторским» роняла
+// деплой ложной коллизией тега — fail-closed, замена конфига отменена).
 //
 // Правила отказа/валидации (никаких тихих перезаписей и тихих выкидываний):
 //   - коллизия тега операторского аутбаунда с тегом merged-конфига (узлы
@@ -707,9 +744,11 @@ func ownedTags(prevNodes []string) map[string]bool {
 //     члены-ссылки на не-surviving теги убираются из списка с отчётом; опустевший
 //     список = fail-loud (пустой selector движок не стартует, тихо оставить
 //     нельзя);
-//   - kgate-owned тег живого конфига (скелетный/прошлой подписки) — НЕ
-//     переносится (заменяется свежим парсом/скелетом), но попадает в отчёт
-//     Skipped: правка оператора по этому тегу теряется молча нельзя;
+//   - kgate-owned тег живого конфига (скелетный/прошлой подписки/
+//     runtime-вставка демона из kgateRuntimeTags, напр. reality-out
+//     entry-failover) — НЕ переносится (заменяется свежим парсом/
+//     скелетом), но попадает в отчёт Skipped: правка оператора по этому
+//     тегу теряется молча нельзя;
 //   - дубли тегов в живом конфиге — fail-loud (живой движок такого не
 //     допускает; дубль — признак мусорного/чужого файла).
 //

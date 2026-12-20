@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **hotfix passthrough (полевой инцидент 20.12: deploy rc=1 на files-стадии —
+  «passthrough не удался, замена конфига отменена, роутер не тронут»)**:
+  recognize-список kgate-owned RUNTIME-вставок демона в passthrough
+  (`subscribe.kgateRuntimeTags`, единственный источник тега —
+  `subscribe.RuntimeTagFallback`, демон объявляет алиас
+  `fallbackOutbound = subscribe.RuntimeTagFallback`): reality-out
+  entry-failover (демон перепонтирует правила живого конфига на него при
+  деградации hy2) больше не трактуется «ручным операторским» — деплой
+  подписочного дома завершается успехом, тег уходит в громко логируемый
+  Skipped вместо ложной fail-closed «коллизии тега»; ownership-правда
+  поправлена в комментариях deploy.Files и docstring Passthrough;
+  регресс-пин инцидента в тестах subscribe.
+
 - **каскад волн-8/9/10 — харден-раунд-8 (три проходки: ноль код-дефектов; остаток = тест-харден, пины, формулировки)**:
   шов PINS/trim cleanliness-гейта закрыт громкой проверкой render-контракта
   ВНУТРИ скрипта гейта: bare-IP строки по trim есть, а column-0 (якорь

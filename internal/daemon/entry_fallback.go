@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"syscall"
 	"time"
+
+	"kgate/internal/subscribe"
 )
 
 // Fallback-слой транспортной отказоустойчивости (поле 2026-12-17, полный
@@ -26,8 +28,14 @@ import (
 // from/to — внутренние константы).
 const (
 	// fallbackOutbound — тег reality-аутбаунда в sing-box конфиге. Не
-	// настроен оператором → фича off (404 пробы, молчание).
-	fallbackOutbound = "reality-out"
+	// настроен → фича off (404 пробы, молчание). Единственный источник
+	// тега — subscribe.RuntimeTagFallback (recognize-список passthrough
+	// kgateRuntimeTags классифицирует его kgate-owned → Skipped: тег
+	// попадает в живой конфиг перепонтированием правил ЗДЕСЬ, а не рукой
+	// оператора — полевой инцидент 20.12, деплой подписочного дома ронялся
+	// ложной «коллизией тега»). Алиас-константа держит демона и
+	// recognize-список на одном байте; расхождение = ошибка компиляции.
+	fallbackOutbound = subscribe.RuntimeTagFallback
 
 	fallbackModeHy2     = "hy2"     // правила указывают на hy2-out (основной транспорт)
 	fallbackModeReality = "reality" // правила указывают на reality-out (фолбэк)
