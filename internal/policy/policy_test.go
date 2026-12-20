@@ -613,6 +613,38 @@ func TestStripANSI_PrivateCSI_OSC_RIS(t *testing.T) {
 	}
 }
 
+// Микро-раунд-7 W8-design: полная ECMA-48 грамматика. Прежний частный случай
+// `[0-9;?]*[A-Za-z]` оставлял в тексте colon-субпараметры, приватные
+// префиксы, промежуточные байты и Fe-одиночные — несущий StripANSI (якорь
+// NS35, truncateForLog) слеп на них.
+func TestStripANSI_ECMA48_Grammar(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"colon subparams (truecolor)", "\x1b[38:2:1:2:3mdata", "data"},
+		{"colon subparams 256", "\x1b[38:5:196mx", "x"},
+		{"private prefix (DA1 query)", "\x1b[>cq", "q"},
+		{"intermediate byte (DECSCUSR)", "\x1b[2 qx", "x"},
+		{"intermediate bang (DECALN)", "\x1b[!px", "x"},
+		{"Fe single (save cursor)", "a\x1b7b", "ab"},
+		{"Fe single (restore cursor)", "a\x1b8b", "ab"},
+		{"Fe single (index/ri)", "a\x1bD\x1bMb", "ab"},
+		{"Fe single (keypad app)", "a\x1b=\x1b>b", "ab"},
+		{"DCS with ST", "a\x1bP1.2\x1b\\b", "ab"},
+		{"SOS/PM/APC forms", "a\x1bXs\x1b\\b\x1b^p\x1b\\c", "abc"},
+		{"unterminated OSC swallows tail (fail-closed)", "\x1b]0;evil-title-tail", ""},
+		{"unterminated DCS stops at next ESC", "a\x1bPpayload\x1b[Kb", "ab"},
+		{"plain text untouched", "0.0.0.0/0  0.0.0.0  Proxy0  U  1000", "0.0.0.0/0  0.0.0.0  Proxy0  U  1000"},
+		{"erase-EOL unchanged", "\x1b[Ktail", "tail"},
+	}
+	for _, tc := range cases {
+		if got := StripANSI(tc.in); got != tc.want {
+			t.Errorf("%s: StripANSI=%q, хочу %q", tc.name, got, tc.want)
+		}
+	}
+	if strings.ContainsAny(StripANSI("x\x1b[38:2:1:2:3m\x1b7\x1b[>cy"), "\x1b") {
+		t.Errorf("ESC остался после полной грамматики")
+	}
+}
+
 // ANSI-prefixed running-config must parse into bindings exactly like clean text.
 func TestParseHotspotBindings_ANSIPrefixed(t *testing.T) {
 	cfg := "ip hotspot\n\x1b[K    policy Bridge2 NO-VPN\x1b[K\n\x1b[K    host f4:e8:c7:c4:4f:a4 policy VPN\x1b[K\n"
