@@ -419,7 +419,17 @@ mv -f ndm-commands.sh /opt/etc/ndm-commands.sh
 mv -f S99kgate /opt/etc/init.d/S99kgate
 mkdir -p /opt/etc/sing-box/rulesets
 # sing-box конфиг: НЕ перетираем существующий (им может управлять kgate subscribe
-# или руки оператора); на чистом роутере кладём шаблон из payload
+# или руки оператора); на чистом роутере кладём шаблон из payload.
+# WAIVER (волна-13): эта копия — ПЯТАЯ поверхность появления config.json на
+# диске МИМО инварианта 4 поверхностей SanitizeDNSPoison; санитизации в bash
+# НЕТ — осознанный выбор TL. Контент = repo-owned скелет
+# examples/etc/sing-box/config.json (release-payload собирается ТОЛЬКО из
+# него — Makefile payload-release ETC_DIR=examples/etc): dns = udp system
+# 192.168.1.1, feed-производного dns нет; все feed-пути движкового конфига
+# гвардятся SanitizeDNSPoison на 4 поверхностях (рендер configgen, deploy
+# Files, PushConfig, subscribe-refresh). Форма скелета запинена тестом
+# TestBootstrapSkeleton_NoFeedDNS (deploy_substate_test.go). Если payload
+# однажды начнёт регенерироваться с DoT/feed-апстримами — верни сюда гвард.
 if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi
 # rulesets — FAIL-LOUD (ночной инцидент 20.12, тикет eb5fe082): проглоченная
 # ошибка копии оставляла роутер без .srs — sing-box стартовал, правило матчило
