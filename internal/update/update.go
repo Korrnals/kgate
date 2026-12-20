@@ -435,10 +435,16 @@ func downloadAttempt(ctx context.Context, url, path string, have int64, progress
 // to path starting at byte `have`.
 //
 // Resume contract: with have > 0 a Range request is sent and only a 206
-// whose Content-Range starts exactly at `have` may be appended to the file;
-// a plain 200 (server ignores ranges), a misaligned/malformed Content-Range
-// or a 416 (offset beyond content — the release was replaced) restarts from
-// byte 0. The final SHA256 gate in applyUpdate is unaffected by any of this.
+// whose Content-Range starts exactly at `have` may be appended to the file —
+// and only when the body delivers the full announced span: a chunked answer
+// cut short by a clean EOF must count as a burned attempt, not as success
+// (otherwise the refusal surfaces only at the SHA gate as a misleading
+// "sha256 не совпал" — the file is truncated, not corrupt). A plain 200
+// (server ignores ranges) or a 416 (offset beyond content — the release was
+// replaced) restarts from byte 0 on the next attempt; a misaligned/malformed
+// Content-Range returns a retryable error immediately, its body unconsumed
+// and the file untouched (pouring a partial 206 body over the prefix would
+// only corrupt it). The final SHA256 gate in applyUpdate is unaffected.
 func requestRange(ctx context.Context, hc *http.Client, url, path string, have int64, progress progressFn) (int64, error) {
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -456,14 +462,21 @@ func requestRange(ctx context.Context, hc *http.Client, url, path string, have i
 	}
 	defer resp.Body.Close()
 
+	// span: how many body bytes an aligned 206 promised (end-have+1);
+	// -1 = nothing promised (plain 200, or a misaligned 206 that returns early)
+	span := int64(-1)
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
-		start, _, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
-		if !ok || start != have {
-			// misaligned/malformed Content-Range: the on-disk prefix
-			// can't be trusted — restart from byte 0
-			resume = false
+		start, end, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != have || end < have {
+			// misaligned/malformed Content-Range: the body can be trusted
+			// neither as the promised remainder nor as full content —
+			// return without consuming it and without touching the file;
+			// the next attempt restarts from byte 0 (no Range header)
+			return 0, fmt.Errorf("HTTP 206: Content-Range %q не совпадает с offset %d — рестарт с нуля",
+				resp.Header.Get("Content-Range"), have)
 		}
+		span = end - have + 1
 	case resp.StatusCode == http.StatusOK:
 		resume = false // server ignored the Range header: full content ahead
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
@@ -516,7 +529,31 @@ func requestRange(ctx context.Context, hc *http.Client, url, path string, have i
 	if closeErr != nil {
 		return pw.done, fatalWrap(fmt.Errorf("закрытие файла: %w", closeErr))
 	}
+	if span >= 0 {
+		// The 206 promised bytes have..end in Content-Range. With Content-
+		// Length framing a short body already fails the copy, but a chunked
+		// body cut short by a clean terminating chunk ends in plain EOF:
+		// without this check the attempt counts as SUCCESS, downloadArchive
+		// returns without a retry and the truncation surfaces only at the
+		// SHA gate as a misleading "sha256 не совпал — файл удалён".
+		if delivered := pw.done - have; delivered != span {
+			return pw.done, fmt.Errorf("HTTP 206: получено %d из %d байт объявленного спана (Content-Range) — недокачано, попытка не засчитана",
+				delivered, span)
+		}
+	}
 	return pw.done, nil
+}
+
+// sleepBackoff waits d, returning as soon as ctx is done: a download budget
+// that expires during the backoff must not keep the caller waiting out the
+// full pause for a next attempt that cannot run.
+func sleepBackoff(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
 }
 
 // downloadArchive fetches url into path: at most downloadMaxAttempts HTTP
@@ -530,7 +567,12 @@ func downloadArchive(url, path string, fn progressFn) (int64, error) {
 	var lastErr error
 	for attempt := 1; attempt <= downloadMaxAttempts; attempt++ {
 		if attempt > 1 {
-			time.Sleep(backoffDelay(attempt - 1))
+			sleepBackoff(ctx, backoffDelay(attempt-1))
+			if ctx.Err() != nil {
+				// the budget died during the backoff — no next attempt,
+				// report the budget class, not "после N попыток"
+				break
+			}
 		}
 		off, err := downloadAttempt(ctx, url, path, have, fn)
 		have = off
