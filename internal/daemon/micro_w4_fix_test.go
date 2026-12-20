@@ -141,9 +141,10 @@ func TestProbeDelayURL_TraversalSlashBarrier(t *testing.T) {
 // TestNdmSegTokenOK_DelegatesToCanon — rollback-барьер сегмента демона
 // делегирован model.NdmVerbTokenOK (волна-3); до волна-4 делегирование не
 // было запинено — ре-инлайн собственной копии чарсета сломал бы twin-дисциплину
-// незамеченным. Три вектора: валидный токен, sh-живой, пустой.
+// незамеченным. Векторы: валидный токен, sh-живой, пустой, «a\rb» (волна-5
+// QA: исторический дрейф-класс — управляющий символ внутри токена).
 func TestNdmSegTokenOK_DelegatesToCanon(t *testing.T) {
-	for _, s := range []string{"Home", "a;reboot", ""} {
+	for _, s := range []string{"Home", "a;reboot", "", "a\rb"} {
 		if ndmSegTokenOK(s) != model.NdmVerbTokenOK(s) {
 			t.Fatalf("ndmSegTokenOK(%q) = %v, канон model.NdmVerbTokenOK = %v — делегация нарушена", s, ndmSegTokenOK(s), model.NdmVerbTokenOK(s))
 		}
