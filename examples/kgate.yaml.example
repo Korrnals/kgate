@@ -133,7 +133,9 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #   # loopback ndm отвергает (127.0.0.0/8 в ip name-server = exit 122,
 #   # invalid IP address), поэтому `host:` обязан быть IPv4-литералом —
 #   # не loopback/0.0.0.0/hostname; иначе fail-loud в Config.Validate
-#   # и на deploy-стадии.
+#   # и на deploy-стадии. ::ffff:-форма принимается и канонизируется в
+#   # dotted-quad; локальность адреса не валидируется — класс адреса
+#   # ловит bind dns-in на старте.
 #   # Пример деплой-набора:
 #   # upstreams:
 #   #   - server: 1.1.1.1

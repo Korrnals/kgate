@@ -842,18 +842,34 @@ echo "pins removed"`
 	// декларативные dns-апстримы (kgate-015): udp name-servers + dns-proxy
 	// tls/https — тот же структурный близнец, no-форма идемпотентна
 	if len(r.c.DNS.Upstreams) > 0 {
-		// destroy читает декларацию БЕЗ Config.Validate: на невалидном host
-		// мост-верб ПРОПУСКАЕТСЯ (пустой bridgeHost в dnshosts.go) — сырая
-		// строка host: в sh-одинарных кавычках рвала quoting скрипта вплоть
-		// до лишних команд от root (каскад security P2). Мост с таким адресом
-		// kgate владеть не мог (DNSBridgeHost — тот же гейт, что при
-		// постановке) — no-op и так; per-upstream no-вербы остаются
-		// best-effort (их токены валидированы ndmUnsafeName в model).
+		// destroy читает декларацию БЕЗ Config.Validate (model.Load не
+		// валидирует; Validate зовётся только в serve и apply-стадиях) —
+		// барьер инъекции стоит НА БИЛДЕРАХ unbind-скриптов (dnshosts.go):
+		// fqdn — беллист dnsFqdnRE, upstream-server — ndmVerbTokenOK,
+		// невалидный host рвёт quoting sh (каскад security P2) и потому
+		// мост-верб на нём пропускается с громкой echo-строкой (не тихо).
+		// Осиротевший мост (host валиден на apply, испорчен позже) снимает
+		// структурный свип ШАГОМ НИЖЕ — независимо от декларации.
 		bridgeHost, err := r.c.DNSBridgeHost()
 		if err != nil {
 			bridgeHost = ""
 		}
 		r.step("снятие декларированных dns-апстримов (dns.upstreams)", dnsUpstreamsUnbindScript(r.c.DNS.Upstreams, bridgeHost))
+	}
+	// структурный свип мостов dns-in (каскад волна-2 P3): мост, поставленный
+	// при валидном host и испорченный в декларации ПОСЛЕ apply, декларационным
+	// вербом не снимается — свип читает running-config каноническим парсером
+	// (scanBridgeHosts → parseUpstreamIDs) и снимает ВСЕ :5354-записи
+	// независимо от декларации; cleanliness-гейт их не грепает, без свипа
+	// destroy отчитался бы чистым при живом осиротевшем мосте на LAN
+	fmt.Println("→ destroy: структурный свип мостов dns-in")
+	if rc, ok := r.readState(`ndmc -c "show running-config"`); !ok {
+		r.failures++
+		fmt.Printf("  %s running-config не читается за 3 попытки — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
+	} else if hosts := scanBridgeHosts(policy.StripANSI(rc)); len(hosts) == 0 {
+		fmt.Printf("  %s записей-мостов dns-in в running-config нет\n", r.mark(true))
+	} else {
+		r.step(fmt.Sprintf("структурное снятие мостов dns-in: %s", strings.Join(hosts, ", ")), dnsBridgeSweepScript(hosts))
 	}
 	// декларативные привязки снимаются ДО удаления политик: ndm отказывается
 	// удалять `no ip policy`, пока на политике остаются привязки (сегментные

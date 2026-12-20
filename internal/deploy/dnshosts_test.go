@@ -112,6 +112,41 @@ func TestDNSUnbindScript(t *testing.T) {
 	}
 }
 
+// Каскад волна-2 P2: fqdn декларации dns.hosts вне беллиста доменной формы
+// НЕ рендерится в destroy-верб — верб живёт в ДВОЙНЫХ кавычках, где $var/
+// бэктик/кавычка живы (command substitution от root). Громкий skip: маркер
+// UNSAFE-SKIP в скрипте (печатается в консоль step'ом и на успехе), сами
+// токены отвергнутых fqdn в скрипт не попадают ни в каком виде.
+func TestDNSUnbindScript_InvalidFqdnSkippedLoud(t *testing.T) {
+	hosts := map[string]string{
+		"$(rm -rf /opt)":   "1.2.3.4",
+		"x`reboot`y":       "1.2.3.5",
+		"evil';drop":       "1.2.3.6",
+		"UPPER.Abyss.LAB":  "1.2.3.7", // не в нижнем регистре — вне беллиста
+		"sp ace.abyss.lab": "1.2.3.8",
+		"good.abyss.lab":   "192.168.1.10", // валидный — снимается как раньше
+	}
+	script := dnsUnbindScript(hosts)
+	// sh-живые символы не протекли ни в один верб/echo скрипта
+	if strings.ContainsAny(script, "$`;&|<>\\") {
+		t.Fatalf("sh-живые символы протекли в скрипт:\n%s", script)
+	}
+	// ни один из отвергнутых токенов не присутствует в скрипте даже подстрокой
+	for _, evil := range []string{"rm -rf /opt", "reboot", "drop", "UPPER", "sp ace"} {
+		if strings.Contains(script, evil) {
+			t.Fatalf("токен %q протёк в скрипт:\n%s", evil, script)
+		}
+	}
+	// ГРОМКИЙ skip: по echo-строке на каждый отвергнутый fqdn (5 из 6)
+	if got := strings.Count(script, "UNSAFE-SKIP"); got != 5 {
+		t.Fatalf("ожидались 5 громких skip-строк, получил %d:\n%s", got, script)
+	}
+	// валидный fqdn снялся прежней формой (truth table 12.11)
+	if !strings.Contains(script, `ndmc -c "no ip host good.abyss.lab"`) {
+		t.Fatalf("валидный fqdn потерян:\n%s", script)
+	}
+}
+
 // dnsDeclared как gates destroy-стадии.
 func TestDNSDeclared(t *testing.T) {
 	if dnsDeclared(nil) || dnsDeclared(map[string]string{}) {
