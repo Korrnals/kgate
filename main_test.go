@@ -186,4 +186,20 @@ func TestPrintPassthroughReport_Form(t *testing.T) {
 	if empty := captureStdout(t, func() { printPassthroughReport(subscribe.PassthroughResult{}) }); empty != "" {
 		t.Fatalf("пустой PassthroughResult обязан печатать ноль строк: %q", empty)
 	}
+
+	// Kept == 0 (QA-находка волны-13): агрегат штатных замен печатается и
+	// БЕЗ Kept-строки — агрегат про SkippedUnchanged, а не про Kept.
+	// Мутация «связать агрегат с len(Kept)>0» обязана краситься.
+	onlyUnchanged := captureStdout(t, func() {
+		printPassthroughReport(subscribe.PassthroughResult{
+			Skipped:          []string{"direct"},
+			SkippedUnchanged: []string{"direct"},
+		})
+	})
+	if !strings.Contains(onlyUnchanged, `kgate-owned аутбаунды заменены штатно, тело живого без изменений (1): ["direct"]`) {
+		t.Fatalf("агрегат штатных замен пропал при пустом Kept: %q", onlyUnchanged)
+	}
+	if strings.Contains(onlyUnchanged, "операторские аутбаунды сохранены") {
+		t.Fatalf("Kept-строка напечатана при пустом Kept: %q", onlyUnchanged)
+	}
 }
