@@ -162,9 +162,15 @@ func TestPoisonMarkers_Matrix(t *testing.T) {
 		{"*.dot.dns.yandex.ru звёздочка", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "*.dot.dns.yandex.ru"}}, true},
 		{"порт-дефолт tls (absent server_port)", map[string]any{"type": "tls", "server": "77.88.8.8", "tls": map[string]any{"server_name": "dns.yandex.ru"}}, true},
 		{"плоская легаси tls_server_name", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls_server_name": "dns.yandex.ru"}, true},
-		{"ВЕРНЫЙ SNI (*.dot.dns.yandex.net) — чист", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "*.dot.dns.yandex.net"}}, false},
+		{"SNI dns.Yandex.Ru mixed-case — не обходит маркер 1 (EqualFold, RFC 4343, волна-13)", map[string]any{"type": "tls", "server": "8.8.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "dns.Yandex.Ru"}}, true},
+		{"ВЕРНЫЙ SNI (*.dot.dns.yandex.net) — тоже poison (bare-IP маркер 3, волна-13: yandex-DoT эндпоинт без чистой SNI-формы)", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "*.dot.dns.yandex.net"}}, true},
+		{"bare-форма 77.88.8.8:853 tls БЕЗ server_name (маркер 3, волна-13)", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853)}, true},
+		{"bare-форма, дефолт-порт tls (absent server_port, маркер 3)", map[string]any{"type": "tls", "server": "77.88.8.8", "tls": map[string]any{"enabled": true}}, true},
+		{"bare-форма, дефолт-порт dot (absent server_port, маркер 3)", map[string]any{"type": "dot", "server": "77.88.8.8"}, true},
+		{"udp на 77.88.8.8:853 — poison (маркер 3 точен на IP+порт, тип не проверяется)", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(853)}, true},
 		{"1.1.1.1 cloudflare — чист", map[string]any{"type": "tls", "server": "1.1.1.1", "server_port": float64(853), "tls": map[string]any{"server_name": "cloudflare-dns.com"}}, false},
-		{"udp на 77.88.8.8:53 — чист (маркер 2 требует 853)", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(53)}, false},
+		{"udp на 77.88.8.8:53 — чист (маркеры 2/3 требуют 853)", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(53)}, false},
+		{"77.88.8.8 без типа и порта — чист (детектор не гадает: порт-дефолт только для tls/dot)", map[string]any{"server": "77.88.8.8"}, false},
 		{"dns.yandex.ru НЕ по суффиксу-ложняке (.ru-домен в server)", map[string]any{"type": "tls", "server": "dns.yandex.ru", "server_port": float64(853), "tls": map[string]any{"server_name": "cloudflare-dns.com"}}, false},
 	}
 	for _, c := range cases {
@@ -174,16 +180,19 @@ func TestPoisonMarkers_Matrix(t *testing.T) {
 	}
 }
 
-// Registry несёт ОБА маркера брифа (пин состава).
-func TestPoisonRegistry_BothMarkersPinned(t *testing.T) {
-	if len(PoisonUpstreams) != 2 {
-		t.Fatalf("registry = %d маркеров, want 2 (оба маркера брифа hotfix3)", len(PoisonUpstreams))
+// Registry несёт ВСЕ маркеры (пин состава: пара hotfix3 + bare-IP волны-13).
+func TestPoisonRegistry_MarkersPinned(t *testing.T) {
+	if len(PoisonUpstreams) != 3 {
+		t.Fatalf("registry = %d маркеров, want 3 (пара hotfix3 + bare-IP волны-13)", len(PoisonUpstreams))
 	}
 	if PoisonUpstreams[0].SNIExact != "dns.yandex.ru" {
 		t.Fatalf("маркер 1: SNIExact = %q, want dns.yandex.ru", PoisonUpstreams[0].SNIExact)
 	}
 	if PoisonUpstreams[1].Server != "77.88.8.8" || PoisonUpstreams[1].Port != 853 || PoisonUpstreams[1].SNISuffix != ".dot.dns.yandex.ru" {
 		t.Fatalf("маркер 2 (инцидентная подпись): %+v", PoisonUpstreams[1])
+	}
+	if PoisonUpstreams[2].Name != "yandex-dot-853-bare-ip" || PoisonUpstreams[2].Server != "77.88.8.8" || PoisonUpstreams[2].Port != 853 || PoisonUpstreams[2].SNIExact != "" || PoisonUpstreams[2].SNISuffix != "" {
+		t.Fatalf("маркер 3 (bare-IP волны-13: IP+853 без SNI-требования): %+v", PoisonUpstreams[2])
 	}
 }
 
@@ -242,5 +251,107 @@ func TestSanitizeDNSPoison_NoDNSSectionNoop(t *testing.T) {
 	out, rep, err := SanitizeDNSPoison(b)
 	if err != nil || rep.Poisoned() || string(out) != string(b) {
 		t.Fatalf("конфиг без dns-секции должен пройти как есть: err=%v rep=%+v", err, rep)
+	}
+}
+
+// Mixed-case SNI (волна-13, RFC 4343): фид-вариант dns.Yandex.Ru НЕ обходит
+// маркер 1 (SNIExact сравнивается без регистра) — poison вырезан и
+// переназначен; чистый cloudflare-сосед не задет.
+func TestSanitizeDNSPoison_MixedCaseSNI(t *testing.T) {
+	cfg := []byte(`{
+  "dns": {
+    "servers": [
+      {"type": "tls", "tag": "kgate-up-0", "server": "77.88.8.8", "server_port": 853, "detour": "sub-proxy",
+       "tls": {"enabled": true, "insecure": false, "server_name": "dns.Yandex.Ru"}},
+      {"type": "tls", "tag": "kgate-up-1", "server": "1.1.1.1", "server_port": 853, "detour": "tunnel",
+       "tls": {"enabled": true, "insecure": false, "server_name": "cloudflare-dns.com"}}
+    ],
+    "final": "kgate-up-0"
+  },
+  "route": {"default_domain_resolver": {"server": "kgate-up-0"}}
+}`)
+	clean, rep, err := SanitizeDNSPoison(cfg)
+	if err != nil {
+		t.Fatalf("mixed-case poison санитизируется без ошибки (есть чистый апстрим): %v", err)
+	}
+	if !rep.Poisoned() || len(rep.Removed) != 1 || rep.Removed[0] != "kgate-up-0" {
+		t.Fatalf("mixed-case SNI обязан резаться маркером 1 (EqualFold): removed = %v", rep.Removed)
+	}
+	if rep.FinalFrom != "kgate-up-0" || rep.FinalTo != "kgate-up-1" {
+		t.Fatalf("final ремап = %q → %q, want kgate-up-0 → kgate-up-1", rep.FinalFrom, rep.FinalTo)
+	}
+	var parsed struct {
+		DNS struct {
+			Servers []struct {
+				Tag string `json:"tag"`
+			} `json:"servers"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(clean, &parsed); err != nil {
+		t.Fatalf("санитизованный конфиг не парсится: %v", err)
+	}
+	if len(parsed.DNS.Servers) != 1 || parsed.DNS.Servers[0].Tag != "kgate-up-1" {
+		t.Fatalf("чистый сосед не задет: servers = %+v, want только kgate-up-1", parsed.DNS.Servers)
+	}
+}
+
+// Bare-IP маркер (волна-13, полевой факт 21.12): 77.88.8.8:853 tls БЕЗ
+// server_name — вырезан + ремап (sing-box дефолтит SNI в адрес сервера →
+// тот же cert-mismatch класс); та же форма С SNI dns.yandex.ru вырезается
+// по-прежнему (обе ветки bare-эндпоинта); чистый 1.1.1.1:853 не задет.
+func TestSanitizeDNSPoison_BareIPNoSNI(t *testing.T) {
+	bareCfg := []byte(`{
+  "dns": {
+    "servers": [
+      {"type": "tls", "tag": "kgate-up-0", "server": "77.88.8.8", "server_port": 853, "detour": "sub-proxy"},
+      {"type": "tls", "tag": "kgate-up-1", "server": "1.1.1.1", "server_port": 853, "detour": "tunnel",
+       "tls": {"enabled": true, "insecure": false, "server_name": "cloudflare-dns.com"}}
+    ],
+    "final": "kgate-up-0"
+  },
+  "route": {"default_domain_resolver": {"server": "kgate-up-0"}}
+}`)
+	clean, rep, err := SanitizeDNSPoison(bareCfg)
+	if err != nil {
+		t.Fatalf("bare-форма санитизируется без ошибки (есть чистый апстрим): %v", err)
+	}
+	if !rep.Poisoned() || len(rep.Removed) != 1 || rep.Removed[0] != "kgate-up-0" {
+		t.Fatalf("bare-форма 77.88.8.8:853 без SNI обязана резаться маркером 3: removed = %v", rep.Removed)
+	}
+	if rep.FinalFrom != "kgate-up-0" || rep.FinalTo != "kgate-up-1" {
+		t.Fatalf("ремап bare-ветки = %q → %q, want kgate-up-0 → kgate-up-1", rep.FinalFrom, rep.FinalTo)
+	}
+	var parsed struct {
+		DNS struct {
+			Servers []struct {
+				Tag    string `json:"tag"`
+				Server string `json:"server"`
+			} `json:"servers"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(clean, &parsed); err != nil {
+		t.Fatalf("санитизованный конфиг не парсится: %v", err)
+	}
+	if len(parsed.DNS.Servers) != 1 || parsed.DNS.Servers[0].Tag != "kgate-up-1" || parsed.DNS.Servers[0].Server != "1.1.1.1" {
+		t.Fatalf("чистый 1.1.1.1:853 не задет: servers = %+v", parsed.DNS.Servers)
+	}
+	// вторая ветка bare-эндпоинта: С SNI dns.yandex.ru — по-прежнему вырезана
+	withSNI := []byte(`{
+  "dns": {
+    "servers": [
+      {"type": "tls", "tag": "kgate-up-0", "server": "77.88.8.8", "server_port": 853,
+       "tls": {"enabled": true, "server_name": "dns.yandex.ru"}},
+      {"type": "tls", "tag": "kgate-up-1", "server": "1.1.1.1", "server_port": 853,
+       "tls": {"enabled": true, "server_name": "cloudflare-dns.com"}}
+    ],
+    "final": "kgate-up-0"
+  }
+}`)
+	_, repSNI, err := SanitizeDNSPoison(withSNI)
+	if err != nil {
+		t.Fatalf("форма с SNI dns.yandex.ru санитизируется без ошибки: %v", err)
+	}
+	if !repSNI.Poisoned() || len(repSNI.Removed) != 1 || repSNI.Removed[0] != "kgate-up-0" {
+		t.Fatalf("форма с SNI dns.yandex.ru обязана резаться по-прежнему: removed = %v", repSNI.Removed)
 	}
 }

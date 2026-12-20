@@ -37,21 +37,41 @@ type PoisonMarker struct {
 	Name      string // подпись маркера для диагностики
 	Server    string // точный server (пусто = любой)
 	Port      int    // точный server_port (0 = любой; absent у tls-сервера трактуется как 853 — дефолт DoT sing-box)
-	SNIExact  string // tls.server_name равен этой строке
+	SNIExact  string // tls.server_name равен этой строке БЕЗ РЕГИСТРА (RFC 4343: DNS-имена case-insensitive)
 	SNISuffix string // tls.server_name (lower) оканчивается на этот суффикс
 }
 
-// PoisonUpstreams — registry инцидентных подписей (hotfix3, поле 20.12).
-// Оба маркера одного класса: SNI не покрыт сертификатом *.dot.dns.yandex.net
-// → x509 hostname-mismatch каждого обмена → шторм health-проб.
+// PoisonUpstreams — registry инцидентных подписей (hotfix3, поле 20.12;
+// волна-13: +bare-IP маркер). Класс один: предъявленный SNI не покрыт
+// сертификатом *.dot.dns.yandex.net → x509 hostname-mismatch каждого
+// обмена → шторм health-проб. Граница реестра — «SNI-подписи + ОДИН
+// точечный bare-IP»: маркеры 1-2 матчат по SNI-подписи (класс mismatch
+// определим только по предъявленному имени), маркер 3 — единственное
+// осознанное исключение БЕЗ SNI-требования: полевой факт 21.12 — голая
+// форма 77.88.8.8:853 tls/dot без server_name кормит dial-флуд (sing-box
+// дефолтит SNI в адрес сервера → тот же cert-mismatch), а feed-производный
+// yandex-DoT на этом эндпоинте не имеет чистой SNI-формы вовсе —
+// cert-валидная *.dot.dns.yandex.net не штормит, но остаётся unauthorized
+// feed-DNS в dns-секции, куда ядам места нет. Поэтому маркер 3 точен на
+// IP+порт (порт 853 — явно или дефолт tls/dot; тип не проверяется, как и
+// у маркера 2). Порядок 1→2→3 сохраняет диагностическую гранулярность
+// (3 поглощает 1-2 на этом IP — имя маркера в отчёте грубее, вырезание то
+// же). Прочие адреса (1.1.1.1/cloudflare, ...) и {77.88.8.8:53 udp} не
+// задеваются: без server_port у не-tls/dot сервера порт остаётся 0 —
+// детектор не гадает.
 var PoisonUpstreams = []PoisonMarker{
 	// маркер 1 — ТОЧНАЯ полевая подпись: SNI dns.yandex.ru (сервер любой —
 	// само имя не покрыто сертом яндекс-DoT-конечки в любом сочетании).
+	// Сравнение БЕЗ РЕГИСТРА: RFC 4343 — фид-вариант DNS.YANDEX.RU не
+	// обходит маркер (волна-13).
 	{Name: "yandex-sni-dns.yandex.ru", SNIExact: "dns.yandex.ru"},
 	// маркер 2 — семейство неверного SNI на яндекс-DoT-конечке: сервер
 	// 77.88.8.8:853 с SNI вида *.dot.dns.yandex.ru (верный домен серта —
 	// *.dot.dns.yandex.NET; любое .ru-семейство = тот же mismatch).
 	{Name: "yandex-dot-853-wrong-sni", Server: "77.88.8.8", Port: 853, SNISuffix: ".dot.dns.yandex.ru"},
+	// маркер 3 (волна-13) — bare-IP 77.88.8.8:853, SNI любой/отсутствует:
+	// см. границу реестра выше.
+	{Name: "yandex-dot-853-bare-ip", Server: "77.88.8.8", Port: 853},
 }
 
 // poisonDNSHit — матчит ОДИН dns-сервер движкового конфига (map-форма из
@@ -84,7 +104,8 @@ func poisonDNSHit(entry map[string]any) *PoisonMarker {
 		if mk.Port != 0 && port != mk.Port {
 			continue
 		}
-		if mk.SNIExact != "" && sni != mk.SNIExact {
+		// SNIExact без регистра (RFC 4343): dns.Yandex.Ru == dns.yandex.ru
+		if mk.SNIExact != "" && !strings.EqualFold(sni, mk.SNIExact) {
 			continue
 		}
 		if mk.SNISuffix != "" {
