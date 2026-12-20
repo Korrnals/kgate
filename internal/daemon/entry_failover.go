@@ -35,29 +35,48 @@ package daemon
 // новый вход сам попадает в want на ближайшем тике); здесь — только WARN,
 // если пина на вход нет (петля-окно ≤1 тик).
 //
-// Карта advisory-ключей (волна-5 P3): жизненный цикл × чем гасится. Истина —
-// пер-сайт комментарии (ссылки ниже), эта сводка — карта против дрейфа.
-// Семейства: entryFO = entryFOState.warned (warnOnce/clearWarn/clearWarnPrefix,
-// этот файл), killswitch = ksKillWarned (ksWarnOnce/ksClearWarnPrefix,
-// tun_apply.go). «эпизод» = повторное нарушение логируется заново;
-// «lifetime» = один WARN на жизнь процесса; «value-key» = ключ несёт
-// значение причины («prefix:<значение>») — смена значения внутри семейства
-// логируется заново, повтор той же причины молчит.
+// Карта advisory-ключей (волна-5 P3; дополнена и выправлена волной-6/7 P3):
+// жизненный цикл × чем гасится. Истина — пер-сайт комментарии (ссылки
+// ниже), эта сводка — карта против дрейфа; дрейф ловит механический
+// coverage-тест (TestLifecycleMap_CoversAllWarnKeys: множество ключей
+// warnOnce/ksWarnOnce файлов семейств ↔ строки карты). Семейства: entryFO =
+// entryFOState.warned (warnOnce/clearWarn/clearWarnPrefix, этот файл),
+// killswitch = ksKillWarned (ksWarnOnce/ksClearWarn/ksClearWarnPrefix —
+// два файла: tun_apply.go + sysctls.go). «эпизод» = повторное нарушение
+// логируется заново; «lifetime» = один WARN на жизнь процесса; «value-key»
+// = ключ несёт значение причины («prefix:<значение>») — смена значения
+// внутри семейства логируется заново, повтор той же причины молчит.
 //
 //	ключ                      семейство  цикл              чем гасится
 //	cfg-read                  entryFO    эпизод            успешное чтение живого конфига — до ветвления (волна-4)
 //	blocked:<причина>         entryFO    эпизод/value-key  clearWarnPrefix("blocked") на обоих success-выходах entryResolveOutbound (волна-5 P3)
-//	remap, remap-ring         entryFO    эпизод            возврат канона hy2-out (canonical-ветка entryResolveOutbound)
+//	remap-ring                entryFO    эпизод            возврат канона hy2-out (canonical-ветка entryResolveOutbound; re-arm от возврата — микро-волна-2)
 //	notinlist:<cur>           entryFO    эпизод/value-key  clearWarnPrefix("notinlist") при возврате cur в список (волна-5 P3: всё семейство, не только cur)
 //	single                    entryFO    lifetime          не гасится (один вход — состояние персистентно)
 //	infra                     entryFO    эпизод            зелёная проба (канал наблюдения восстановился)
 //	degraded, cooldown        entryFO    эпизод            зелёная проба / успешный свитч
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_fallback.go)
+//	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
+//	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
+//	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:280-398 — карта волны-5 ошибочно звала entry_fallback.go)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
 //	bridge-host:<причина>     killswitch эпизод/value-key  ksClearWarnPrefix("bridge-host") при успешном резолве моста
 //	dns-defer                 killswitch эпизод            дефер разрешён (полная перегенерация / конфиг сошёлся)
+//	apply:<chain>             killswitch эпизод            ksClearWarn("apply:"+chain) после чистого apply цепочки (tun_apply.go)
+//	wan                       killswitch эпизод            живой WAN-интерфейс (tun_apply.go)
+//	marks                     killswitch эпизод            ndm-fwmark обнаружены (tun_apply.go)
+//	sysctl:read               killswitch эпизод            sysctl-буферы прочитаны (sysctls.go)
+//	sysctl                    killswitch эпизод            применение sysctl сошлось (sysctls.go)
+//
+// Атрибуция и чистка (волна-6/7): reality/fb-семейство живёт в ЭТОМ файле
+// (entry_failover.go:280-398), не в entry_fallback.go; фантомный ключ
+// «remap» снят с карты и из кода (мёртвый fo.clearWarn("remap") гасил
+// никогда не armed ключ — warnOnce на «remap» нет ни в одном файле;
+// remap-адвизори — это setFoNote-строка статуса, см. абзац ниже). Вне
+// карты: pinWarned (daemon.go — семейство сверок пинов), sr-subscribe
+// infra-window.
 //
 // Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,
 // «blocked: <причина>») — статус-поверхность, на success-выходах
@@ -76,8 +95,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"kgate/internal/model"
+	"kgate/internal/policy"
 )
 
 // Ратифицированные параметры фейловера (согласованы с владельцем, поле
@@ -522,13 +543,24 @@ func (d *Daemon) entryProbeEndpointList() []string {
 // (волна-3) — теги, чья %-декодированная форма «.»/«..» («%2e»/«%2e%2e»):
 // однократное декодирование сегмента нормализующим посредником вернёт
 // dot-сегмент. Третий барьер (волна-4; инверсия в полный fail-closed —
-// волна-5 P3) — слэш в ЛЮБОЙ форме: сыр «/» в теге, слэш в
-// %-декодированной форме («..%2Fx» → «../x») и невалидная %-escape-форма
-// (декодер посредника на ней ведёт себя не определённо) — механика в
-// traversal-барьере ниже; слэш-теги до HTTP не доходят, узлы подписки с «/»
-// в имени переименовывать. Дважды-экранированный литерал «%252e%252e»
-// (декодируется в «%2e%2e», не в точку) остаётся легитимным — пин волны-3.
+// волна-5 P3; backslash- и контроль-байтовый классы — волна-6/7 P3 W6-sec) —
+// слэш/обратный слэш в ЛЮБОЙ форме и контроль-байты: сыр «/» или «\» в теге,
+// «/»/«\» в %-декодированной форме («..%2Fx» → «../x»; «..%5Cx» → «..\x» —
+// посредник с нормализацией \→/ собирает тот же traversal) и невалидная
+// %-escape-форма (декодер посредника на ней ведёт себя не определённо);
+// контроль-байты (<0x20 кроме пробела, 0x7f) в raw или decoded форме — класс
+// %0d%0a request-splitting через декодирующего посредника. Механика в
+// traversal-барьере ниже; такие теги до HTTP не доходят, узлы подписки с
+// «/»/«\»/управляющими символами в имени переименовывать.
+// Дважды-экранированный литерал «%252e%252e» (декодируется в «%2e%2e», не в
+// точку) остаётся легитимным — пин волны-3.
 func probeDelayURL(ep, tag string) (string, string) {
+	// Пустой тег — явный отказ (пин решения волны-6/7: из call-site
+	// недостижимо — cur и кандидаты фильтруются на непустой Tag; пин
+	// фиксирует форму на случай ре-инлайна билдера в новый call-site).
+	if tag == "" {
+		return "", "probe: пустой тег outbound — проба не отправляется (fail-closed; недостижимо из call-site — пин решения)"
+	}
 	esc := url.PathEscape(tag)
 	if esc == ".." || esc == "." {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
@@ -543,22 +575,43 @@ func probeDelayURL(ep, tag string) (string, string) {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
 			" декодируется в dot-сегмент пути (%2e-форма), проба не отправляется (fail-closed)"
 	}
-	// traversal-барьер (каскад волна-4; инверсия в fail-closed — волна-5 P3):
-	// отказ на (а) слэше в %-декодированной форме («..%2Fx» → «../x»:
-	// декодирующий посредник расщепляет ОДИН сегмент в набор — traversal ИЗ
-	// /proxies на чужой роут), (б) слэше в сыром теге (после декода — та же
-	// расщеплённая семантика) и (в) невалидной %-escape-форме («../x%zz»,
-	// «a/b%2»: декодер посредника на ней не определён — сегмент-форма не
-	// доказуема). Прежняя форма `err == nil && …` на невалидном escape
+	// traversal-барьер (каскад волна-4; инверсия в fail-closed — волна-5 P3;
+	// backslash + контроль-байты — волна-6/7 P3 W6-sec): отказ на (а) слэше
+	// или обратном слэше в %-декодированной форме («..%2Fx» → «../x»,
+	// «..%5Cx» → «..\x»: декодирующий посредник расщепляет ОДИН сегмент в
+	// набор — traversal ИЗ /proxies на чужой роут; нормализация \→/ у
+	// посредника собирает traversal и из backslash-формы), (б) слэше/обратном
+	// слэше в сыром теге (после декода — та же расщеплённая семантика), (в)
+	// невалидной %-escape-форме («../x%zz», «a/b%2»: декодер посредника на
+	// ней не определён — сегмент-форма не доказуема) и (г) контроль-байтах
+	// (<0x20 кроме пробела — легитимен в `sub%20name`-, 0x7f) в raw или
+	// decoded форме — класс %0d%0a request-splitting через декодирующего
+	// посредника. Прежняя форма `err == nil && …` на невалидном escape
 	// проходила мимо (u пустая → условие ложно). Локальный infra-отказ без
 	// HTTP-вызова.
 	if u, err := url.PathUnescape(tag); err != nil ||
-		strings.Contains(u, "/") || strings.Contains(tag, "/") {
+		strings.ContainsAny(u, "/\\") || strings.ContainsAny(tag, "/\\") ||
+		hasControlBytes(tag) || hasControlBytes(u) {
+		// «декодируется со слэшем» — пин волны-4/5 (entry_failover_test,
+		// micro_w2) — подстрока сохранена дословно при расширении класса
 		return "", "probe: тег outbound " + truncateForLog(tag) +
-			" декодируется со слэшем или несёт невалидную %-escape-форму (traversal-класс), проба не отправляется (fail-closed)"
+			" декодируется со слэшем/обратным слэшем, несёт сырой слэш, контрольный байт или невалидную %-escape-форму (traversal-класс), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
+}
+
+// hasControlBytes — контроль-байтовая нога traversal-барьера (волна-6/7
+// W6-sec): любой байт <0x20 (кроме пробела 0x20 — легитимен в
+// %-экранированных именах) и 0x7f (DEL). decoded-форма проверяется той же
+// функцией: `%0d%0aEvil` декодируется в CR/LF уже В ТЕГЕ.
+func hasControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // probeURLQueryEscaped — цель delay-теста (generate 204 через outbound);
@@ -687,11 +740,24 @@ func readAllLimited(rc io.Reader, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rc, limit))
 }
 
-// truncateForLog — хвост чужого ответа для лога (одна строка, ≤120 символов).
+// truncateForLog — хвост чужого ответа для лога (одна строка, ≤120 рун).
+// Волна-6/7 W7-sec: ANSI-формы снимаются policy.StripANSI (ESC-хвост чужого
+// ответа прежде проезжал в лог; StripANSI с волны-6/7 — несущий и для
+// NS35-концевого якоря, см. policy.go), остаточные контроль-байты
+// (<0x20 — в т.ч. \r из CRLF — и 0x7f) выкидываются: чужой ответ не должен
+// разваливать лог-строку; обрезка по РУНАМ — прежняя s[:117] рвала UTF-8
+// посередине мультибайт-руны.
 func truncateForLog(s string) string {
+	s = policy.StripANSI(s)
 	s = strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
-	if len(s) > 120 {
-		s = s[:117] + "..."
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if runes := utf8.RuneCountInString(s); runes > 120 {
+		s = string([]rune(s)[:117]) + "..."
 	}
 	return s
 }
@@ -753,7 +819,10 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 				logger("entry-failover: тег " + entryProbeOutbound + " вернулся в живой конфиг — ремап на " + fo.effTag + " снят")
 			}
 			fo.effTag = entryProbeOutbound
-			fo.clearWarn("remap")
+			// (мёртвый fo.clearWarn("remap") удалён волной-6/7: ключ «remap»
+			// никогда не armed — warnOnce на него нет ни в одном файле,
+			// remap-адвизори живёт как setFoNote-строка статуса; фантомная
+			// строка снята и с карты advisory-ключей в шапке)
 			// blocked ключуется по ПРИЧИНЕ (каскад волна-4): переход
 			// zero-cands → multi-cands без успешного резолва между ними —
 			// два разных эпизода, каждый логируется заново. Гасится СЕМЕЙСТВО
