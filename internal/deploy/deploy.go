@@ -863,19 +863,25 @@ echo "pins removed"`
 	// вербом не снимается — свип читает running-config каноническим парсером
 	// (scanBridgeHosts → parseUpstreamIDs) и снимает ВСЕ :5354-записи
 	// независимо от декларации; cleanliness-гейт :5354 внизу красит остаток.
-	// «Кандидаты были — все ушли в skip» (форма хоста вне барьера, напр.
-	// v6-литерал) кричит громко (каскад волна-3 security): молча отчитаться
-	// «мостов нет» нельзя
+	// Skip-адвизори (каскад волна-4): печатается при skipped>0 НЕЗАВИСИМО от
+	// hosts — mixed-случай «часть снята, часть не свипается» раньше уходил
+	// без строки о нессипанных; ветка красит failures симметрично blind-sweep
+	// (каскад волна-3 security: молча отчитаться «мостов нет» нельзя).
 	fmt.Println("→ destroy: структурный свип мостов dns-in")
 	if rc, ok := r.readState(`ndmc -c "show running-config"`); !ok {
 		r.failures++
 		fmt.Printf("  %s running-config не читается за 3 попытки — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
-	} else if hosts, skipped := scanBridgeHosts(policy.StripANSI(rc)); len(hosts) == 0 && skipped > 0 {
-		fmt.Printf("  %s %d candidate :5354-записей не свипается (форма хоста вне барьера) — проверь руками: ndmc -c \"show running-config\" | grep 5354\n", r.mark(false), skipped)
-	} else if len(hosts) == 0 {
-		fmt.Printf("  %s записей-мостов dns-in в running-config нет\n", r.mark(true))
 	} else {
-		r.step(fmt.Sprintf("структурное снятие мостов dns-in: %s", strings.Join(hosts, ", ")), dnsBridgeSweepScript(hosts))
+		hosts, skipped := scanBridgeHosts(policy.StripANSI(rc))
+		if len(hosts) > 0 {
+			r.step(fmt.Sprintf("структурное снятие мостов dns-in: %s", strings.Join(hosts, ", ")), dnsBridgeSweepScript(hosts))
+		} else if skipped == 0 {
+			fmt.Printf("  %s записей-мостов dns-in в running-config нет\n", r.mark(true))
+		}
+		if skipped > 0 {
+			r.failures++
+			fmt.Printf("  %s %d candidate :5354-записей не свипается (форма хоста вне барьера) — проверь руками: ndmc -c \"show running-config\" | grep 5354\n", r.mark(false), skipped)
+		}
 	}
 	// декларативные привязки снимаются ДО удаления политик: ndm отказывается
 	// удалять `no ip policy`, пока на политике остаются привязки (сегментные
@@ -908,7 +914,10 @@ echo "ndm objects removed"`)
 	// мостов dns-in (каскад волна-3 design): осиротевший мост, который свип
 	// НЕ снял (форма хоста вне барьера, свип скипнулся, v6-форма), красит
 	// destroy здесь — остаток `name-server <host>:5354` в running-config
-	// недопустим, порт принадлежит мосту
+	// недопустим, порт принадлежит мосту. Паттерн заякорен в конец строки
+	// (каскад волна-4): соседняя чужая запись `...:53546` или v6 с хвостом-
+	// гекстетом (`fd00::5354:1`) иначе давали ложное краснение — дисциплина
+	// якорения как у счётчика LEFT.
 	r.step("следы kgate в running-config (ожидаем 0)", `command -v ndmc >/dev/null || { echo "ndmc not found"; exit 1; }
 RC=$(ndmc -c "show running-config" 2>&1) || { echo "ndmc query FAILED"; exit 1; }
 [ -n "$RC" ] || { echo "running-config query EMPTY — blind gate запрещён"; exit 1; }
@@ -916,7 +925,7 @@ RQ=$(ndmc -c "show ip route" 2>&1) || { echo "ip route query FAILED"; exit 1; }
 [ -n "$RQ" ] || { echo "ip route query EMPTY — blind gate запрещён"; exit 1; }
 LEFT=$(printf '%s\n' "$RC" | grep -cE "Proxy0|VPN-TV|VPN-Laptops-Phones|DIRECT-NOVPN|(^|[[:space:]])policy VPN([[:space:]]|$)|(^|[[:space:]])policy NO-VPN([[:space:]]|$)" || true)
 PINS=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32 .*ISP" || true)
-NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354" || true)
+NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354[[:space:]]*$" || true)
 echo "leftover=$LEFT pins=$PINS name-server35=$NS35"
 test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`)
 	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")

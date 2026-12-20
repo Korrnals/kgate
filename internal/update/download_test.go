@@ -513,6 +513,46 @@ func TestRequestRange_EndBelowHave_MisalignedRestart(t *testing.T) {
 	}
 }
 
+// --- end<have boundary (волна-4 QA в): ровно граница end=have-1
+// (`bytes 0-31/*` при have=32) — тоже misaligned-ветка. Волновой смысл:
+// guard, ОСЛАБЛЕННЫЙ на единицу (end<have-1), этот кейс пропустил бы —
+// старый вектор end=have-2 не различал честный `end<have` и ослабленный.
+func TestRequestRange_EndBelowHave_BoundaryEndEqualsHaveMinusOne(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-31/*") // end=31 = have-1 ровно
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[:1024]) // rogue body, never consumed by the client
+	}))
+	defer srv.Close()
+
+	have := int64(32)
+	dst := filepath.Join(t.TempDir(), "end-boundary.bin")
+	prefix := content[:have]
+	if err := os.WriteFile(dst, prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	off, err := requestRange(context.Background(), srv.Client(), srv.URL, dst, have, nil)
+	if err == nil {
+		t.Fatal("Content-Range с end=have-1 обязан дать ошибку (спан нулевой/отрицательный)")
+	}
+	if off != 0 {
+		t.Fatalf("граничный end<have обязан вернуть off=0, получила %d", off)
+	}
+	if !retryable(err) {
+		t.Fatalf("граничный end<have должен быть retryable (рестарт с нуля): %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, prefix) {
+		t.Fatalf("файл изменён граничной end<have веткой: %d байт вместо %d", len(got), len(prefix))
+	}
+}
+
 // --- over-delivery (микро-волна-2 п.3), unit: 206 объявил спан N, тело
 // доставило N+K чистым EOF — излишек НЕ доверенный: файл обрезается до
 // have+span, попытка сгорает (retryable), возвращённый offset = have+span

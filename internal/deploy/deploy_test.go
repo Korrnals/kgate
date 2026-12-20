@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -512,7 +513,7 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354" || true)`,
+		`NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354[[:space:]]*$" || true)`,
 		`echo "leftover=$LEFT pins=$PINS name-server35=$NS35"`,
 		`test "$LEFT" -eq 0 -a "$PINS" -eq 0 -a "$NS35" -eq 0`,
 	} {
@@ -575,5 +576,123 @@ func TestDestroyWiring_BlindSweepFailLoud(t *testing.T) {
 	joined := strings.Join(tr.scripts, "\n")
 	if strings.Contains(joined, "structural dns-in bridge sweep") {
 		t.Fatalf("свип отработал по нечитаемому running-config:\n%s", joined)
+	}
+}
+
+// Волна-4 (design): NS35-гейт исполняется на shell-уровне — реальная строка
+// гейта извлекается из destroy-скрипта и гоняется через sh -c на пяти
+// образцах running-config. До волны-4 red-path не исполнялся ни разу (пин
+// был только текстовым), и незаякоренный паттерн краснел бы на чужой записи
+// :53546 и на v6 с хвостом-гекстетом (:5354:1); конец-якорь их снимает,
+// сохраняя краснение настоящих остатков (v4- и v6-мост).
+func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local"
+	c.ServerIP = "192.0.2.10"
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			return "ip name-server 192.168.1.1:5354\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	captureStdout(t, r.Destroy)
+
+	ns35 := ""
+	for _, s := range tr.scripts {
+		for _, l := range strings.Split(s, "\n") {
+			if strings.HasPrefix(l, "NS35=") {
+				ns35 = l
+			}
+		}
+	}
+	if ns35 == "" {
+		t.Fatal("в destroy-скриптах нет NS35-строки гейта")
+	}
+	if !strings.Contains(ns35, `:5354[[:space:]]*$`) {
+		t.Fatalf("NS35-паттерн не заякорен в конец строки: %q", ns35)
+	}
+	run := func(rc string) string {
+		cmd := exec.Command("sh", "-c", ns35+"\necho \"RES=$NS35\"")
+		cmd.Env = append(os.Environ(), "RC="+rc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sh -c строки гейта упал: %v\n%s", err, out)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.HasPrefix(l, "RES=") {
+				return strings.TrimPrefix(l, "RES=")
+			}
+		}
+		t.Fatalf("нет RES= в выводе гейта: %s", out)
+		return ""
+	}
+	for _, tc := range []struct{ name, rc, want string }{
+		{"мост", "ip name-server 192.168.1.1:5354\n", "1"},
+		{"чисто", "ip name-server 1.1.1.1\n", "0"},
+		{"чужая :53546", "ip name-server 192.168.1.1:53546\n", "0"},
+		{"v6-хвост-гекстет", "ip name-server fd00::5354:1\n", "0"},
+		{"v6-остаток моста красит", "ip name-server fd00::1:5354\n", "1"},
+	} {
+		if got := run(tc.rc); got != tc.want {
+			t.Fatalf("%s: NS35=%s, хочу %s (rc=%q)", tc.name, got, tc.want, tc.rc)
+		}
+	}
+}
+
+// Волна-4 (design): mixed-случай — v4-мост снят свипом, v6-остаток ушёл в
+// skip. Advisory о нессипанных печатается НЕЗАВИСИМО от hosts (до волны-4
+// hosts>0 && skipped>0 уходил без строки), красит failures симметрично
+// blind-sweep; «мостов нет» не печатается; свип v4 исполнен, v6-форма в верб
+// не рендерится.
+func TestDestroyWiring_MixedSweepSkippedAdvisory(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local"
+	c.ServerIP = "192.0.2.10"
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			return "ip name-server 192.168.1.1:5354\nip name-server fd00::1:5354\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	out := captureStdout(t, r.Destroy)
+	if !strings.Contains(out, "candidate :5354-записей не свипается") {
+		t.Fatalf("mixed-случай: нет advisory о нессипанных:\n%s", out)
+	}
+	if strings.Contains(out, "записей-мостов dns-in в running-config нет") {
+		t.Fatalf("mixed-случай: «мостов нет» напечатано при живом v6-остатке:\n%s", out)
+	}
+	joined := strings.Join(tr.scripts, "\n")
+	if !strings.Contains(joined, `ndmc -c 'no ip name-server 192.168.1.1:5354'`) {
+		t.Fatalf("mixed-случай: v4-мост не снят свипом:\n%s", joined)
+	}
+	if strings.Contains(joined, "no ip name-server fd00") {
+		t.Fatalf("v6-форма отрендерилась в верб вопреки барьеру:\n%s", joined)
+	}
+	if r.Failures() == 0 {
+		t.Fatal("skip-адвизори обязан красить destroy (failures=0, симметрия с blind-sweep)")
+	}
+}
+
+// Волна-4 (QA г): skipped дедуплицируется той же seen-мапой, что и hosts —
+// одна сломанная форма в N строках = один кандидат (счётчик советует ровно N
+// рукопроверок).
+func TestScanBridgeHosts_SkippedDedup(t *testing.T) {
+	_, skipped := scanBridgeHosts("ip name-server fd00::1:5354\nip name-server fd00::1:5354\n")
+	if skipped != 1 {
+		t.Fatalf("дубликат v6-строки: skipped=%d, хочу 1", skipped)
+	}
+	_, skipped2 := scanBridgeHosts("ip name-server fd00::1:5354\nip name-server fd00::2:5354\n")
+	if skipped2 != 2 {
+		t.Fatalf("два разных v6-хоста: skipped=%d, хочу 2 (дедуп не должен схлопывать разные хосты)", skipped2)
 	}
 }

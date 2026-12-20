@@ -321,7 +321,7 @@ func (p *panelServer) statusHandler(w http.ResponseWriter, r *http.Request) {
 		"singbox": st.SingBox, "relay": st.Relay, "proxy0": st.Proxy0,
 		"version": st.Version,
 		"mode":    st.Mode, "uptime": st.Uptime, "exit_ip": exitIP,
-		"failover": st.Failover, // тикет 4697e8f6: блокировка/ремап фейловера видима в панели
+		"failover": st.Failover, // тикет 4697e8f6: в payload JSON панели (/kgate/api/status, парольная auth); UI-карточки поле не рендерят (см. CHANGELOG волна-3; значения — словарь failoverStatusField, теги outbound, не IP)
 	})
 }
 

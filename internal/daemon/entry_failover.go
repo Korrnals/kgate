@@ -188,6 +188,11 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		fo.warnOnce(logger, "notinlist:"+cur, "entry-failover: текущий server "+cur+" вне tun.entry_failover — приоритет не определён, переключение не делаю (перечисли текущий вход в списке)")
 		return
 	}
+	// cur вернулся в список — advisory пере-вооружается (каскад волна-4):
+	// без clearWarn повторный эпизод ТОГО ЖЕ server (вышел из списка →
+	// вернулся → снова вышел) уходил без WARN — ключ value-keyed по cur,
+	// гасится возвратом в список
+	fo.clearWarn("notinlist:" + cur)
 	if !fo.started {
 		fo.started = true
 		d.entryPinCoverage(logger, cur) // стартовая проверка: пин на текущий вход есть? (WARN если нет)
@@ -476,6 +481,11 @@ func (d *Daemon) entryProbeEndpointList() []string {
 // HTTP-вызова; возвращает ("" , причина). Второй барьер (волна-3) — теги,
 // чья %-декодированная форма «.»/«..» («%2e»/«%2e%2e»): однократное
 // декодирование сегмента нормализующим посредником вернёт dot-сегмент.
+// Третий барьер (волна-4) — теги, чья %-декодированная форма содержит «/»
+// («..%2Fx» декодируется в «../x»): декодирующий посредник превращает
+// ОДИН сегмент в набор — traversal ИЗ /proxies. Дважды-экранированный
+// литерал «%252e%252e» (декодируется в «%2e%2e», не в точку) остаётся
+// легитимным — пин волны-3.
 func probeDelayURL(ep, tag string) (string, string) {
 	esc := url.PathEscape(tag)
 	if esc == ".." || esc == "." {
@@ -490,6 +500,15 @@ func probeDelayURL(ep, tag string) (string, string) {
 	if u, err := url.PathUnescape(tag); err == nil && (u == "." || u == "..") {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
 			" декодируется в dot-сегмент пути (%2e-форма), проба не отправляется (fail-closed)"
+	}
+	// traversal-остаток (каскад волна-4): тег, чья %-декодированная форма
+	// содержит «/», декодирующим посредником расщепляется в несколько
+	// сегментов («..%2Fx» → «../x» — выход из /proxies на чужой роут),
+	// а не остаётся одним литеральным токеном. Fail-closed — локальный
+	// infra-отказ без HTTP-вызова.
+	if u, err := url.PathUnescape(tag); err == nil && strings.Contains(u, "/") {
+		return "", "probe: тег outbound " + truncateForLog(tag) +
+			" декодируется со слэшем (traversal-форма), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
@@ -674,6 +693,12 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 		d.setFoNote("blocked: живой конфиг нечитаем")
 		return "", false
 	}
+	// cfg-read пере-вооружается КАЖДЫМ успешным чтением живого конфига —
+	// ДО ветвления (каскад волна-4): гашение только на success-return сайтах
+	// пропускало цепочку «нечитаем → читаем, но blocked (ноль/несколько
+	// кандидатов) → снова нечитаем» — второй эпизод нечитаемости молчал,
+	// хотя чтение между ними уже восстановилось.
+	fo.clearWarn("cfg-read")
 	// 1) канонический тег с сервером
 	for _, ob := range obs {
 		if ob.Tag == entryProbeOutbound && ob.Server != "" {
@@ -682,16 +707,16 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			}
 			fo.effTag = entryProbeOutbound
 			fo.clearWarn("remap")
-			fo.clearWarn("blocked")
+			// blocked ключуется по ПРИЧИНЕ (каскад волна-4): переход
+			// zero-cands → multi-cands без успешного резолва между ними —
+			// два разных эпизода, каждый логируется заново
+			fo.clearWarn("blocked:no-cands")
+			fo.clearWarn("blocked:multi-cands")
 			// remap-ring пере-вооружается вместе с remap (микро-волна-2 п.6:
 			// совет был log-once НА ЖИЗНЬ ПРОЦЕССА — второй ремап-эпизод после
 			// возврата канона уходил без advisory; семантика выровнена с
 			// blocked/remap: log-once per эпизод)
 			fo.clearWarn("remap-ring")
-			// cfg-read пере-вооружается на успехе чтения (каскад волна-3
-			// design: ключ без clearWarn — второй эпизод нечитаемого конфига
-			// после восстановления уходил без advisory)
-			fo.clearWarn("cfg-read")
 			d.setFoNote("")
 			return ob.Server, true
 		}
@@ -707,7 +732,7 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 	}
 	switch {
 	case len(cands) == 0:
-		fo.warnOnce(logger, "blocked", "entry-failover: ЗАБЛОКИРОВАН — в живом конфиге нет ни outbound "+entryProbeOutbound+", ни одного outbound с server (тег переименован или туннельный outbound исчез) — конфиг/подписку проверить; молча деградировать фейловер не будет")
+		fo.warnOnce(logger, "blocked:no-cands", "entry-failover: ЗАБЛОКИРОВАН — в живом конфиге нет ни outbound "+entryProbeOutbound+", ни одного outbound с server (тег переименован или туннельный outbound исчез) — конфиг/подписку проверить; молча деградировать фейловер не будет")
 		d.setFoNote("blocked: нет outbound с server (канон " + entryProbeOutbound + " отсутствует)")
 		return "", false
 	case len(cands) == 1:
@@ -715,20 +740,18 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 		if fo.effTag != ob.Tag {
 			logger("entry-failover: outbound " + entryProbeOutbound + " в живом конфиге НЕТ (подписочный merge переименовал тег?) — РЕМАП на единственный туннельный outbound: тег " + ob.Tag + " (server " + ob.Server + "); проба и правка server продолжают работать")
 			fo.warnOnce(logger, "remap-ring", "entry-failover: при ремапе проверь tun.entry_failover — если текущий server "+ob.Server+" вне списка, кольцо инертно (WARN «вне tun.entry_failover») и работает fast-path автообновления подписки")
-			fo.clearWarn("blocked")
+			fo.clearWarn("blocked:no-cands")
+			fo.clearWarn("blocked:multi-cands")
 			d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
 		}
 		fo.effTag = ob.Tag
-		// успех чтения живого конфига — cfg-read advisory пере-вооружён
-		// (симметрия с канон-веткой выше, каскад волна-3 design)
-		fo.clearWarn("cfg-read")
 		return ob.Server, true
 	default:
 		names := make([]string, 0, len(cands))
 		for _, ob := range cands {
 			names = append(names, ob.Tag+" ("+ob.Server+")")
 		}
-		fo.warnOnce(logger, "blocked", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а кандидатов с server несколько: "+strings.Join(names, ", ")+" — однозначного ремапа нет, приведи тег туннеля в конфиге/подписке")
+		fo.warnOnce(logger, "blocked:multi-cands", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а кандидатов с server несколько: "+strings.Join(names, ", ")+" — однозначного ремапа нет, приведи тег туннеля в конфиге/подписке")
 		d.setFoNote(fmt.Sprintf("blocked: %d кандидатов с server, однозначного нет", len(cands)))
 		return "", false
 	}

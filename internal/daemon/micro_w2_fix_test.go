@@ -24,24 +24,27 @@ import (
 // ---- п.1: общий билдер probe-URL (PathEscape + барьер dot-сегментов) ----
 
 // TestProbeDelayURL_FormAndBarrier — форма URL обоих домов проб совпадает;
-// тег «..»/«.» — локальный fail-closed без URL вовсе; «../» ВНУТРИ тега
-// экранируется в один URL-сегмент (%2F) и отправляется.
+// тег «..»/«.» — локальный fail-closed без URL вовсе; тег с пробелами
+// экранируется PathEscape-формой и отправляется. Слэш ВНУТРИ тега с волны-4
+// НЕ «безопасный один сегмент»: %-декодирующий посредник расщепляет его в
+// набор сегментов (traversal-класс, «..%2Fx» → «../x») — fail-closed
+// (уточнение канона волной-4, прежний пин «слэши экранируются и едут»
+// переписан под него).
 func TestProbeDelayURL_FormAndBarrier(t *testing.T) {
 	const ep = "http://127.0.0.1:9090"
 
-	// подписочный тег со слэшами/пробелами/dot-segment ВНУТРИ — экранируется,
-	// не отказывает (слэш → %2F остаётся внутри одного сегмента пути)
-	tag := "my out/../configs"
+	// подписочный тег с пробелами (слэшей нет) — экранируется, не отказывает
+	tag := "my out config"
 	got, barrier := probeDelayURL(ep, tag)
 	if barrier != "" {
-		t.Fatalf("тег %q отвергнут барьером (%q) — слэши внутри тега обязаны экранироваться", tag, barrier)
+		t.Fatalf("тег %q отвергнут барьером (%q) — пробелы обязаны экранироваться", tag, barrier)
 	}
 	want := ep + "/proxies/" + url.PathEscape(tag) + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped
 	if got != want {
 		t.Fatalf("URL пробы: %s, хочу %s", got, want)
 	}
-	if !strings.Contains(got, "my%20out%2F..%2Fconfigs") {
+	if !strings.Contains(got, "my%20out%20config") {
 		t.Fatalf("тег не экранирован PathEscape-формой: %s", got)
 	}
 
@@ -51,6 +54,15 @@ func TestProbeDelayURL_FormAndBarrier(t *testing.T) {
 		got, barrier := probeDelayURL(ep, bad)
 		if got != "" || barrier == "" {
 			t.Fatalf("тег %q прошёл билдер (url=%q barrier=%q) — ждали fail-closed", bad, got, barrier)
+		}
+	}
+
+	// волна-4 traversal-остаток: слэш в %-декодированной форме тега — в т.ч.
+	// прежний волна-2-пример «my out/../configs» — fail-closed
+	for _, bad := range []string{"my out/../configs", "..%2Fx", "a%2Fb"} {
+		got, barrier := probeDelayURL(ep, bad)
+		if got != "" || barrier == "" {
+			t.Fatalf("слэш-тег %q прошёл билдер (url=%q barrier=%q) — ждали traversal fail-closed", bad, got, barrier)
 		}
 	}
 }
@@ -79,8 +91,9 @@ func TestEntryProbe_DotSegmentTag_FailClosedLocal(t *testing.T) {
 }
 
 // TestSubscribeProbe_PathEscapeAndBarrier — подписочная проба по тегу
-// route.final: слэши/пробелы экранируются ОБЩИМ билдером (без экрана — 404 →
-// infra → счётчик egress заморожен), «..» — локальный отказ.
+// route.final: пробелы экранируются ОБЩИМ билдером (без экрана — 404 →
+// infra → счётчик egress заморожен); «..» — локальный отказ; слэш-форма
+// (волна-4 traversal-барьер) — тоже локальный отказ без HTTP.
 func TestSubscribeProbe_PathEscapeAndBarrier(t *testing.T) {
 	d := &Daemon{cfg: &model.Config{}}
 	d.subRF = &subRefreshState{}
@@ -93,7 +106,7 @@ func TestSubscribeProbe_PathEscapeAndBarrier(t *testing.T) {
 		return probeOK()
 	}
 
-	tag := "my out/../configs"
+	tag := "my out config" // пробелы — экранируются и отправляются (слэшей нет)
 	v, _ := d.subscribeProbe(tag)
 	if v != entryProbeAlive {
 		t.Fatalf("вердикт %v, хочу alive (тег обязан экранироваться и отправляться)", v)
@@ -114,6 +127,20 @@ func TestSubscribeProbe_PathEscapeAndBarrier(t *testing.T) {
 	}
 	if !strings.Contains(why, "dot-сегмент") {
 		t.Fatalf("причина не называет барьер: %q", why)
+	}
+
+	// волна-4: слэш в %-декодированной форме — traversal-класс, тот же
+	// локальный infra без HTTP (волна-2-пример «my out/../configs»)
+	callsBefore := calls
+	v, why = d.subscribeProbe("my out/../configs")
+	if v != entryProbeInfra {
+		t.Fatalf("слэш-тег: вердикт %v, хочу infra (traversal-барьер волны-4)", v)
+	}
+	if calls != callsBefore {
+		t.Fatalf("traversal-барьер не локальный: HTTP-вызовов стало %d", calls)
+	}
+	if !strings.Contains(why, "слэшем") {
+		t.Fatalf("причина не называет traversal-барьер: %q", why)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"kgate/internal/model"
+	"kgate/internal/policy"
 )
 
 // TestTwinBarriers_ModelVsDeploy — на общем векторе:
@@ -43,6 +44,12 @@ func TestTwinBarriers_ModelVsDeploy(t *testing.T) {
 		{"evil';drop", false},
 		{"q$var", false},
 		{"a<b>c.lab", false},
+		// QA волна-4 (б): single-label, underscore, digit-first-позитив,
+		// %-форма
+		{"localhost", false}, // single-label: беллист требует ≥2 метки
+		{"a_b.lab", false},   // underscore вне [a-z0-9-]
+		{"0a.lab", true},     // цифра первой метки — валидная форма
+		{"a%2e.lab", false},  // %-кодировка точки — не доменная форма
 	}
 	for _, c := range fqdns {
 		if got := model.DNSFqdnOK(c.f); got != c.valid {
@@ -72,6 +79,16 @@ func TestTwinBarriers_ModelVsDeploy(t *testing.T) {
 		{"x\ty", false},
 		{"a`b", false},
 		{"a|b", false},
+		// QA волна-4 (а): остаток reject-набора, до волны-4 не запиненный
+		// нигде (кавычка/амперсанд/угловые/бэкслэш/перевод строки; \r —
+		// вектор дрейфа: прежний policy.checkToken нёс чарсет без \r)
+		{"a\"b", false},
+		{"a&b", false},
+		{"a<b", false},
+		{"a>b", false},
+		{"a\\b", false},
+		{"a\nb", false},
+		{"a\rb", false},
 	}
 	for _, c := range tokens {
 		if got := model.NdmVerbTokenOK(c.s); got != c.valid {
@@ -86,6 +103,14 @@ func TestTwinBarriers_ModelVsDeploy(t *testing.T) {
 		}
 		if !c.valid && c.s != "" && strings.Contains(script, c.s) {
 			t.Fatalf("evil-токен %q протёк в скрипт:\n%s", c.s, script)
+		}
+		// волна-4: канон чарсета живёт в листовом package policy
+		// (policy.ValidVerbToken — каскад убрал третий барьер семейства,
+		// тело policy.checkToken); model.NdmVerbTokenOK — делегация. Вердикты
+		// обязаны совпадать на каждом векторе: расхождение = кто-то вернул
+		// независимую копию чарсета.
+		if got := policy.ValidVerbToken(c.s); got != c.valid {
+			t.Fatalf("policy.ValidVerbToken(%q) = %v, хочу %v (канон разошёлся с twin-таблицей)", c.s, got, c.valid)
 		}
 	}
 }
