@@ -8,6 +8,34 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **hotfix passthrough (полевой инцидент 20.12: deploy rc=1 на files-стадии —
+  «passthrough не удался, замена конфига отменена, роутер не тронут»)**:
+  recognize-список kgate-owned RUNTIME-вставок демона в passthrough
+  (`subscribe.kgateRuntimeTags`, единственный источник тега —
+  `subscribe.RuntimeTagFallback`, демон объявляет алиас
+  `fallbackOutbound = subscribe.RuntimeTagFallback`): reality-out
+  entry-failover (демон перепонтирует правила живого конфига на него при
+  деградации hy2) больше не трактуется «ручным операторским» — деплой
+  подписочного дома завершается успехом, тег уходит в громко логируемый
+  Skipped вместо ложной fail-closed «коллизии тега»; ownership-правда
+  поправлена в комментариях deploy.Files и docstring Passthrough;
+  регресс-пин инцидента в тестах subscribe.
+
+- **каскад волн-8/9/10 — харден-раунд-8 (три проходки: ноль код-дефектов; остаток = тест-харден, пины, формулировки)**:
+  шов PINS/trim cleanliness-гейта закрыт громкой проверкой render-контракта
+  ВНУТРИ скрипта гейта: bare-IP строки по trim есть, а column-0 (якорь
+  PINS-грепа) ноль → exit 1 «рендер с отступом — контракт column-0 нарушен»
+  (легаси-индентированный рендер проходил Go-гвард по TrimSpace
+  `ndmRouteRowSig` при мёртвом column-0-якоренном PINS-грепе = PINS 0 при
+  живых пинах, fail-open; направление проверки fail-closed; тест:
+  indented-рендер → exit≠0 с диагнозом). Единый registry сигнатуры ошибки
+  ndmc: валидатор show-чтений матчил `ndmcGuardErrRE` в сыром регистре при
+  лоуэркейсящей ack-ноге — «единый registry» неедин («Unable to connect…»
+  отклонялся ack-ногой, но проходил гвард show-чтений); теперь одна нога
+  `ndmcGuardErrorHit` (ToLower) для обоих потребителей, регистро-вариант
+  клина пинится матрицей гварда и через readStateValidated-канал (3
+  попытки). Прод-мёртвая обёртка `validNDMSample` (захардкоженная
+  ndmShapeConfig, звали только тесты — второй вход в гвард, cry-wolf класс
 - **каскад волны-11 — микро-раунд-9 (P2 дискриминативность регистро-векторов клина + шов PINS/column-0 в полной формулировке + якоря lifecycle-карты по пин-дереву)**:
   Регистро-векторы клина (W11-QA: оба недискриминативны — снятие ToLower из
   `ndmcGuardErrorHit` оставляло сюит зелёным) развёрнуты: клин-фикстура =
