@@ -816,9 +816,11 @@ func (d *Daemon) subscribeProbe(tag string) (entryProbeVerdict, string) {
 	var lastErr error
 	for _, ep := range order {
 		// билдер ОБЩИЙ с entryProbe (микро-волна-2 P2): PathEscape тега
-		// (слэши/пробелы в подписочном route.final регулярны — без экрана
-		// 404 → infra → счётчик egress заморожен, fast-path слеп) + барьер
-		// dot-сегментов (тег «..» не отправляется вовсе)
+		// (пробелы в подписочном route.final экранируются и доезжают;
+		// слэш-теги — волна-5: fail-closed барьером билдера ДО HTTP —
+		// traversal-канон, узлы подписки с «/» в имени переименовывать;
+		// раньше экран спасал только от 404) + барьеры dot/%2e-сегментов
+		// (теги «..»/«%2e%2e» не отправляются вовсе)
 		target, barrier := probeDelayURL(ep, tag)
 		if barrier != "" {
 			return entryProbeInfra, barrier

@@ -489,14 +489,18 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 	c.Host = "router.local"
 	c.ServerIP = "192.0.2.10"
 
-	// 1) v4-мост снят свипом; гейт несёт счётчик :5354
+	// 1) v4-мост снят свипом; гейт несёт счётчик :5354. RC-ответ загрязнён
+	// ANSI-хвостом (\x1b[K — полевой шум ndmc, truth table 08.11): и свип,
+	// и гейт обязаны StripANSI-ить до парсинга/рендера (волна-5 P3).
 	r := New(c, false)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\n", nil
+			return "ip name-server 192.168.1.1:5354\x1b[K\n", nil
+		case strings.Contains(script, "show ip route"):
+			return "ip route 0.0.0.0/0 ISP\n", nil
 		}
 		return "", nil
 	}}
@@ -521,6 +525,9 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 			t.Fatalf("в cleanliness-гейте нет %q:\n%s", want, gate)
 		}
 	}
+	if strings.Contains(gate, "\x1b") {
+		t.Fatalf("ANSI-мусор въехал в отрендеренный гейт — StripANSI канала удалён (волна-5 P3):\n%q", gate)
+	}
 
 	// 2) v6-остаток: свип скипнулся — громкая строка вместо «мостов нет»,
 	// верба снятия на v6-форму нет
@@ -531,6 +538,8 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server fd00::1:5354\n", nil
+		case strings.Contains(script, "show ip route"):
+			return "ip route 0.0.0.0/0 ISP\n", nil
 		}
 		return "", nil
 	}}
@@ -595,7 +604,9 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
 		case strings.Contains(script, "show running-config"):
-			return "ip name-server 192.168.1.1:5354\n", nil
+			return "ip name-server 192.168.1.1:5354\x1b[K\n", nil
+		case strings.Contains(script, "show ip route"):
+			return "ip route 0.0.0.0/0 ISP\n", nil
 		}
 		return "", nil
 	}}
@@ -616,7 +627,28 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 	if !strings.Contains(ns35, `:5354[[:space:]]*$`) {
 		t.Fatalf("NS35-паттерн не заякорен в конец строки: %q", ns35)
 	}
+	// run — канал-верная форма: продовый путь гейта (волна-5 P2) прогоняет
+	// образец через StripANSI ДО shell-паттерна, поэтому и здесь так.
 	run := func(rc string) string {
+		rc = policy.StripANSI(rc)
+		cmd := exec.Command("sh", "-c", ns35+"\necho \"RES=$NS35\"")
+		cmd.Env = append(os.Environ(), "RC="+rc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sh -c строки гейта упал: %v\n%s", err, out)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.HasPrefix(l, "RES=") {
+				return strings.TrimPrefix(l, "RES=")
+			}
+		}
+		t.Fatalf("нет RES= в выводе гейта: %s", out)
+		return ""
+	}
+	// runRaw — та же строка БЕЗ StripANSI: сырому концевому якорю ANSI-хвост
+	// слепит матч (:5354\x1b[K не есть :5354 на конце строки) — пин того,
+	// почему StripANSI в канале гейта обязателен, а не косметика.
+	runRaw := func(rc string) string {
 		cmd := exec.Command("sh", "-c", ns35+"\necho \"RES=$NS35\"")
 		cmd.Env = append(os.Environ(), "RC="+rc)
 		out, err := cmd.CombinedOutput()
@@ -637,10 +669,16 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 		{"чужая :53546", "ip name-server 192.168.1.1:53546\n", "0"},
 		{"v6-хвост-гекстет", "ip name-server fd00::5354:1\n", "0"},
 		{"v6-остаток моста красит", "ip name-server fd00::1:5354\n", "1"},
+		// волна-5 P3: ANSI-загрязнённый хвост моста — через StripANSI канала
+		// красится, сырым паттерном слепнет (пин runRaw ниже).
+		{"ANSI-хвост моста (канал со StripANSI)", "ip name-server 192.168.1.1:5354\x1b[K\n", "1"},
 	} {
 		if got := run(tc.rc); got != tc.want {
 			t.Fatalf("%s: NS35=%s, хочу %s (rc=%q)", tc.name, got, tc.want, tc.rc)
 		}
+	}
+	if got := runRaw("ip name-server 192.168.1.1:5354\x1b[K\n"); got != "0" {
+		t.Fatalf("сырой паттерн обязан слепнуть на ANSI-хвосте (иначе пин StripANSI пустой): NS35=%s", got)
 	}
 }
 
@@ -694,5 +732,15 @@ func TestScanBridgeHosts_SkippedDedup(t *testing.T) {
 	_, skipped2 := scanBridgeHosts("ip name-server fd00::1:5354\nip name-server fd00::2:5354\n")
 	if skipped2 != 2 {
 		t.Fatalf("два разных v6-хоста: skipped=%d, хочу 2 (дедуп не должен схлопывать разные хосты)", skipped2)
+	}
+}
+
+// Волна-5 (QA в): mixed-случай в ОДНОМ вызове — снимаемый v4-хост и
+// дублирующаяся v6-форма рядом: hosts=1 (v4 уходит в свип), skipped=1
+// (v6-дубль дедупится той же seen-мапой) — снятие и подсчёт не расходятся.
+func TestScanBridgeHosts_MixedSingleCall(t *testing.T) {
+	hosts, skipped := scanBridgeHosts("ip name-server 192.168.1.1:5354\nip name-server fd00::1:5354\nip name-server fd00::1:5354\n")
+	if len(hosts) != 1 || hosts[0] != "192.168.1.1" || skipped != 1 {
+		t.Fatalf("mixed один вызов: hosts=%v skipped=%d, хочу [192.168.1.1]/1 (v6-дубль дедупится той же seen-мапой)", hosts, skipped)
 	}
 }

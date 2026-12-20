@@ -34,6 +34,36 @@ package daemon
 // ведёт syncServerPin (динамическая сверка по живому конфигу — после свитча
 // новый вход сам попадает в want на ближайшем тике); здесь — только WARN,
 // если пина на вход нет (петля-окно ≤1 тик).
+//
+// Карта advisory-ключей (волна-5 P3): жизненный цикл × чем гасится. Истина —
+// пер-сайт комментарии (ссылки ниже), эта сводка — карта против дрейфа.
+// Семейства: entryFO = entryFOState.warned (warnOnce/clearWarn/clearWarnPrefix,
+// этот файл), killswitch = ksKillWarned (ksWarnOnce/ksClearWarnPrefix,
+// tun_apply.go). «эпизод» = повторное нарушение логируется заново;
+// «lifetime» = один WARN на жизнь процесса; «value-key» = ключ несёт
+// значение причины («prefix:<значение>») — смена значения внутри семейства
+// логируется заново, повтор той же причины молчит.
+//
+//	ключ                      семейство  цикл              чем гасится
+//	cfg-read                  entryFO    эпизод            успешное чтение живого конфига — до ветвления (волна-4)
+//	blocked:<причина>         entryFO    эпизод/value-key  clearWarnPrefix("blocked") на обоих success-выходах entryResolveOutbound (волна-5 P3)
+//	remap, remap-ring         entryFO    эпизод            возврат канона hy2-out (canonical-ветка entryResolveOutbound)
+//	notinlist:<cur>           entryFO    эпизод/value-key  clearWarnPrefix("notinlist") при возврате cur в список (волна-5 P3: всё семейство, не только cur)
+//	single                    entryFO    lifetime          не гасится (один вход — состояние персистентно)
+//	infra                     entryFO    эпизод            зелёная проба (канал наблюдения восстановился)
+//	degraded, cooldown        entryFO    эпизод            зелёная проба / успешный свитч
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_fallback.go)
+//	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
+//	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
+//	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
+//	bridge-host:<причина>     killswitch эпизод/value-key  ksClearWarnPrefix("bridge-host") при успешном резолве моста
+//	dns-defer                 killswitch эпизод            дефер разрешён (полная перегенерация / конфиг сошёлся)
+//
+// Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,
+// «blocked: <причина>») — статус-поверхность, на success-выходах
+// перезаписывается фактом: canonical-ветка — "", single-cands — remap-строка
+// (волна-5 P3: в т.ч. при same-tag-восстановлении, прежде оставался
+// blocked-остаток).
 
 import (
 	"encoding/json"
@@ -108,6 +138,18 @@ func (s *entryFOState) warnOnce(logger func(string), key, msg string) {
 }
 
 func (s *entryFOState) clearWarn(key string) { delete(s.warned, key) }
+
+// clearWarnPrefix — очистка всего семейства cause-class-ключей «prefix:<…>»
+// (образец — ksClearWarnPrefix, tun_apply.go): успех гасит ВСЕ причины
+// семейства, не только последнюю — ручное перечисление ключей дрейфует
+// (третья причина = молчаливый остаток, волна-5 P3).
+func (s *entryFOState) clearWarnPrefix(prefix string) {
+	for k := range s.warned {
+		if strings.HasPrefix(k, prefix+":") {
+			delete(s.warned, k)
+		}
+	}
+}
 
 // ---- сеамы (nil = прод; тестам нужны детерминированные проба/время/рестарт) ----
 
@@ -188,11 +230,11 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		fo.warnOnce(logger, "notinlist:"+cur, "entry-failover: текущий server "+cur+" вне tun.entry_failover — приоритет не определён, переключение не делаю (перечисли текущий вход в списке)")
 		return
 	}
-	// cur вернулся в список — advisory пере-вооружается (каскад волна-4):
-	// без clearWarn повторный эпизод ТОГО ЖЕ server (вышел из списка →
-	// вернулся → снова вышел) уходил без WARN — ключ value-keyed по cur,
-	// гасится возвратом в список
-	fo.clearWarn("notinlist:" + cur)
+	// cur вернулся в список — advisory СЕМЕЙСТВА notinlist пере-вооружается
+	// (каскад волна-4: повторный эпизод того же server без clearWarn молчал;
+	// волна-5 P3: гасится префиксом, не только текущим cur — иначе цепочка
+	// «A вне → B в списке → A вне» оставляла ключ A и второй эпизод молчал)
+	fo.clearWarnPrefix("notinlist")
 	if !fo.started {
 		fo.started = true
 		d.entryPinCoverage(logger, cur) // стартовая проверка: пин на текущий вход есть? (WARN если нет)
@@ -474,18 +516,18 @@ func (d *Daemon) entryProbeEndpointList() []string {
 // {ep}/proxies/{PathEscape(tag)}/delay?timeout=N&url=gstatic-204.
 // Барьер dot-сегментов fail-closed: PathEscape НЕ экранирует точки («.» и
 // «..» — unreserved), и Go-клиент шлёт путь ненормализованным — нормализующий
-// посредник резолвит /proxies/../delay → /delay (чужой роут). Экранированный
-// тег образует чистый dot-сегмент только когда сам тег — «..»/«.» (слэши и
-// «../» ВНУТРИ тега уходят в %2F, т.е. остаются ВНУТРИ одного URL-сегмента —
-// безопасно и отправляется). Такой тег — локальный infra-отказ без
-// HTTP-вызова; возвращает ("" , причина). Второй барьер (волна-3) — теги,
-// чья %-декодированная форма «.»/«..» («%2e»/«%2e%2e»): однократное
-// декодирование сегмента нормализующим посредником вернёт dot-сегмент.
-// Третий барьер (волна-4) — теги, чья %-декодированная форма содержит «/»
-// («..%2Fx» декодируется в «../x»): декодирующий посредник превращает
-// ОДИН сегмент в набор — traversal ИЗ /proxies. Дважды-экранированный
-// литерал «%252e%252e» (декодируется в «%2e%2e», не в точку) остаётся
-// легитимным — пин волны-3.
+// посредник резолвит /proxies/../delay → /delay (чужой роут). Чистый
+// dot-сегмент образует только сам тег «..»/«.» — такой тег — локальный
+// infra-отказ без HTTP-вызова; возвращает ("" , причина). Второй барьер
+// (волна-3) — теги, чья %-декодированная форма «.»/«..» («%2e»/«%2e%2e»):
+// однократное декодирование сегмента нормализующим посредником вернёт
+// dot-сегмент. Третий барьер (волна-4; инверсия в полный fail-closed —
+// волна-5 P3) — слэш в ЛЮБОЙ форме: сыр «/» в теге, слэш в
+// %-декодированной форме («..%2Fx» → «../x») и невалидная %-escape-форма
+// (декодер посредника на ней ведёт себя не определённо) — механика в
+// traversal-барьере ниже; слэш-теги до HTTP не доходят, узлы подписки с «/»
+// в имени переименовывать. Дважды-экранированный литерал «%252e%252e»
+// (декодируется в «%2e%2e», не в точку) остаётся легитимным — пин волны-3.
 func probeDelayURL(ep, tag string) (string, string) {
 	esc := url.PathEscape(tag)
 	if esc == ".." || esc == "." {
@@ -501,14 +543,19 @@ func probeDelayURL(ep, tag string) (string, string) {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
 			" декодируется в dot-сегмент пути (%2e-форма), проба не отправляется (fail-closed)"
 	}
-	// traversal-остаток (каскад волна-4): тег, чья %-декодированная форма
-	// содержит «/», декодирующим посредником расщепляется в несколько
-	// сегментов («..%2Fx» → «../x» — выход из /proxies на чужой роут),
-	// а не остаётся одним литеральным токеном. Fail-closed — локальный
-	// infra-отказ без HTTP-вызова.
-	if u, err := url.PathUnescape(tag); err == nil && strings.Contains(u, "/") {
+	// traversal-барьер (каскад волна-4; инверсия в fail-closed — волна-5 P3):
+	// отказ на (а) слэше в %-декодированной форме («..%2Fx» → «../x»:
+	// декодирующий посредник расщепляет ОДИН сегмент в набор — traversal ИЗ
+	// /proxies на чужой роут), (б) слэше в сыром теге (после декода — та же
+	// расщеплённая семантика) и (в) невалидной %-escape-форме («../x%zz»,
+	// «a/b%2»: декодер посредника на ней не определён — сегмент-форма не
+	// доказуема). Прежняя форма `err == nil && …` на невалидном escape
+	// проходила мимо (u пустая → условие ложно). Локальный infra-отказ без
+	// HTTP-вызова.
+	if u, err := url.PathUnescape(tag); err != nil ||
+		strings.Contains(u, "/") || strings.Contains(tag, "/") {
 		return "", "probe: тег outbound " + truncateForLog(tag) +
-			" декодируется со слэшем (traversal-форма), проба не отправляется (fail-closed)"
+			" декодируется со слэшем или несёт невалидную %-escape-форму (traversal-класс), проба не отправляется (fail-closed)"
 	}
 	return ep + "/proxies/" + esc + "/delay?timeout=" +
 		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
@@ -709,9 +756,9 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			fo.clearWarn("remap")
 			// blocked ключуется по ПРИЧИНЕ (каскад волна-4): переход
 			// zero-cands → multi-cands без успешного резолва между ними —
-			// два разных эпизода, каждый логируется заново
-			fo.clearWarn("blocked:no-cands")
-			fo.clearWarn("blocked:multi-cands")
+			// два разных эпизода, каждый логируется заново. Гасится СЕМЕЙСТВО
+			// префиксом (волна-5 P3): ручное перечисление причин дрейфует
+			fo.clearWarnPrefix("blocked")
 			// remap-ring пере-вооружается вместе с remap (микро-волна-2 п.6:
 			// совет был log-once НА ЖИЗНЬ ПРОЦЕССА — второй ремап-эпизод после
 			// возврата канона уходил без advisory; семантика выровнена с
@@ -740,11 +787,20 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 		if fo.effTag != ob.Tag {
 			logger("entry-failover: outbound " + entryProbeOutbound + " в живом конфиге НЕТ (подписочный merge переименовал тег?) — РЕМАП на единственный туннельный outbound: тег " + ob.Tag + " (server " + ob.Server + "); проба и правка server продолжают работать")
 			fo.warnOnce(logger, "remap-ring", "entry-failover: при ремапе проверь tun.entry_failover — если текущий server "+ob.Server+" вне списка, кольцо инертно (WARN «вне tun.entry_failover») и работает fast-path автообновления подписки")
-			fo.clearWarn("blocked:no-cands")
-			fo.clearWarn("blocked:multi-cands")
-			d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
 		}
 		fo.effTag = ob.Tag
+		// заметка remap ставится БЕЗУСЛОВНО (волна-5 P3): same-tag-возврат
+		// (effTag == ob.Tag) прежде оставлял blocked-заметку, а гашение в
+		// пустоту лгало бы каноном «hy2-out» при отсутствующем каноне
+		d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
+		// blocked гасится на БЕЗУСЛОВНОМ success-выходе (волна-5 P3):
+		// гашение внутри if-ремапа пропускало восстановление С ТЕМ ЖЕ тегом
+		// (effTag == ob.Tag): zero-cands WARN → X вернулся (single, тег
+		// совпал) → clear пропущен → X снова исчез → второй эпизод молчал.
+		// НЕ паттерн cfg-read «до ветвления»: там re-arm на каждом успешном
+		// чтении, здесь префикс-гашение только на успехе резолва — иначе
+		// персистентный blocked спамил бы WARN на каждом тике
+		fo.clearWarnPrefix("blocked")
 		return ob.Server, true
 	default:
 		names := make([]string, 0, len(cands))
