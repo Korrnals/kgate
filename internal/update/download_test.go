@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -275,17 +276,23 @@ func TestDownloadRestartWhenRangeIgnored(t *testing.T) {
 }
 
 // --- misaligned 206: a Content-Range that does not start at our offset
-// must NOT be appended — restart from byte 0, final bytes exact.
+// must NOT be appended and its body must NOT be consumed — the attempt
+// returns a retryable error with off=0 and the NEXT request goes out without
+// Range (restart from byte 0); final bytes exact.
 func TestDownloadRestartOnMisaligned206(t *testing.T) {
 	fastTimings(t)
 	content := mkContent(100 * 1024)
 	half := len(content) / 2
 	var mu sync.Mutex
 	var reqs int
+	var ranged []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		reqs++
 		n := reqs
+		if rng := r.Header.Get("Range"); rng != "" {
+			ranged = append(ranged, rng)
+		}
 		mu.Unlock()
 		if n == 1 {
 			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
@@ -293,11 +300,17 @@ func TestDownloadRestartOnMisaligned206(t *testing.T) {
 			w.(http.Flusher).Flush()
 			panic(http.ErrAbortHandler)
 		}
-		// rogue 206: claims byte 0 while the client already has `half`
-		cr, cl := contentRange(0, int64(len(content)-1), int64(len(content)))
-		w.Header().Set("Content-Range", cr)
-		w.Header().Set("Content-Length", cl)
-		w.WriteHeader(http.StatusPartialContent)
+		if r.Header.Get("Range") != "" {
+			// rogue 206: claims byte 0 while the client already has `half`;
+			// the body is announced but the client must never consume it
+			cr, cl := contentRange(0, int64(len(content)-1), int64(len(content)))
+			w.Header().Set("Content-Range", cr)
+			w.Header().Set("Content-Length", cl)
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(content)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 		w.Write(content)
 	}))
 	defer srv.Close()
@@ -315,8 +328,269 @@ func TestDownloadRestartOnMisaligned206(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if reqs != 2 {
-		t.Fatalf("ждали 2 запроса, было %d", reqs)
+	if reqs != 3 {
+		t.Fatalf("ждали 3 запроса (обрыв + misaligned-206 + рестарт без Range), было %d", reqs)
+	}
+	if len(ranged) != 1 || ranged[0] != fmt.Sprintf("bytes=%d-", half) {
+		t.Fatalf("Range-запросы: %v — после misaligned-206 рестарт обязан идти без Range", ranged)
+	}
+}
+
+// --- misaligned 206, unit level: requestRange returns (0, retryable error)
+// and leaves the file byte-for-byte as it was — no O_TRUNC, no append, body
+// unconsumed.
+func TestRequestRangeMisaligned206LeavesFileUntouched(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(64 * 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cr, cl := contentRange(0, int64(len(content)-1), int64(len(content)))
+		w.Header().Set("Content-Range", cr)
+		w.Header().Set("Content-Length", cl)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content) // rogue body, never consumed by the client
+	}))
+	defer srv.Close()
+
+	have := int64(len(content) / 2)
+	dst := filepath.Join(t.TempDir(), "misaligned-unit.bin")
+	prefix := content[:have]
+	if err := os.WriteFile(dst, prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	off, err := requestRange(context.Background(), srv.Client(), srv.URL, dst, have, nil)
+	if err == nil {
+		t.Fatal("несовпадающий Content-Range должен дать ошибку")
+	}
+	if off != 0 {
+		t.Fatalf("misaligned-ветка обязана вернуть off=0, получила %d", off)
+	}
+	if !retryable(err) {
+		t.Fatalf("misaligned-ответ должен быть retryable: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, prefix) {
+		t.Fatalf("файл изменён misaligned-веткой: %d байт вместо %d байт префикса", len(got), len(prefix))
+	}
+}
+
+// --- short 206 (clean EOF): the server announces the full remaining span in
+// Content-Range but delivers only half of it over a chunked body closed
+// cleanly. The attempt must NOT count as SUCCESS (that hid the refusal
+// behind the sha256 gate as «sha256 не совпал — файл удалён»): the span is
+// verified against the bytes actually delivered and the attempt burns.
+func TestDownloadShort206SpanMismatchBurnsAttempt(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(100 * 1024)
+	total := int64(len(content))
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		mu.Unlock()
+		off := int64(0)
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &off)
+		end := total - 1
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, end, total))
+		w.WriteHeader(http.StatusPartialContent)
+		// deliver only HALF of the announced span, then close cleanly:
+		// Flush forces chunked framing, the handler return writes the
+		// terminating chunk — a clean EOF with a short body
+		span := end - off + 1
+		w.Write(content[off : off+span/2])
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "short206.bin")
+	n, err := downloadArchive(srv.URL, dst, nil)
+	if err == nil {
+		t.Fatal("короткий 206 не должен засчитываться как успех")
+	}
+	if !retryable(err) {
+		t.Fatalf("недокачанный спан должен оставаться retryable-классом: %v", err)
+	}
+	if !strings.Contains(err.Error(), "байт объявленного спана") {
+		t.Fatalf("ошибка без маркера недокачанного спана: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != downloadMaxAttempts {
+		t.Fatalf("ждали %d запросов (попытки сгорают честно), было %d", downloadMaxAttempts, reqs)
+	}
+	if n <= 0 || n >= total {
+		t.Fatalf("на диске должен остаться частичный файл, получено %d из %d", n, total)
+	}
+}
+
+// --- 416 on resume (offset beyond the content — the release was replaced):
+// the attempt returns retryable with off=0, the next request goes out
+// WITHOUT Range, the file restarts with O_TRUNC — exactly 3 requests and a
+// byte-exact result (a missing truncate would leave half + full content).
+func TestDownloadRestartOn416(t *testing.T) {
+	fastTimings(t)
+	content := mkContent(100 * 1024)
+	half := len(content) / 2
+	var mu sync.Mutex
+	var reqs int
+	var ranged []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		if rng := r.Header.Get("Range"); rng != "" {
+			ranged = append(ranged, rng)
+		}
+		mu.Unlock()
+		switch n {
+		case 1:
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.Write(content[:half])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		case 2:
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.Write(content)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "restart416.bin")
+	n, err := downloadArchive(srv.URL, dst, nil)
+	if err != nil {
+		t.Fatalf("downloadArchive с рестартом после 416: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("итоговый размер %d, ждали %d", n, len(content))
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatal("файл после рестарта по 416 не совпал с оригиналом (O_TRUNC + полная запись)")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 3 {
+		t.Fatalf("ждали 3 запроса (обрыв + 416 + рестарт), было %d", reqs)
+	}
+	if len(ranged) != 1 || ranged[0] != fmt.Sprintf("bytes=%d-", half) {
+		t.Fatalf("Range-запросы: %v, ждали ровно один resume-запрос", ranged)
+	}
+}
+
+// --- budget vs backoff: the backoff sleep must be ctx-aware. With a budget
+// shorter than backoffDelay(1) and a failing server the error class is
+// «не уложилось в бюджет» (not «после N попыток»), the server sees exactly
+// one request and the wall-clock does not stretch past the budget by a full
+// backoff step.
+func TestDownloadBudgetInterruptsBackoffSleep(t *testing.T) {
+	fastTimings(t)
+	// budget shorter than backoffDelay(1): the sleep must be cut by ctx
+	downloadBudget = 300 * time.Millisecond
+	backoffBase = 1 * time.Second
+	backoffMax = 1 * time.Second
+
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		mu.Unlock()
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "budget.bin")
+	start := time.Now()
+	_, err := downloadArchive(srv.URL, dst, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("исчерпанный бюджет должен дать ошибку")
+	}
+	if !strings.Contains(err.Error(), "не уложилось в бюджет") {
+		t.Fatalf("класс ошибки должен быть «не уложилось в бюджет»: %v", err)
+	}
+	if strings.Contains(err.Error(), "попыток") {
+		t.Fatalf("ошибка не должна быть «после N попыток»: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 1 {
+		t.Fatalf("падающий сервер должен увидеть 1 запрос (sleep прерван бюджетом), было %d", reqs)
+	}
+	// functional bound with generous headroom: budget 300ms, backoff 1s —
+	// an uncut sleep would stretch the run beyond 1s
+	if elapsed >= 800*time.Millisecond {
+		t.Fatalf("backoff-sleep не прерван бюджетом: %v (бюджет 300ms, backoff 1s)", elapsed)
+	}
+}
+
+// --- watchdog margin: inter-chunk pauses just below the stall threshold
+// (600ms against stallTimeout=1s) over a >2s body must NOT trip the watchdog
+// — exactly one request, no retry, byte-exact result. Guards against false
+// positives; thresholds stay put.
+func TestDownloadWatchdogToleratesSlowChunks(t *testing.T) {
+	fastTimings(t) // stallTimeout = 1s
+	chunk := 8 * 1024
+	chunks := 7 // 6 inter-chunk pauses × 600ms ≈ 3.6s of body
+	content := mkContent(chunk * chunks)
+	var mu sync.Mutex
+	var reqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		mu.Unlock()
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		fl, _ := w.(http.Flusher)
+		for off := 0; off < len(content); off += chunk {
+			end := off + chunk
+			if end > len(content) {
+				end = len(content)
+			}
+			if _, err := w.Write(content[off:end]); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			if end < len(content) {
+				time.Sleep(600 * time.Millisecond) // below the 1s threshold
+			}
+		}
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "drip.bin")
+	start := time.Now()
+	n, err := downloadArchive(srv.URL, dst, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("до-пороговый drip не должен ронять скачивание: %v", err)
+	}
+	if n != int64(len(content)) {
+		t.Fatalf("итоговый размер %d, ждали %d", n, len(content))
+	}
+	body, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, content) {
+		t.Fatal("файл после до-порогового drip не совпал с оригиналом")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqs != 1 {
+		t.Fatalf("до-пороговый drip обязан пройти одним запросом (столл не сработал), было %d", reqs)
+	}
+	if elapsed < 3*time.Second {
+		t.Fatalf("тело должно было тянуться >2s (6 пауз × 600ms), вышло %v — тест утратил смысл", elapsed)
 	}
 }
 
