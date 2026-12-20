@@ -380,11 +380,10 @@ func ptOutboundTags(t *testing.T, merged []byte) map[string]map[string]any {
 }
 
 // TestMergeLive_Passthrough_KeepsOperatorOutbound — subscribe update: узлы
-// прошлой подписки (prevNodes) заменяются свежим парсом, ручной reality-out
-// оператора ПЕРЕЖИВАЕТ merge. Согласованность с fallback-пробой
-// (internal/daemon/entry_fallback.go): после update конфиг содержит
-// reality-out, если он был до — авто-детект и перевооружение фичи
-// продолжают работать без ручного перезалива.
+// прошлой подписки (prevNodes) заменяются свежим парсом, ручной операторский
+// аутбаунд (chain-relay) ПЕРЕЖИВАЕТ merge. reality-out под эту семантику
+// НЕ подпадает: это runtime-вставка entry-failover (kgateRuntimeTags) →
+// Skipped, пин отдельным тестом RuntimeFallbackTagSkipped.
 func TestMergeLive_Passthrough_KeepsOperatorOutbound(t *testing.T) {
 	live := []byte(`{
   "outbounds": [
@@ -392,7 +391,7 @@ func TestMergeLive_Passthrough_KeepsOperatorOutbound(t *testing.T) {
     {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
     {"type": "trojan", "tag": "sub-Exit-2", "server": "198.51.100.22", "server_port": 443, "password": "p"},
     {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1", "sub-Exit-2"], "default": "sub-Exit-1"},
-    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"}
+    {"type": "vless", "tag": "chain-relay", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"}
   ],
   "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
   "inbounds": []
@@ -407,11 +406,11 @@ func TestMergeLive_Passthrough_KeepsOperatorOutbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	tags := ptOutboundTags(t, merged)
-	if _, ok := tags["reality-out"]; !ok {
-		t.Fatalf("операторский reality-out стёрт update'ом: теги merged = %v", tags)
+	if _, ok := tags["chain-relay"]; !ok {
+		t.Fatalf("операторский chain-relay стёрт update'ом: теги merged = %v", tags)
 	}
-	if tags["reality-out"]["server"] != "198.51.100.20" {
-		t.Fatalf("поле операторского reality-out перекроено: %+v", tags["reality-out"])
+	if tags["chain-relay"]["server"] != "198.51.100.20" {
+		t.Fatalf("поле операторского chain-relay перекроено: %+v", tags["chain-relay"])
 	}
 	if _, ok := tags["sub-Exit-1"]; ok {
 		t.Fatal("узел прошлой подписки sub-Exit-1 не заменён свежим парсом")
@@ -422,8 +421,8 @@ func TestMergeLive_Passthrough_KeepsOperatorOutbound(t *testing.T) {
 	if _, ok := tags[selectorTag]; !ok {
 		t.Fatal("селектор sub-proxy потерян")
 	}
-	if len(res.Kept) != 1 || res.Kept[0] != "reality-out" {
-		t.Fatalf("отчёт passthrough: Kept = %v, хочу [reality-out]", res.Kept)
+	if len(res.Kept) != 1 || res.Kept[0] != "chain-relay" {
+		t.Fatalf("отчёт passthrough: Kept = %v, хочу [chain-relay]", res.Kept)
 	}
 	if len(res.Detours) != 0 {
 		t.Fatalf("отчёт passthrough: лишние Detours = %v", res.Detours)
@@ -470,7 +469,7 @@ func TestMergeLive_Passthrough_DanglingDetourDropped(t *testing.T) {
     {"type": "vless", "tag": "sub-Gone", "server": "198.51.100.31", "server_port": 443, "uuid": "u"},
     {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Gone"], "default": "sub-Gone"},
     {"type": "vless", "tag": "chain-hop", "server": "198.51.100.32", "server_port": 443, "uuid": "c", "detour": "sub-Gone"},
-    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op", "detour": "chain-hop"}
+    {"type": "vless", "tag": "chain-relay", "server": "198.51.100.20", "server_port": 443, "uuid": "op", "detour": "chain-hop"}
   ],
   "route": {"final": "sub-proxy", "rules": []},
   "inbounds": []
@@ -487,8 +486,8 @@ func TestMergeLive_Passthrough_DanglingDetourDropped(t *testing.T) {
 	if _, has := tags["chain-hop"]["detour"]; has {
 		t.Fatalf("висячий detour на sub-Gone остался: %+v", tags["chain-hop"])
 	}
-	if dv, _ := tags["reality-out"]["detour"].(string); dv != "chain-hop" {
-		t.Fatalf("detour на выживший операторский аутбаунд снесён: %+v", tags["reality-out"])
+	if dv, _ := tags["chain-relay"]["detour"].(string); dv != "chain-hop" {
+		t.Fatalf("detour на выживший операторский аутбаунд снесён: %+v", tags["chain-relay"])
 	}
 	if len(res.Detours) != 1 || res.Detours[0] != "chain-hop" {
 		t.Fatalf("отчёт passthrough: Detours = %v, хочу [chain-hop]", res.Detours)
@@ -497,7 +496,9 @@ func TestMergeLive_Passthrough_DanglingDetourDropped(t *testing.T) {
 
 // TestPassthrough_DeployHouse_LiveEditSurvives — путь Files() деплоя в
 // подписочном доме: локальная merged-копия обновляется операторскими
-// аутбаундами, добавленными в живой конфиг ВРУЧНУЮ после apply.
+// аутбаундами, добавленными в живой конфиг ВРУЧНУЮ после apply
+// (chain-relay → Kept); reality-out — runtime-вставка entry-failover
+// (kgateRuntimeTags) → Skipped, а не Kept (полевой инцидент 20.12).
 func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
 	if err != nil {
@@ -507,13 +508,16 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// живой конфиг: результат прошлого apply + ручной reality-out оператора
+	// живой конфиг: результат прошлого apply + ручной chain-relay оператора
+	// + reality-out, вставленный в живой конфиг entry-failover'ом (правила
+	// перепонтированы при деградации hy2)
 	live := []byte(`{
   "outbounds": [
     {"type": "direct", "tag": "direct"},
     {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
     {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
-    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"}
+    {"type": "vless", "tag": "chain-relay", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.23", "server_port": 443, "uuid": "fo-uuid"}
   ],
   "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
   "inbounds": []
@@ -523,11 +527,17 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	tags := ptOutboundTags(t, out)
-	if om, ok := tags["reality-out"]; !ok || om["server"] != "198.51.100.20" {
-		t.Fatalf("ручной reality-out стёрт деплоем подписочного дома: %v", tags)
+	if om, ok := tags["chain-relay"]; !ok || om["server"] != "198.51.100.20" {
+		t.Fatalf("ручной chain-relay стёрт деплоем подписочного дома: %v", tags)
 	}
-	if len(res.Kept) != 1 || res.Kept[0] != "reality-out" {
-		t.Fatalf("отчёт passthrough: Kept = %v", res.Kept)
+	if len(res.Kept) != 1 || res.Kept[0] != "chain-relay" {
+		t.Fatalf("отчёт passthrough: Kept = %v, хочу [chain-relay]", res.Kept)
+	}
+	if !containsTag(res.Skipped, "reality-out") {
+		t.Fatalf("runtime-тег reality-out не в Skipped (kgate-owned): Skipped = %v", res.Skipped)
+	}
+	if containsTag(res.Kept, "reality-out") {
+		t.Fatalf("runtime-тег reality-out классифицирован операторским (Kept): %v", res.Kept)
 	}
 	// пустой live (чистый роутер) — merged без изменений
 	merged2, err := Merge(ptSkeleton, nodes)
@@ -540,6 +550,90 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	}
 	if !bytes.Equal(same, merged2) {
 		t.Fatal("пустой live изменил merged-конфиг")
+	}
+}
+
+// TestPassthrough_DeployHouse_RuntimeFallbackTagSkipped — регресс-пин
+// полевого инцидента 20.12 (первое живое срабатывание гварда, deploy rc=1
+// на files-стадии): живой конфиг роутера содержит reality-out —
+// runtime-вставку entry-failover (перепонтирование правил при деградации
+// hy2), а merged-копия (subscribe-config.json, сохранившая reality-out ещё
+// с apply-времени, когда тег ошибочно классифицировался «ручным
+// операторским») содержит тот же тег. Прежняя классификация роняла
+// Passthrough ложной «коллизией тега» (fail-closed, замена конфига
+// отменена, роутер не тронут). Новая: reality-out = kgate-owned
+// (kgateRuntimeTags) → Skipped; Passthrough завершается УСПЕХОМ, тег не в
+// Kept и не в ошибке; каждый Skipped громко логируется потребителями
+// отчёта (deploy.Files / apply — существующее поведение, не расширять).
+func TestPassthrough_DeployHouse_RuntimeFallbackTagSkipped(t *testing.T) {
+	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := Merge(ptSkeleton, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// merged-копия, сохранившая reality-out с apply-времени (в поле —
+	// subscribe-config.json старой классификации)
+	mergedWithFO := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"}
+  ],
+  "route": {"final": "hy2-out", "rules": [{"outbound": "hy2-out"}]},
+  "inbounds": []
+}`)
+	// живой конфиг: reality-out вставлен entry-failover'ом (перепонтирование
+	// правил при деградации hy2) поверх результата прошлого apply; скелетный
+	// hy2-out и селектор тоже в Skipped-классе kgate-owned
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"}
+  ],
+  "route": {"final": "reality-out", "rules": [{"outbound": "reality-out"}]},
+  "inbounds": []
+}`)
+	out, res, err := Passthrough(live, mergedWithFO, []string{"sub-Exit-1"})
+	if err != nil {
+		t.Fatalf("passthrough роняет деплой на runtime-теге (регрессия инцидента 20.12): %v", err)
+	}
+	if !containsTag(res.Skipped, "reality-out") {
+		t.Fatalf("runtime-тег reality-out не в Skipped: Skipped = %v", res.Skipped)
+	}
+	if containsTag(res.Kept, "reality-out") {
+		t.Fatalf("runtime-тег reality-out в Kept (классификация операторским): %v", res.Kept)
+	}
+	// инцидентная пара (live reality-out × merged reality-out) не ловит
+	// «коллизию тега» — ошибочный классификатор даёт fail-loud здесь
+	tags := ptOutboundTags(t, out)
+	if _, ok := tags["reality-out"]; !ok {
+		t.Fatal("reality-out исчез из результата (merged-копия пережила деплой)")
+	}
+	// симметричный сценарий: merged БЕЗ reality-out (свежая копия новой
+	// классификации) — live reality-out всё равно Skipped, не Kept, не ошибка
+	out2, res2, err := Passthrough(live, merged, []string{"sub-Exit-1"})
+	if err != nil {
+		t.Fatalf("passthrough с merged без reality-out упал: %v", err)
+	}
+	if !containsTag(res2.Skipped, "reality-out") || containsTag(res2.Kept, "reality-out") {
+		t.Fatalf("симметричный сценарий: Skipped = %v, Kept = %v", res2.Skipped, res2.Kept)
+	}
+	tags2 := ptOutboundTags(t, out2)
+	if _, ok := tags2["reality-out"]; ok {
+		t.Fatal("reality-out перенесён в merged без него (Skipped обязан не переносить)")
+	}
+	// recognize-список — единый источник: константа демона обязана совпадать
+	// с тегом в списке (алиас fallbackOutbound = RuntimeTagFallback держит
+	// это компиляцией; пин здесь ловит правку списка мимо константы)
+	if !containsTag(kgateRuntimeTags, RuntimeTagFallback) {
+		t.Fatalf("recognize-список %v не содержит RuntimeTagFallback %q", kgateRuntimeTags, RuntimeTagFallback)
 	}
 }
 
@@ -568,8 +662,8 @@ func TestMergeLive_NilLive_BehavesLikeMerge(t *testing.T) {
 
 // TestMergeLive_RemoveKeepsOperatorArtifacts — subscribe remove трогает
 // только локальные артефакты (состояние + копия), живой конфиг остаётся;
-// повторный add (state пуст → prevNodes nil) сохраняет операторский
-// reality-out. Тег прошлой подписки без состояния считается операторским
+// повторный add (state пуст → prevNodes nil) сохраняет ручной операторский
+// chain-relay. Тег прошлой подписки без состояния считается операторским
 // (владельческий список восстановить неоткуда) — задокументировано в
 // operations.md: чистый возврат в статический дом = rm + deploy --only files.
 func TestMergeLive_RemoveKeepsOperatorArtifacts(t *testing.T) {
@@ -578,7 +672,7 @@ func TestMergeLive_RemoveKeepsOperatorArtifacts(t *testing.T) {
     {"type": "direct", "tag": "direct"},
     {"type": "vless", "tag": "sub-Old", "server": "198.51.100.41", "server_port": 443, "uuid": "u"},
     {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Old"], "default": "sub-Old"},
-    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"}
+    {"type": "vless", "tag": "chain-relay", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"}
   ],
   "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
   "inbounds": []
@@ -592,10 +686,10 @@ func TestMergeLive_RemoveKeepsOperatorArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	tags := ptOutboundTags(t, merged)
-	if _, ok := tags["reality-out"]; !ok {
-		t.Fatalf("операторский reality-out потерян при add после remove: %v", tags)
+	if _, ok := tags["chain-relay"]; !ok {
+		t.Fatalf("операторский chain-relay потерян при add после remove: %v", tags)
 	}
-	for _, want := range []string{"reality-out", "sub-Old"} {
+	for _, want := range []string{"chain-relay", "sub-Old"} {
 		if !containsTag(res.Kept, want) {
 			t.Fatalf("отчёт passthrough: Kept = %v, хочу %q внутри", res.Kept, want)
 		}
