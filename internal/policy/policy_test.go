@@ -589,6 +589,30 @@ func TestStripANSI(t *testing.T) {
 	}
 }
 
+// Wave-6/7 W7-sec: ansiRE extended — private-mode CSI, OSC (BEL and ST
+// terminators) and bare RIS. StripANSI is LOAD-BEARING for the NS35
+// end-anchor of the cleanliness gate and for truncateForLog: an uncovered
+// ESC form in the sample tail is the fail-open direction (the
+// `[[:space:]]*$` anchor goes blind).
+func TestStripANSI_PrivateCSI_OSC_RIS(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"private-mode CSI (cursor-show)", "\x1b[?25htail\x1b[K", "tail"},
+		{"private-mode CSI with params", "\x1b[?1049h\x1b[?25lmid", "mid"},
+		{"OSC with BEL terminator", "\x1b]0;router console\x07data", "data"},
+		{"OSC with ST terminator", "\x1b]8;;http://x\x1b\\data", "data"},
+		{"bare RIS", "\x1bcplain", "plain"},
+		{"mixed tail must not leave ESC", "ip name-server h:5354\x1b[?25h", "ip name-server h:5354"},
+	}
+	for _, tc := range cases {
+		if got := StripANSI(tc.in); got != tc.want {
+			t.Errorf("%s: StripANSI=%q, хочу %q", tc.name, got, tc.want)
+		}
+	}
+	if strings.Contains(StripANSI("\x1b]0;t\x07tail"), "\x1b") {
+		t.Errorf("ESC остался в хвосте после StripANSI")
+	}
+}
+
 // ANSI-prefixed running-config must parse into bindings exactly like clean text.
 func TestParseHotspotBindings_ANSIPrefixed(t *testing.T) {
 	cfg := "ip hotspot\n\x1b[K    policy Bridge2 NO-VPN\x1b[K\n\x1b[K    host f4:e8:c7:c4:4f:a4 policy VPN\x1b[K\n"
