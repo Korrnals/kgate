@@ -17,8 +17,20 @@ func checkName(what, name string) error {
 	return nil
 }
 
+// ValidVerbToken — канонический чарсет-барьер ndm/sh-токена ЧУЖИХ sh-вербов:
+// пустое или любой sh-живой символ (" ' ` $ ; & | < > \ \n \r \t пробел) —
+// отказ. КАНОН живёт здесь, в листовом package policy (каскад волна-4:
+// policy — домен генерации ndm-вербов и нижний слой зависимостей — model
+// импортирует policy, обратное невозможно import-циклом); model.NdmVerbTokenOK
+// и его отрицание model.ndmUnsafeName — делегации сюда, независимых тел нет.
+// До волны-4 checkToken нёс собственную копию чарсета БЕЗ \r — дрейф от
+// канона, найденный байт-compare (третий барьер семейства).
+func ValidVerbToken(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+}
+
 func checkToken(what, s string) error {
-	if s == "" || strings.ContainsAny(s, "\"'`$;&|<>\\\n\t ") {
+	if !ValidVerbToken(s) {
 		return fmt.Errorf("%s: %q содержит недопустимые символы", what, s)
 	}
 	return nil
