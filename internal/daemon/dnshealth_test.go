@@ -566,3 +566,132 @@ func TestDNSMonitor_Race(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// ---- backoff проб мёртвого апстрима (ночной инцидент 20.12, тикет
+// fd-шторма: 4420 коннектов к мёртвому Yandex-DoT за день — ретрай без
+// ограничения держал fd-пол демона на пиках 89% soft limit). Формула —
+// чистая функция; монитор — счётчик проб по раундам. ----
+
+func TestUpstreamBackoffSkip_Formula(t *testing.T) {
+	cases := []struct {
+		fails int
+		want  int
+	}{
+		{0, 0}, {1, 0}, {2, 0}, // до dead-порога пауз нет — детект смерти как прежде
+		{3, 1},                                   // только что dead: раз в 2 раунда
+		{4, 2},                                   // раз в 3
+		{5, 4},                                   // раз в 5
+		{6, 8},                                   // раз в 9
+		{7, 15},                                  // потолок
+		{8, 15}, {20, 15}, {100, 15}, {1000, 15}, // потолок держит, переполнения сдвига нет
+	}
+	for _, c := range cases {
+		if got := upstreamBackoffSkip(c.fails); got != c.want {
+			t.Errorf("upstreamBackoffSkip(%d) = %d, хочу %d", c.fails, got, c.want)
+		}
+	}
+}
+
+// probeCounter — fake probeFn со счётчиком вызовов по имени апстрима.
+type probeCounter struct {
+	calls map[string]int
+	fail  map[string]bool
+}
+
+func newProbeCounter(fail map[string]bool) *probeCounter {
+	return &probeCounter{calls: map[string]int{}, fail: fail}
+}
+
+func (p *probeCounter) probe(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) {
+	p.calls[up.Server]++
+	if p.fail[up.Server] {
+		return 0, fmt.Errorf("dot handshake %s: мёртв", up.Server)
+	}
+	return 15 * time.Millisecond, nil
+}
+
+func backoffTestUps() []model.DNSUpstream {
+	return []model.DNSUpstream{
+		{Proto: model.DNSProtoDOT, Server: "77.88.8.8", Port: 853}, // мёртвый (RFC5737-класс полевой жертвы)
+		{Proto: model.DNSProtoDOT, Server: "1.1.1.1", Port: 853},   // живой
+	}
+}
+
+func TestDNSHealth_DeadUpstream_ProbeBackoff(t *testing.T) {
+	pc := newProbeCounter(map[string]bool{"77.88.8.8": true, "1.1.1.1": false})
+	m := newTestMonitor(t, backoffTestUps(), &healthNDM{}, pc.probe)
+	const rounds = 40
+	for i := 0; i < rounds; i++ {
+		m.round()
+	}
+	// живой пробуется КАЖДЫЙ раунд (backoff его не касается)
+	if pc.calls["1.1.1.1"] != rounds {
+		t.Fatalf("живой апстрим пробован %d раз из %d раундов — backoff не должен его трогать", pc.calls["1.1.1.1"], rounds)
+	}
+	// мёртвый: экспоненциальная пауза делает пробы СУБЛИНЕЙНЫМИ. Сумма пауз
+	// по формуле: fails 3→1, 4→2, 5→4, 6→8, 7+→15 (кап). Пробы после смерти =
+	// раунды − сумма пропущенных; строгая верхняя граница против регрессии на
+	// «каждый раунд» и нижняя против слишком агрессивного пропуска.
+	if got := pc.calls["77.88.8.8"]; got >= rounds/2 {
+		t.Fatalf("мёртвый апстрим пробован %d раз из %d раундов — backoff не работает (ретрай-шторм вернулся)", got, rounds)
+	}
+	// точное ожидание = симуляция того же алгоритма раунд за раундом
+	// (пауза съедает раунд молчания; после пробы dead-апстрима выставляется
+	// upstreamBackoffSkip от глубины fails)
+	skipLeft, fails, want := 0, 0, 0
+	for r := 0; r < rounds; r++ {
+		if skipLeft > 0 {
+			skipLeft--
+			continue
+		}
+		want++
+		fails++
+		if fails >= deadStreak {
+			skipLeft = upstreamBackoffSkip(fails)
+		}
+	}
+	if pc.calls["77.88.8.8"] != want {
+		t.Fatalf("мёртвый апстрим пробован %d раз, по формуле backoff хочу %d", pc.calls["77.88.8.8"], want)
+	}
+	// state-машина не сломана: мёртвый остаётся dead весь цикл пропусков
+	m.mu.Lock()
+	st := m.st["dot:77.88.8.8:853"]
+	state := st.state
+	skipNow := st.skipRounds
+	m.mu.Unlock()
+	if state != upDead {
+		t.Fatalf("мёртвый апстрим в состоянии %q во время backoff — state-машина сломана", state)
+	}
+	if skipNow < 0 || skipNow > upBackoffCap {
+		t.Fatalf("skipRounds вне [0, потолка]: %d", skipNow)
+	}
+}
+
+func TestDNSHealth_BackoffResetsOnSuccess(t *testing.T) {
+	pc := newProbeCounter(map[string]bool{"77.88.8.8": true, "1.1.1.1": false})
+	m := newTestMonitor(t, backoffTestUps(), &healthNDM{}, pc.probe)
+	// 12 раундов провалов мёртвого → глубокий backoff
+	for i := 0; i < 12; i++ {
+		m.round()
+	}
+	deep := pc.calls["77.88.8.8"]
+	if deep >= 12 {
+		t.Fatalf("backoff не разогнался за 12 раундов провалов: %d проб", deep)
+	}
+	// апстрим ОЖИЛ: следующая же пауза не мешает пробе в свой ход, успех
+	// сбрасывает backoff — дальше проба КАЖДЫЙ раунд
+	pc.fail["77.88.8.8"] = false
+	for i := 0; i < 10; i++ {
+		m.round()
+	}
+	if got := pc.calls["77.88.8.8"]; got != deep+10 {
+		t.Fatalf("после успеха пробовано %d раз (до успеха %d) — backoff обязан сброситься и пробовать каждый раунд", got, deep)
+	}
+	m.mu.Lock()
+	st := m.st["dot:77.88.8.8:853"]
+	state, skip := st.state, st.skipRounds
+	m.mu.Unlock()
+	if state != upHealthy || skip != 0 {
+		t.Fatalf("после 10 успехов state=%s skip=%d — хочу healthy/0 (восстановление 2 подряд)", state, skip)
+	}
+}
