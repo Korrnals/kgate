@@ -1641,7 +1641,13 @@ func (d *Daemon) healthyDNSUpstreams() []model.DNSUpstream {
 		return nil
 	}
 	if d.cfg.DNS.DetourMode() {
-		return model.OrderedUpstreams(d.cfg.DNS.Upstreams)
+		// hotfix4: фид — огороженное при state-load рабочее множество
+		// монитора (d.dnsH.ups): poison вычеркнут при загрузке
+		// (poisonFreeUpstreams) и в dns-блок движка не попадает (второй
+		// источник шторма — raw d.cfg.DNS.Upstreams вёз яд мимо всех
+		// гвардов hotfix3). В чистом доме множество равно декларации —
+		// контракт «детур кормится декларацией» (bootstrap-deadlock) цел.
+		return model.OrderedUpstreams(d.dnsH.ups)
 	}
 	return d.dnsH.healthyList()
 }

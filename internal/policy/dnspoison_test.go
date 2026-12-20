@@ -196,6 +196,72 @@ func TestPoisonRegistry_MarkersPinned(t *testing.T) {
 	}
 }
 
+// IsPoisonUpstream — публичный шов реестра (hotfix4, гвард state-load
+// демона): матрица декларативной формы + пин ЭКВИВАЛЕНТНОСТИ вердиктов шва
+// и poisonDNSHit на всей матрице TestPoisonMarkers_Matrix (единый источник
+// правды — шов не перекодирует реестр).
+func TestIsPoisonUpstream_Seam(t *testing.T) {
+	cases := []struct {
+		name       string
+		server     string
+		port       int
+		sni        string
+		wantMarker string
+	}{
+		{"полевая подпись: SNI dns.yandex.ru", "77.88.8.8", 853, "dns.yandex.ru", "yandex-sni-dns.yandex.ru"},
+		{"SNI mixed-case — не обходит (RFC 4343)", "77.88.8.8", 853, "DNS.Yandex.RU", "yandex-sni-dns.yandex.ru"},
+		{"семейство неверного SNI *.dot.dns.yandex.ru", "77.88.8.8", 853, "x.dot.dns.yandex.ru", "yandex-dot-853-wrong-sni"},
+		{"голое имя домена (dot.dns.yandex.ru)", "77.88.8.8", 853, "dot.dns.yandex.ru", "yandex-dot-853-wrong-sni"},
+		{"голая форма 77.88.8.8:853 БЕЗ SNI (маркер 3)", "77.88.8.8", 853, "", "yandex-dot-853-bare-ip"},
+		{"bare-IP поглощает SNI-ноги на этом эндпоинте (порядок 1→2→3)", "77.88.8.8", 853, "cloudflare-dns.com", "yandex-dot-853-bare-ip"},
+		{"udp 53 — чист (маркеры 2/3 требуют 853)", "77.88.8.8", 53, "", ""},
+		{"cloudflare — чист", "1.1.1.1", 853, "cloudflare-dns.com", ""},
+		{"SNI ядовит на чужом сервере — маркер 1 серверу не верит", "8.8.8.8", 853, "dns.yandex.ru", "yandex-sni-dns.yandex.ru"},
+		{"чистый SNI без адреса маркеров 2/3", "9.9.9.9", 853, "dns.quad9.net", ""},
+	}
+	for _, c := range cases {
+		marker, hit := IsPoisonUpstream(c.server, c.port, c.sni)
+		if hit != (c.wantMarker != "") || marker != c.wantMarker {
+			t.Fatalf("%s: IsPoisonUpstream(%q,%d,%q) = (%q,%v), want (%q,%v)",
+				c.name, c.server, c.port, c.sni, marker, hit, c.wantMarker, c.wantMarker != "")
+		}
+	}
+}
+
+// Шов и poisonDNSHit дают ОДИН вердикт на всей матрице движковой формы
+// (зеркало TestPoisonMarkers_Matrix) — публичный API не расходится с
+// санитайзером.
+func TestIsPoisonUpstream_EquivalentToPoisonDNSHit(t *testing.T) {
+	matrix := []struct {
+		name  string
+		entry map[string]any
+	}{
+		{"точная полевая подпись", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "dns.yandex.ru"}}},
+		{"SNI на чужом сервере", map[string]any{"type": "tls", "server": "8.8.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "dns.yandex.ru"}}},
+		{"dot.dns.yandex.ru на яндекс-конечке", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "dot.dns.yandex.ru"}}},
+		{"mixed-case SNI", map[string]any{"type": "tls", "server": "8.8.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "dns.Yandex.Ru"}}},
+		{"верный SNI .net — тоже poison", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853), "tls": map[string]any{"server_name": "*.dot.dns.yandex.net"}}},
+		{"bare без server_name", map[string]any{"type": "tls", "server": "77.88.8.8", "server_port": float64(853)}},
+		{"bare udp:853 (тип не проверяется)", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(853)}},
+		{"1.1.1.1 чист", map[string]any{"type": "tls", "server": "1.1.1.1", "server_port": float64(853), "tls": map[string]any{"server_name": "cloudflare-dns.com"}}},
+		{"udp:53 чист", map[string]any{"type": "udp", "server": "77.88.8.8", "server_port": float64(53)}},
+	}
+	for _, m := range matrix {
+		server, _ := m.entry["server"].(string)
+		portF, _ := m.entry["server_port"].(float64)
+		port := int(portF)
+		sni := ""
+		if tls, ok := m.entry["tls"].(map[string]any); ok {
+			sni, _ = tls["server_name"].(string)
+		}
+		_, seamHit := IsPoisonUpstream(server, port, sni)
+		hitHit := poisonDNSHit(m.entry) != nil
+		if seamHit != hitHit {
+			t.Fatalf("%s: шов = %v, poisonDNSHit = %v — расхождение вердиктов", m.name, seamHit, hitHit)
+		}
+	}
+}
+
 // dns.rules[].server и строковая форма default_domain_resolver ремапятся.
 func TestSanitizeDNSPoison_RulesAndStringDDRRemap(t *testing.T) {
 	cfg := []byte(`{

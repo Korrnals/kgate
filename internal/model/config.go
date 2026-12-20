@@ -22,6 +22,12 @@ import (
 // the client/deployer read the host/api sections, the daemon on the
 // router reads the api/daemon sections.
 type Config struct {
+	// SourcePath is the file the config was loaded from (set by Load;
+	// "" for programmatically built configs). Not serialized — runtime
+	// metadata only: the file surface for loud guard lines
+	// ("источник: <файл>", hotfix4 daemon state-load poison-guard).
+	SourcePath string `yaml:"-"`
+
 	Host     string `yaml:"host"`      // router address (client/deployer)
 	ServerIP string `yaml:"server_ip"` // hy2 exit server IP (used for the ndm route pin)
 	SSHPort  int    `yaml:"ssh_port"`  // ssh used by the deployer
@@ -1280,6 +1286,7 @@ func (c *Config) fillDefaults() {
 func Load(path string) (*Config, error) {
 	c := &Config{}
 	if path != "" {
+		c.SourcePath = path // источник для громких строк гвардов (state-load)
 		b, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
