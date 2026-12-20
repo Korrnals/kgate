@@ -1422,3 +1422,76 @@ func TestPassthrough_SkippedUnchangedDiscriminated(t *testing.T) {
 		t.Fatalf("правленый direct не в SkippedChanged (настоящая потеря): %v", changed)
 	}
 }
+
+// TestMergeLive_CLIPath_CopyOnlyStructurallyEmpty — пин структурной пустоты
+// CopyOnly на apply-пути CLI (обещание printPassthroughReport, main.go:
+// «CopyOnlyNotice на этом пути НЕ печатается — и не должна»): CLI идёт через
+// MergeLive со СКАЛЕТОМ examples/etc/sing-box/config.json (go:embed
+// subscribeSkeleton в main.go) — outbounds скелета только owned-константы
+// (hy2-out legacy + direct), merged несёт {direct, sub-proxy} ∪ узлы фида
+// (freshTags), каждый тег mergedByTag ∈ owned ∪ seen ∪ fresh → CopyOnly
+// структурно пуст. Мутация «скелет обзавёлся не-owned outbound-тегом» красит
+// состав-пин; мутация «Merge/MergeLive стал нести лишние скелетные теги или
+// потерял freshTags» красит пустоту пути — и тогда CLI обязан начать
+// печатать CopyOnlyNotice (верни печать в printPassthroughReport).
+func TestMergeLive_CLIPath_CopyOnlyStructurallyEmpty(t *testing.T) {
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("скелет CLI apply (../../examples/etc/sing-box/config.json) не читается: %v", err)
+	}
+	// состав скелета: outbound-теги только owned-константы — первый шаг
+	// мутации («скелет обзавёлся не-owned тегом») ловится здесь
+	var skelCfg struct {
+		Outbounds []struct {
+			Tag string `json:"tag"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(skel, &skelCfg); err != nil {
+		t.Fatalf("скелет CLI apply не парсится: %v", err)
+	}
+	if len(skelCfg.Outbounds) == 0 {
+		t.Fatalf("скелет CLI apply без outbounds — форма изменилась, переосмысли пин")
+	}
+	owned := ownedTags(nil)
+	for _, ob := range skelCfg.Outbounds {
+		if !owned[ob.Tag] {
+			t.Fatalf("скелет CLI apply обзавёлся не-owned outbound-тегом %q — apply-путь может перестать быть пустым по CopyOnly; верни печать CopyOnlyNotice в printPassthroughReport и пересмотри пин", ob.Tag)
+		}
+	}
+	// apply-форма: живой конфиг с owned-тегами (прошлая подписка + скелетные)
+	// и операторским reality-out; фид несёт один живущий и один НОВЫЙ узел
+	// (классика refresh: без freshTags новый узел спамил бы CopyOnly на
+	// каждом apply)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "op-uuid"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1", "reality-out"], "default": "sub-Exit-1"}
+  ],
+  "route": {"final": "sub-proxy"},
+  "inbounds": []
+}`)
+	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1\nvless://u2@n2.example:443#Exit-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+	_, res, err := MergeLive(live, skel, nodes, []string{"sub-Exit-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.CopyOnly) != 0 {
+		t.Fatalf("CopyOnly на apply-пути CLI не пуст (%v) — путь перестал быть структурно пустым; CLI обязан начать печатать CopyOnlyNotice (main.go)", res.CopyOnly)
+	}
+	// чистый роутер (nil live = поведение Merge) — путь обязан молчать так же
+	_, resClean, err := MergeLive(nil, skel, nodes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resClean.CopyOnly) != 0 {
+		t.Fatalf("CopyOnly на nil-live (чистый роутер) не пуст: %v", resClean.CopyOnly)
+	}
+}
