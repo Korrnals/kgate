@@ -34,6 +34,7 @@ package daemon
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -41,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -62,6 +64,58 @@ const udpPeerGraceTimeout = 15 * time.Second
 // (пульс живости), ОШИБКИ и «первый пакет сессии» (ndm-tcp first frame —
 // диагностика kgate-004) идут мимо сэмплера всегда.
 const relayLogSample = 100
+
+// relayAcceptTempBudget — бюджет ПОДРЯД временных ошибок accept (тикет
+// 358c19ff, шторм-семейство): пик соединений X→1090→1080 исчерпывает fd
+// (EMFILE/ENOBUFS), фаза дрена валит ECONNABORTED/ECONNRESET пачками —
+// это переживаемые состояния, accept-луп обязан их ТЕРПЕТЬ. Исчерпание
+// бюджета (систематический отказ, а не всплеск) — выход горутины: листенер
+// закрывается (фд не течёт), dead-сигнал взводится, переподнятием займётся
+// relayHealthTick на следующем тике.
+const relayAcceptTempBudget = 64
+
+// relayAcceptDelayMax — потолок паузы ретрая accept (см. relayAcceptDelay).
+const relayAcceptDelayMax = 200 * time.Millisecond
+
+// relayRebindFastAttempts — сколько переподнятий подряд делаются немедленно
+// (каждый тик); дальше — не чаще раза в минуту (тикет 358c19ff: мгновенная
+// повторная смерть слушателя на живом шторме не должна генерировать
+// ребайнд-шторм каждый тик).
+const relayRebindFastAttempts = 3
+
+// relayRebindSlowWindow — окно бэкоффа переподнятия после быстрых попыток.
+const relayRebindSlowWindow = time.Minute
+
+// relayAcceptSleep — шов сна accept-ретрая (тесты гоняют луп без пауз).
+var relayAcceptSleep = time.Sleep
+
+// relayAcceptDelay — пауза перед ретраем после n-й подряд временной ошибки:
+// 2мс экспоненциально, потолок relayAcceptDelayMax. Переполнение сдвига
+// (n > ~40) даёт отрицательное значение — трактуется как потолок.
+func relayAcceptDelay(n int) time.Duration {
+	d := 2 * time.Millisecond << (n - 1)
+	if d <= 0 || d > relayAcceptDelayMax {
+		return relayAcceptDelayMax
+	}
+	return d
+}
+
+// relayAcceptTemporary — временная ошибка accept: исчерпание fd/памяти
+// (EMFILE/ENFILE/ENOBUFS/ENOMEM — пик шторма), EINTR/EAGAIN и churn
+// массового закрытия in-flight (ECONNABORTED/ECONNRESET — фаза дрена,
+// 8/8 репродукций 358c19ff). Проверка через errors.Is: Accept возвращает
+// *net.OpError с errno внутри. Всё прочее (net.ErrClosed, EBADF) —
+// постоянное: горутина выходит, тик переподнявает.
+func relayAcceptTemporary(err error) bool {
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.ENOMEM) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNRESET)
+}
 
 // relaySampled — true 1 раз из N (relayLogEvery — тестовый шов, 0 = прод).
 func (d *Daemon) relaySampled() bool {
@@ -121,7 +175,18 @@ func (d *Daemon) relayAssertTick(logger func(string)) {
 	}
 }
 
+// relayListen — старт релея (Run и тесты). Тонкая обёртка над relayStart:
+// relayStart не берёт relayMu, потому что зовётся и под ним (relayHealthTick).
 func (d *Daemon) relayListen(addr, upstream string) error {
+	return d.relayStart(addr, upstream)
+}
+
+// relayStart — bind + регистрация слушателя в трекинге живости (тикет
+// 358c19ff: поле релея видело running→DEAD без шанса на возврат) + запуск
+// accept-горутины. dead-канал фиксируется ЛОКАЛЬНО и отдаётся горутине
+// аргументом (урок 6afc8f69: никакого close по полю — перезапись поля при
+// переподнятии не должна превращаться в close-of-closed).
+func (d *Daemon) relayStart(addr, upstream string) error {
 	// loopback-ассерт (ADR-0002 п.8): конфиг с 0.0.0.0/не-loopback — громкий
 	// отказ bind (fail-closed), а не тихий wildcard-листенер в LAN.
 	if err := relayLoopbackAddr(addr); err != nil {
@@ -131,16 +196,85 @@ func (d *Daemon) relayListen(addr, upstream string) error {
 	if err != nil {
 		return fmt.Errorf("relay listen %s: %w", addr, err)
 	}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go d.relayHandle(conn, upstream)
-		}
-	}()
+	dead := make(chan struct{})
+	d.relayLn = ln
+	d.relayDead = dead
+	go d.relayAcceptLoop(ln, dead, upstream)
 	return nil
+}
+
+// relayAcceptLoop — акцепт-горутина релея. Временные ошибки accept
+// (relayAcceptTemporary: EMFILE-класс пика шторма и churn фазы дрена)
+// НЕ завершают горутину терминально — пауза relayAcceptDelay и ретрай,
+// подряд не более relayAcceptTempBudget. Постоянная ошибка (net.ErrClosed —
+// листенер закрыли, EBADF) или исчерпание бюджета — выход: листенер
+// закрывается (фд не течёт), dead-сигнал взводится ровно один раз; жить
+// слушателю заново — работа relayHealthTick, а не этой горутины.
+func (d *Daemon) relayAcceptLoop(ln net.Listener, dead chan struct{}, upstream string) {
+	defer func() {
+		_ = ln.Close()
+		close(dead)
+	}()
+	temps := 0
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if relayAcceptTemporary(err) && temps < relayAcceptTempBudget {
+				temps++
+				relayAcceptSleep(relayAcceptDelay(temps))
+				continue
+			}
+			return
+		}
+		temps = 0
+		go d.relayHandle(conn, upstream)
+	}
+}
+
+// relayHealthTick — тик-проверка живости relay-слушателя (тикет 358c19ff:
+// supervisorTick не видел смерть слушателя, «relay: DEAD» становился
+// окончательным). Accept-горутина при выходе закрывает dead-канал — здесь
+// смерть ловится, слушатель переподнявается («relay: слушатель умер —
+// переподнял»). От мгновенных повторных смертей — бэкофф: первые
+// relayRebindFastAttempts попыток идут каждый тик, дальше не чаще
+// relayRebindSlowWindow; стабильно живой слушатель сбрасывает счётчик.
+// Граница: слушатель, НЕ поднимавшийся вовсе (старт-бинд отклонён),
+// не переподнявается — это конфиг-дефект, его громко ловит ОШИБКА при
+// старте и relayAssertTick; здесь лечится смерть живого слушателя.
+// Вызывается из supervisorTick (под tickMu); собственное состояние —
+// под relayMu.
+func (d *Daemon) relayHealthTick(logger func(string)) {
+	d.relayMu.Lock()
+	defer d.relayMu.Unlock()
+	if d.relayDead == nil {
+		return // релея не было (конфиг без него / старт-бинд отклонён)
+	}
+	select {
+	case <-d.relayDead: // accept-горутина вышла — слушатель мёртв
+	default:
+		d.relayFails = 0 // стабильно жив — счётчик эпизода в ноль
+		return
+	}
+	if !d.relayNextRebind.IsZero() {
+		if now := time.Now(); now.Before(d.relayNextRebind) {
+			return // окно бэкоффа мгновенных повторных смертей
+		}
+		d.relayNextRebind = time.Time{}
+	}
+	addr, upstream := d.cfg.Daemon.RelayListen, d.cfg.Daemon.RelayUpstream
+	if err := d.relayStart(addr, upstream); err != nil {
+		d.relayFails++
+		if d.relayFails > relayRebindFastAttempts {
+			d.relayNextRebind = time.Now().Add(relayRebindSlowWindow)
+		}
+		logger(fmt.Sprintf("relay: переподнятие слушателя не удалось (%d-я попытка): %v", d.relayFails, err))
+		return
+	}
+	// успех — тоже эпизод: смерть на СЛЕДУЮЩЕМ тике засчитается мгновенным
+	// повторным падением (подряд N переподнятий = бэкофф), стабильно живой
+	// слушатель обнулит счётчик в ветке выше.
+	d.relayFails++
+	logger("relay: слушатель умер — переподнял " + addr)
 }
 
 func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
