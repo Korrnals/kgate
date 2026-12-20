@@ -5,6 +5,7 @@
 package subscribe
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	urlpkg "net/url"
@@ -54,31 +56,20 @@ const directTag = "direct"      // kept as-is
 const tagPrefix = "sub"         // node tag prefix
 
 // RuntimeTagFallback — тег reality-аутбаунда транспортного фолбэка
-// (vless+REALITY): демон kgate (internal/daemon/entry_fallback.go) при
-// деградации hy2-входа ПЕРЕПОНТИРУЕТ правила живого конфига на него
-// В АЙНТАЙМЕ (entry-failover). Тег появляется в живом конфиге по воле
-// kgate, а не оператора, поэтому passthrough обязан классифицировать его
-// kgate-owned (Skipped): трактовка «ручным операторским» роняла деплой
-// подписочного дома ложной «коллизией тега» (полевой инцидент 20.12:
-// живой конфиг с reality-out после перепонтирования при деградации hy2
-// против merged-копии, сохранившей тот же тег с apply-времени = fail-closed,
-// замена конфига отменена, роутер не тронут). Единственный источник тега —
-// эта константа: демон объявляет алиас fallbackOutbound =
+// (vless+REALITY): аутбаунд создаётся ОПЕРАТОРОМ по документированной
+// процедуре (operations.md «транспортный фолбэк»); гарантия requirements.md
+// «ручной reality-out не стирается и заново не заливается; проба fallback
+// находит его по живому конфигу». У kgate НОЛЬ эмиттеров этого outbound —
+// демон управляет только его ИСПОЛЬЗОВАНИЕМ: перепонтирование правил живого
+// конфига на него при деградации hy2 (entry-failover, entry_fallback.go) и
+// точечный server-rewrite при кольцевом свитче (entryRewriteServer — токен
+// «server» меняется в т.ч. в этом аутбаунде, если он указывает на тот же
+// мёртвый вход). Владение тегом — операторское: passthrough переносит его
+// в merged как операторский, коллизия «live vs merged-копия» решается
+// идемпотентным no-op по контент-сравнению (см. Passthrough). Единственный
+// источник тега — эта константа: демон объявляет алиас fallbackOutbound =
 // subscribe.RuntimeTagFallback (расхождение = ошибка компиляции).
 const RuntimeTagFallback = "reality-out"
-
-// kgateRuntimeTags — recognize-список тегов, которые демон kgate вставляет
-// в живой конфиг В АЙНТАЙМЕ (не скелет, не узлы подписки, не оператор):
-// транспортный фолбэк entry-failover (RuntimeTagFallback). На 20.12 других
-// runtime-вставок outbounds у демона нет: entry_failover/entry_fallback
-// перепонтируют правила только между legacyTag ("hy2-out", скелетный,
-// уже owned) и RuntimeTagFallback; entryRewriteServer правит server
-// существующего аутбаунда, не создавая тегов; tun-in/dns-in — inbound-теги,
-// passthrough outbounds их не классифицирует. Расширяется ТОЛЬКО вместе с
-// новой runtime-вставкой в daemon — единый источник правды по владению
-// (deploy/apply классифицируют через Passthrough, демон — через алиас
-// константы).
-var kgateRuntimeTags = []string{RuntimeTagFallback}
 
 // serverHostFor — исходный server → ServerHost: hostname даёт непустой
 // ServerHost (цель bootstrap-резолва, resolve.go), IP-литерал — ""
@@ -704,19 +695,17 @@ type PassthroughResult struct {
 }
 
 // ownedTags — множество kgate-владельческих тегов: скелетные константы
-// (статичный туннельный hy2-out, селектор sub-proxy, direct), теги
-// RUNTIME-ВСТАВОК демона (kgateRuntimeTags — entry-failover переставляет
-// правила живого конфига на reality-out при деградации hy2; появление тега
-// в живом конфиге = работа kgate, не рука оператора) + теги узлов ПРОШЛОЙ
-// подписки (prevNodes — состояние subscribe.json). Всё остальное в
+// (статичный туннельный hy2-out, селектор sub-proxy, direct) + теги узлов
+// ПРОШЛОЙ подписки (prevNodes — состояние subscribe.json). Всё остальное в
 // outbounds живого конфига роутера — операторское (источник истины по
 // outbounds — текущий конфиг на роутере, см. шапку internal/daemon/configgen.go)
-// и обязано переживать subscribe add/update/apply и деплой подписочного дома.
+// и обязано переживать subscribe add/update/apply и деплой подписочного дома;
+// reality-out (RuntimeTagFallback) тоже операторский — демон лишь
+// перепонтирует на него правила при деградации hy2, коллизия «live vs
+// merged-копия» охраняется идемпотентным no-op в Passthrough (не
+// классификацией).
 func ownedTags(prevNodes []string) map[string]bool {
 	owned := map[string]bool{legacyTag: true, selectorTag: true, directTag: true}
-	for _, tg := range kgateRuntimeTags {
-		owned[tg] = true
-	}
 	for _, tg := range prevNodes {
 		owned[tg] = true
 	}
@@ -726,15 +715,23 @@ func ownedTags(prevNodes []string) map[string]bool {
 // Passthrough переносит операторские аутбаунды из живого конфига роутера
 // (live) в merged-конфиг подписки: каждый outbound, чей тег не kgate-owned,
 // дописывается к outbounds как есть — ручной операторский аутбаунд
-// переживает subscribe add/update/apply и деплой подписочного дома.
-// reality-out сюда НЕ входит: это runtime-вставка entry-failover демона
-// (kgateRuntimeTags), классифицируется kgate-owned → Skipped (полевой
-// инцидент 20.12: трактовка reality-out «ручным операторским» роняла
-// деплой ложной коллизией тега — fail-closed, замена конфига отменена).
+// (в т.ч. reality-out, установленный оператором по документированной
+// процедуре и перепонтируемый демоном при деградации hy2) переживает
+// subscribe add/update/apply и деплой подписочного дома (requirements.md).
 //
 // Правила отказа/валидации (никаких тихих перезаписей и тихих выкидываний):
-//   - коллизия тега операторского аутбаунда с тегом merged-конфига (узлы
-//     свежей подписки/скелетные) — fail-loud: оператор переименует аутбаунд;
+//   - коллизия тега операторского аутбаунда с тегом merged-конфига решается
+//     ИДЕМПОТЕНТНО по контент-сравнению: live-аутбаунд глубоко идентичен
+//     телу из merged (порядок JSON-ключей не важен) → no-op keep, тег
+//     остаётся с телом merged (громкая строка «идемпотентно» — так выглядит
+//     повторный деплой того же ручного аутбаунда и живой конфиг поверх
+//     apply-копии, полевой инцидент 20.12);
+//   - контент РАЗЛИЧАЕТСЯ → fail-loud, ремеди по источнику тела merged:
+//     тело из apply-копии (deploy.Files — Passthrough напрямую) =
+//     «расхождение версий … ручная сверка» (ручная правка после apply не
+//     разрешается автоматически); тело из свежей подписки (MergeLive) =
+//     «коллизия тега … переименуйте аутбаунд» (requirements.md:54,
+//     контракт без изменений);
 //   - outbound живого конфига без тега — fail-loud (владение не
 //     классифицировать);
 //   - висячий detour операторского аутбаунда (ссылка на тег, не переживший
@@ -744,11 +741,9 @@ func ownedTags(prevNodes []string) map[string]bool {
 //     члены-ссылки на не-surviving теги убираются из списка с отчётом; опустевший
 //     список = fail-loud (пустой selector движок не стартует, тихо оставить
 //     нельзя);
-//   - kgate-owned тег живого конфига (скелетный/прошлой подписки/
-//     runtime-вставка демона из kgateRuntimeTags, напр. reality-out
-//     entry-failover) — НЕ переносится (заменяется свежим парсом/
-//     скелетом), но попадает в отчёт Skipped: правка оператора по этому
-//     тегу теряется молча нельзя;
+//   - kgate-owned тег живого конфига (скелетный/узел прошлой подписки) —
+//     НЕ переносится (заменяется свежим парсом/скелетом), но попадает в
+//     отчёт Skipped: правка оператора по этому тегу теряется молча нельзя;
 //   - дубли тегов в живом конфиге — fail-loud (живой движок такого не
 //     допускает; дубль — признак мусорного/чужого файла).
 //
@@ -757,6 +752,15 @@ func ownedTags(prevNodes []string) map[string]bool {
 // трогаются (узлы подписки = пул выходов, requirements.md). live пуст
 // (чистый роутер, subscribe до deploy) — merged без изменений.
 func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughResult, error) {
+	return passthroughLive(live, merged, prevNodes, nil)
+}
+
+// passthroughLive — тело Passthrough; freshTags — теги УЗЛОВ СВЕЖЕЙ подписки
+// (заполняет только MergeLive): colliding-тег свежей подписки при
+// расходящемся контенте получает ремеди requirements.md:54 («переименуйте
+// аутбаунд»), colliding-тег apply-копии (deploy.Files — Passthrough напрямую,
+// freshTags=nil) — «расхождение версий… ручная сверка».
+func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[string]bool) ([]byte, PassthroughResult, error) {
 	var res PassthroughResult
 	if len(live) == 0 {
 		return merged, res, nil
@@ -772,11 +776,11 @@ func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughRe
 		return nil, res, fmt.Errorf("merged конфиг подписки: %w", err)
 	}
 	obs, _ := cfg["outbounds"].([]any)
-	mergedTags := map[string]bool{} // узлы свежей подписки + скелетные в merged
+	mergedByTag := map[string]map[string]any{} // узлы свежей подписки + скелетные в merged
 	for _, o := range obs {
 		om, _ := o.(map[string]any)
 		if tg, _ := om["tag"].(string); tg != "" {
-			mergedTags[tg] = true
+			mergedByTag[tg] = om
 		}
 	}
 	owned := ownedTags(prevNodes)
@@ -794,19 +798,35 @@ func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughRe
 			res.Skipped = append(res.Skipped, tg)
 			continue
 		}
-		if mergedTags[tg] {
-			return nil, res, fmt.Errorf("коллизия тега: операторский аутбаунд %q живого конфига совпадает с тегом merged-конфига (узел свежей подписки или скелетный) — переименуйте аутбаунд и повторите (тихие перезаписи запрещены)", tg)
-		}
 		if seen[tg] {
 			return nil, res, fmt.Errorf("живой конфиг роутера: дубль тега %q — файл не похож на валидный конфиг движка (fail-loud)", tg)
 		}
 		seen[tg] = true
+		if mb, coll := mergedByTag[tg]; coll {
+			// идемпотент-Kept (requirements.md:54 — ручной reality-out не
+			// стирается и заново не заливается): live-тег совпал с тегом
+			// merged. Глубоко идентичное тело → no-op keep: тег остаётся с
+			// телом merged (копия не тронута), громкая строка в лог — это
+			// повторный деплой поверх apply-копии, не конфликт (полевой
+			// инцидент 20.12: прежний fail-loud «коллизии тега» ронял деплой
+			// подписочного дома на живом роутере). Различие → fail-loud с
+			// ремеди по источнику тела merged (см. passthroughLive).
+			if outboundsEqual(om, mb) {
+				log.Printf("passthrough: идемпотентно: аутбаунд %q без изменений (совпадает с копией, apply-время) — no-op keep", tg)
+				res.Kept = append(res.Kept, tg)
+				continue
+			}
+			if freshTags[tg] {
+				return nil, res, fmt.Errorf("коллизия тега: операторский аутбаунд %q живого конфига совпадает с тегом merged-конфига (узел свежей подписки или скелетный) — переименуйте аутбаунд и повторите (тихие перезаписи запрещены)", tg)
+			}
+			return nil, res, fmt.Errorf("расхождение версий аутбаунда %q: живой конфиг отличается от копии (ручная правка после apply?) — ручная сверка, замена отменена", tg)
+		}
 		extras = append(extras, om)
 	}
 	// detour-валидация ПОСЛЕ сбора всех операторских тегов: цепочка
 	// операторских аутбаундов (detour на свой же) переживает merge
 	surviving := map[string]bool{}
-	for tg := range mergedTags {
+	for tg := range mergedByTag {
 		surviving[tg] = true
 	}
 	for _, om := range extras {
@@ -848,6 +868,24 @@ func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughRe
 	return out, res, err
 }
 
+// outboundsEqual — глубокое равенство двух outbound-объектов по
+// каноническому JSON: encoding/json сортирует ключи map[string]any
+// лексикографически, числа с обеих сторон — float64 из json.Unmarshal,
+// поэтому порядок ключей исходных байтов сравнение не ломает. Ошибка
+// маршаля (на данных из json.Unmarshal не возникает) трактуется «не равны»
+// → fail-loud расхождение версий (безопаснее ложного no-op).
+func outboundsEqual(a, b map[string]any) bool {
+	ab, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bb, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
 // MergeLive — Merge + passthrough операторских аутбаундов живого конфига
 // роутера: путь subscribe add/update/apply. prevNodes — теги узлов прошлой
 // подписки (состояние subscribe.json) — они заменяются свежим парсом, а не
@@ -857,7 +895,14 @@ func MergeLive(live, skeleton []byte, nodes []Node, prevNodes []string) ([]byte,
 	if err != nil {
 		return nil, PassthroughResult{}, err
 	}
-	return Passthrough(live, merged, prevNodes)
+	// теги узлов свежей подписки — для ремеди коллизий requirements.md:54
+	// («переименуйте аутбаунд») в отличии от apply-копии («расхождение
+	// версий», см. passthroughLive)
+	fresh := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		fresh[n.Tag] = true
+	}
+	return passthroughLive(live, merged, prevNodes, fresh)
 }
 
 // ---- состояние подписки (~/subscribe.json) ----

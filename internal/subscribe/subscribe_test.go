@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -381,9 +382,7 @@ func ptOutboundTags(t *testing.T, merged []byte) map[string]map[string]any {
 
 // TestMergeLive_Passthrough_KeepsOperatorOutbound — subscribe update: узлы
 // прошлой подписки (prevNodes) заменяются свежим парсом, ручной операторский
-// аутбаунд (chain-relay) ПЕРЕЖИВАЕТ merge. reality-out под эту семантику
-// НЕ подпадает: это runtime-вставка entry-failover (kgateRuntimeTags) →
-// Skipped, пин отдельным тестом RuntimeFallbackTagSkipped.
+// аутбаунд (chain-relay) ПЕРЕЖИВАЕТ merge.
 func TestMergeLive_Passthrough_KeepsOperatorOutbound(t *testing.T) {
 	live := []byte(`{
   "outbounds": [
@@ -496,9 +495,12 @@ func TestMergeLive_Passthrough_DanglingDetourDropped(t *testing.T) {
 
 // TestPassthrough_DeployHouse_LiveEditSurvives — путь Files() деплоя в
 // подписочном доме: локальная merged-копия обновляется операторскими
-// аутбаундами, добавленными в живой конфиг ВРУЧНУЮ после apply
-// (chain-relay → Kept); reality-out — runtime-вставка entry-failover
-// (kgateRuntimeTags) → Skipped, а не Kept (полевой инцидент 20.12).
+// аутбаундами, добавленными в живой конфиг ВРУЧНУЮ после apply и
+// ОТСУТСТВУЮЩИМИ в копии — chain-relay И reality-out → Kept как прежде
+// (reality-out операторский: установлен по документированной процедуре,
+// демон лишь перепонтирует правила — requirements.md:54); Skipped не
+// задействован. Идентичность live-тега с копией — отдельный путь
+// идемпотент-Kept (RuntimeFallbackIdempotent).
 func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
 	if err != nil {
@@ -508,9 +510,8 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// живой конфиг: результат прошлого apply + ручной chain-relay оператора
-	// + reality-out, вставленный в живой конфиг entry-failover'ом (правила
-	// перепонтированы при деградации hy2)
+	// живой конфиг: результат прошлого apply + ручные chain-relay и
+	// reality-out оператора (в копии их нет — genuinely новые)
 	live := []byte(`{
   "outbounds": [
     {"type": "direct", "tag": "direct"},
@@ -530,14 +531,14 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	if om, ok := tags["chain-relay"]; !ok || om["server"] != "198.51.100.20" {
 		t.Fatalf("ручной chain-relay стёрт деплоем подписочного дома: %v", tags)
 	}
-	if len(res.Kept) != 1 || res.Kept[0] != "chain-relay" {
-		t.Fatalf("отчёт passthrough: Kept = %v, хочу [chain-relay]", res.Kept)
+	if tags[RuntimeTagFallback] == nil || tags[RuntimeTagFallback]["server"] != "198.51.100.23" {
+		t.Fatalf("genuinely новый операторский reality-out (в live, НЕ в копии) не перенесён: %v", tags)
 	}
-	if !containsTag(res.Skipped, "reality-out") {
-		t.Fatalf("runtime-тег reality-out не в Skipped (kgate-owned): Skipped = %v", res.Skipped)
+	if !containsTag(res.Kept, "chain-relay") || !containsTag(res.Kept, RuntimeTagFallback) {
+		t.Fatalf("отчёт passthrough: Kept = %v, хочу [chain-relay reality-out]", res.Kept)
 	}
-	if containsTag(res.Kept, "reality-out") {
-		t.Fatalf("runtime-тег reality-out классифицирован операторским (Kept): %v", res.Kept)
+	if containsTag(res.Skipped, RuntimeTagFallback) {
+		t.Fatalf("операторский reality-out классифицирован kgate-owned (Skipped): Skipped = %v", res.Skipped)
 	}
 	// пустой live (чистый роутер) — merged без изменений
 	merged2, err := Merge(ptSkeleton, nodes)
@@ -553,42 +554,51 @@ func TestPassthrough_DeployHouse_LiveEditSurvives(t *testing.T) {
 	}
 }
 
-// TestPassthrough_DeployHouse_RuntimeFallbackTagSkipped — регресс-пин
-// полевого инцидента 20.12 (первое живое срабатывание гварда, deploy rc=1
-// на files-стадии): живой конфиг роутера содержит reality-out —
-// runtime-вставку entry-failover (перепонтирование правил при деградации
-// hy2), а merged-копия (subscribe-config.json, сохранившая reality-out ещё
-// с apply-времени, когда тег ошибочно классифицировался «ручным
-// операторским») содержит тот же тег. Прежняя классификация роняла
-// Passthrough ложной «коллизией тега» (fail-closed, замена конфига
-// отменена, роутер не тронут). Новая: reality-out = kgate-owned
-// (kgateRuntimeTags) → Skipped; Passthrough завершается УСПЕХОМ, тег не в
-// Kept и не в ошибке; каждый Skipped громко логируется потребителями
-// отчёта (deploy.Files / apply — существующее поведение, не расширять).
-func TestPassthrough_DeployHouse_RuntimeFallbackTagSkipped(t *testing.T) {
+// TestPassthrough_DeployHouse_RuntimeFallbackIdempotent — регресс-пин
+// полевого инцидента 20.12 (deploy rc=1 на files-стадии: «коллизия тега»
+// live reality-out против merged-копии, сохранившей тот же тег с
+// apply-времени) и семантики идемпотент-Kept. Контракт requirements.md:54:
+// ручной reality-out не стирается и заново не заливается, проба fallback
+// находит его по живому конфигу (operations.md:307, :337-339 — после apply
+// демон пере-вооружает фолбэк сам); reality-out = ОПЕРАТОРСКИЙ аутбаунд,
+// демон лишь перепонтирует правила (entry_fallback.go), единство тега
+// демона и subscribe держит компиляционный алиас fallbackOutbound =
+// subscribe.RuntimeTagFallback. Отчёт Passthrough (Kept/Skipped/Detours/
+// Members) громко логируется всеми тремя прод-потребителями: deploy.Files,
+// CLI apply (main.go), daemon refresh-цикл (subscribe_refresh.go — Kept
+// одной строкой, Skipped/Detours/Members построчно). Семантика:
+//
+//	(а) инцидентная пара live reality-out == копия reality-out (контент
+//	    идентичен, порядок JSON-ключей не должен ломать сравнение) →
+//	    УСПЕХ, no-op keep: тег в Kept (не Skipped, не ошибка), тело в
+//	    результате — из КОПИИ (копия не тронута), громкая строка
+//	    «идемпотентно»;
+//	(б) второй деплой тем же ручным аутбаундом (результат (а) снова как
+//	    копия против того же live) → снова no-op успех, НЕ rc=1
+//	    (регресс W12-design F2).
+func TestPassthrough_DeployHouse_RuntimeFallbackIdempotent(t *testing.T) {
 	nodes, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged, err := Merge(ptSkeleton, nodes)
-	if err != nil {
+	if _, err := Merge(ptSkeleton, nodes); err != nil {
 		t.Fatal(err)
 	}
 	// merged-копия, сохранившая reality-out с apply-времени (в поле —
-	// subscribe-config.json старой классификации)
+	// subscribe-config.json); ключи reality-out в ДРУГОМ порядке, чем в
+	// живом конфиге — каноническое сравнение порядок не должно ломать
 	mergedWithFO := []byte(`{
   "outbounds": [
     {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
     {"type": "direct", "tag": "direct"},
     {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
-    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"}
+    {"tag": "reality-out", "uuid": "apply-uuid", "server_port": 443, "server": "198.51.100.20", "type": "vless"}
   ],
   "route": {"final": "hy2-out", "rules": [{"outbound": "hy2-out"}]},
   "inbounds": []
 }`)
-	// живой конфиг: reality-out вставлен entry-failover'ом (перепонтирование
-	// правил при деградации hy2) поверх результата прошлого apply; скелетный
-	// hy2-out и селектор тоже в Skipped-классе kgate-owned
+	// живой конфиг: результат прошлого apply + перепонтированные на
+	// reality-out правила (деградация hy2, entry-failover)
 	live := []byte(`{
   "outbounds": [
     {"type": "direct", "tag": "direct"},
@@ -600,40 +610,78 @@ func TestPassthrough_DeployHouse_RuntimeFallbackTagSkipped(t *testing.T) {
   "route": {"final": "reality-out", "rules": [{"outbound": "reality-out"}]},
   "inbounds": []
 }`)
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
 	out, res, err := Passthrough(live, mergedWithFO, []string{"sub-Exit-1"})
 	if err != nil {
-		t.Fatalf("passthrough роняет деплой на runtime-теге (регрессия инцидента 20.12): %v", err)
+		t.Fatalf("passthrough роняет деплой на идентичной паре live-vs-копия (регрессия инцидента 20.12): %v", err)
 	}
-	if !containsTag(res.Skipped, "reality-out") {
-		t.Fatalf("runtime-тег reality-out не в Skipped: Skipped = %v", res.Skipped)
+	if !containsTag(res.Kept, RuntimeTagFallback) {
+		t.Fatalf("идемпотентный reality-out не в Kept (no-op keep): Kept = %v, Skipped = %v", res.Kept, res.Skipped)
 	}
-	if containsTag(res.Kept, "reality-out") {
-		t.Fatalf("runtime-тег reality-out в Kept (классификация операторским): %v", res.Kept)
+	if containsTag(res.Skipped, RuntimeTagFallback) {
+		t.Fatalf("reality-out классифицирован kgate-owned (Skipped) — против requirements.md:54: Skipped = %v", res.Skipped)
 	}
-	// инцидентная пара (live reality-out × merged reality-out) не ловит
-	// «коллизию тега» — ошибочный классификатор даёт fail-loud здесь
+	if !strings.Contains(logBuf.String(), "идемпотентно") || !strings.Contains(logBuf.String(), RuntimeTagFallback) {
+		t.Fatalf("нет громкой строки «идемпотентно»: лог = %q", logBuf.String())
+	}
+	// тело в результате — из КОПИИ (копия не тронута, live не перезаливает)
 	tags := ptOutboundTags(t, out)
-	if _, ok := tags["reality-out"]; !ok {
-		t.Fatal("reality-out исчез из результата (merged-копия пережила деплой)")
+	if tags[RuntimeTagFallback]["uuid"] != "apply-uuid" {
+		t.Fatalf("reality-out перекроен телом из live (копия должна остаться нетронутой): %+v", tags[RuntimeTagFallback])
 	}
-	// симметричный сценарий: merged БЕЗ reality-out (свежая копия новой
-	// классификации) — live reality-out всё равно Skipped, не Kept, не ошибка
-	out2, res2, err := Passthrough(live, merged, []string{"sub-Exit-1"})
+	// (б) второй деплой тем же ручным аутбаундом: выход (а) снова как
+	// копия против того же live → no-op успех, НЕ rc=1 (W12-design F2)
+	out2, res2, err := Passthrough(live, out, []string{"sub-Exit-1"})
 	if err != nil {
-		t.Fatalf("passthrough с merged без reality-out упал: %v", err)
+		t.Fatalf("второй деплой тем же ручным аутбаундом упал (регресс W12-design F2): %v", err)
 	}
-	if !containsTag(res2.Skipped, "reality-out") || containsTag(res2.Kept, "reality-out") {
-		t.Fatalf("симметричный сценарий: Skipped = %v, Kept = %v", res2.Skipped, res2.Kept)
+	if !containsTag(res2.Kept, RuntimeTagFallback) {
+		t.Fatalf("второй деплой: reality-out не в Kept: Kept = %v, Skipped = %v", res2.Kept, res2.Skipped)
 	}
-	tags2 := ptOutboundTags(t, out2)
-	if _, ok := tags2["reality-out"]; ok {
-		t.Fatal("reality-out перенесён в merged без него (Skipped обязан не переносить)")
+	if !bytes.Equal(out2, out) {
+		t.Fatal("второй деплой изменил конфиг (ожидался байт-в-байт no-op)")
 	}
-	// recognize-список — единый источник: константа демона обязана совпадать
-	// с тегом в списке (алиас fallbackOutbound = RuntimeTagFallback держит
-	// это компиляцией; пин здесь ловит правку списка мимо константы)
-	if !containsTag(kgateRuntimeTags, RuntimeTagFallback) {
-		t.Fatalf("recognize-список %v не содержит RuntimeTagFallback %q", kgateRuntimeTags, RuntimeTagFallback)
+}
+
+// TestPassthrough_DeployHouse_RuntimeFallbackDiverges — live reality-out
+// РАЗЛИЧАЕТСЯ с копией (ручная правка ПОСЛЕ apply: сменился uuid) →
+// fail-loud «расхождение версий», замена отменена: ни тихой перезаписи
+// телом из live, ни тихого выкидывания одного из тел (requirements.md:54
+// запрещает и то и другое; автоматическое слияние двух версий не может
+// быть безопасным — решает оператор ручной сверкой).
+func TestPassthrough_DeployHouse_RuntimeFallbackDiverges(t *testing.T) {
+	mergedWithFO := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"}
+  ],
+  "route": {"final": "hy2-out", "rules": [{"outbound": "hy2-out"}]},
+  "inbounds": []
+}`)
+	live := []byte(`{
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "hand-edited-uuid"}
+  ],
+  "route": {"final": "reality-out", "rules": [{"outbound": "reality-out"}]},
+  "inbounds": []
+}`)
+	_, _, err := Passthrough(live, mergedWithFO, []string{"sub-Exit-1"})
+	if err == nil {
+		t.Fatal("расхождение live-vs-копия не подняло ошибку — тихая перезапись?")
+	}
+	if !strings.Contains(err.Error(), "расхождение версий") || !strings.Contains(err.Error(), RuntimeTagFallback) {
+		t.Fatalf("ошибка не называет расхождение версий и тег: %v", err)
+	}
+	if !strings.Contains(err.Error(), "ручная сверка") {
+		t.Fatalf("ошибка без remedy «ручная сверка»: %v", err)
 	}
 }
 

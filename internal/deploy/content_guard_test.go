@@ -402,6 +402,26 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		t.Fatalf("диагноз гибрида column-0 не назвал индентированную строку:\n%s", out)
 	}
 
+	// (б-6) IPIND EOL-грань (микро-раунд-10 W12-sec P3): индентированная
+	// bare-IP строка с IP НА КОНЦЕ строки (без whitespace после) — прежний
+	// хвост грепа [[:space:]] требовал whitespace ПОСЛЕ IP и такую строку
+	// пропускал (IPIND=0, PINS=0, gate exit 0 = fail-open). Хвост
+	// ([[:space:]]|$) обязан досчитать строку и уронить гейт.
+	eol := fieldRouteTableClean + "    203.0.113.186\n"
+	eolGate, err := cleanlinessGateScript(
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		eol+"NDMC_RC=0\n")
+	if err != nil {
+		t.Fatalf("EOL-рендер упал: %v", err)
+	}
+	code, out = runGate(t, eolGate)
+	if code == 0 {
+		t.Fatalf("индентированный bare-IP на EOL обязан ронять гейт (IPIND EOL-грань):\n%s", out)
+	}
+	if !strings.Contains(out, "контракт column-0 нарушен") || !strings.Contains(out, "с отступом=1") {
+		t.Fatalf("диагноз column-0 не назвал EOL-строку:\n%s", out)
+	}
+
 	// (в) метасимвол-образец: evil$(touch …) живёт в квотированном heredoc'е —
 	// shell его НЕ исполняет; счётчик красит (NS35=1), файла нет.
 	evilPath := filepath.Join(t.TempDir(), "x")
