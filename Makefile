@@ -4,7 +4,7 @@
 # при их отсутствии используются examples/etc/*.
 # Артефакты релиза: make release-binaries (Go-бинари) + make ipk (Entware-пакет).
 
-SINGBOX_VER := 1.14.4
+SINGBOX_VER := 1.14.10
 # MUSL static: Keenetic lacks a glibc loader (field 2026-11-11: dynamic binary = "not found")
 SB_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SINGBOX_VER)/sing-box-$(SINGBOX_VER)-linux-arm64-musl.tar.gz
 VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0-dev)
@@ -135,9 +135,10 @@ clean:
 # mipsle-бинарь кладётся в payload под ним.
 MIPSLE_ENV := CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat
 # Пин движка mipsle (трекает SINGBOX_VER): ассет и sha256 сверены с GitHub API
-# release-метаданных 2026-12-15; при бампе — обновить sha256 (см. docs/admin/requirements.md)
-SB_MIPSLE_VER := 1.14.4
-SB_MIPSLE_SHA256 := 4abf94c284462bca0d9d23966b26e5675a2c0137b7945534f0fa1b0fc309b298
+# release-метаданных (1.14.4: 2026-12-15; 1.14.10: 2026-12-20, API digest +
+# реальное скачивание); при бампе — обновить sha256 (см. docs/admin/requirements.md)
+SB_MIPSLE_VER := 1.14.10
+SB_MIPSLE_SHA256 := fa6859911835c9217b12713ec9deaab94105cc9b1f444cff44052a7f8ce7d025
 SB_MIPSLE_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SB_MIPSLE_VER)/sing-box-$(SB_MIPSLE_VER)-linux-mipsle-softfloat.tar.gz
 SB_SRC ?=
 
