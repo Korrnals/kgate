@@ -593,6 +593,14 @@ func (c *Config) Validate() error {
 	if err := c.DNS.Validate(); err != nil {
 		return err
 	}
+	// DNS-TUN мост: валидированный адрес роутера обязателен РАНЬШЕ запуска
+	// (демон стартует через Config.Validate — main.go) — иначе ndm-верб моста
+	// и bind dns-in не имеют адреса (fail-loud вместо тихой деградации LAN DNS)
+	if c.DNS.DetourMode() {
+		if _, err := c.DNSBridgeHost(); err != nil {
+			return err
+		}
+	}
 	if err := c.Tun.Validate(); err != nil {
 		return err
 	}
@@ -760,35 +768,60 @@ const dnsDotDefaultPort = 853
 // Порты-исключения, занятые стеком: 53 (ndnproxy), 1080/1081/1090 (mixed/
 // redirect/relay), 5399 (dns.aaaa-фильтр), 40500/40501 (ndm-side stubby-
 // бридж — вне kgate-кода), 9443/8443 (kgate API/panel), 9090 (clash_api).
-// Выбран 5354: мнемоника семейства 53, только loopback-bind, свободен на
-// Keenetic (5353 занята mDNS — соседство не путать); dport ≠ 53 — OUTPUT
-// SBREDIRECT-правило пробу не матчит (анти-петля dnsprobe сохраняется).
+// Выбран 5354: мнемоника семейства 53, bind на LAN-адрес роутера (host:),
+// свободен на Keenetic (5353 занята mDNS — соседство не путать); dport ≠ 53 —
+// OUTPUT SBREDIRECT-правило пробу не матчит (анти-петля dnsprobe сохраняется).
 const (
 	// DNSDetourTunnel — значение поля DNSUpstream.Detour: запросы к апстриму
 	// идут через туннельный outbound sing-box (Dial Fields detour).
 	DNSDetourTunnel = "tunnel"
-	// DNSInboundListen — bind LAN-DNS-слушателя: только loopback (клиенты
-	// приходят через ndnproxy, наружу порт не слушается).
-	DNSInboundListen = "127.0.0.1"
 	// DNSInboundPort — порт direct-inbound dns-in генерённого конфига.
 	DNSInboundPort = 5354
 )
 
-// DNSInboundAddr — форма addr:port для ndm-верба моста и проб цепи (var:
-// конкатенация с strconv не const — функция от порта).
-var DNSInboundAddr = DNSInboundListen + ":" + strconv.Itoa(DNSInboundPort)
+// DNSBridgeHost — валидированный адрес моста ndnproxy→dns-in из декларации
+// (Config.Host). ИСТОРИЯ ФОРМЫ (P0 DevWave-20.12, поле 20.12): прежняя эмиссия
+// `ip name-server 127.0.0.1:5354` падала с ERR(exit 122) Dns::Manager
+// error[22544486] «invalid IP address» — ndm отвергает ЛЮБОЙ loopback-адрес
+// (127.0.0.0/8) в `ip name-server`, порт-форма тут ни при чём (поле-пробы:
+// 1.2.3.4:1253 и 192.168.1.1:5354 принимаются, 127.0.0.1/127.0.0.2 — нет).
+// Принятая форма: `ip name-server <LAN-IP>:<port>` (документирована
+// help.keenetic.com «Setting a non-standard port for a DNS server», в
+// running-config рендерится байт-в-байт). Мост живёт на адресе роутера
+// (host:): sing-box dns-in слушает на нём же — один источник истины, ни
+// iptables, ни Discovery. Внешний вид риска: порт открыт на LAN-интерфейсе
+// (равнозначно ndnproxy-пути; WAN не биндится — адрес LAN).
+func (c *Config) DNSBridgeHost() (string, error) {
+	h := strings.TrimSpace(c.Host)
+	ip := net.ParseIP(h)
+	switch {
+	case h == "":
+		return "", fmt.Errorf("dns.detour: пуст host — мост ndnproxy→dns-in ставится вербом `ip name-server <host>:%d`; укажи IPv4-литерал роутера в host:", DNSInboundPort)
+	case ip == nil || ip.To4() == nil:
+		return "", fmt.Errorf("dns.detour: host %q — не IPv4-литерал: ndm-верб моста требует литерал (напр. 192.168.1.1)", h)
+	case ip.IsLoopback():
+		return "", fmt.Errorf("dns.detour: host %q — loopback: ndm Dns::Manager отвергает 127.0.0.0/8 в ip name-server (error[22544486], поле 20.12); укажи LAN-адрес роутера", h)
+	case ip.IsUnspecified():
+		return "", fmt.Errorf("dns.detour: host %q — 0.0.0.0 не годится для верба моста: ndm требует конкретный адрес роутера", h)
+	}
+	return h, nil
+}
+
+// DNSInboundAddr — форма addr:port моста для валидированного host
+// (DNSBridgeHost): ndm-верб, канонический ID, прод-пробы цепи dns-in.
+func DNSInboundAddr(host string) string { return host + ":" + strconv.Itoa(DNSInboundPort) }
 
 // DNSInboundID — канонический ID моста ndnproxy→sing-box в running-config
-// (форма parseDNSUpstreamIDs/parseUpstreamIds: `ip name-server 127.0.0.1:5354`
-// читается как "udp:127.0.0.1:5354"). Легаси udp-апстрим коллизии иметь не
+// (форма parseDNSUpstreamIDs/parseUpstreamIds: `ip name-server 192.168.1.1:5354`
+// читается как "udp:192.168.1.1:5354"). Легаси udp-апстрим коллизии иметь не
 // может: его server — голый IPv4 без порта.
-func DNSInboundID() string { return DNSProtoUDP + ":" + DNSInboundAddr }
+func DNSInboundID(host string) string { return DNSProtoUDP + ":" + DNSInboundAddr(host) }
 
 // DNSInboundAddVerb / DNSInboundRemoveVerb — вербы моста: ndnproxy pointing
-// на dns-in. Порт-форма `ip name-server <addr>:<port>` — прецедент ndm
-// (ndnproxy-бридж 127.0.0.1:40500 живого сетапа).
-func DNSInboundAddVerb() string    { return "ip name-server " + DNSInboundAddr }
-func DNSInboundRemoveVerb() string { return "no " + DNSInboundAddVerb() }
+// на dns-in. Порт-форма `ip name-server <addr>:<port>` — задокументированная
+// и поле-принятая ndm форма (host ≠ loopback, см. DNSBridgeHost).
+func DNSInboundAddVerb(host string) string    { return "ip name-server " + DNSInboundAddr(host) }
+func DNSInboundRemoveVerb(host string) string { return "no " + DNSInboundAddVerb(host) }
 
 // DNSUpstream — один декларативный DNS-апстрим (kgate-015):
 //
@@ -919,7 +952,8 @@ func (d *DNS) Managed() bool { return len(d.Upstreams) > 0 }
 // апстрим ходит через туннель. В этом режиме kgate владеет dns-блоком sing-box
 // ЦЕЛИКОМ (серверы с detour + LAN-мост dns-in + cache/optimistic), а
 // ndnproxy-поверхность ndm сводится к единственной записи-мосту
-// `ip name-server 127.0.0.1:<DNSInboundPort>` — dot/doh-вербы ndm в этом
+// `ip name-server <host>:<DNSInboundPort>` (host — LAN-адрес роутера,
+// Config.DNSBridgeHost: ndm не принимает loopback) — dot/doh-вербы ndm в этом
 // режиме не генерятся (апстримы ndm не ходят).
 func (d *DNS) DetourMode() bool { return DetourModeOf(d.Upstreams) }
 

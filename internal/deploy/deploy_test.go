@@ -70,7 +70,7 @@ func upstreamsFixture() []model.DNSUpstream {
 // Пустой running-config: все три семейства в плане, порядок = priority desc
 // (dot 5 → doh 1 → udp 0), вербы — truth table kgate-015 (AddVerb).
 func TestDNSUpstreamsPlan_AllMissing(t *testing.T) {
-	plan := DNSUpstreamsPlan("", upstreamsFixture())
+	plan := DNSUpstreamsPlan("", upstreamsFixture(), "")
 	cmds := dnsVerbsCmds(plan)
 	want := []string{
 		// поле-факт 16.12: on у глобального tls upstream ndm 5.01.C отвергает —
@@ -97,7 +97,7 @@ ip name-server 77.88.8.8
 dns-proxy tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= on eth3
 dns-proxy https upstream https://dns.google/dns-query
 ip route 0.0.0.0/0 ISP`
-	if plan := DNSUpstreamsPlan(rc, upstreamsFixture()); len(plan) != 0 {
+	if plan := DNSUpstreamsPlan(rc, upstreamsFixture(), ""); len(plan) != 0 {
 		t.Fatalf("ожидался no-op, получили: %v", dnsVerbsCmds(plan))
 	}
 }
@@ -107,7 +107,7 @@ ip route 0.0.0.0/0 ISP`
 // 853) — не порождает лишний верб.
 func TestDNSUpstreamsPlan_Drift(t *testing.T) {
 	rc := "ip name-server 8.8.8.8\ndns-proxy tls upstream 1.1.1.1\n"
-	plan := DNSUpstreamsPlan(rc, upstreamsFixture())
+	plan := DNSUpstreamsPlan(rc, upstreamsFixture(), "")
 	cmds := dnsVerbsCmds(plan)
 	if len(cmds) != 2 {
 		t.Fatalf("ожидались 2 верба (dot no-port сошёлся по дефолту 853), получили %d: %v", len(cmds), cmds)
@@ -119,8 +119,8 @@ func TestDNSUpstreamsPlan_Drift(t *testing.T) {
 
 // Детерминизм: одинаковый вход → одинаковый план.
 func TestDNSUpstreamsPlan_Deterministic(t *testing.T) {
-	a := dnsVerbsCmds(DNSUpstreamsPlan("", upstreamsFixture()))
-	b := dnsVerbsCmds(DNSUpstreamsPlan("", upstreamsFixture()))
+	a := dnsVerbsCmds(DNSUpstreamsPlan("", upstreamsFixture(), ""))
+	b := dnsVerbsCmds(DNSUpstreamsPlan("", upstreamsFixture(), ""))
 	for i := range a {
 		if a[i] != b[i] {
 			t.Fatalf("план недетерминирован: %v vs %v", a, b)
@@ -169,7 +169,7 @@ func TestDNSUpstreamsUnbindScript(t *testing.T) {
 		{name: "пустой слайс — только echo", ups: []model.DNSUpstream{}, want: nil},
 	}
 	for _, c := range table {
-		script := dnsUpstreamsUnbindScript(c.ups)
+		script := dnsUpstreamsUnbindScript(c.ups, "192.0.2.1")
 		lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
 		want := append([]string{}, c.want...)
 		want = append(want, `echo "declarative dns upstreams unbound"`)
@@ -191,13 +191,13 @@ func TestDNSUpstreamsPlan_DetourBridge(t *testing.T) {
 		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel, SNI: "cloudflare-dns.com"},
 		{Server: "https://9.9.9.9/dns-query", Proto: model.DNSProtoDOH, Detour: model.DNSDetourTunnel},
 	}
-	cmds := dnsVerbsCmds(DNSUpstreamsPlan("", ups))
-	if len(cmds) != 1 || cmds[0] != "ip name-server "+model.DNSInboundAddr {
-		t.Fatalf("детур-план = %v, want ровно мост ip name-server %s", cmds, model.DNSInboundAddr)
+	cmds := dnsVerbsCmds(DNSUpstreamsPlan("", ups, "192.0.2.1"))
+	if len(cmds) != 1 || cmds[0] != "ip name-server "+model.DNSInboundAddr("192.0.2.1") {
+		t.Fatalf("детур-план = %v, want ровно мост ip name-server %s", cmds, model.DNSInboundAddr("192.0.2.1"))
 	}
 	// мост стоит — план пуст
-	rc := "ip name-server " + model.DNSInboundAddr + "\nip route 0.0.0.0/0 ISP"
-	if plan := DNSUpstreamsPlan(rc, ups); len(plan) != 0 {
+	rc := "ip name-server " + model.DNSInboundAddr("192.0.2.1") + "\nip route 0.0.0.0/0 ISP"
+	if plan := DNSUpstreamsPlan(rc, ups, "192.0.2.1"); len(plan) != 0 {
 		t.Fatalf("сошедшийся мост — ожидался no-op: %v", dnsVerbsCmds(plan))
 	}
 }
@@ -206,16 +206,16 @@ func TestDNSUpstreamsPlan_DetourBridge(t *testing.T) {
 // остаются (вычищают легаси-хвосты конфига, жившего до перехода).
 func TestDNSUpstreamsUnbindScript_Detour(t *testing.T) {
 	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel}}
-	script := dnsUpstreamsUnbindScript(ups)
-	if !strings.Contains(script, `ndmc -c 'no ip name-server `+model.DNSInboundAddr+`'`) {
+	script := dnsUpstreamsUnbindScript(ups, "192.0.2.1")
+	if !strings.Contains(script, `ndmc -c 'no ip name-server `+model.DNSInboundAddr("192.0.2.1")+`'`) {
 		t.Fatalf("unbind-скрипт не снимает мост: %q", script)
 	}
 	if !strings.Contains(script, `ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'`) {
 		t.Fatalf("unbind-скрипт потерял per-upstream no-верб: %q", script)
 	}
 	// легаси-декларация мост не снимает
-	script = dnsUpstreamsUnbindScript([]model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT}})
-	if strings.Contains(script, model.DNSInboundAddr) {
+	script = dnsUpstreamsUnbindScript([]model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT}}, "192.0.2.1")
+	if strings.Contains(script, model.DNSInboundAddr("192.0.2.1")) {
 		t.Fatalf("легаси unbind трогает мост: %q", script)
 	}
 }

@@ -102,12 +102,15 @@ func dnsDeclared(hosts map[string]string) bool {
 // не видны (они runtime-only, не декларация) — но без save переживают только
 // до ребута; destroy снимает декларацию, остальное — перезагрузка/running-config.
 // DNS-TUN (детур-режим): дополнительно снимается мост ndnproxy→dns-in
-// (`no ip name-server 127.0.0.1:<порт>`); per-upstream no-вербы остаются —
-// вычищают легаси-хвосты конфига, жившего до перехода в детур.
-func dnsUpstreamsUnbindScript(ups []model.DNSUpstream) string {
+// (`no ip name-server <host>:<порт>`, host — LAN-адрес роутера; ndm не
+// принимает loopback — см. model.DNSBridgeHost); per-upstream no-вербы
+// остаются — вычищают легаси-хвосты конфига, жившего до перехода в детур.
+// destroy best-effort: невалидный host не роняет скрипт — no-форма безопасна
+// и на адрес, которого в ndm нет.
+func dnsUpstreamsUnbindScript(ups []model.DNSUpstream, bridgeHost string) string {
 	var b strings.Builder
 	if model.DetourModeOf(ups) {
-		fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb())
+		fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb(bridgeHost))
 	}
 	for _, up := range ups {
 		fmt.Fprintf(&b, "ndmc -c '%s'\n", up.RemoveVerb())

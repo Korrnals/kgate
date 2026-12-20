@@ -842,7 +842,11 @@ echo "pins removed"`
 	// декларативные dns-апстримы (kgate-015): udp name-servers + dns-proxy
 	// tls/https — тот же структурный близнец, no-форма идемпотентна
 	if len(r.c.DNS.Upstreams) > 0 {
-		r.step("снятие декларированных dns-апстримов (dns.upstreams)", dnsUpstreamsUnbindScript(r.c.DNS.Upstreams))
+		bridgeHost, err := r.c.DNSBridgeHost()
+		if err != nil {
+			bridgeHost = strings.TrimSpace(r.c.Host) // destroy best-effort: no-форма безопасна и на «кривой» адрес
+		}
+		r.step("снятие декларированных dns-апстримов (dns.upstreams)", dnsUpstreamsUnbindScript(r.c.DNS.Upstreams, bridgeHost))
 	}
 	// декларативные привязки снимаются ДО удаления политик: ndm отказывается
 	// удалять `no ip policy`, пока на политике остаются привязки (сегментные

@@ -55,7 +55,7 @@ func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
 		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 8853, SNI: "dns.google", Priority: 1},
 		{Server: "https://dns.google/dns-query", Proto: model.DNSProtoDOH, SNI: "dns.google", Priority: 2},
 	}
-	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU)
+	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 	skel := testSkeleton(t)
 	pin := "uU0nuZNNPilLq1R3-BuOoqiSxPvDk2KqEmp6XcXoeD0="
 	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT, SPKI: pin}}
-	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU)
+	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -132,7 +132,7 @@ func bytesContains(b []byte, sub string) bool {
 // → скелет без перекодирования.
 func TestConfigGen_DNSBlock_LegacyByteForByte(t *testing.T) {
 	skel := testSkeleton(t)
-	out, err := buildTunSingBoxConfigFull(skel, nil, nil, tunMTU)
+	out, err := buildTunSingBoxConfigFull(skel, nil, nil, tunMTU, "")
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestConfigGen_DNSBlock_LegacyByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatalf("генерация base: %v", err)
 	}
-	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, nil, tunMTU)
+	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, nil, tunMTU, "")
 	if err != nil {
 		t.Fatalf("генерация full: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestConfigGen_DNSBlock_NoHealthyFailCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("генерация base: %v", err)
 	}
-	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, []model.DNSUpstream{}, tunMTU)
+	full, err := buildTunSingBoxConfigFull(skel, []tunSegmentInput{seg}, []model.DNSUpstream{}, tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация full: %v", err)
 	}

@@ -64,7 +64,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
 	// последний живой блок продолжает работать).
 	dnsUps := d.healthyDNSUpstreams()
-	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU)
+	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
+	// (валидация в Config.Validate на старте демона; невалидный host здесь —
+	// fail-closed генерации: конфиг не пишется, loud-строка выше)
+	bridgeHost, err := d.cfg.DNSBridgeHost()
+	if err != nil {
+		bridgeHost = ""
+	}
+	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if err != nil {
 		logger("tun: генерация конфига не удалась: " + err.Error() + " — файл не пишу")
 		return

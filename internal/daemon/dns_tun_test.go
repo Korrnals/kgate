@@ -66,11 +66,12 @@ func detourUps() []model.DNSUpstream {
 	}
 }
 
-// Золотая форма detour-режима: dns-in direct-inbound на 127.0.0.1:5354,
+// Золотая форма detour-режима: dns-in direct-inbound на адресе роутера
+// (testBridgeHost:5354 — ndm не принимает loopback в вербе моста),
 // hijack-правило первым, tls/https-серверы с detour=route.final скелета,
 // кэш-ключи блока, pin в поле 1.14.4, doh — host IP без path-мусора.
 func TestConfigGen_DNSTun_Golden(t *testing.T) {
-	out, err := buildTunSingBoxConfigFull(testSkeleton(t), nil, detourUps(), tunMTU)
+	out, err := buildTunSingBoxConfigFull(testSkeleton(t), nil, detourUps(), tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -94,8 +95,8 @@ func TestConfigGen_DNSTun_Golden(t *testing.T) {
 	if nDNSIn != 1 || dnsIn == nil {
 		t.Fatalf("dns-in inbound: %d штук (want ровно 1)", nDNSIn)
 	}
-	if dnsIn.Type != "direct" || dnsIn.Listen != "127.0.0.1" || dnsIn.ListenPort != model.DNSInboundPort {
-		t.Fatalf("dns-in форма: %+v (want direct/127.0.0.1/%d)", dnsIn, model.DNSInboundPort)
+	if dnsIn.Type != "direct" || dnsIn.Listen != testBridgeHost || dnsIn.ListenPort != model.DNSInboundPort {
+		t.Fatalf("dns-in форма: %+v (want direct/%s/%d)", dnsIn, testBridgeHost, model.DNSInboundPort)
 	}
 
 	// (б) hijack-правило: СТРОГО первым (назначение 127.0.0.1 ловит
@@ -170,7 +171,7 @@ func TestConfigGen_DNSTun_Golden(t *testing.T) {
 // списка — direct (per-upstream семантика, не режимный переключатель).
 func TestConfigGen_DNSTun_MixedDetour(t *testing.T) {
 	ups := append(detourUps(), model.DNSUpstream{Server: "77.88.8.8", Proto: model.DNSProtoUDP})
-	out, err := buildTunSingBoxConfigFull(testSkeleton(t), nil, ups, tunMTU)
+	out, err := buildTunSingBoxConfigFull(testSkeleton(t), nil, ups, tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -192,11 +193,11 @@ func TestConfigGen_DNSTun_MixedDetour(t *testing.T) {
 // hijack, серверы) на том же входе — байт-в-байт тот же генерат.
 func TestConfigGen_DNSTun_Idempotent(t *testing.T) {
 	skel := testSkeleton(t)
-	out1, err := buildTunSingBoxConfigFull(skel, nil, detourUps(), tunMTU)
+	out1, err := buildTunSingBoxConfigFull(skel, nil, detourUps(), tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация 1: %v", err)
 	}
-	out2, err := buildTunSingBoxConfigFull(out1, nil, detourUps(), tunMTU)
+	out2, err := buildTunSingBoxConfigFull(out1, nil, detourUps(), tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация из генерата: %v", err)
 	}
@@ -210,7 +211,7 @@ func TestConfigGen_DNSTun_Idempotent(t *testing.T) {
 func TestConfigGen_DNSTun_LegacyUntouched(t *testing.T) {
 	skel := testSkeleton(t)
 	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT, SPKI: testSPKIPin()}}
-	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU)
+	out, err := buildTunSingBoxConfigFull(skel, nil, ups, tunMTU, testBridgeHost)
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
@@ -267,7 +268,7 @@ func TestDNSRemediationDetour_BridgeOnly(t *testing.T) {
 	})
 	m.round()
 	got := ndm.show()
-	if !strings.Contains(got, "ip name-server "+model.DNSInboundAddr) {
+	if !strings.Contains(got, "ip name-server "+model.DNSInboundAddr(testBridgeHost)) {
 		t.Fatalf("мост не поставлен: %q (verbs %v)", got, ndm.verbs)
 	}
 	if strings.Contains(got, "dns-proxy") {
@@ -287,7 +288,7 @@ func TestDNSRemediationDetour_CleansLegacySurface(t *testing.T) {
 	})
 	m.round()
 	got := ndm.show()
-	if strings.Count(got, "ip name-server") != 1 || !strings.Contains(got, "ip name-server "+model.DNSInboundAddr) {
+	if strings.Count(got, "ip name-server") != 1 || !strings.Contains(got, "ip name-server "+model.DNSInboundAddr(testBridgeHost)) {
 		t.Fatalf("после детур-remediation ndnproxy-поверхность ≠ мост: %q", got)
 	}
 	if strings.Contains(got, "40500") || strings.Contains(got, "dns-proxy") {
@@ -297,7 +298,7 @@ func TestDNSRemediationDetour_CleansLegacySurface(t *testing.T) {
 
 // Идемпотентность: сошедшееся (ровно мост) — следующий раунд без вербов.
 func TestDNSRemediationDetour_Idempotent(t *testing.T) {
-	ndm := newHealthNDM("ip name-server " + model.DNSInboundAddr + "\n")
+	ndm := newHealthNDM("ip name-server " + model.DNSInboundAddr(testBridgeHost) + "\n")
 	m := newTestMonitor(t, detourUps(), ndm, func(model.DNSUpstream, time.Duration) (time.Duration, error) {
 		return 15 * time.Millisecond, nil
 	})
@@ -322,7 +323,7 @@ func TestDNSRemediationDetour_ShowUnavailable(t *testing.T) {
 
 // Detour-проба идёт в цепь dns-in (заявленный путь), легаси — напрямую.
 func TestDNSProbeDetour_ChainTarget(t *testing.T) {
-	cfg := &model.Config{DNS: model.DNS{Upstreams: detourUps()}}
+	cfg := &model.Config{Host: testBridgeHost, DNS: model.DNS{Upstreams: detourUps()}}
 	var probed []string
 	m := newDNSHealthMonitor(cfg, func(string) string { return "" }, func(string) {})
 	m.probeFn = func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) {
@@ -335,10 +336,11 @@ func TestDNSProbeDetour_ChainTarget(t *testing.T) {
 	if len(probed) != 2 {
 		t.Fatalf("проб Detour-апстримов: %d (want 2)", len(probed))
 	}
-	// прод-seam монитора: detour-апстрим пробуется на 127.0.0.1:<dns-in>
-	// (проверяем прод-realisацию напрямую: probeUpstream не для detour)
+	// прод-seam монитора: detour-апстрим пробуется на <host>:<dns-in>
+	// (проверяем прод-realisацию напрямую: probeUpstream не для detour;
+	// TEST-NET-адрес не маршрутизируется — probe гарантированно падает)
 	up := model.DNSUpstream{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel}
 	if _, err := newDNSHealthMonitor(cfg, func(string) string { return "" }, func(string) {}).probeFn(up, time.Second); err == nil {
-		t.Fatal("проба detour-апстрима в прод-seam должна идти на 127.0.0.1:<dns-in> (в тесте нет слушателя — ожидается ошибка)")
+		t.Fatal("проба detour-апстрима в прод-seam должна идти на <host>:<dns-in> (в тесте нет слушателя — ожидается ошибка)")
 	}
 }
