@@ -835,11 +835,17 @@ func statusTestDaemon(t *testing.T) *Daemon {
 	cfg.DNS.AAAA = "deny"
 	cfg.Daemon.RelayListen = "127.0.0.1:1" // ничего не слушает — dial отказывается мгновенно
 	d := New(cfg)
-	d.ndmcFn = func(string) string { return "state: up\n" }
+	// pins/debugRaw идут через ndm-seam (слайс ndm-budget: класс «ndmc внутри
+	// sh» из status() убран — wedged core больше не вешает пробы и не копит
+	// pipe-fd на каждый опрос)
+	d.ndmcFn = func(verb string) string {
+		if verb == "show ip route" {
+			return "10.0.0.0/32 dev eth3\n77.88.8.8/32 via 176.109.101.1 ISP\n1.2.3.4/32 via 176.109.101.1 ISP\n"
+		}
+		return "state: up\n" // show interface Proxy0 → proxy0/debug
+	}
 	d.shFn = func(script string) string {
 		switch {
-		case strings.HasPrefix(script, `echo "pins:`):
-			return "pins: 2"
 		case strings.HasPrefix(script, `echo "dns rules:`):
 			return "dns rules: 3"
 		case strings.HasPrefix(script, `grep "open files"`):
@@ -847,7 +853,7 @@ func statusTestDaemon(t *testing.T) *Daemon {
 		case strings.HasPrefix(script, `cat /proc/uptime`):
 			return "1337.42 4321.00"
 		}
-		return "Proxy0: state is down, media: Ethernet" // debugRaw
+		return ""
 	}
 	d.clashModeFn = func() string { return "rule" }
 	return d
@@ -870,10 +876,12 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	got := statusJSON(t, d)
 
 	// реконструкция ДО-slice вывода: те же легаси-поля и замыкающая "}"
+	// (debug теперь из ndm-seam — тот же рендер show interface Proxy0, что у
+	// proxy0; pins — grep счётчиком по ndm-рендеру show ip route)
 	legacy := `{"version":"` + build.Version + `","singbox":"DEAD","relay":"DEAD",` +
 		`"fd_limit":"open files            8192","proxy0":"state: up","stack":"proxy0",` +
 		`"pins":"pins: 2","dns_rules":"dns rules: 3","aaaa":"deny (filter DEAD)","mode":"rule",` +
-		`"uptime":"1337.42s","debug":"raw=\"Proxy0: state is down, media: Ethernet\""}`
+		`"uptime":"1337.42s","debug":"raw=\"state: up\""}`
 	if !strings.HasSuffix(legacy, "}") {
 		t.Fatal("broken fixture")
 	}

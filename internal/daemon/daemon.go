@@ -7,6 +7,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"syscall"
 	"time"
@@ -56,6 +58,11 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
+	// ndmBr — budget/circuit-breaker на ndm-вызовы (ndm_budget.go): budget
+	// на окно тика + backoff при недоступности core (поле 20.12: клин
+	// превращался в stall тика ~2.7 мин, wedged sh-спавны копили pipe-fd).
+	// Нулевое значение = passthrough (демоны без New() — тесты — не режутся).
+	ndmBr ndmBreaker
 	// сеамы проб status() (kgate-010; nil = прод-реализация, паттерн ndm()):
 	// тестам нужен детерминированный Status без shell/dial/clash-опроса.
 	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
@@ -196,6 +203,7 @@ func iptablesApplyFailed(out string) bool {
 func New(cfg *model.Config) *Daemon {
 	daemonTZ = cfg.Daemon.LogTZ
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}}
+	d.ndmBr = ndmBreaker{armed: true, left: ndmBudgetPerTick, nowFn: time.Now}
 	d.ndmcFn = d.ndmc                  // тесты подменяют ndmcFn/resolveFn фейками
 	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
 	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
@@ -206,12 +214,23 @@ func New(cfg *model.Config) *Daemon {
 	return d
 }
 
-// ndm — вызов ndm CLI через seam (в проде это d.ndmc, тесты подменяют ndmcFn).
+// ndm — вызов ndm CLI через seam (в проде это d.ndmc, тесты подменяют
+// ndmcFn). Перед спавном — дверь breaker'а (ndm_budget.go): budget окна тика
+// + backoff при недоступности core; зарезанный вызов возвращает ERR-sentinel
+// (ndmcFailed/ndmExecFailed совместимы), реальный спавн не выполняется —
+// wedged core больше не будит stall тика и не копит exec-спавны.
 func (d *Daemon) ndm(cmd string) string {
-	if d.ndmcFn != nil {
-		return d.ndmcFn(cmd)
+	if sentinel, blocked := d.ndmBr.gate(); blocked {
+		return sentinel
 	}
-	return d.ndmc(cmd)
+	var out string
+	if d.ndmcFn != nil {
+		out = d.ndmcFn(cmd)
+	} else {
+		out = d.ndmc(cmd)
+	}
+	d.ndmBr.observe(out)
+	return out
 }
 
 // shp — shell-проба status() через seam (в проде sh(); nil = прод, чтобы
@@ -265,14 +284,86 @@ func (d *Daemon) warnPlaceholders(logger func(string)) {
 
 // ---- shell wrappers ----
 
+// shTimeout — потолок одного sh()-вызова. Прежний sh() висел навсегда на
+// wedged ndm core внутри скрипта (пробы status() с вложенным /bin/ndmc):
+// каждый вешавшийся вызов держал pipe-концы и HTTP-конн до смерти дерева —
+// exec-спавны дали 8420 pipe-fd в fd-таблице демона (поле 20.12, зонд
+// 21.12). Потолок роняет вызов в ERR-поверхность, вызывающий освобождается
+// детерминированно.
+var shTimeout = 35 * time.Second
+
+// shWrapSuffix — хвост обёртки тела скрипта. Обязателен: sh (dash) EXEC-
+// оптимизирует последнюю простую команду — одно-командный скрипт («ps w»)
+// замещает sh тем же pid, cmdline перестаёт быть «/bin/sh -c …», и
+// валидация журнала сирот (sh_ledger.go: точная атрибуция по cmdline+hash)
+// отказала бы каждому такому дереву. Хвост — builtins (exec-opt исключён)
+// с СОХРАНЕНИЕМ exit-статуса тела ($_rc): без него обёртка маскировала бы
+// ненулевой exit оригинала (check-гейт sing-box, iptables ERR-поверхности).
+const shWrapSuffix = "\n_rc=$?\nexit $_rc"
+
+// shWrapScript — тело, которое реально исполняется и попадает в журнал
+// (hash атрибуции считается над этой же строкой — консистентность).
+func shWrapScript(script string) string {
+	return script + shWrapSuffix
+}
+
+// sh — shell-вызов с таймаутом и детерминированной зачисткой дерева.
+// Ребёнок живёт в СВОЕЙ процесс-группе (Setsid): на таймауте групповой
+// SIGKILL добивает и sh, и вложенный ndmc (прямой Kill добил бы только sh,
+// а чтение пайпа висело бы дальше — вложенный ndmc держал бы write-конец).
+// Похоронный агент дожидается в фоне завершения (EOF пайпов → Wait → репа →
+// закрытие пайп-fd) — при True-D-state вложенном процессе (ядро держит
+// процесс до выхода из системного вызова) пайпы освобождаются в момент
+// смерти дерева; вызывающий и его конн freed в любом случае. Сироты после
+// смерти САМОГО демона подчищает старт-свип по журналу (sh_ledger.go,
+// требование TL-гейта: Pdeathsig+trap недостоверны — шелл-трап не срабатывает
+// под ожиданием wedged-внука в подстановке).
 func sh(script string) string {
-	cmd := exec.Command("/bin/sh", "-c", script)
+	body := shWrapScript(script)
+	cmd := exec.Command("/bin/sh", "-c", body)
 	cmd.Env = daemonEnv()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Sprintf("ERR(%v): ", err) + strings.TrimSpace(string(out))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	// pid — atomic: его пишет спавн-горутина (после Start), читают обе ветви
+	// select'а; прямой доступ cmd.Process из ветвей = data race.
+	var pid atomic.Int64
+	done := make(chan string, 1)
+	go func() {
+		if err := cmd.Start(); err != nil {
+			done <- fmt.Sprintf("ERR(%v): ", err)
+			return
+		}
+		pid.Store(int64(cmd.Process.Pid))
+		shLedgerAdd(int(pid.Load()), body) // журнал сирот-рестарта (sh_ledger.go)
+		waitErr := cmd.Wait()              // Wait дожидается и копий пайпов (EOF → закрытие)
+		if waitErr != nil {
+			done <- fmt.Sprintf("ERR(%v): ", waitErr) + strings.TrimSpace(buf.String())
+			return
+		}
+		done <- strings.TrimSpace(buf.String())
+	}()
+	select {
+	case out := <-done:
+		if p := pid.Load(); p != 0 {
+			shLedgerRemove(int(p))
+		}
+		return out
+	case <-time.After(shTimeout):
+		if p := pid.Load(); p != 0 {
+			_ = syscall.Kill(-int(p), syscall.SIGKILL) // вся группа: sh + вложенный ndmc
+			go func() {
+				<-done // похоронный агент: репа + закрытие пайп-fd + снятие записи журнала
+				shLedgerRemove(int(p))
+			}()
+		}
+		head := firstLine(script)
+		if len(head) > 200 {
+			head = head[:200]
+		}
+		return fmt.Sprintf("ERR(sh timeout %v): %s", shTimeout, head)
 	}
-	return strings.TrimSpace(string(out))
 }
 
 // daemonTZ — таймзона логов демона (yaml daemon.log_tz). Пусто = системная;
@@ -1400,7 +1491,17 @@ type Status struct {
 }
 
 func (d *Daemon) status() Status {
-	pin := d.shp(`echo "pins: $(/bin/ndmc -c "show ip route" | grep -cE "/32 .*ISP")"`)
+	// pins/debugRaw — через ndm-seam, НЕ через sh с вложенным /bin/ndmc:
+	// wedged core вешал CombinedOutput навсегда (у sh() таймаута не было) и
+	// копил pipe-fd на каждый status-опрос — полевой механизм пайп-утечки
+	// 20.12 (8420 pipe у пика). ndm-seam = PTY-потолок 30s + breaker
+	// (sentinel в µs при открытом окне). Отказ ndm — громкая err-поверхность
+	// в статусе (честнее прежнего «pins: 0», маскировавшего клин нулём).
+	routeRender := d.ndm("show ip route")
+	pin := "pins: err: " + firstLine(routeRender)
+	if !ndmExecFailed(routeRender) {
+		pin = fmt.Sprintf("pins: %d", countISPPins(routeRender))
+	}
 	// счётчик dpt:53 — универсальный для обеих форм цепочки (deny-форма
 	// REDIRECT'ит на локальный фильтр, direct-форма DNAT'ит на
 	// динамический dnsRedirectIP()); grep по upstream-IP/цели давал бы 0
@@ -1408,7 +1509,7 @@ func (d *Daemon) status() Status {
 	dns := d.shp(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -c "dpt:53")"`)
 	fd := d.shp(`grep "open files" /proc/$(pidof sing-box)/limits`)
 	up := d.shp(`cat /proc/uptime`)
-	debugRaw := d.shp(`/bin/ndmc -c "show interface Proxy0" 2>&1 | head -c 200`)
+	debugRaw := truncateRender(strings.TrimSpace(d.ndm("show interface Proxy0")), 200)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
 		aaaaMode = "deny (filter " + boolStr(d.dnsFilterLoad().alive()) + ")"
@@ -1461,6 +1562,34 @@ func (d *Daemon) dnsStatusField() string {
 		return "unmanaged"
 	}
 	return d.dnsH.statusString()
+}
+
+// pinsISPRe — прежний grep -cE "/32 .*ISP" пробы pins: строки ISP-пинов в
+// живом рендере show ip route.
+var pinsISPRe = regexp.MustCompile(`/32 .*ISP`)
+
+// countISPPins — эквивалент прежнего `grep -cE "/32 .*ISP"` построчно
+// (проба pins статуса; вызов из ndm-рендера, см. status()).
+func countISPPins(render string) int {
+	n := 0
+	for _, ln := range strings.Split(render, "\n") {
+		if pinsISPRe.MatchString(ln) {
+			n++
+		}
+	}
+	return n
+}
+
+// truncateRender — прежний `head -c 200` пробы debugRaw: обрезка ПО БАЙТАМ
+// с границей руны (не рвать многобайтовый символ серединой).
+func truncateRender(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // healthyDNSUpstreams — здоровые апстримы для генератора sing-box (nil =
@@ -1594,6 +1723,9 @@ func (d *Daemon) Run() error {
 
 	// once at startup: clear foreign processes and take ownership of the stack
 	d.mgr.killAll()
+	// сироты sh-деревьев прошлого процесса (рестарт посреди wedged вызова):
+	// валидированный групповой kill по журналу — ДО первого тика (sh_ledger.go)
+	shLedgerSweep(logger)
 	d.warnPlaceholders(logger)
 	logger("supervisor: принял стек (sing-box)")
 	// DNS health monitor (kgate-015) стартует ДО tunTick: первый раунд идёт в
@@ -1772,6 +1904,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	if d.stopping.Load() {
 		return // сигнал завершения получен: тик мутаций больше не делает
 	}
+	d.ndmBr.rearmTick() // новое окно бюджета ndm-вызовов (ndm_budget.go)
 	for _, l := range d.mgr.ensure() {
 		logger("supervisor: " + l)
 	}
