@@ -120,7 +120,7 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #     #   sni: cloudflare-dns.com
 #     #   on: eth3
 #   #
-#   # --- DNS-TUN (детур-режим, detour: tunnel; 1.17.4) -------------------------
+#   # --- DNS-TUN (детур-режим, detour: tunnel; 1.18.0) -------------------------
 #   # Хоть один апстрим с detour: tunnel = DNS через sing-box: LAN-мост
 #   # dns-in 127.0.0.1:5354 + hijack-dns, апстримы ходят СКВОЗЬ ТУННЕЛЬ
 #   # (прямой DNS провайдер давит). detour-апстрим обязан нести IP-литерал

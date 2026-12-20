@@ -145,7 +145,7 @@ ndm-commands.sh, а послемодемный DNS определяет посл
 Полные внутренние инварианты и truth-table вербов —
 `internal/daemon/dnshealth.go` и `internal/model/config.go` (kgate-015).
 
-## DNS-TUN: апстримы через туннель (`detour`, 1.17.4)
+## DNS-TUN: апстримы через туннель (`detour`, 1.18.0)
 
 Тикет 0a756639, дизайн B (ратифицирован TL по ресёрчу sing-box v1.14.4).
 Хоть один апстрим с `detour: tunnel` включает детур-режим: DNS-запросы LAN
