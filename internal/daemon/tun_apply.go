@@ -66,28 +66,42 @@ func (d *Daemon) tunTick(logger func(string)) {
 	dnsUps := d.healthyDNSUpstreams()
 	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
 	// (валидация в Config.Validate на старте демона; невалидный host здесь —
-	// fail-closed генерации: конфиг не пишется, loud-строка выше)
+	// fail-closed генерации: конфиг не пишется). Причина НЕ глотается: ветка
+	// недостижима при текущем Validate, но при будущем config-reload станет
+	// живой — log-once per состояние, восстановление молчит (каскад
+	// DevWave-20.12: контракт loud-строки, молча-обобщённый отказ запрещён).
 	bridgeHost, err := d.cfg.DNSBridgeHost()
 	if err != nil {
+		d.ksWarnOnce(logger, "bridge-host", "tun: адрес моста ndnproxy→dns-in не разрешён из декларации: "+err.Error())
 		bridgeHost = ""
+	} else {
+		d.ksClearWarn("bridge-host")
 	}
-	gen, err := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
-	if err != nil {
-		logger("tun: генерация конфига не удалась: " + err.Error() + " — файл не пишу")
-		return
-	}
-	if !bytes.Equal(gen, cur) {
-		// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
-		// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
-		// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
-		// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
-		genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
-		if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
-			d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
-		} else {
-			// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
-			// перезакладка цепочек (гейт G2) обязательна каждый тик
-			d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
+	// Отказ генерации (в т.ч. дисковая нога verifyRuleSets, eb5fe082) НЕ уводит
+	// тик мимо обслуживания kill-цепочек и sysctl: они от генерации не зависят,
+	// инвариант шапки файла — перезакладка КАЖДЫЙ тик (каскад DevWave-20.12:
+	// прежний early-return оставлял strict-kill-switch дрейфовать всё окно
+	// отказа — ndm снёс цепочки, трафик шёл мимо kill-switch). Шум — log-once
+	// per состояние (персистентная пропажа .srs не штормит строкой каждые ~15с;
+	// соседи стоят на ksWarnOnce).
+	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
+	if gerr != nil {
+		d.ksWarnOnce(logger, "genfail", "tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
+	} else {
+		d.ksClearWarn("genfail")
+		if !bytes.Equal(gen, cur) {
+			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
+			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
+			// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
+			// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
+			genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
+			if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
+				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
+			} else {
+				// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
+				// перезакладка цепочек (гейт G2) обязательна каждый тик
+				d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
+			}
 		}
 	}
 	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена

@@ -200,6 +200,90 @@ func TestTunTick_ChainsRelaidDespiteCheckReject(t *testing.T) {
 	}
 }
 
+// ---- каскад DevWave-20.12: отказ генерации не уводит тик мимо
+// обслуживания kill-цепочек/sysctl (инвариант шапки tun_apply.go); шум
+// отказа — log-once per состояние; причина невалидного bridgeHost не глотается ----
+
+func TestTunTick_GenFailStillMaintainsChains(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, logs, scripts := tunTickDriver(t, cfgFile)
+	// отказ генерации — дисковая нога verifyRuleSets (eb5fe082): .srs пропали
+	ruleSetDiskProbe = func(string) (int64, error) { return 0, os.ErrNotExist }
+	t.Cleanup(func() { ruleSetDiskProbe = prodRuleSetDiskProbe })
+
+	d.tunTick(logs.add)
+	if !logs.has("генерация конфига не удалась") {
+		t.Fatalf("нет громкого лога отказа генерации: %v", logs.lines)
+	}
+	for _, s := range *scripts {
+		if strings.Contains(s, "check -c") {
+			t.Errorf("генерация отказала — check-пробы быть не должно: %s", s)
+		}
+	}
+	ks := 0
+	for _, s := range *scripts {
+		if strings.Contains(s, "-N KILLSWITCH4") || strings.Contains(s, "-N KILLSWITCH6") {
+			ks++
+		}
+	}
+	if ks != 2 {
+		t.Fatalf("при отказе генерации перезаложено kill-скриптов: %d, хочу 2 (цепочки независимы от генерации — каждый тик)", ks)
+	}
+	if onDisk, err := os.ReadFile(cfgFile); err != nil || string(onDisk) != string(skel) {
+		t.Error("отказ генерации должен оставить живой конфиг байт-в-байт")
+	}
+	// log-once: персистентная пропажа .srs не штормит строкой каждый тик
+	d.tunTick(logs.add)
+	if c := logs.count("генерация конфига не удалась"); c != 1 {
+		t.Fatalf("genfail-строк %d, хочу 1 (log-once per состояние): %v", c, logs.lines)
+	}
+	// .srs вернулись: warn пере-вооружается (восстановление молчит), конфиг пересобран
+	ruleSetDiskProbe = prodRuleSetDiskProbe
+	d.tunTick(logs.add)
+	if c := logs.count("генерация конфига не удалась"); c != 1 {
+		t.Fatalf("после восстановления строк отказа %d, хочу по-прежнему 1: %v", c, logs.lines)
+	}
+	checks := 0
+	for _, s := range *scripts {
+		if strings.Contains(s, "check -c") {
+			checks++
+		}
+	}
+	if checks != 1 {
+		t.Fatalf("после восстановления check-проб: %d, хочу 1 (конфиг пересобран)", checks)
+	}
+}
+
+func TestTunTick_BridgeHostWarnOnce(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, logs, _ := tunTickDriver(t, cfgFile)
+	d.cfg.Host = "127.0.0.1" // loopback: ndm отвергает класс целиком (error[22544486])
+	d.tunTick(logs.add)
+	if !logs.has("не разрешён из декларации") || !logs.has("loopback") {
+		t.Fatalf("причина невалидного bridgeHost обязана попадать в лог тика: %v", logs.lines)
+	}
+	d.tunTick(logs.add)
+	if c := logs.count("не разрешён из декларации"); c != 1 {
+		t.Fatalf("bridge-host warn не log-once per состояние (%d): %v", c, logs.lines)
+	}
+}
+
 // ---- R6 + P1-3: маркер KGATE_FAIL пойман → громкий log-once + re-apply ----
 
 // fakeIPTables — минимальная эмуляция iptables/sh для тик-драйвера: цепочки
