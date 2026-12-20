@@ -72,10 +72,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// DevWave-20.12: контракт loud-строки, молча-обобщённый отказ запрещён).
 	bridgeHost, err := d.cfg.DNSBridgeHost()
 	if err != nil {
-		d.ksWarnOnce(logger, "bridge-host", "tun: адрес моста ndnproxy→dns-in не разрешён из декларации: "+err.Error())
+		// ключ = класс причины (микро-волна-2 п.5): смена ПРИЧИНЫ внутри
+		// эпизода (оператор правил host) обязана логироваться заново, повтор
+		// той же — молчит
+		d.ksWarnOnce(logger, "bridge-host:"+firstLine(err.Error()),
+			"tun: адрес моста ndnproxy→dns-in не разрешён из декларации: "+err.Error())
 		bridgeHost = ""
 	} else {
-		d.ksClearWarn("bridge-host")
+		d.ksClearWarnPrefix("bridge-host")
 	}
 	// Отказ генерации (в т.ч. дисковая нога verifyRuleSets, eb5fe082) НЕ уводит
 	// тик мимо обслуживания kill-цепочек и sysctl: они от генерации не зависят,
@@ -86,9 +90,13 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// соседи стоят на ksWarnOnce).
 	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if gerr != nil {
-		d.ksWarnOnce(logger, "genfail", "tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
+		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
+		// (пропажа .srs, мусор в живом конфиге, коллизия подсетей…) — смена
+		// причины внутри эпизода логируется заново, повтор той же молчит
+		d.ksWarnOnce(logger, "genfail:"+firstLine(gerr.Error()),
+			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
-		d.ksClearWarn("genfail")
+		d.ksClearWarnPrefix("genfail")
 		if !bytes.Equal(gen, cur) {
 			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
 			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
@@ -98,10 +106,18 @@ func (d *Daemon) tunTick(logger func(string)) {
 			if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {
+				// дефер разрешён применением: dns-блок уезжает в составе полной
+				// перегенерации — повторный dns-only дефер снова громкий (микро-
+				// волна-2 п.7: ключ прежде не очищался вовсе)
+				d.ksClearWarn("dns-defer")
 				// check-отказ НЕ блокирует цепочки ниже: конфиг и цепочки независимы,
 				// перезакладка цепочек (гейт G2) обязательна каждый тик
 				d.applyGeneratedConfig(gen, logger) // write .new → sing-box check → swap → restart
 			}
+		} else {
+			// конфиг сошёлся (dns-блок доехал, напр. внешним деплоем) — дефер
+			// разрешён: ключ жив ровно пока дефер не разрешён
+			d.ksClearWarn("dns-defer")
 		}
 	}
 	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
@@ -237,7 +253,10 @@ func (d *Daemon) killInput(logger func(string), disc routeDiscovery) ksKill {
 
 // ksWarnOnce / ksClearWarn — log-once per состояние (паттерн pinWarned /
 // routeEngine.warnOnce): аномалия discovery kill-слоя шумит один раз,
-// восстановление молчит.
+// восстановление молчит. Ключ может нести КЛАСС ПРИЧИНЫ («genfail:<первая
+// строка>», «bridge-host:<…>», микро-волна-2 п.5): смена причины внутри
+// эпизода логируется заново, повтор той же молчит — очистка таких семейств
+// префиксом (ksClearWarnPrefix), симметрично форме ключа.
 func (d *Daemon) ksWarnOnce(logger func(string), key, msg string) {
 	if d.ksKillWarned == nil {
 		d.ksKillWarned = map[string]bool{}
@@ -251,6 +270,17 @@ func (d *Daemon) ksWarnOnce(logger func(string), key, msg string) {
 
 func (d *Daemon) ksClearWarn(key string) {
 	delete(d.ksKillWarned, key)
+}
+
+// ksClearWarnPrefix — очистка всего семейства cause-class-ключей (симметрия
+// к ключам «prefix:<причина>» из ksWarnOnce): успех гасит ВСЕ причины сразу,
+// не только последнюю — иначе смена причины A→B→успех→A ушла бы молча.
+func (d *Daemon) ksClearWarnPrefix(prefix string) {
+	for k := range d.ksKillWarned {
+		if strings.HasPrefix(k, prefix+":") {
+			delete(d.ksKillWarned, k)
+		}
+	}
 }
 
 // applyGeneratedConfig — валидация и атомарная подмена конфига + рестарт

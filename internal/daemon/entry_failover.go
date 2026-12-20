@@ -463,6 +463,31 @@ func (d *Daemon) entryProbeEndpointList() []string {
 	return d.clashEndpoints()
 }
 
+// probeDelayURL — ОБЩИЙ билдер target-URL delay-пробы clash API для обоих
+// домов проб (entryProbe и subscribeProbe — механика одна, каскад волна-2
+// P2: subscribeProbe собирала путь без экранирования). Форма:
+// {ep}/proxies/{PathEscape(tag)}/delay?timeout=N&url=gstatic-204.
+// Барьер dot-сегментов fail-closed: PathEscape НЕ экранирует точки («.» и
+// «..» — unreserved), и Go-клиент шлёт путь ненормализованным — нормализующий
+// посредник резолвит /proxies/../delay → /delay (чужой роут). Экранированный
+// тег образует чистый dot-сегмент только когда сам тег — «..»/«.» (слэши и
+// «../» ВНУТРИ тега уходят в %2F, т.е. остаются ВНУТРИ одного URL-сегмента —
+// безопасно и отправляется). Такой тег — локальный infra-отказ без
+// HTTP-вызова; возвращает ("" , причина).
+func probeDelayURL(ep, tag string) (string, string) {
+	esc := url.PathEscape(tag)
+	if esc == ".." || esc == "." {
+		return "", "probe: тег outbound " + truncateForLog(tag) +
+			" — dot-сегмент пути, проба не отправляется (fail-closed)"
+	}
+	return ep + "/proxies/" + esc + "/delay?timeout=" +
+		fmt.Sprint(entryProbeQueryTimeoutMS) + "&" + probeURLQueryEscaped, ""
+}
+
+// probeURLQueryEscaped — цель delay-теста (generate 204 через outbound);
+// переведена за билдером (микро-волна-2: одна форма URL для обоих домов проб).
+const probeURLQueryEscaped = "url=" + "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+
 // entryProbe — одна проба текущего входа через clash API:
 // GET {base}/proxies/hy2-out/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204.
 // Базы перебираются из entryProbeEndpointList(): первым пробуется
@@ -527,8 +552,11 @@ func (d *Daemon) entryProbe() (entryProbeVerdict, string) {
 		tag = entryProbeOutbound
 	}
 	for _, ep := range order {
-		target := ep + "/proxies/" + url.PathEscape(tag) + "/delay?timeout=" +
-			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + url.QueryEscape("http://www.gstatic.com/generate_204")
+		target, barrier := probeDelayURL(ep, tag)
+		if barrier != "" {
+			// dot-сегментный тег — не отправляем вовсе (probeDelayURL)
+			return entryProbeInfra, barrier
+		}
 		status, b, err := get(target, timeout)
 		if err != nil {
 			lastErr = err
@@ -644,6 +672,11 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			fo.effTag = entryProbeOutbound
 			fo.clearWarn("remap")
 			fo.clearWarn("blocked")
+			// remap-ring пере-вооружается вместе с remap (микро-волна-2 п.6:
+			// совет был log-once НА ЖИЗНЬ ПРОЦЕССА — второй ремап-эпизод после
+			// возврата канона уходил без advisory; семантика выровнена с
+			// blocked/remap: log-once per эпизод)
+			fo.clearWarn("remap-ring")
 			d.setFoNote("")
 			return ob.Server, true
 		}
