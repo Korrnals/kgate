@@ -19,6 +19,12 @@ import (
 // каскад-2 требует пин на dot/doh-плечах remediation.
 func testSPKIPin() string { return "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
 
+// testBridgeHost — LAN-адрес роутера для фикстур моста ndnproxy→dns-in
+// (RFC 5737 TEST-NET-1: не маршрутизируется — прод-пробы тестов не бьют в
+// живой роутер). ndm не принимает loopback в ip name-server — модель
+// DNSBridgeHost, поэтому фикстуры не 127.x.
+const testBridgeHost = "192.0.2.1"
+
 // healthNDM — фейковый ndm: running-config как набор строк + журнал вербов с
 // реальным применением (add/no-формы мутируют текст). reject — ручной
 // отказо-предикат (syntax-класс/транзиент).
@@ -103,7 +109,7 @@ func removeLine(lines *[]string, canon string) {
 // латентность), ndn 10ms, фейковый ndm.
 func newTestMonitor(t *testing.T, ups []model.DNSUpstream, ndm *healthNDM, probe func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error)) *dnsHealthMonitor {
 	t.Helper()
-	cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
+	cfg := &model.Config{Host: testBridgeHost, DNS: model.DNS{Upstreams: ups}}
 	m := newDNSHealthMonitor(cfg, func(cmd string) string {
 		if strings.Contains(cmd, "show running-config") {
 			return ndm.show()

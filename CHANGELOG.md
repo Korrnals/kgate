@@ -6,6 +6,29 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **ndm отвергал верб LAN-DNS моста DNS-TUN — непинованные домены LAN падали
+  с Temporary failure** (P0 DevWave-20.12). Эмиссия `ip name-server
+  127.0.0.1:5354` упиралась в класс-отказ ndm: Dns::Manager не принимает
+  ЛЮБОЙ loopback-адрес (127.0.0.0/8) в `ip name-server`
+  (ERR exit 122, `error[22544486]: invalid IP address` — поле-пробы 20.12:
+  `1.2.3.4:1253` и `192.168.1.1:5354` принимаются, `127.0.0.1[:port]` и
+  `127.0.0.2[:port]` — нет; порт-форма `<IP>:<port>` при этом документирована
+  и рендерится в running-config байт-в-байт). Мост переехал на LAN-адрес
+  роутера из декларации `host:`: ndm-верб `ip name-server <host>:5354`,
+  sing-box dns-in слушает на том же адресе (один источник истины —
+  `Config.DNSBridgeHost()`; валидация IPv4-литерала без loopback/0.0.0.0 в
+  `Config.Validate` — fail-loud на старте демона и в deploy-стадии),
+  прод-пробы цепи detour — на том же адресе. Замена loopback-bind расширяет
+  порт 5354 на LAN-интерфейс (равнозначно ndnproxy-пути; WAN не биндится).
+  Без iptables: ndm верб переживает апдейты, drift-реконсилиация и
+  replace-before-remove сохранены. Поражённые поверхности: `model.DNSInbound*
+  (вербы/ID — параметризованы host)`, `configgen.addDNSInbound` (listen),
+  `dnshealth` (проба + remediateDetourLocked + FAIL-LOUD-строка),
+  `deploy` (план моста + unbind-скрипт); контракт-тесты обновлены
+  (TEST-NET-1 фикстуры — прод-пробы тестов не бьют в живой роутер).
+
 ## [1.18.1] - 2026-12-20
 
 ### Changed

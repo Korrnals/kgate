@@ -111,7 +111,7 @@ type tunSegmentInput struct {
 // декларация tun.mtu (≤0 = дефолт tunMTU). Без сегментов матрицы (легаси) —
 // skel байт-в-байт, без перекодирования JSON.
 func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput, mtu int) ([]byte, error) {
-	return buildTunSingBoxConfigFull(skel, segs, nil, mtu)
+	return buildTunSingBoxConfigFull(skel, segs, nil, mtu, "")
 }
 
 // buildTunSingBoxConfigFull — генерация с dns-блоком из здоровых апстримов
@@ -120,11 +120,15 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput, mtu int) ([]byte
 //   - секция задана, но здоровых нет — fail-current: старый (последний
 //     живой) dns-блок продолжает работать, пустой блок никому не помогает.
 //
+// bridgeHost — валидированный адрес моста ndnproxy→dns-in (Config.DNSBridgeHost):
+// bind dns-in и ndm-верб моста живут на одном адресе (ndm отвергает loopback —
+// модель/model.DNSBridgeHost). Обязателен в детур-режиме (fail-closed).
+//
 // COMПРОМИСС СПЕЦЫ (kgate-015 п. 3): sing-box dns обновляется ТОЛЬКО в
 // составе полной перегенерации (apply/tunTick-дрейф матрицы/DHCP); отдельного
 // рестарта движка ради DNS-здоровья нет — 3с-штраф рестарта хуже несвежего
 // dns-блока (решение о применении — tunTick, см. tun_apply.go).
-func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int) ([]byte, error) {
+func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int, bridgeHost string) ([]byte, error) {
 	if len(segs) == 0 && len(dnsUps) == 0 {
 		return skel, nil // легаси-гарантия: вывод байт-в-байт как сегодня
 	}
@@ -183,7 +187,9 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 		cfg["route"] = route
 	}
 	if len(dnsUps) > 0 {
-		rebuildDNSBlock(cfg, dnsUps, tunnelTag)
+		if err := rebuildDNSBlock(cfg, dnsUps, tunnelTag, bridgeHost); err != nil {
+			return nil, err
+		}
 	}
 
 	out, err := json.MarshalIndent(cfg, "", "  ")
@@ -254,7 +260,10 @@ func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 // independent_cache (1.14: семантический конфликт с общим optimistic-кэшем).
 // Легаси (все detour="") — байт-в-байт прежняя merge-семантика: kgate
 // владеет ТОЛЬКО servers+final, прочие ключи скелета сохраняются.
-func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag string) {
+// rebuildDNSBlock — dns-блок sing-box из декларации (kgate-015 п. 3).
+// bridgeHost — адрес моста ndnproxy→dns-in; обязателен при detour-апстримах
+// (fail-closed: пустой адрес = отказ генерации до записи конфига).
+func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag string, bridgeHost string) error {
 	rank := map[string]int{model.DNSProtoDOT: 0, model.DNSProtoDOH: 1, model.DNSProtoUDP: 2}
 	ordered := model.OrderedUpstreams(ups)
 	sort.SliceStable(ordered, func(i, j int) bool { return rank[ordered[i].Proto] < rank[ordered[j].Proto] })
@@ -301,11 +310,14 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag stri
 	dns["servers"] = servers
 	dns["final"] = final
 	if model.DetourModeOf(ups) {
+		if bridgeHost == "" {
+			return fmt.Errorf("dns.detour: пуст адрес моста ndnproxy→dns-in (Config.DNSBridgeHost) — генерация отклонена (fail-closed)")
+		}
 		dns["cache_capacity"] = dnsCacheCapacity
 		dns["optimistic"] = true
 		dns["strategy"] = dnsStrategy
 		delete(dns, "independent_cache") // deprecated 1.14 — в генерённый конфиг не тащим (ресёрч v1.14.4)
-		addDNSInbound(cfg)
+		addDNSInbound(cfg, bridgeHost)
 		addHijackDNSRule(cfg)
 	}
 	cfg["dns"] = dns
@@ -319,6 +331,7 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag stri
 			route["default_domain_resolver"] = map[string]any{"server": final}
 		}
 	}
+	return nil
 }
 
 // dnsDetourOf — detour dns-сервера: tunnel → туннельный outbound скелета
@@ -330,10 +343,12 @@ func dnsDetourOf(up model.DNSUpstream, tunnelTag string) string {
 	return directOutbound
 }
 
-// addDNSInbound — LAN-мост: direct-inbound dns-in на loopback. Идемпотентно:
-// артефакт прошлого прогона (tag dns-in) вычищается, свежий — хвостом
-// (mirage rebuildInbounds). Скелет без inbounds — секция создаётся.
-func addDNSInbound(cfg map[string]any) {
+// addDNSInbound — LAN-мост: direct-inbound dns-in на адресе роутера (host —
+// LAN-адрес из декларации; ndm-верб моста указывает туда же — см.
+// model.DNSBridgeHost). Идемпотентно: артефакт прошлого прогона (tag dns-in)
+// вычищается, свежий — хвостом (mirage rebuildInbounds). Скелет без inbounds —
+// секция создаётся.
+func addDNSInbound(cfg map[string]any, host string) {
 	ins, _ := cfg["inbounds"].([]any)
 	out := make([]any, 0, len(ins)+1)
 	for _, in := range ins {
@@ -346,7 +361,7 @@ func addDNSInbound(cfg map[string]any) {
 	cfg["inbounds"] = append(out, map[string]any{
 		"type":        "direct",
 		"tag":         dnsInboundTag,
-		"listen":      model.DNSInboundListen,
+		"listen":      host,
 		"listen_port": model.DNSInboundPort,
 	})
 }

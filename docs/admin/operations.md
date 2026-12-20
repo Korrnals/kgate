@@ -191,14 +191,18 @@ CLI-подъём его не создаёт (для чисто-CLI объект�
 
 ## 🧭 DNS-TUN (детур-режим, `detour: tunnel`, 1.18.0)
 
-LAN-DNS при детур-апстримах: ndnproxy → sing-box `dns-in` (127.0.0.1:5354,
-hijack-dns) → туннель → DoT/DoH-апстрим. Полное описание —
+LAN-DNS при детур-апстримах: ndnproxy → sing-box `dns-in` (<host>:5354,
+host — LAN-адрес роутера из `host:`; hijack-dns) → туннель → DoT/DoH-апстрим.
+Форма моста `ip name-server <host>:5354`: ndm отвергает loopback
+(127.0.0.0/8) в `ip name-server` (error[22544486]) — только LAN-литерал.
+Полное описание —
 [dns.md](dns.md#dns-tun-апстримы-через-туннель-detour-1174).
 
 | 🔴 Симптом | 🟡 Причина | 🟢 Действие |
 |---|---|---|
 | Непинованные домены таймаутят, пиновые работают | детур-цепь мертва (туннель или апстрим); sing-box в dead-случае МОЛЧИТ (таймаут у клиентов, не SERVFAIL) | `kgate status` → поле `dns` (`dead/degraded`); `kgate logs` — пробы цепи `dns-health: …`; туннель жив? (`kgate verify`) |
-| DNS умер после deploy детур-варианта | ndnproxy смотрит не на мост | `ndmc -c "show running-config"` → ровно одна запись `ip name-server 127.0.0.1:5354`; легаси-записи (в т.ч. `127.0.0.1:40500`) снимет монитор следующими раундами или руками `ndmc -c 'no ip name-server …'` |
+| DNS умер после deploy детур-варианта | ndnproxy смотрит не на мост | `ndmc -c "show running-config"` → ровно одна запись `ip name-server <host>:5354` (host из `host:` декларации); легаси-записи (в т.ч. `127.0.0.1:40500`) снимет монитор следующими раундами или руками `ndmc -c 'no ip name-server …'` |
+| Верб моста отклонён ndm (`invalid IP address`, exit 122) | host декларации — loopback/hostname | выставить `host:` = IPv4-литерал LAN-адреса роутера → deploy; валидация `Config.Validate` ловит до деплоя |
 | Конфиг не применяется (dns-блок) | sing-box check отверг генерат (fail-closed — живой конфиг не тронут) | `sing-box check -c /opt/etc/sing-box/config.json`; частая причина — домен в `server` detour-апстрима (валидатор пропускает только IP-литералы) |
 | Вернуть legacy-DNS | — | убрать `detour: tunnel` → deploy; монитор снимет мост и вернёт ndm-вербы ([dns.md § Как вернуть legacy](dns.md)) |
 

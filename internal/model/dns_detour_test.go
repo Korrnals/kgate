@@ -5,6 +5,7 @@ package model
 // DetourMode/DetourModeOf, вербы моста ndnproxy→dns-in.
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -61,12 +62,17 @@ func TestDNSDetourMode(t *testing.T) {
 	}
 }
 
-// Мост ndnproxy→dns-in: ID в форме парсера running-config, add/remove —
-// взаимная no-форма (тот же контракт truth table, что у AddVerb/RemoveVerb).
+// testBridgeHost — LAN-адрес роутера для фикстур моста (RFC 5737 TEST-NET-1:
+// гарантированно не маршрутизируется — прод-пробы тестов не бьют в живой роутер).
+const testBridgeHost = "192.0.2.1"
+
+// Мост ndnproxy→dns-in: ID в форме парсера running-config (`ip name-server
+// <host>:<port>` рендерится байт-в-байт — поле 20.12), add/remove — взаимная
+// no-форма (тот же контракт truth table, что у AddVerb/RemoveVerb).
 func TestDNSInboundBridge(t *testing.T) {
-	id := DNSInboundID()
-	if id != "udp:"+DNSInboundAddr {
-		t.Fatalf("DNSInboundID = %q, want udp:%s", id, DNSInboundAddr)
+	id := DNSInboundID(testBridgeHost)
+	if id != "udp:"+testBridgeHost+":"+strconv.Itoa(DNSInboundPort) {
+		t.Fatalf("DNSInboundID = %q, want udp:%s:%d", id, testBridgeHost, DNSInboundPort)
 	}
 	if DNSInboundPort < 1024 || DNSInboundPort > 65535 {
 		t.Fatalf("порт dns-in вне пользовательского диапазона: %d", DNSInboundPort)
@@ -77,10 +83,49 @@ func TestDNSInboundBridge(t *testing.T) {
 			t.Fatalf("порт dns-in %d совпал с занятым стеком (%d)", DNSInboundPort, taken)
 		}
 	}
-	if v := DNSInboundAddVerb(); v != "ip name-server "+DNSInboundAddr {
+	if v := DNSInboundAddVerb(testBridgeHost); v != "ip name-server "+testBridgeHost+":"+strconv.Itoa(DNSInboundPort) {
 		t.Fatalf("DNSInboundAddVerb = %q", v)
 	}
-	if v := DNSInboundRemoveVerb(); v != "no ip name-server "+DNSInboundAddr {
+	if v := DNSInboundRemoveVerb(testBridgeHost); v != "no ip name-server "+testBridgeHost+":"+strconv.Itoa(DNSInboundPort) {
 		t.Fatalf("DNSInboundRemoveVerb = %q (no-форма не взаимна)", v)
+	}
+}
+
+// Адрес моста = валидированный host декларации: IPv4-литерал, НЕ loopback
+// (ndm Dns::Manager error[22544486] — класс-отказ 127.0.0.0/8, P0 20.12),
+// не 0.0.0.0. Config.Validate в детур-режиме обязан отказать по тем же правилам.
+func TestDNSBridgeHostValidation(t *testing.T) {
+	cfg := &Config{Host: testBridgeHost}
+	got, err := cfg.DNSBridgeHost()
+	if err != nil || got != testBridgeHost {
+		t.Fatalf("валидный host отклонён: %q %v", got, err)
+	}
+
+	for _, bad := range []string{"", "router.local", "127.0.0.1", "127.0.0.2", "0.0.0.0", "::1", "2001:db8::1", "   "} {
+		if _, err := (&Config{Host: bad}).DNSBridgeHost(); err == nil {
+			t.Fatalf("host %q принят (ожидается отказ)", bad)
+		}
+	}
+	// loopback-отказ называет причину (диагностика P0-класса без чтения логов ndm)
+	if _, err := (&Config{Host: "127.0.0.1"}).DNSBridgeHost(); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("loopback-отказ без причины: %v", err)
+	}
+	// пробелы вокруг литерала — TrimSpace на входе: норм-форма валидна
+	got, err = (&Config{Host: " " + testBridgeHost + " "}).DNSBridgeHost()
+	if err != nil || got != testBridgeHost {
+		t.Fatalf("host с пробелами не нормализован: %q %v", got, err)
+	}
+
+	// Config.Validate: детур-режим требует валидный bridge-host; легаси — нет
+	detour := []DNSUpstream{{Server: "1.1.1.1", Proto: DNSProtoDOT, Detour: DNSDetourTunnel}}
+	legacy := []DNSUpstream{{Server: "1.1.1.1", Proto: DNSProtoDOT}}
+	if err := (&Config{Host: "127.0.0.1", DNS: DNS{Upstreams: detour}}).Validate(); err == nil {
+		t.Fatal("Config.Validate пропустил детур-декларацию с loopback-хостом")
+	}
+	if err := (&Config{Host: testBridgeHost, DNS: DNS{Upstreams: detour}}).Validate(); err != nil {
+		t.Fatalf("Config.Validate отклонил валидный детур-сетап: %v", err)
+	}
+	if err := (&Config{DNS: DNS{Upstreams: legacy}}).Validate(); err != nil {
+		t.Fatalf("легаси-декларация не должна требовать bridge-host: %v", err)
 	}
 }

@@ -66,24 +66,27 @@ func parseUpstreamIDs(runCfg string) []string {
 // Порядок — приоритет desc + порядок декларации (model.OrderedUpstreams):
 // детерминированный план = честный diff в консоли.
 //
+// bridgeHost — адрес моста ndnproxy→dns-in (Config.DNSBridgeHost); обязателен
+// в детур-режиме (ndm отвергает loopback-класс — см. model.DNSBridgeHost).
+//
 // DNS-TUN (детур-режим, тикет 0a756639): апстримы в ndm НЕ ставятся (их
 // поверхность — dns-блок sing-box), plan = единственный верб-мост
 // ndnproxy→dns-in; снятие легаси-записей — runtime remediation демона
 // (dnshealth.remediateDetourLocked), destroy — unbind-скрипт.
-func DNSUpstreamsPlan(runCfg string, ups []model.DNSUpstream) []dnsVerb {
+func DNSUpstreamsPlan(runCfg string, ups []model.DNSUpstream, bridgeHost string) []dnsVerb {
 	var plan []dnsVerb
 	current := map[string]bool{}
 	for _, id := range parseUpstreamIDs(runCfg) {
 		current[id] = true
 	}
 	if model.DetourModeOf(ups) {
-		bridge := model.DNSInboundID()
+		bridge := model.DNSInboundID(bridgeHost)
 		if current[bridge] {
 			return nil // мост стоит — сходится
 		}
 		return []dnsVerb{{
 			label: "dns-мост ndnproxy → sing-box dns-in (" + bridge + ")",
-			cmd:   model.DNSInboundAddVerb(),
+			cmd:   model.DNSInboundAddVerb(bridgeHost),
 		}}
 	}
 	for _, up := range model.OrderedUpstreams(ups) {
@@ -115,13 +118,23 @@ func (r *Runner) DNSUpstreams() {
 			r.mark(true), len(r.c.DNS.Upstreams))
 		return
 	}
+	// адрес моста: обязателен в детур-режиме (fail-loud ДО чтения ndm —
+	// невалидный host это класс-ошибка декларации, не поле)
+	bridgeHost := ""
+	if model.DetourModeOf(r.c.DNS.Upstreams) {
+		h, err := r.c.DNSBridgeHost()
+		if err != nil {
+			r.fatal("конфиг dns: " + err.Error())
+		}
+		bridgeHost = h
+	}
 	out, ok := r.readState(`ndmc -c "show running-config"`)
 	if !ok {
 		r.failures++
 		fmt.Printf("  %s чтение живого состояния (show running-config): не удалось за 3 попытки — транспорт или ndmc перегружены\n", r.mark(false))
 		return
 	}
-	plan := DNSUpstreamsPlan(policy.StripANSI(out), r.c.DNS.Upstreams)
+	plan := DNSUpstreamsPlan(policy.StripANSI(out), r.c.DNS.Upstreams, bridgeHost)
 	if len(plan) == 0 {
 		fmt.Printf("  %s состояние сходится — ndmc-записей не было (no-op, flash не тронут)\n", r.mark(true))
 		return
