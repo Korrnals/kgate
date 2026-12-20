@@ -8,6 +8,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **CLI-путь отчёта passthrough выровнен с каноном микро-раунда-10 (apply
+  подписки — третий прод-потребитель PassthroughResult)**: Kept-строка
+  экранирована %q (log-spoofing-гигиена; была строка из strings.Join),
+  kgate-owned теги с телом живого конфига БЕЗ изменений сведены в одну
+  агрегатную строку «заменены штатно, тело живого без изменений» —
+  per-tag «ручная правка потеряна» кричал на каждом apply и для рутинных
+  штатных замен (кри-волф канала потери); построчная «потеря» осталась
+  только для различающихся тел (SkippedChanged). Формулировки
+  detour/member-строк выровнены с эталонными поверхностями
+  (deploy.Files, daemon refresh). CopyOnlyNotice на CLI-пути структурно
+  недостижима (скелет examples/etc/sing-box/config.json несёт только
+  owned-константы outbounds, MergeLive несёт freshTags) — зафиксировано
+  комментом в printPassthroughReport (main.go:171); пин формы отчёта —
+  stdout-захват TestPrintPassthroughReport_Form.
 - **каскад волна-12b — микро-раунд-10, финальный пин-слайс (докс-правда
   идемпотента, кри-волф канала потери, громкий CopyOnly, пины отчёта,
   состава и цитат)**: гарантия passthrough (requirements.md:54,

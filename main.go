@@ -149,6 +149,43 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// printPassthroughReport — отчёт passthrough CLI-пути subscribe apply
+// (deployCmd RunE, alias apply): третий прод-потребитель PassthroughResult
+// наряду с deploy.Files и daemon refresh-циклом («каждый факт сноса/потери
+// громко»), форма микро-раунда-10 — эталоны internal/daemon/subscribe_refresh.go
+// и internal/deploy/deploy.go Files. Kept — одной строкой с %q
+// (log-spoofing-гигиена, не %s-join); SkippedUnchanged (kgate-owned тег
+// с глубоко идентичным телом — штатная замена, правке нечего терять) —
+// одна агрегатная строка, per-tag «потеря» только для SkippedChanged
+// (кри-волф канала потери, мр-10 W12b-sec); Detours/Members — per-tag %q.
+//
+// CopyOnlyNotice на этом пути НЕ печатается — и не должна: CLI идёт через
+// subscribe.MergeLive, передающий freshTags (теги свежего фида) в
+// passthroughLive; merged = скелет (examples/etc/sing-box/config.json —
+// outbounds только owned-константы hy2-out/direct) + узлы фида (freshTags)
+// + extras из live (seen) — каждый тег mergedByTag ∈ owned ∪ seen ∪ fresh,
+// CopyOnly структурно всегда пуст (тот же выбор, что на daemon-refresh,
+// где Notice тоже не печатается). Если скелет однажды обзаведётся
+// не-owned outbound-тегом — добавить печать notice здесь и пин на
+// subscribe-слое.
+func printPassthroughReport(res subscribe.PassthroughResult) {
+	if len(res.Kept) > 0 {
+		fmt.Printf("passthrough: операторские аутбаунды сохранены (%d): %q\n", len(res.Kept), res.Kept)
+	}
+	if len(res.SkippedUnchanged) > 0 {
+		fmt.Printf("passthrough: kgate-owned аутбаунды заменены штатно, тело живого без изменений (%d): %q\n", len(res.SkippedUnchanged), res.SkippedUnchanged)
+	}
+	for _, tg := range res.SkippedChanged() {
+		fmt.Printf("WARN: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", tg)
+	}
+	for _, tg := range res.Detours {
+		fmt.Printf("WARN: у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверьте конфиг\n", tg)
+	}
+	for _, tg := range res.Members {
+		fmt.Printf("WARN: у операторского аутбаунда %q почищен member-список (умершие члены убраны) — проверьте конфиг\n", tg)
+	}
+}
+
 // configCmd is the `kgate config` group: create/view/path/edit.
 func configCmd() *cobra.Command {
 	cfg := &cobra.Command{
@@ -695,18 +732,7 @@ Read-only диагностика: показывает, что реально в
 		if err != nil {
 			return err
 		}
-		if len(res.Kept) > 0 {
-			fmt.Printf("passthrough: операторские аутбаунды сохранены (%d): %s\n", len(res.Kept), strings.Join(res.Kept, ", "))
-		}
-		for _, tg := range res.Detours {
-			fmt.Printf("WARN: у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверь конфиг\n", tg)
-		}
-		for _, tg := range res.Members {
-			fmt.Printf("WARN: у операторского %q почищен member-список (умершие члены убраны) — проверь конфиг\n", tg)
-		}
-		for _, tg := range res.Skipped {
-			fmt.Printf("WARN: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", tg)
-		}
+		printPassthroughReport(res)
 		tags := make([]string, len(nodes))
 		for i, n := range nodes {
 			tags[i] = n.Tag
