@@ -622,6 +622,7 @@ func TestStripANSI_ECMA48_Grammar(t *testing.T) {
 		{"colon subparams (truecolor)", "\x1b[38:2:1:2:3mdata", "data"},
 		{"colon subparams 256", "\x1b[38:5:196mx", "x"},
 		{"private prefix (DA1 query)", "\x1b[>cq", "q"},
+		{"private prefix + intermediate (DECSCUSR >2 q)", "\x1b[>2 qx", "x"}, // микро-раунд-8 W10-QA
 		{"intermediate byte (DECSCUSR)", "\x1b[2 qx", "x"},
 		{"intermediate bang (DECALN)", "\x1b[!px", "x"},
 		{"Fe single (save cursor)", "a\x1b7b", "ab"},
@@ -629,6 +630,7 @@ func TestStripANSI_ECMA48_Grammar(t *testing.T) {
 		{"Fe single (index/ri)", "a\x1bD\x1bMb", "ab"},
 		{"Fe single (keypad app)", "a\x1b=\x1b>b", "ab"},
 		{"DCS with ST", "a\x1bP1.2\x1b\\b", "ab"},
+		{"DCS with BEL terminator", "a\x1bP1.2\x07b", "ab"}, // микро-раунд-8 W10-QA: BEL-нога строки DCS/SOS/PM/APC
 		{"SOS/PM/APC forms", "a\x1bXs\x1b\\b\x1b^p\x1b\\c", "abc"},
 		{"unterminated OSC swallows tail (fail-closed)", "\x1b]0;evil-title-tail", ""},
 		{"unterminated DCS stops at next ESC", "a\x1bPpayload\x1b[Kb", "ab"},
