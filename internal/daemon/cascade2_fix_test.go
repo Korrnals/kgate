@@ -159,7 +159,7 @@ func TestRebuildDNSBlock_MergeSemantics(t *testing.T) {
 		},
 	}
 	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoUDP, Priority: 1}}
-	rebuildDNSBlock(cfg, ups)
+	rebuildDNSBlock(cfg, ups, "hy2-out")
 
 	dns, ok := cfg["dns"].(map[string]any)
 	if !ok {
@@ -182,7 +182,7 @@ func TestRebuildDNSBlock_MergeSemantics(t *testing.T) {
 	}
 	// map-форма ddr обновляется на месте (прежде работало — регресс-контроль)
 	route["default_domain_resolver"] = map[string]any{"server": "stale", "strategy": "prefer_ipv4"}
-	rebuildDNSBlock(cfg, ups)
+	rebuildDNSBlock(cfg, ups, "hy2-out")
 	ddr = route["default_domain_resolver"].(map[string]any)
 	if ddr["server"] != "kgate-up-0" || ddr["strategy"] != "prefer_ipv4" {
 		t.Fatalf("map-форма ddr: server=%v strategy=%v", ddr["server"], ddr["strategy"])

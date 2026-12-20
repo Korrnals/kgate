@@ -145,6 +145,7 @@ type dnsHealthMonitor struct {
 	probeInterval time.Duration       // период раунда (dns.health.probe_interval, resolved)
 	probeTimeout  time.Duration
 	degradedMs    int
+	detourMode    bool // DNS-TUN: проба detour-апстримов через цепь dns-in; ndm-поверхность = запись-мост
 
 	mu        sync.Mutex
 	st        map[string]*upstreamState // по up.ID()
@@ -174,13 +175,24 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 		probeInterval: interval,
 		probeTimeout:  timeout,
 		degradedMs:    degradedMs,
+		detourMode:    cfg.DNS.DetourMode(),
 		st:            map[string]*upstreamState{},
 		manageBad:     map[string]bool{},
 		warned:        map[string]bool{},
 		stopCh:        make(chan struct{}),
 		logger:        logger,
 	}
-	m.probeFn = probeUpstream
+	m.probeFn = func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) {
+		if up.Detour == model.DNSDetourTunnel {
+			// DNS-TUN: проба по ЗАЯВЛЕННОМУ пути — цепь dns-in → detour
+			// (туннель) → апстрим (тикет 0a756639). Прямой пробы detour-серверу
+			// нет: заявленный путь — туннель (прямой в ТСПУ мёртв — детур ради
+			// того и заводится); silent-timeout sing-box при dead-цепи =
+			// честный провал пробы за таймаут.
+			return dnsprobe.ProbeUDP(model.DNSInboundAddr, timeout)
+		}
+		return probeUpstream(up, timeout)
+	}
 	m.ndnFn = func(timeout time.Duration) (time.Duration, error) {
 		return dnsprobe.ProbeUDP("127.0.0.1:53", timeout)
 	}
@@ -372,6 +384,10 @@ func ndmSyntaxRejected(out string) bool {
 // remediateLocked — идемпотентная remediation (spec п. 2d, инварианты в
 // шапке файла). Вызывается под m.mu в конце раунда.
 func (m *dnsHealthMonitor) remediateLocked() {
+	if m.detourMode {
+		m.remediateDetourLocked()
+		return
+	}
 	healthy := m.healthyListLocked()
 	if len(healthy) == 0 {
 		// ЖЕЛЕЗНЫЙ ИНВАРИАНТ: ВСЕ нездоровы → ничего не удалять
@@ -522,6 +538,92 @@ func containsID(ids []string, id string) bool {
 		}
 	}
 	return false
+}
+
+// remediateDetourLocked — ndm-поверхность DNS-TUN (тикет 0a756639): ровно
+// ОДНА запись-мост ndnproxy→dns-in (`ip name-server 127.0.0.1:DNSInboundPort`).
+// Апстримы в ndm в этом режиме НЕ живут — их поверхность есть dns-блок
+// sing-box (configgen): dot/doh-вербы и spki-логика не применяются вовсе.
+// Инварианты шапки файла сохраняются: replace-before-remove (мост ставится и
+// подтверждается ndmc-результатом ДО первого снятия), снятие всего
+// недекларированного (kgate владеет всей поверхностью ndnproxy-апстримов при
+// непустой dns.upstreams — легаси-записи уходят при переходе в детур,
+// включая ndm-side бридж 40500/40501), show-отказ → отложено, verify-сходимость.
+func (m *dnsHealthMonitor) remediateDetourLocked() {
+	runCfg := m.showFn()
+	if ndmExecFailed(runCfg) || strings.TrimSpace(runCfg) == "" {
+		m.warnOnce("show", "show running-config недоступен ("+firstLine(runCfg)+") — remediation отложена (fail-current)")
+		return
+	}
+	m.clearWarn("show")
+
+	bridge := model.DNSInboundID()
+	current := parseDNSUpstreamIDs(runCfg)
+	if len(current) == 1 && current[0] == bridge {
+		m.clearWarn("drift")
+		m.clearWarn("defer")
+		m.clearWarn("verify")
+		return // сходится — ndm не тронут (идемпотентность)
+	}
+
+	var removes []string
+	bridgePresent := containsID(current, bridge)
+	if !bridgePresent {
+		m.warnOnce("drift", "remediation: дрейф running-config с декларацией (детур) — +мост "+bridge+" / −"+strconv.Itoa(len(current)))
+		out := m.verbFn(model.DNSInboundAddVerb())
+		switch {
+		case ndmSyntaxRejected(out):
+			m.manageBad[model.DNSProtoUDP] = true
+			m.warnOnce("syntax:"+model.DNSProtoUDP, "FAIL-LOUD: ndm отклонил верб моста (syntax-класс): "+model.DNSInboundAddVerb()+" → "+firstLine(out)+" — повтор на следующем раунде")
+			return // моста нет — снятия отложены (replace-before-remove)
+		case ndmcFailed(out):
+			m.warnOnce("verb:"+bridge, "верб моста не подтверждён ("+firstLine(out)+") — снятия отложены (replace-before-remove; пустой ndnproxy-список смертелен)")
+			return
+		default:
+			delete(m.manageBad, model.DNSProtoUDP)
+			m.clearWarn("syntax:" + model.DNSProtoUDP)
+			m.logger("dns-health: + " + bridge)
+			bridgePresent = true
+		}
+	}
+	if bridgePresent {
+		for _, id := range current {
+			if id != bridge {
+				removes = append(removes, id)
+			}
+		}
+	}
+	// снятия: мост подтверждён — пост-состояние всегда ⊇ {мост} ≠ ∅
+	for _, id := range removes {
+		out := m.verbFn(removeVerbFor(id))
+		if ndmSyntaxRejected(out) || ndmcFailed(out) {
+			if ndmSyntaxRejected(out) {
+				m.manageBad[protoOfID(id)] = true
+				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия (syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out))
+			} else {
+				m.warnOnce("rm:"+id, "верб снятия "+id+" не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
+			}
+			continue
+		}
+		m.logger("dns-health: − " + id)
+	}
+
+	// verify: перечитываем running-config — сходимость обязательна (целевое
+	// состояние: ровно мост), иначе повтор на следующем раунде.
+	if out2 := m.showFn(); !ndmExecFailed(out2) {
+		now := parseDNSUpstreamIDs(out2)
+		if !containsID(now, bridge) {
+			m.warnOnce("verify", "верификация не сошлась — в running-config нет моста "+bridge+" (повтор на следующем раунде)")
+			return
+		}
+		for _, id := range now {
+			if id != bridge {
+				m.warnOnce("verify", "верификация не сошлась — в running-config остались "+id+" (повтор на следующем раунде)")
+				return
+			}
+		}
+		m.clearWarn("verify")
+	}
 }
 
 // protoOfID — семейство канонического ID (для пометки manage unsupported).

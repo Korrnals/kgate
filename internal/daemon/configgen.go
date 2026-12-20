@@ -67,6 +67,17 @@ const (
 	// RU-класс целей: rule_set-теги скелета (ADR-0002 п.14, ось ru).
 	geositeRURuleSet = "geosite-category-ru"
 	geoipRURuleSet   = "geoip-ru"
+
+	// DNS-TUN (дизайн B, тикет 0a756639): LAN-мост sing-box DNS inbound.
+	dnsInboundTag = "dns-in"
+
+	// dnsCacheCapacity — ёмкость кэша dns-блока в детур-режиме (1.14.4:
+	// cache_capacity с 1.11.0, <1024 молча игнорируется — 4096 с запасом).
+	dnsCacheCapacity = 4096
+
+	// dnsStrategy — стратегия dns-блока в детур-режиме: ipv4_only консистентна
+	// с AAAA-фильтром (dns.aaaa: deny — v6-резолв LAN не отдаётся).
+	dnsStrategy = "ipv4_only"
 )
 
 // tunDeviceInput — резолвнутый per-узловый оверрайд (ADR-0002 п.14): MAC
@@ -172,7 +183,7 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 		cfg["route"] = route
 	}
 	if len(dnsUps) > 0 {
-		rebuildDNSBlock(cfg, dnsUps)
+		rebuildDNSBlock(cfg, dnsUps, tunnelTag)
 	}
 
 	out, err := json.MarshalIndent(cfg, "", "  ")
@@ -198,18 +209,23 @@ func singboxDNSType(proto string) string {
 }
 
 // dnsTLSBlock — tls-опции dot/doh-сервера: server_name из sni (пусто =
-// host). SPKI-пин НЕ рендерится: sing-box 1.14.4 (new dns server format)
-// отвергает certificate_public_key_pin в tls-суб-объекте dns.servers
-// (M1 field-verified 16.12 — строгий json decode); защиту даёт
-// CA-chain validation (ТСПУ не имеет валидного серта cloudflare-dns.com).
-// SPKI-пин остаётся в ndm-плече (dns-proxy tls upstream — ndm принял) и в
-// пробах (dnsprobe trust-on-pin). insecure всегда false: ПРОД-конфиг.
+// host). SPKI-пин рендерится полем `certificate_public_key_sha256`:
+// sing-box 1.14.4 НЕ имеет certificate_public_key_pin (M1 field-verified
+// 16.12 — строгий json decode отверг старое имя; по исходнику тега v1.14.4
+// поле с 1.12 носит имя sha256), семантика trust-on-pin совпадает с
+// dnsprobe.spkiVerifier байт-в-байт: InsecureSkipVerify + VerifyPeerCertificate
+// = sha256(SPKI листового сертификата) — ровно значение, что валидирует
+// model.spkiRE. Пин применим в обоих режимах (у sing-box CA-цепочка ТСПУ
+// тоже не валидна). insecure всегда false: ПРОД-конфиг.
 func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 	sn := up.SNI
 	if sn == "" {
 		sn = host
 	}
 	tls := map[string]any{"enabled": true, "insecure": false, "server_name": sn}
+	if up.SPKI != "" {
+		tls["certificate_public_key_sha256"] = up.SPKI
+	}
 	return tls
 }
 
@@ -224,7 +240,20 @@ func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 // отверг бы конфиг). Если точная схема dns-серверов tls/https движком не
 // принята — applyGeneratedConfig fail-closed: check отвергает .new, живой
 // конфиг не тронут (M1 подтверждает форму).
-func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
+//
+// DNS-TUN (дизайн B, тикет 0a756639): апстрим с detour=tunnel рендерится с
+// detour=tunnelTag (запросы идут через туннельный outbound — Dial Fields);
+// при хоть одном detour-апстриме включается LAN-мост: direct-inbound dns-in
+// (127.0.0.1:DNSInboundPort) + route-правило hijack-dns (правило ОБЯЗАТЕЛЬНО
+// и СТРОГО ПЕРВЫМ: dns-in источником имеет ndnproxy 127.0.0.1, а catch-all
+// ip_is_private→direct матчит назначение 127.0.0.1 — без опережающего
+// hijack DNS-соединение ушло бы direct-ом в самого себя), плюс ключи
+// cache_capacity/optimistic/strategy (serve-stale переживает смерть
+// апстрима до 3d, ошибки апстрима не кэшируются) и вычистка deprecated
+// independent_cache (1.14: семантический конфликт с общим optimistic-кэшем).
+// Легаси (все detour="") — байт-в-байт прежняя merge-семантика: kgate
+// владеет ТОЛЬКО servers+final, прочие ключи скелета сохраняются.
+func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag string) {
 	rank := map[string]int{model.DNSProtoDOT: 0, model.DNSProtoDOH: 1, model.DNSProtoUDP: 2}
 	ordered := model.OrderedUpstreams(ups)
 	sort.SliceStable(ordered, func(i, j int) bool { return rank[ordered[i].Proto] < rank[ordered[j].Proto] })
@@ -232,7 +261,7 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
 	var final string
 	for i, up := range ordered {
 		tag := fmt.Sprintf("kgate-up-%d", i)
-		entry := map[string]any{"type": singboxDNSType(up.Proto), "tag": tag, "detour": directOutbound}
+		entry := map[string]any{"type": singboxDNSType(up.Proto), "tag": tag, "detour": dnsDetourOf(up, tunnelTag)}
 		switch up.Proto {
 		case model.DNSProtoDOT:
 			entry["server"] = up.Server
@@ -264,15 +293,20 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
 			final = tag
 		}
 	}
-	// merge-семантика (каскад-2): kgate владеет ТОЛЬКО servers+final — прочие
-	// ключи секции dns скелета/подписки (cache, independent_cache, …)
-	// сохраняются. Прежняя форма стирала секцию целиком под два ключа.
 	dns, _ := cfg["dns"].(map[string]any)
 	if dns == nil {
 		dns = map[string]any{}
 	}
 	dns["servers"] = servers
 	dns["final"] = final
+	if model.DetourModeOf(ups) {
+		dns["cache_capacity"] = dnsCacheCapacity
+		dns["optimistic"] = true
+		dns["strategy"] = dnsStrategy
+		delete(dns, "independent_cache") // deprecated 1.14 — в генерённый конфиг не тащим (ресёрч v1.14.4)
+		addDNSInbound(cfg)
+		addHijackDNSRule(cfg)
+	}
 	cfg["dns"] = dns
 	if route, ok := cfg["route"].(map[string]any); ok {
 		switch ddr := route["default_domain_resolver"].(type) {
@@ -284,6 +318,76 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream) {
 			route["default_domain_resolver"] = map[string]any{"server": final}
 		}
 	}
+}
+
+// dnsDetourOf — detour dns-сервера: tunnel → туннельный outbound скелета
+// (route.final: hy2-out / sub-proxy), иначе direct (легаси-поведение).
+func dnsDetourOf(up model.DNSUpstream, tunnelTag string) string {
+	if up.Detour == model.DNSDetourTunnel {
+		return tunnelTag
+	}
+	return directOutbound
+}
+
+// addDNSInbound — LAN-мост: direct-inbound dns-in на loopback. Идемпотентно:
+// артефакт прошлого прогона (tag dns-in) вычищается, свежий — хвостом
+// (mirage rebuildInbounds). Скелет без inbounds — секция создаётся.
+func addDNSInbound(cfg map[string]any) {
+	ins, _ := cfg["inbounds"].([]any)
+	out := make([]any, 0, len(ins)+1)
+	for _, in := range ins {
+		m, _ := in.(map[string]any)
+		if tag, _ := m["tag"].(string); tag == dnsInboundTag {
+			continue
+		}
+		out = append(out, in)
+	}
+	cfg["inbounds"] = append(out, map[string]any{
+		"type":        "direct",
+		"tag":         dnsInboundTag,
+		"listen":      model.DNSInboundListen,
+		"listen_port": model.DNSInboundPort,
+	})
+}
+
+// addHijackDNSRule — route-правило hijack-dns для dns-in, СТРОГО ПЕРВЫМ
+// (см. rebuildDNSBlock: назначение 127.0.0.1 ловится catch-all
+// ip_is_private→direct — опережение обязательно). Идемпотентно: прошлый
+// артефакт (правило с inbound dns-in) вычищается. Скелет без route/rules —
+// секции создаются.
+func addHijackDNSRule(cfg map[string]any) {
+	route, _ := cfg["route"].(map[string]any)
+	if route == nil {
+		route = map[string]any{}
+	}
+	rules, _ := route["rules"].([]any)
+	cleaned := make([]any, 0, len(rules)+1)
+	for _, r := range rules {
+		m, _ := r.(map[string]any)
+		if ruleTouchesInbound(m, dnsInboundTag) {
+			continue
+		}
+		cleaned = append(cleaned, r)
+	}
+	route["rules"] = append([]any{map[string]any{"inbound": dnsInboundTag, "action": "hijack-dns"}}, cleaned...)
+	cfg["route"] = route
+}
+
+// ruleTouchesInbound — правило адресует инбаунд (sing-box 1.14: inbound —
+// Listable[string]; генерённый артефакт — строка, список читается
+// оборонительно для чужих конфигов).
+func ruleTouchesInbound(rule map[string]any, tag string) bool {
+	switch v := rule["inbound"].(type) {
+	case string:
+		return v == tag
+	case []any:
+		for _, s := range v {
+			if s, _ := s.(string); s == tag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rebuildInbounds — inbounds tun-режима: убираются redirect-in (:1081) и

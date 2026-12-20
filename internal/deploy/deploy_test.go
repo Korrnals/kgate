@@ -183,3 +183,39 @@ func TestDNSUpstreamsUnbindScript(t *testing.T) {
 		}
 	}
 }
+
+// DNS-TUN (детур-режим, тикет 0a756639): план = ровно мост ndnproxy→dns-in,
+// dot/doh/udp-вербы апстримов в ndm НЕ ставятся; сошедшийся мост — no-op.
+func TestDNSUpstreamsPlan_DetourBridge(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel, SNI: "cloudflare-dns.com"},
+		{Server: "https://9.9.9.9/dns-query", Proto: model.DNSProtoDOH, Detour: model.DNSDetourTunnel},
+	}
+	cmds := dnsVerbsCmds(DNSUpstreamsPlan("", ups))
+	if len(cmds) != 1 || cmds[0] != "ip name-server "+model.DNSInboundAddr {
+		t.Fatalf("детур-план = %v, want ровно мост ip name-server %s", cmds, model.DNSInboundAddr)
+	}
+	// мост стоит — план пуст
+	rc := "ip name-server " + model.DNSInboundAddr + "\nip route 0.0.0.0/0 ISP"
+	if plan := DNSUpstreamsPlan(rc, ups); len(plan) != 0 {
+		t.Fatalf("сошедшийся мост — ожидался no-op: %v", dnsVerbsCmds(plan))
+	}
+}
+
+// Unbind в детур-режиме: дополнительно снимается мост; per-upstream no-вербы
+// остаются (вычищают легаси-хвосты конфига, жившего до перехода).
+func TestDNSUpstreamsUnbindScript_Detour(t *testing.T) {
+	ups := []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel}}
+	script := dnsUpstreamsUnbindScript(ups)
+	if !strings.Contains(script, `ndmc -c 'no ip name-server `+model.DNSInboundAddr+`'`) {
+		t.Fatalf("unbind-скрипт не снимает мост: %q", script)
+	}
+	if !strings.Contains(script, `ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'`) {
+		t.Fatalf("unbind-скрипт потерял per-upstream no-верб: %q", script)
+	}
+	// легаси-декларация мост не снимает
+	script = dnsUpstreamsUnbindScript([]model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoDOT}})
+	if strings.Contains(script, model.DNSInboundAddr) {
+		t.Fatalf("легаси unbind трогает мост: %q", script)
+	}
+}

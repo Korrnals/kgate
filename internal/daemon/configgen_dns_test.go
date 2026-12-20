@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"kgate/internal/model"
@@ -92,10 +93,12 @@ func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
 	}
 }
 
-// SPKI-пин НЕ попадает в sing-box dns-блок: 1.14.4 (new dns server format)
-// отвергает certificate_public_key_pin в tls-суб-объекте (M1 field-verified
-// 16.12 — строгий json decode); защиту даёт CA-chain validation, пин живёт
-// в ndm-плече и пробах.
+// SPKI-пин рендерится полем `certificate_public_key_sha256` (переименован в
+// 1.12; старое имя certificate_public_key_pin в 1.14.4 НЕ существует — M1
+// field-verified 16.12, строгий json decode отверг бы конфиг целиком;
+// верифицировано по исходнику тега v1.14.4: trust-on-pin = InsecureSkipVerify
+// + VerifyPeerCertificate sha256(SPKI) — то же значение, что валидирует
+// model.spkiRE и dnsprobe.spkiVerifier).
 func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 	skel := testSkeleton(t)
 	pin := "uU0nuZNNPilLq1R3-BuOoqiSxPvDk2KqEmp6XcXoeD0="
@@ -104,6 +107,12 @@ func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("генерация: %v", err)
 	}
+	if !bytesContains(out, `"certificate_public_key_sha256": "`+pin+`"`) {
+		t.Fatalf("пин не отрендерился полем certificate_public_key_sha256:\n%s", out)
+	}
+	if bytesContains(out, "certificate_public_key_pin") {
+		t.Fatalf("старое имя certificate_public_key_pin в конфиге — 1.14.4 его отвергнет (unknown field):\n%s", out)
+	}
 	servers, _, _ := genDNSView(t, out)
 	if len(servers) != 1 || len(servers[0].TLS.SPKIPins) != 0 {
 		t.Fatalf("certificate_public_key_pin не должен рендериться (1.14.4 unknown field): %+v", servers)
@@ -111,6 +120,12 @@ func TestConfigGen_DNSBlock_SPKIPin(t *testing.T) {
 	if !servers[0].TLS.Enabled || servers[0].TLS.Insecure || servers[0].TLS.ServerName != "1.1.1.1" {
 		t.Fatalf("tls-блок потерял server_name/enabled: %+v", servers[0].TLS)
 	}
+}
+
+// bytesContains — подстрочный поиск сырых байтов рендера (json view выше не
+// несёт поле sha256 — байтовая проверка держит золотую форму).
+func bytesContains(b []byte, sub string) bool {
+	return strings.Contains(string(b), sub)
 }
 
 // Легаси байт-в-байт: nil-апстримы → вывод идентичен старому вызову; оба nil

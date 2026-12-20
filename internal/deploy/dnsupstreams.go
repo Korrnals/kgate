@@ -65,11 +65,26 @@ func parseUpstreamIDs(runCfg string) []string {
 // заменяет запись целиком — «расходящихся» форм нет, re-apply идемпотентен).
 // Порядок — приоритет desc + порядок декларации (model.OrderedUpstreams):
 // детерминированный план = честный diff в консоли.
+//
+// DNS-TUN (детур-режим, тикет 0a756639): апстримы в ndm НЕ ставятся (их
+// поверхность — dns-блок sing-box), plan = единственный верб-мост
+// ndnproxy→dns-in; снятие легаси-записей — runtime remediation демона
+// (dnshealth.remediateDetourLocked), destroy — unbind-скрипт.
 func DNSUpstreamsPlan(runCfg string, ups []model.DNSUpstream) []dnsVerb {
 	var plan []dnsVerb
 	current := map[string]bool{}
 	for _, id := range parseUpstreamIDs(runCfg) {
 		current[id] = true
+	}
+	if model.DetourModeOf(ups) {
+		bridge := model.DNSInboundID()
+		if current[bridge] {
+			return nil // мост стоит — сходится
+		}
+		return []dnsVerb{{
+			label: "dns-мост ndnproxy → sing-box dns-in (" + bridge + ")",
+			cmd:   model.DNSInboundAddVerb(),
+		}}
 	}
 	for _, up := range model.OrderedUpstreams(ups) {
 		if current[up.ID()] {
