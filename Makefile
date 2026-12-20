@@ -62,7 +62,8 @@ payload-common:
 	@cp -f examples/S99kgate examples/ndm-commands.sh build/
 	@mkdir -p build/root/opt/etc/sing-box/rulesets build/root/opt/etc/ssh build/root/opt/etc/kgate
 	@cp -f $(ETC_DIR)/sing-box/config.json build/root/opt/etc/sing-box/config.json
-	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ 2>/dev/null || true
+	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ \
+	  || { echo "FATAL: rulesets не собрались в payload (источник $(ETC_DIR)/sing-box/rulesets) — payload без .srs = молчаливая неверная маршрутизация на роутере (тикет eb5fe082)"; exit 1; }
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
 	@cp -f assets/ca-bundle.crt build/root/opt/etc/kgate/ca-bundle.crt
@@ -180,7 +181,8 @@ payload-mipsel-common:
 	# следующий `make ipk` не упаковал mipsle в aarch64-пакет (инцидент 17.12)
 	@mkdir -p build/root/opt/etc/sing-box/rulesets build/root/opt/etc/ssh
 	@cp -f $(ETC_DIR)/sing-box/config.json build/root/opt/etc/sing-box/config.json
-	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ 2>/dev/null || true
+	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ \
+	  || { echo "FATAL: rulesets не собрались в payload (источник $(ETC_DIR)/sing-box/rulesets) — payload без .srs = молчаливая неверная маршрутизация на роутере (тикет eb5fe082)"; exit 1; }
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
 	@tar -czf internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root

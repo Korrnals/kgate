@@ -109,3 +109,41 @@ func TestFilesUntarScript_CABundleGuardedCopy(t *testing.T) {
 		t.Fatalf("cp ca-bundle должен идти после mkdir -p /opt/etc/kgate")
 	}
 }
+
+// rulesets fail-loud (ночной инцидент 20.12, тикет eb5fe082): деплой обязан
+// ГРОМКО падать на любой потере .srs — молчаливая копия оставляла sing-box
+// живым с правилами, матчащими ничего (трафик молча не туда). Пиннится
+// структурой скрипта (паттерн ca-bundle-гарда): исполняется скрипт только
+// в проде, но форма — контракт.
+func TestFilesUntarScript_RuleSetsFailLoud(t *testing.T) {
+	script := filesUntarScript()
+	// 1) старая молчаливая копия запрещена байт-в-байт
+	swallowed := "cp -f root/opt/etc/sing-box/rulesets/*.srs /opt/etc/sing-box/rulesets/ 2>/dev/null"
+	if strings.Contains(script, swallowed) {
+		t.Fatalf("молчаливая копия rule_sets вернулась (2>/dev/null глотает ошибки):\n%s", script)
+	}
+	// 2) пустой payload = явный FAIL до любой копии
+	if !strings.Contains(script, "в payload нет .srs rule_sets") || !strings.Contains(script, `exit 1`) {
+		t.Fatalf("нет гейта пустого payload (FATAL + exit 1):\n%s", script)
+	}
+	// 3) каждая копия — с явной ошибкой и именем файла (переменная цикла)
+	if !strings.Contains(script, `cp -f "$f" /opt/etc/sing-box/rulesets/ || { echo "FATAL: копия rule_set не удалась: $f"; exit 1; }`) {
+		t.Fatalf("копия rule_set без явного FATAL с именем файла:\n%s", script)
+	}
+	// 4) верификация НА ДИСКЕ: существует и не пуст
+	if !strings.Contains(script, `[ -s "$d" ] || { echo "FATAL: rule_set отсутствует/пуст на диске: $d"; exit 1; }`) {
+		t.Fatalf("нет дисковой верификации (существует, >0 байт):\n%s", script)
+	}
+	// 5) байт-в-байт сверка с источником, пока /tmp/px жив (cmp; отсутствие
+	// cmp на busybox — гейт через command -v, проверка не ломает деплой)
+	if !strings.Contains(script, `cmp -s "$f" "$d" || { echo "FATAL: rule_set не совпадает с источником (битая копия): $d"; exit 1; }`) {
+		t.Fatalf("нет байт-в-байт сверки rule_set с источником:\n%s", script)
+	}
+	// 6) порядок: каталог создан ДО копий, копии ДО верификации
+	mkdirIdx := strings.Index(script, `mkdir -p /opt/etc/sing-box/rulesets`)
+	copyIdx := strings.Index(script, `cp -f "$f" /opt/etc/sing-box/rulesets/`)
+	verifyIdx := strings.Index(script, `[ -s "$d" ]`)
+	if mkdirIdx == -1 || copyIdx == -1 || verifyIdx == -1 || mkdirIdx > copyIdx || copyIdx > verifyIdx {
+		t.Fatalf("порядок mkdir → копия → верификация нарушен:\n%s", script)
+	}
+}

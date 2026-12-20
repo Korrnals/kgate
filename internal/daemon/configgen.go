@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -421,8 +422,29 @@ func rebuildInbounds(v any, mtu int) []any {
 	})
 }
 
+// ruleSetDiskProbe — сеам дисковой проверки rule_set (прод: os.Stat; тесты
+// подменяют — файлы /opt/etc/sing-box/rulesets существуют только на роутере).
+// Возвращает размер файла (0 = пустой) или ошибку.
+var ruleSetDiskProbe = prodRuleSetDiskProbe
+
+func prodRuleSetDiskProbe(path string) (int64, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
 // verifyRuleSets — geo-правила матрицы ссылаются на rule_set-теги скелета;
 // недостающий тег валит sing-box на старте — отказ до записи конфига.
+//
+// ДИСКОВАЯ НОГА (ночной инцидент 20.12, тикет eb5fe082): sing-box с
+// отсутствующим/пустым .srs файлом СТАРТУЕТ — правило матчит ничего, и
+// трафик молча уходит не туда (ya.ru проваливался в туннель). Поэтому
+// помимо тегов проверяется каждый type=local rule_set НА ДИСКЕ: путь из
+// declaration скелета обязан существовать и быть непустым. Хэш-сверки нет:
+// источника хэшей (.srs едет в payload без манифеста) рядом с демоном нет —
+// байт-в-байт равенство гарантирует деплой (cmp против /tmp/px, fail-loud).
 func verifyRuleSets(route map[string]any, need []string) error {
 	if route == nil {
 		return fmt.Errorf("скелет без секции route — geo-матрица не собирается")
@@ -437,6 +459,27 @@ func verifyRuleSets(route map[string]any, need []string) error {
 	for _, n := range need {
 		if !have[n] {
 			return fmt.Errorf("в скелете нет rule_set %q — geo-правила матрицы не собираются (нужны %v)", n, need)
+		}
+	}
+	// файлы на диске: каждый local-рулесет скелета (не только need —
+	// sing-box грузит ВСЕ declaration'ы секции rule_set)
+	for _, rs := range arr {
+		m, _ := rs.(map[string]any)
+		typ, _ := m["type"].(string)
+		if typ != "local" {
+			continue // remote/url-рулесеты и объявления без type (тест-фикстуры) — не наша нога
+		}
+		tag, _ := m["tag"].(string)
+		path, _ := m["path"].(string)
+		if path == "" {
+			return fmt.Errorf("rule_set %q: local-объявление без path — файл не проверить (fail-closed)", tag)
+		}
+		size, err := ruleSetDiskProbe(path)
+		if err != nil {
+			return fmt.Errorf("rule_set %q: файл %s не читается (%v) — geo-матрица не собирается: sing-box со отсутствующим rule_set стартует и маршрутизирует молча мимо правила (fail-closed, тикет eb5fe082)", tag, path, err)
+		}
+		if size <= 0 {
+			return fmt.Errorf("rule_set %q: файл %s пуст (0 байт) — правило матчило бы ничего (fail-closed, тикет eb5fe082)", tag, path)
 		}
 	}
 	return nil
