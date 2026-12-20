@@ -964,11 +964,18 @@ echo "ndm objects removed"`)
 // предохранителем blind-гейта. Микро-раунд-8 W10-sec (шов PINS/trim): Go-гвард
 // валидации образца матчит bare-IP строки ПОСЛЕ TrimSpace (ndmRouteRowSig на
 // обрезанной строке), PINS-греп якорен к column-0 — легаси-индентированный
-// рендер (все строки с отступом) проходит гвард при мёртвом PINS = fail-open.
-// Гейт обязан ГРОМКО ронять такой рендер: bare-IP строки по trim есть, а
-// column-0 ноль → exit 1 «рендер с отступом — контракт column-0 нарушен»
-// (fail-closed направление; текущий полевой рендер column-0 — зонд
-// микро-раунда-7).
+// рендер проходит гвард при мёртвом PINS = fail-open. Микро-раунд-9
+// (W11-design+sec, полная формулировка): контракт column-0 = ЛЮБАЯ
+// bare-IP строка с отступом — нарушение (не только полностью
+// индентированный рендер: гибрид «column-0 default + индентированные /32»
+// прежде проходил шов [IPTRIM>0 && IPCOL0=0], а PINS глядел только
+// column-0 → индентированные пины невидимы). Одна нога IPIND: grep -cE
+// «^[[:space:]]+IP[[:space:]]» — любая индентированная bare-IP строка →
+// exit 1 «рендер с отступом — контракт column-0 нарушен», ДО счётчиков
+// (fail-closed; частичное окно отступа закрыто тем же грепом). sed-free
+// (Entware sed недоказан — прежний trim-счётчик через sed при отсутствии
+// sed молча давал IPTRIM=0 и выключал шов в поле; grep -E с POSIX-классами
+// доказан тем же скриптом и BusyBox'ом).
 func cleanlinessGateScript(rc, rq string) (string, error) {
 	delim := []struct{ name, sample string }{{"KGATE_RC_EOF", rc}, {"KGATE_RQ_EOF", rq}}
 	for _, d := range delim {
@@ -986,10 +993,9 @@ RQ=$(cat <<'KGATE_RQ_EOF'
 KGATE_RQ_EOF
 )
 [ -n "$RQ" ] || { echo "ip route query EMPTY — blind gate запрещён"; exit 1; }
-IPCOL0=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]" || true)
-IPTRIM=$(printf '%s\n' "$RQ" | sed 's/^[[:space:]]*//' | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]" || true)
-if [ "$IPTRIM" -gt 0 ] && [ "$IPCOL0" -eq 0 ]; then
-	echo "рендер с отступом — контракт column-0 нарушен: bare-IP строк по trim=$IPTRIM, column-0=0 — PINS-греп (^-якорь) на индентированном рендере слеп (легаси-рендер с отступом); рендер обязан быть column-0" >&2
+IPIND=$(printf '%s\n' "$RQ" | grep -cE "^[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]" || true)
+if [ "$IPIND" -gt 0 ]; then
+	echo "рендер с отступом — контракт column-0 нарушен: bare-IP строк с отступом=$IPIND — PINS-греп (^-якорь) на индентированных строках слеп (легаси-рендер с отступом, вкл. гибрид column-0 + индентированные); рендер обязан быть column-0" >&2
 	exit 1
 fi
 LEFT=$(printf '%s\n' "$RC" | grep -cE "Proxy0|VPN-TV|VPN-Laptops-Phones|DIRECT-NOVPN|(^|[[:space:]])policy VPN([[:space:]]|$)|(^|[[:space:]])policy NO-VPN([[:space:]]|$)" || true)

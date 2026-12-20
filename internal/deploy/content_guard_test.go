@@ -355,12 +355,15 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		t.Fatalf("PINS не досчитал 4 полевых пина:\n%s", out)
 	}
 
-	// (б-4) шов PINS/trim (микро-раунд-8, W10-sec): легаси-индентированный
-	// рендер (все bare-IP строки с отступом) проходит Go-гвард по TrimSpace
+	// (б-4) шов PINS/trim (микро-раунд-8, W10-sec; полная формулировка —
+	// микро-раунд-9 W11-design+sec): легаси-индентированный рендер (все
+	// bare-IP строки с отступом) проходит Go-гвард по TrimSpace
 	// (ndmRouteRowRE на обрезанной строке), но PINS-греп column-0-якорен —
 	// PINS=0 при живых пинах = fail-open. Гейт обязан краснеть ГРОМКО:
-	// bare-IP строк по trim > 0 при нуле column-0 → exit≠0 с диагнозом
-	// «рендер с отступом — контракт column-0 нарушен».
+	// любая bare-IP строка с отступом (IPIND>0) → exit≠0 до счётчиков с
+	// диагнозом «рендер с отступом — контракт column-0 нарушен»; формулировка
+	// sed-free (grep -cE — Entware sed недоказан, прежний trim-счётчик без
+	// sed молча давал 0 и выключал шов в поле).
 	indented := "    " + strings.ReplaceAll(
 		strings.TrimRight(fieldRouteTableClean, "\n"), "\n", "\n    ") + "\n"
 	seamGate, err := cleanlinessGateScript(
@@ -375,6 +378,28 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 	}
 	if !strings.Contains(out, "контракт column-0 нарушен") {
 		t.Fatalf("диагноз column-0 не напечатан:\n%s", out)
+	}
+
+	// (б-5) гибридный рендер (микро-раунд-9 W11-sec+quality — вторая
+	// формулировка того же шва, консенсус legs): column-0 default + только
+	// индентированные /32-пины. Прежний шов [IPTRIM>0 && IPCOL0=0] пропускал
+	// (column-0 не ноль), а PINS глядел только column-0 → индентированные
+	// пины невидимы = fail-open окно частичного отступа. IPIND>0 роняет
+	// гейт ДО счётчиков; полностью column-0 рендер остаётся зелёным (б-2).
+	hybrid := fieldRouteTableClean +
+		"    203.0.113.185/32    198.51.100.1     ISP                              U  1000\n"
+	hybridGate, err := cleanlinessGateScript(
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		hybrid+"NDMC_RC=0\n")
+	if err != nil {
+		t.Fatalf("гибридный рендер упал: %v", err)
+	}
+	code, out = runGate(t, hybridGate)
+	if code == 0 {
+		t.Fatalf("гибридный рендер (column-0 default + индентированные /32) обязан ронять гейт:\n%s", out)
+	}
+	if !strings.Contains(out, "контракт column-0 нарушен") || !strings.Contains(out, "с отступом=1") {
+		t.Fatalf("диагноз гибрида column-0 не назвал индентированную строку:\n%s", out)
 	}
 
 	// (в) метасимвол-образец: evil$(touch …) живёт в квотированном heredoc'е —
