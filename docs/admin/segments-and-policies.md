@@ -184,7 +184,9 @@ policies:
 Механика (спит до активации tun data-path — конфиг разбирается и
 валидируется уже сейчас, поведение не меняется): сегментный subnet заводится
 в tun ядром целиком, протокольную и гео-дифференциацию делают правила
-sing-box route (`source_ip_cidr` + `network` + geoip/geosite); ICMP следует
+sing-box route (`source_ip_cidr`: loopback релея 127.0.0.0/8 + подсеть
+сегмента — relay-путь входит в движок с source 127.0.0.1; + `network` +
+geoip/geosite); ICMP следует
 за осью `all`. Маршрутизацию ведёт супервизор: правила 7850 (LAN↔LAN),
 7900 (таблица tun 5401/5403), 8000 (fail-closed 5402/5404; при
 `tun.kill_switch: backup` — ndm-таблица 16387 ISP), цепочки
