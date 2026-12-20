@@ -520,9 +520,11 @@ func (r *Runner) writeDeployResult(dr bindings.DeployResult, prev bindings.Deplo
 // connect … (N retries)» при rc=0 ssh и БЕЗ error[/system failed — прежние
 // сигнатуры ack принимали клин за успех: applied++ зелёная строка → save
 // ack-ился → деплой ЗЕЛЁНЫЙ при ничем не применённых декларациях. Registry
-// тот же, что у контент-гварда show-чтений (ndmcGuardErrorSig, dnshosts.go).
+// тот же, что у контент-гварда show-чтений (ndmcGuardErrorSig, dnshosts.go);
+// микро-раунд-8: тело делегирует единой ноге ndmcGuardErrorHit (один случай
+// регистра на оба потребителя registry).
 func ndmcAckWedgeFailed(out string) bool {
-	return ndmcGuardErrRE.MatchString(strings.ToLower(out))
+	return ndmcGuardErrorHit(out)
 }
 
 // ndmcVerbFailed — вербальная поверхность отказа: ndmc в tty отдаёт rc=0
