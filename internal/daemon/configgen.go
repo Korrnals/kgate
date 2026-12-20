@@ -17,12 +17,13 @@ package daemon
 // Route-матрица — 5-осевая (ADR-0002 п.14): policy×ipv6×protocols×split×ru.
 // Ядро заводит подсеть VPN-сегмента в tun целиком (route-engine kgate-008),
 // протокольная и гео-дифференциация — правилами sing-box: source_ip_cidr
-// (сегмент-подсеть + loopback релея 127.0.0.0/8 — relay-путь входит с
-// source 127.0.0.1; устройство — MAC→IP по ndm host-таблице, /32 без
-// loopback) × network (tcp/udp; не-завёрнутый протокол → direct) ×
-// geoip/geosite (ось split; ru-ось — direct|tunnel). ICMP правил не имеет:
-// sing-box не маршрутизирует ICMP per-outbound, ICMP следует за осью all
-// на уровне ядра.
+// (ВЫДЕЛЕННАЯ relay-гранула 127.0.0.0/8 в голове матрицы — relay-путь входит
+// с source 127.0.0.1, политика = первый сегмент ПОРЯДКА ДЕКЛАРАЦИИ
+// tun.segments; сегментная гранула — только подсеть сегмента; устройство —
+// MAC→IP по ndm host-таблице, /32) × network (tcp/udp; не-завёрнутый
+// протокол → direct) × geoip/geosite (ось split; ru-ось — direct|tunnel).
+// ICMP правил не имеет: sing-box не маршрутизирует ICMP per-outbound, ICMP
+// следует за осью all на уровне ядра.
 
 import (
 	"bytes"
@@ -74,12 +75,16 @@ const (
 	// relayLoopbackCIDR — источник relay-пути (ADR-0001, ADR-0002 п.8):
 	// релей биндится ТОЛЬКО на loopback (relayLoopbackAddr fail-closed), и
 	// весь его трафик — LAN-клиенты ndm Proxy0/tun2socks и роутер-локальные
-	// потоки — входит в sing-box (mixed :1080) с source 127.0.0.1. Сегментное
-	// source-условие без loopback на этом пути никогда не матчится (RU-класс
-	// уходил бы в route.final вместо direct — находка DevWave-20.12). В /32
-	// оверрайды устройств loopback НЕ входит: sing-box не атрибуцирует
-	// relay-трафик устройству (SOCKS несёт только назначение), а loopback в
-	// первом /32-правиле перехватил бы весь relay-путь (first match wins).
+	// потоки — входит в sing-box (mixed :1080) с source 127.0.0.1. ВЛАДЕЛЕЦ
+	// семантики relay — ВЫДЕЛЕННАЯ гранула в голове матрицы (tunMatrixRules):
+	// источник её политики — ПЕРВЫЙ сегмент ПОРЯДКА ДЕКЛАРАЦИИ tun.segments,
+	// не сортировки (каскад DevWave-20.12: клон loopback в каждой сегментной
+	// грануле при ≥2 сегментах с разными осями детерминированно отдавал
+	// relay первому сегменту ПО СОРТИРОВКЕ ИМЁН — неявная, не
+	// задокументированная политика). В /32 оверрайды устройств loopback НЕ
+	// входит: sing-box не атрибуцирует relay-трафик устройству (SOCKS несёт
+	// только назначение), а loopback в первом /32-правиле перехватил бы весь
+	// relay-путь (first match wins).
 	relayLoopbackCIDR = "127.0.0.0/8"
 
 	// DNS-TUN (дизайн B, тикет 0a756639): LAN-мост sing-box DNS inbound.
@@ -585,16 +590,30 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 	return rules, nil
 }
 
-// tunMatrixRules — правила матрицы: сначала per-узловые оверрайды (/32 —
-// СТРОЖЕ сегментных, выше по порядку: sing-box — first match wins), затем
-// сегментные — ПО ВСЕМ подсетям сегмента (каскад P2: source_ip_cidr несёт
-// полный слайс подсетей одним правилом). Сегментная гранула несёт loopback
-// рядом с подсетью (relayLoopbackCIDR: relay-путь входит с source 127.0.0.1),
-// узловая /32 — только точный IP (relay-трафик устройству не атрибуцируется).
-// Порядок внутри групп детерминирован (IP/MASC — дрейф DHCP не меняет форму
-// конфига без изменения гранул).
+// tunMatrixRules — правила матрицы. ГОЛОВОЙ стоит ВЫДЕЛЕННАЯ relay-гранула
+// (127.0.0.0/8 — relay-путь входит с source 127.0.0.1): ВЛАДЕЛЕЦ семантики
+// relay — эта гранула, источник политики — ПЕРВЫЙ сегмент ПОРЯДКА ДЕКЛАРАЦИИ
+// tun.segments (resolveTunSegments собирает вход в порядке декларации, d.cfg.
+// Tun.Segments), НЕ сортировки имён. Каскад DevWave-20.12: прежний клон
+// loopback в каждой сегментной грануле при ≥2 сегментах с разными осями
+// детерминированно отдавал relay-трафик первому сегменту ПО СОРТИРОВКЕ ИМЁН
+// (first match wins) — неявная политика, не задокументированная нигде; теперь
+// политика объявлена явно (головная гранула), а сегментные гранулы несут
+// ТОЛЬКО свои подсети. Далее per-узловые оверрайды (/32 — СТРОЖЕ сегментных,
+// выше по порядку: sing-box — first match wins; loopback в них не входит —
+// relay-трафик устройству не атрибуцируется), затем сегментные — ПО ВСЕМ
+// подсетям сегмента (каскад P2: source_ip_cidr несет полный слайс подсетей
+// одним правилом). Порядок внутри групп детерминирован (IP/MASC — дрейф DHCP
+// не меняет форму конфига без изменения гранул). Идемпотентность пересборки
+// держится на чистке ВСЕХ source_ip_cidr-правил — артефакты прежней формы
+// [loopback, подсеть] вычищаются той же ногой (см. rebuildRouteRules).
 func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	var rules []map[string]any
+	if len(segs) > 0 {
+		// владелец политики relay — первый сегмент ПОРЯДКА ДЕКЛАРАЦИИ
+		owner := segs[0]
+		rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR}, owner.Protocols, owner.Split, owner.RU, tunnelTag)...)
+	}
 	for _, seg := range sortSegments(segs) {
 		for _, dev := range sortDevices(seg.Devices) {
 			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag)...)
@@ -602,14 +621,14 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, cidr := range seg.CIDR4s {
-			rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR, cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
+			rules = append(rules, tunGranuleRules([]string{cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
 		}
 	}
 	return rules
 }
 
-// tunGranuleRules — правила одной гранулы (узел /32 или сегмент-подсеть с
-// loopback релея, см. tunMatrixRules), ADR-0002 п.14:
+// tunGranuleRules — правила одной гранулы (узел /32, сегмент-подсеть или
+// ВЫДЕЛЕННАЯ relay-гранула, см. tunMatrixRules), ADR-0002 п.14:
 //   - ось protocols: завернутый протокол идёт по split/ru; не-завёрнутый →
 //     direct (отдельное network-правило);
 //   - ось split=off: гео-правил гранулы нет — всё в tun (в т.ч. RU-класс);

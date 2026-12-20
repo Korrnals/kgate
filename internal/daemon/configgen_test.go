@@ -91,10 +91,11 @@ func baseSeg() tunSegmentInput {
 	}
 }
 
-// rulesWithSource — правила, чей source_ip_cidr СОДЕРЖИТ src (сегментные
-// гранулы несут loopback релея + подсеть — список из 2 значений; /32
-// устройства — одиночное значение). Точную форму списка пин-ят строгие
-// ассерты конкретных тестов (RelayLoopbackSource, DeviceOverride).
+// rulesWithSource — правила, чей source_ip_cidr СОДЕРЖИТ src (сегментная
+// гранула — одиночный CIDR; relay — ОТДЕЛЬНАЯ выделенная гранула
+// [127.0.0.0/8] в голове матрицы; /32 устройства — одиночное значение).
+// Точную форму списка пин-ят строгие ассерты конкретных тестов
+// (RelayLoopbackSource, RelayGranuleDeclarationOrder, DeviceOverride).
 func rulesWithSource(v tunConfigView, src string) []tunRule {
 	var out []tunRule
 	for _, r := range v.Route.Rules {
@@ -108,11 +109,17 @@ func rulesWithSource(v tunConfigView, src string) []tunRule {
 	return out
 }
 
-// isLoopbackSegmentRule — точная форма сегментного правила: source_ip_cidr
-// ровно [127.0.0.0/8, cidr] (loopback первым — порядок рендера пин-ится:
-// одинаковый вход = одинаковый конфиг).
-func isLoopbackSegmentRule(r tunRule, cidr string) bool {
-	return len(r.SourceIPCIDR) == 2 && r.SourceIPCIDR[0] == relayLoopbackCIDR && r.SourceIPCIDR[1] == cidr
+// isSegmentRule — точная форма сегментного правила: source_ip_cidr ровно
+// [cidr] — своя подсеть БЕЗ loopback (владелец семантики relay — выделенная
+// гранула, каскад DevWave-20.12; одинаковый вход = одинаковый конфиг).
+func isSegmentRule(r tunRule, cidr string) bool {
+	return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == cidr
+}
+
+// isRelayRule — точная форма выделенной relay-гранулы: source_ip_cidr ровно
+// [127.0.0.0/8], подсети сегментов в списке нет.
+func isRelayRule(r tunRule) bool {
+	return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == relayLoopbackCIDR
 }
 
 func ruleIndex(v tunConfigView, match func(tunRule) bool) int {
@@ -398,7 +405,7 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 		return len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == "192.168.1.50/32"
 	})
 	segIdx := ruleIndex(v, func(r tunRule) bool {
-		return isLoopbackSegmentRule(r, seg.CIDR4s[0])
+		return isSegmentRule(r, seg.CIDR4s[0])
 	})
 	if devIdx < 0 || segIdx < 0 || devIdx > segIdx {
 		t.Fatalf("/32 устройства (idx %d) обязано стоять СТРОЖЕ сегментного (idx %d) — выше по порядку", devIdx, segIdx)
@@ -411,13 +418,14 @@ func TestBuildTunConfig_DeviceOverrideAboveSegment(t *testing.T) {
 
 // TestBuildTunConfig_RelayLoopbackSource — relay-путь (ADR-0001, ADR-0002
 // п.8): релей loopback-only, весь его трафик — LAN-клиенты tun2socks и
-// роутер-локальные потоки — входит в sing-box с source 127.0.0.1. Сегментные
-// правила обязаны нести loopback рядом с подсетью (иначе матрица мертва на
-// relay-пути: RU-класс уходил бы в route.final вместо direct — находка
-// DevWave-20.12). /32-оверрайд устройства loopback НЕ несёт: sing-box не
-// атрибуцирует relay-трафик устройству (SOCKS несёт только назначение), а
-// loopback в первом /32-правиле перехватил бы весь relay-путь (first match
-// wins). Голый loopback без подсети сегмента запрещён.
+// роутер-локальные потоки — входит в sing-box с source 127.0.0.1. ВЛАДЕЛЕЦ
+// семантики relay — ВЫДЕЛЕННАЯ гранула в голове матрицы (каскад
+// DevWave-20.12: клон loopback в каждой сегментной грануле при ≥2 сегментах
+// с разными осями отдавал relay первому сегменту ПО СОРТИРОВКЕ ИМЁН —
+// неявная политика). Сегментная гранула несёт ТОЛЬКО свою подсеть.
+// /32-оверрайд устройства loopback НЕ несёт: sing-box не атрибуцирует
+// relay-трафик устройству (SOCKS несёт только назначение), а loopback в
+// первом /32-правиле перехватил бы весь relay-путь (first match wins).
 func TestBuildTunConfig_RelayLoopbackSource(t *testing.T) {
 	seg := baseSeg()
 	seg.Devices = []tunDeviceInput{{
@@ -429,25 +437,39 @@ func TestBuildTunConfig_RelayLoopbackSource(t *testing.T) {
 		t.Fatalf("генерация: %v", err)
 	}
 	v := unmarshalGen(t, out)
-	var segGeo, segGeoDirect int
+	var relayGeo, relayGeoDirect int
 	for _, r := range v.Route.Rules {
-		if isLoopbackSegmentRule(r, seg.CIDR4s[0]) {
+		if isRelayRule(r) {
 			if len(r.RuleSet) > 0 {
-				segGeo++
+				relayGeo++
 				if r.Outbound == directOutbound {
-					segGeoDirect++
+					relayGeoDirect++
 				}
 			}
 		}
-		if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == relayLoopbackCIDR {
-			t.Errorf("голый loopback-источник без подсети запрещён: %+v", r)
+		// loopback в ЧУЖИХ гранулах запрещён: ни сегментное [loopback, подсеть]
+		// (прошлая форма), ни /32 с loopback недопустимы
+		for _, s := range r.SourceIPCIDR {
+			if s == relayLoopbackCIDR && len(r.SourceIPCIDR) != 1 {
+				t.Errorf("loopback вне выделенной гранулы (список %v): %+v", r.SourceIPCIDR, r)
+			}
 		}
 	}
-	if segGeo != 2 {
-		t.Errorf("сегментных правил с [loopback, подсеть]: %d, хочу 2 (geoPair при geo/direct/all):\n%s", segGeo, out)
+	if relayGeo != 2 {
+		t.Errorf("правил выделенной relay-гранулы [127.0.0.0/8]: %d, хочу 2 (geoPair при geo/direct/all):\n%s", relayGeo, out)
 	}
-	if segGeoDirect != 2 {
-		t.Errorf("loopback-гео-правила обязаны вести в direct (RU relay-пути): %d из 2:\n%s", segGeoDirect, out)
+	if relayGeoDirect != 2 {
+		t.Errorf("relay-гео-правила обязаны вести в direct (политика первого сегмента, RU relay-пути): %d из 2:\n%s", relayGeoDirect, out)
+	}
+	// сегментная гранула: РОВНО [подсеть] — loopback в ней не живёт
+	segRules := 0
+	for _, r := range v.Route.Rules {
+		if isSegmentRule(r, seg.CIDR4s[0]) && len(r.RuleSet) > 0 && r.Outbound == directOutbound {
+			segRules++
+		}
+	}
+	if segRules != 2 {
+		t.Errorf("сегментных гео-правил [подсеть]: %d, хочу 2 (geoPair, без loopback в списке):\n%s", segRules, out)
 	}
 	// устройство: РОВНО [IP/32] — без loopback (иначе first match wins
 	// перехватил бы весь relay-путь политикой первого устройства)
@@ -460,25 +482,137 @@ func TestBuildTunConfig_RelayLoopbackSource(t *testing.T) {
 	if dev != 1 {
 		t.Errorf("/32-правил устройства: %d, хочу 1 (точный источник, без loopback):\n%s", dev, out)
 	}
-	// loopback-гео-правило матрицы стоит ДО глобального category-ru→direct:
+	// выделенная гранула стоит В ГОЛОВЕ матрицы: первое source_ip_cidr-правило
+	// конфига — relay-гранула (до сегментных и /32)
+	firstSrc := ruleIndex(v, func(r tunRule) bool { return len(r.SourceIPCIDR) > 0 })
+	if firstSrc < 0 || !isRelayRule(v.Route.Rules[firstSrc]) {
+		t.Errorf("первое source-правило матрицы не relay-гранула (idx %d):\n%s", firstSrc, out)
+	}
+	// relay-гео-правило матрицы стоит ДО глобального category-ru→direct:
 	// relay-трафик ru:direct сегмента матчится матрицей, а не глобалью
 	matIdx := ruleIndex(v, func(r tunRule) bool {
-		return isLoopbackSegmentRule(r, seg.CIDR4s[0]) && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
+		return isRelayRule(r) && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
 	})
 	globIdx := ruleIndex(v, func(r tunRule) bool {
 		return len(r.SourceIPCIDR) == 0 && len(r.RuleSet) == 1 && r.RuleSet[0] == geositeRURuleSet
 	})
 	if matIdx < 0 || globIdx < 0 || matIdx > globIdx {
-		t.Errorf("loopback-матрица (idx %d) обязана стоять ДО глобального category-ru (idx %d)", matIdx, globIdx)
+		t.Errorf("relay-матрица (idx %d) обязана стоять ДО глобального category-ru (idx %d)", matIdx, globIdx)
 	}
-	// идемпотентность с loopback: пересборка из сгенерированного не плодит
-	// копий (чистка артефактов по наличию source_ip_cidr)
+	// идемпотентность: пересборка из сгенерированного не плодит копий
+	// (чистка артефактов по наличию source_ip_cidr)
 	gen2, err := buildTunSingBoxConfig(out, []tunSegmentInput{seg}, tunMTU)
 	if err != nil {
 		t.Fatalf("перегенерация из сгенерированного: %v", err)
 	}
 	if !bytes.Equal(out, gen2) {
-		t.Fatalf("пересборка с loopback не идемпотентна")
+		t.Fatalf("пересборка с relay-гранулой не идемпотентна")
+	}
+}
+
+// TestBuildTunConfig_RelayGranuleLegacyArtifacts — идемпотентность пересборки
+// ловит артефакты ОБОИХ форм: прошлая сегментная форма [127.0.0.0/8, подсеть]
+// (дозволновая волна P0b) вычищается той же ногой (любое source_ip_cidr) и
+// заменяется выделенной гранулой; результат байт-в-байт равен чистой генерации.
+func TestBuildTunConfig_RelayGranuleLegacyArtifacts(t *testing.T) {
+	seg := baseSeg()
+	clean, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	// скелет с ЗАПЕЧЁННЫМ артефактом прежней формы (то, что лежит на живом
+	// роутере, собранном волной P0b до этого фикса)
+	var cfg map[string]any
+	if err := json.Unmarshal(clean, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	route := cfg["route"].(map[string]any)
+	rules := route["rules"].([]any)
+	legacy := []any{
+		map[string]any{"source_ip_cidr": []string{relayLoopbackCIDR, seg.CIDR4s[0]}, "outbound": "hy2-out"},
+		map[string]any{"source_ip_cidr": []string{seg.CIDR4s[0]}, "rule_set": []string{geositeRURuleSet}, "outbound": "direct"},
+	}
+	route["rules"] = append(legacy, rules...)
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := buildTunSingBoxConfig(append(b, '\n'), []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("перегенерация из легаси-артефакта: %v", err)
+	}
+	if !bytes.Equal(clean, rebuilt) {
+		t.Fatalf("чистка не свела артефакты прежней формы к чистой генерации:\n--- clean ---\n%s\n--- rebuilt ---\n%s", clean, rebuilt)
+	}
+}
+
+// TestBuildTunConfig_RelayGranule_DeclarationOrder — арбитраж relay-трафика
+// при ≥2 сегментах (каскад DevWave-20.12, cross-confirm ×3): выделенная
+// гранула ОДНА, стоит в голове матрицы, политика = ПЕРВЫЙ сегмент ПОРЯДКА
+// ДЕКЛАРАЦИИ tun.segments — не сортировки имён (Home/Guests: по сортировке
+// первым был бы Guests — прежняя форма отдала бы relay его политике tunnel).
+func TestBuildTunConfig_RelayGranule_DeclarationOrder(t *testing.T) {
+	home := baseSeg() // geo/direct, 192.168.1.0/24
+	guests := tunSegmentInput{
+		Name: "Guests", Iface: "Bridge1",
+		CIDR4s: []string{"192.168.9.0/24"},
+		IPv6:   "tunnel", Protocols: "all", Split: "geo", RU: model.RUTunnel,
+	}
+	// декларация [Home, Guests]; сортировка имён дала бы [Guests, Home]
+	segs := []tunSegmentInput{home, guests}
+	out, err := buildTunSingBoxConfig(testSkeleton(t), segs, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	var relayRules []tunRule
+	for _, r := range v.Route.Rules {
+		if isRelayRule(r) {
+			relayRules = append(relayRules, r)
+		}
+	}
+	// гранула ровно одна: политика Home (ru:direct, protocols all) =
+	// geoPair, обе в direct; ни одного relay-правила в tunnel (это была бы
+	// политика Guests, выигравшая по сортировке имён)
+	if len(relayRules) != 2 {
+		t.Fatalf("relay-правил в матрице: %d, хочу 2 (geoPair Home, единая гранула):\n%s", len(relayRules), out)
+	}
+	for _, r := range relayRules {
+		if r.Outbound != directOutbound {
+			t.Errorf("relay-правило ушло в %q — политика обязанна быть от ПЕРВОГО сегмента декларации (Home=direct), не от отсортированного (Guests=tunnel): %+v", r.Outbound, r)
+		}
+		if len(r.RuleSet) != 1 || (r.RuleSet[0] != geositeRURuleSet && r.RuleSet[0] != geoipRURuleSet) {
+			t.Errorf("relay-правило без гео-оси Home (ru:direct → geoPair): %+v", r)
+		}
+	}
+	firstSrc := ruleIndex(v, func(r tunRule) bool { return len(r.SourceIPCIDR) > 0 })
+	if firstSrc < 0 || !isRelayRule(v.Route.Rules[firstSrc]) {
+		t.Errorf("выделенная гранула не в голове матрицы (первое source-правило idx %d):\n%s", firstSrc, out)
+	}
+	// сегментные гранулы — только свои подсети, без loopback
+	for _, seg := range segs {
+		n := 0
+		for _, r := range v.Route.Rules {
+			if isSegmentRule(r, seg.CIDR4s[0]) {
+				n++
+				for _, s := range r.SourceIPCIDR {
+					if s == relayLoopbackCIDR {
+						t.Errorf("loopback клонирован в сегментную гранулу %s: %+v", seg.Name, r)
+					}
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("подсеть %s (%s) не попала в матрицу", seg.CIDR4s[0], seg.Name)
+		}
+	}
+	// идемпотентность двухсегментной формы
+	gen2, err := buildTunSingBoxConfig(out, segs, tunMTU)
+	if err != nil {
+		t.Fatalf("перегенерация из сгенерированного: %v", err)
+	}
+	if !bytes.Equal(out, gen2) {
+		t.Fatalf("пересборка двухсегментной матрицы не идемпотентна")
 	}
 }
 
@@ -879,7 +1013,7 @@ func TestResolveTunSegments_MultiSubnet(t *testing.T) {
 	v := unmarshalGen(t, out)
 	for _, want := range []string{"192.168.1.0/24", "192.168.9.0/24"} {
 		if ruleIndex(v, func(r tunRule) bool {
-			return isLoopbackSegmentRule(r, want)
+			return isSegmentRule(r, want)
 		}) < 0 {
 			t.Errorf("подсеть %s не попала в матрицу", want)
 		}
