@@ -16,15 +16,20 @@ import (
 	"kgate/internal/model"
 )
 
-// ---- волна-3 design: cfg-read advisory пере-вооружается успехом ----
+// ---- волна-3 design + волна-4: cfg-read advisory пере-вооружается УСПЕШНЫМ
+// ЧТЕНИЕМ (до ветвления резолвера), не только success-return сайтом ----
 
 // TestEntryFailover_CfgReadReArmAfterRecovery — второй эпизод нечитаемого
 // живого конфига ПОСЛЕ восстановления логируется ЗАНОВО. До волны-3 ключ
-// «cfg-read» не имел clearWarn — lifetime-once: второй эпизод уходил без
-// advisory. Обе успех-ветки entryResolveOutbound (канон и единственный
-// кандидат-ремап) гасят ключ.
+// «cfg-read» не имел clearWarn; волна-3 поставила гашение на success-return
+// сайтах — и пропускала цепочку «нечитаем → читаем, но blocked (ноль
+// кандидатов) → снова нечитаем»: blocked-исход читает конфиг УСПЕШНО, но
+// ключа не гасил. Волна-4: один clearWarn сразу после успешного чтения, до
+// ветвления — канон-восстановление (счётчик 2) и blocked-восстановление
+// (счётчик 3) оба пере-вооружают advisory.
 func TestEntryFailover_CfgReadReArmAfterRecovery(t *testing.T) {
 	skel := `{"outbounds":[{"type":"hysteria2","tag":"hy2-out","server":"203.0.113.20","server_port":443}],"route":{"final":"hy2-out"}}`
+	blockedSkel := `{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
 	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 
@@ -58,6 +63,27 @@ func TestEntryFailover_CfgReadReArmAfterRecovery(t *testing.T) {
 	h.step(d)
 	if c := h.logs.count("живой конфиг нечитаем"); c != 2 {
 		t.Fatalf("эпизод 2: cfg-read advisory %d, хочу 2 (ключ пере-вооружён успехом): %v", c, h.logs.lines)
+	}
+
+	// волна-4: восстановление В blocked-состояние (ноль кандидатов) —
+	// чтение конфига УСПЕШНО (ключ гасится до ветвления), резолв blocked
+	if err := os.WriteFile(h.cfgPath, []byte(blockedSkel), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
+		t.Fatalf("после blocked-восстановления статус = %q, хочу blocked: …", st)
+	}
+
+	// эпизод 3: конфиг пропал снова — advisory ЗАНОВО и после blocked-восстановления
+	if err := os.Remove(h.cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if c := h.logs.count("живой конфиг нечитаем"); c != 3 {
+		t.Fatalf("эпизод 3: cfg-read advisory %d, хочу 3 (успешное чтение blocked-конфига тоже гасит ключ): %v", c, h.logs.lines)
 	}
 }
 

@@ -792,10 +792,13 @@ func TestEntryFailover_RemapClears_WhenCanonicalReturns(t *testing.T) {
 }
 
 // TestEntryProbe_TagPathEscaped — тег из живого конфига (при ремапе —
-// произвольный тег подписки) обязан экранироваться в URL-пути пробы
-// (каскад DevWave-20.12, п.6 P2 security: пробел/слэш в теге ломали путь).
+// произвольный тег подписки) с пробелами обязан экранироваться в URL-пути
+// пробы (каскад DevWave-20.12, п.6 P2 security). Волна-4: слэш-форма того же
+// семейства — за traversal-барьером билдера (%-декодирующий посредник
+// расщепляет сегмент, «..%2Fx» → «../x»): такая проба НЕ отправляется —
+// локальный infra-отказ без HTTP.
 func TestEntryProbe_TagPathEscaped(t *testing.T) {
-	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub proxy/1","server":"203.0.113.20","server_port":443}],"route":{"final":"sub proxy/1"}}`
+	skel := `{"outbounds":[{"type":"hysteria2","tag":"sub proxy","server":"203.0.113.20","server_port":443}],"route":{"final":"sub proxy"}}`
 	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
 	var got string
 	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
@@ -807,12 +810,26 @@ func TestEntryProbe_TagPathEscaped(t *testing.T) {
 	if *h.probeN == 0 {
 		t.Fatal("однозначный кандидат — проба обязана идти")
 	}
-	want := "/proxies/" + url.PathEscape("sub proxy/1") + "/delay"
+	want := "/proxies/" + url.PathEscape("sub proxy") + "/delay"
 	if !strings.Contains(got, want) {
 		t.Fatalf("в URL пробы нет экранированного тега %q: %s", want, got)
 	}
-	if strings.Contains(got, "/proxies/sub proxy/1/") {
+	if strings.Contains(got, "/proxies/sub proxy/") {
 		t.Fatalf("сырой тег попал в URL-путь: %s", got)
+	}
+
+	// слэш-тег «sub proxy/1»: резолв (ремап) состоялся, но проба за
+	// traversal-барьером — HTTP-вызова нет, infra-WARN называет барьер
+	if err := os.WriteFile(h.cfgPath, []byte(strings.Replace(skel, `"sub proxy"`, `"sub proxy/1"`, 2)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(d, time.Minute)
+	h.step(d)
+	if *h.probeN != 1 {
+		t.Fatalf("слэш-тег ушёл в HTTP (%d вызовов), хочу по-прежнему 1 — traversal-барьер обязан сработать локально", *h.probeN)
+	}
+	if !h.logs.has("декодируется со слэшем") {
+		t.Fatalf("нет traversal-WARN на слэш-теге: %v", h.logs.lines)
 	}
 }
 
