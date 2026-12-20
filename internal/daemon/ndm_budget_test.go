@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,6 +196,51 @@ func TestNDMBreaker_ZeroValuePassesThrough(t *testing.T) {
 	}
 }
 
+// TestNDMBreaker_ConcurrentBudgetSmoke (пин QA волны-13) — конкурентный
+// smoke дисциплины gate(): 32 параллельных d.ndm() при бюджете 2 — спавнов
+// ≤ 2, каждый остальной вызов получил budget-sentinel, счётчик бюджета не
+// ушёл в минус. Smoke, не proof: полный -race сюит в гейт не интегрируется
+// (CR-016 — последовательный прогон), вердикт -race прикладывается к отчёту
+// волны отдельно.
+func TestNDMBreaker_ConcurrentBudgetSmoke(t *testing.T) {
+	d := New(&model.Config{})
+	var spawns, sentinels, oks atomic.Int32
+	d.ndmcFn = func(string) string { spawns.Add(1); return "ok" }
+	d.ndmBr.left = 2
+
+	const workers = 32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch out := d.ndm("show clock"); {
+			case out == "ok":
+				oks.Add(1)
+			case strings.HasPrefix(out, budgetPrefix):
+				sentinels.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if spawns.Load() > 2 {
+		t.Fatalf("спавнов = %d, want ≤ 2 (бюджет окна тика)", spawns.Load())
+	}
+	if oks.Load() != spawns.Load() {
+		t.Fatalf("ok-ответов = %d, спавнов = %d — каждый спавн обязан вернуть ok", oks.Load(), spawns.Load())
+	}
+	if total := oks.Load() + sentinels.Load(); total != workers {
+		t.Fatalf("ok+sentinel = %d, want %d — каждый вызов обязан вернуть либо ok, либо budget-sentinel", total, workers)
+	}
+	d.ndmBr.mu.Lock()
+	left := d.ndmBr.left
+	d.ndmBr.mu.Unlock()
+	if left < 0 {
+		t.Fatalf("left = %d — бюджет ушёл в минус (дисциплина gate() сломана)", left)
+	}
+}
+
 // --- sh(): таймаут + детерминированная зачистка дерева ---
 
 func TestSh_Timeout_KillsTreeAndReaps(t *testing.T) {
@@ -241,5 +288,69 @@ func TestSh_NormalPathUnaffected(t *testing.T) {
 	}
 	if out := sh("exit 3"); !strings.HasPrefix(out, "ERR(") {
 		t.Fatalf("ненулевой exit обязан дать ERR-поверхность, got %q", out)
+	}
+}
+
+// TestSh_Timeout_SpawnPending_WorkerSelfKills — гонка таймаута с голодным
+// Start (полевой сценарий load 25): дедлайн истекает ДО возврата Start,
+// таймаут-ветвь выходит с pid==0 БЕЗ kill'а — воркер после Start обязан сам
+// добить группу, репать и снять запись журнала (волна-13). Поверхность
+// ERR(sh timeout) в обоих исходах гонки; обычный путь прикрыт
+// TestSh_NormalPathUnaffected.
+func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
+	old := shTimeout
+	shTimeout = time.Nanosecond // дедлайн в прошлом: Start за него не успевает
+	t.Cleanup(func() { shTimeout = old })
+
+	dir := t.TempDir()
+	oldPath := shLedgerPath
+	shLedgerPath = filepath.Join(dir, "tree.pids")
+	t.Cleanup(func() {
+		// restore под shLedgerMu: воркер self-check читает путь под этим же
+		// мьютексом (shLedgerRemove) — синхронный edge для race-детектора
+		shLedgerMu.Lock()
+		shLedgerPath = oldPath
+		shLedgerMu.Unlock()
+	})
+
+	pidFile := filepath.Join(dir, "sh.pid")
+	script := fmt.Sprintf("echo $$ > %s; sleep 60", shQuote(pidFile))
+	out := sh(script)
+	if !strings.HasPrefix(out, "ERR(sh timeout") {
+		t.Fatalf("out = %q, want ERR(sh timeout…)-поверхность", out)
+	}
+
+	// Дерево мертво в любом исходе гонки: успел echo до группового SIGKILL —
+	// pid исчез из /proc; обогнал kill — дерево умерло до тела скрипта (живой
+	// «sleep 60» записал бы pidfile гарантированно за 3s — его отсутствие
+	// тоже доказательство смерти).
+	deadline := time.Now().Add(3 * time.Second)
+	var pid int
+	for {
+		b, err := os.ReadFile(pidFile)
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			break
+		}
+		if time.Now().After(deadline) {
+			break // kill обогнал echo: дерево умерло до первой строки скрипта
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pid != 0 {
+		awaitProcGone(t, pid, "spawn-pending таймаут-вызов")
+	}
+
+	// запись журнала снята воркером (самопроверка дедлайна), не висит вечно
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(shLedgerPath); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			b, _ := os.ReadFile(shLedgerPath)
+			t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
