@@ -320,6 +320,10 @@ func shWrapScript(script string) string {
 // под ожиданием wedged-внука в подстановке).
 func sh(script string) string {
 	body := shWrapScript(script)
+	// Снимок потолка на входе: async-горутины ниже (воркер, самопроверка)
+	// читают локал, а не изменяемый глобал — чтение шва из фоновой горутины
+	// гонится с его restore в тестах (верdict -race волны-13).
+	timeout := shTimeout
 	cmd := exec.Command("/bin/sh", "-c", body)
 	cmd.Env = daemonEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -329,6 +333,14 @@ func sh(script string) string {
 	// pid — atomic: его пишет спавн-горутина (после Start), читают обе ветви
 	// select'а; прямой доступ cmd.Process из ветвей = data race.
 	var pid atomic.Int64
+	// Дедлайн един для обеих сторон гонки «таймаут vs медленный Start»:
+	// ветвь таймаута select'а выходит по нему, спавн-горутина после
+	// успешного Start() сверяется с ним же (самопроверка ниже).
+	deadline := time.Now().Add(timeout)
+	head := firstLine(script)
+	if len(head) > 200 {
+		head = head[:200]
+	}
 	done := make(chan string, 1)
 	go func() {
 		if err := cmd.Start(); err != nil {
@@ -337,7 +349,21 @@ func sh(script string) string {
 		}
 		pid.Store(int64(cmd.Process.Pid))
 		shLedgerAdd(int(pid.Load()), body) // журнал сирот-рестарта (sh_ledger.go)
-		waitErr := cmd.Wait()              // Wait дожидается и копий пайпов (EOF → закрытие)
+		// Самопроверка дедлайна (гонка таймаута с голодным Start): ветвь
+		// таймаута могла выйти при pid==0 — Start ещё не вернулся (голодание
+		// планировщика под load), kill'а не было и некому было: дерево
+		// дозаводится БЕЗ присмотра/потолка. Воркер сам добивает группу,
+		// репает (Wait ниже), снимает запись журнала и возвращает ту же
+		// ERR-поверхность в буферизованный done — sh() уже вышел, читателя
+		// нет, канал не течёт.
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-int(pid.Load()), syscall.SIGKILL)
+			_ = cmd.Wait() // репа дерева: EOF пайпов → закрытие fd, зомби убран
+			shLedgerRemove(int(pid.Load()))
+			done <- fmt.Sprintf("ERR(sh timeout %v): %s", timeout, head)
+			return
+		}
+		waitErr := cmd.Wait() // Wait дожидается и копий пайпов (EOF → закрытие)
 		if waitErr != nil {
 			done <- fmt.Sprintf("ERR(%v): ", waitErr) + strings.TrimSpace(buf.String())
 			return
@@ -350,19 +376,20 @@ func sh(script string) string {
 			shLedgerRemove(int(p))
 		}
 		return out
-	case <-time.After(shTimeout):
+	case <-time.After(time.Until(deadline)):
 		if p := pid.Load(); p != 0 {
 			_ = syscall.Kill(-int(p), syscall.SIGKILL) // вся группа: sh + вложенный ndmc
 			go func() {
 				<-done // похоронный агент: репа + закрытие пайп-fd + снятие записи журнала
 				shLedgerRemove(int(p))
 			}()
+			return fmt.Sprintf("ERR(sh timeout %v): %s", timeout, head)
 		}
-		head := firstLine(script)
-		if len(head) > 200 {
-			head = head[:200]
-		}
-		return fmt.Sprintf("ERR(sh timeout %v): %s", shTimeout, head)
+		// Start ещё не вернулся (pid==0): killить некого — прежний код выходил
+		// БЕЗ kill/похоронного агента. Спавн-горутина после Start видит
+		// истёкший дедлайн и убирает дерево сама (самопроверка выше); здесь
+		// честный sentinel о зависшем спавне.
+		return fmt.Sprintf("ERR(sh timeout %v): spawn pending: %s", timeout, head)
 	}
 }
 
@@ -1498,7 +1525,10 @@ func (d *Daemon) status() Status {
 	// (sentinel в µs при открытом окне). Отказ ndm — громкая err-поверхность
 	// в статусе (честнее прежнего «pins: 0», маскировавшего клин нулём).
 	routeRender := d.ndm("show ip route")
-	pin := "pins: err: " + firstLine(routeRender)
+	// Волна-13: отказ ndm приходит PTY-рендером (ANSI/CR возможны) — в
+	// Status идёт зачищенная первая строка в %q, а не сырой эскейп-мусор
+	// (sibling debugRaw — pre-existing, сознательно не тронут).
+	pin := "pins: err: " + strconv.Quote(firstLine(policy.StripANSI(routeRender)))
 	if !ndmExecFailed(routeRender) {
 		pin = fmt.Sprintf("pins: %d", countISPPins(routeRender))
 	}
@@ -2153,6 +2183,13 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 		fmt.Fprintln(w, out)
 	})
 	mux.HandleFunc("/api/v1/reboot", postOnly(func(w http.ResponseWriter, r *http.Request) {
+		// СОЗНАТЕЛЬНО мимо шлюза d.ndm() (breaker/budget, ndm_budget.go):
+		// перезагрузка не должна откладываться брейкером — при открытом окне
+		// backoff или исчерпанном бюджете операторский reboot обязан
+		// исполниться. НЕ «унифицировать» через d.ndm(): sentinel брейкера
+		// съест вызов, а handler всё равно дойдёт до os.Exit(0) — демон
+		// перезапустится, роутер НЕТ (тихий restart-loop без ребута). Форма
+		// вызова запинена: TestAPIReboot_NdmcBypassPin (source-scan).
 		out := d.ndmc("system reboot")
 		json.NewEncoder(w).Encode(map[string]string{"ndmc": out})
 		time.Sleep(time.Second)

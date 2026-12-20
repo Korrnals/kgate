@@ -164,7 +164,14 @@ func TestShLedger_Lifecycle(t *testing.T) {
 	oldTimeout := shTimeout
 	shLedgerPath = filepath.Join(dir, "tree.pids")
 	shTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { shLedgerPath = oldPath; shTimeout = oldTimeout })
+	t.Cleanup(func() {
+		// restore пути под shLedgerMu: похоронный агент таймаут-ветви читает
+		// путь под этим же мьютексом (shLedgerRemove) — edge для race-детектора
+		shLedgerMu.Lock()
+		shLedgerPath = oldPath
+		shLedgerMu.Unlock()
+		shTimeout = oldTimeout
+	})
 
 	// (1) нормальное завершение: запись снята
 	if out := sh("echo ok"); out != "ok" {
@@ -213,4 +220,31 @@ func TestShLedger_Lifecycle(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	awaitProcGone(t, pid, "таймаут-вызов")
+}
+
+// TestShLedgerRemove_GarbageLineNoPanic — рваная whitespace-строка журнала
+// не паникует в shLedgerRemove (sweep свой гард len(fields)!=2 имеет,
+// remove — не имел; находка P3 волны-13) и не сносит запись живого дерева.
+func TestShLedgerRemove_GarbageLineNoPanic(t *testing.T) {
+	dir := t.TempDir()
+	old := shLedgerPath
+	shLedgerPath = filepath.Join(dir, "tree.pids")
+	t.Cleanup(func() { shLedgerPath = old })
+
+	script := shWrapScript("sleep 60")
+	pid := spawnLedgerTree(t, script)
+	live := fmt.Sprintf("%d %s", pid, shScriptHash(script))
+	// мусор МЕЖДУ записями: с краёв его съел бы TrimSpace до цикла
+	writeLedger(t, dir, live, "   ", "424242 deadbeef0000")
+
+	shLedgerRemove(999999) // чужой pid: до фикса паниковало на мусорной строке
+
+	b, err := os.ReadFile(shLedgerPath)
+	if err != nil {
+		t.Fatalf("журнал исчез после remove чужого pid: %v", err)
+	}
+	want := live + "\n424242 deadbeef0000\n"
+	if got := string(b); got != want {
+		t.Fatalf("журнал после remove = %q, want %q (живые записи целы, мусор выброшен)", got, want)
+	}
 }

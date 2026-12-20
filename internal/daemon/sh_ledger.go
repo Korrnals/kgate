@@ -85,10 +85,15 @@ func shLedgerRemove(pid int) {
 		if ln == "" {
 			continue
 		}
-		if strings.Fields(ln)[0] == key {
+		fields := strings.Fields(ln)
+		if len(fields) == 0 {
+			continue // whitespace-мусор (рваная строка) — выброшен, как в sweep
+		}
+		if fields[0] != key {
+			kept = append(kept, ln) // чужая запись жива — не сносим
 			continue
 		}
-		kept = append(kept, ln)
+		// fields[0] == key — запись снимаем
 	}
 	if len(kept) == 0 {
 		_ = os.Remove(shLedgerPath)

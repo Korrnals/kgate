@@ -912,6 +912,23 @@ func TestStatus_AutoAAA_ProbeDownPlaceholder(t *testing.T) {
 	}
 }
 
+// Волна-13: отказ ndm в pins — зачищенный %q-фрагмент, не сырой PTY-рендер
+// (ANSI-эскейпы и CR в Status-JSON — мусор для клиента словаря статусов).
+func TestStatus_PinsErr_StripANSIQuoted(t *testing.T) {
+	d := statusTestDaemon(t)
+	d.ndmcFn = func(verb string) string {
+		if verb == "show ip route" {
+			return "ERR(ndmc не завершился за 30s): \x1b[31mwedged\x1b[0m core\r"
+		}
+		return "state: up\n"
+	}
+	st := d.status()
+	want := `pins: err: "ERR(ndmc не завершился за 30s): wedged core"`
+	if st.Pins != want {
+		t.Fatalf("pins = %q, want %q (StripANSI + Quote на вставленном фрагменте)", st.Pins, want)
+	}
+}
+
 // Tun: absent (секция пуста, интерфейс не смотрится вовсе) / down (секция
 // есть, интерфейса нет) / up. KillSwitch: значение из конфига, «—» у сырой
 // легаси-структуры (fillDefaults поставил бы strict — модель не трогаем).
