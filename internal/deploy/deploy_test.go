@@ -219,3 +219,34 @@ func TestDNSUpstreamsUnbindScript_Detour(t *testing.T) {
 		t.Fatalf("легаси unbind трогает мост: %q", script)
 	}
 }
+
+// Каскад security P2 (фикс-волна 20.12): destroy читает декларацию БЕЗ
+// Config.Validate, и на невалидном host прежний fallback клал сырую строку
+// host: в sh-одинарные кавычки мост-верба — `'`, `;`, newline рвали quoting
+// скрипта вплоть до лишних команд от root. Контракт deploy.go: отказ
+// DNSBridgeHost → пустой bridgeHost → мост-верб пропускается ЦЕЛИКОМ
+// (мост с таким адресом kgate поставить не мог — no-op), per-upstream
+// no-вербы остаются best-effort.
+func TestDNSUpstreamsUnbindScript_InvalidBridgeHostSkipped(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel},
+		{Server: "8.8.8.8", Proto: model.DNSProtoUDP},
+	}
+	for _, evil := range []string{"192.0.2.1'; rm -rf /opt", "x';y", "a\nb", "v;5354"} {
+		cfg := &model.Config{Host: evil, DNS: model.DNS{Upstreams: ups}}
+		if _, err := cfg.DNSBridgeHost(); err == nil {
+			t.Fatalf("DNSBridgeHost принял инъекцию %q — fail-loud гейт сломан", evil)
+		}
+		script := dnsUpstreamsUnbindScript(ups, "")
+		if strings.Contains(script, evil) {
+			t.Fatalf("хостовые символы %q протекли в скрипт: %q", evil, script)
+		}
+		if strings.Contains(script, ":5354") {
+			t.Fatalf("мост-верб не пропущен на невалидном host: %q", script)
+		}
+		if !strings.Contains(script, `ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'`) ||
+			!strings.Contains(script, `ndmc -c 'no ip name-server 8.8.8.8'`) {
+			t.Fatalf("per-upstream no-вербы потеряны при evil-host %q: %q", evil, script)
+		}
+	}
+}

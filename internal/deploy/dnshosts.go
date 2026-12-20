@@ -105,11 +105,13 @@ func dnsDeclared(hosts map[string]string) bool {
 // (`no ip name-server <host>:<порт>`, host — LAN-адрес роутера; ndm не
 // принимает loopback — см. model.DNSBridgeHost); per-upstream no-вербы
 // остаются — вычищают легаси-хвосты конфига, жившего до перехода в детур.
-// destroy best-effort: невалидный host не роняет скрипт — no-форма безопасна
-// и на адрес, которого в ndm нет.
+// Пустой bridgeHost (destroy best-effort: model.DNSBridgeHost отказала —
+// невалидную строку host: в sh-одинарные кавычки не ставим, она рвала
+// quoting до лишних команд от root, каскад security P2) — мост-верб
+// пропускается: мост с таким адресом kgate поставить не мог, no-op и так.
 func dnsUpstreamsUnbindScript(ups []model.DNSUpstream, bridgeHost string) string {
 	var b strings.Builder
-	if model.DetourModeOf(ups) {
+	if model.DetourModeOf(ups) && bridgeHost != "" {
 		fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb(bridgeHost))
 	}
 	for _, up := range ups {

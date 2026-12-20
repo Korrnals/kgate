@@ -842,9 +842,16 @@ echo "pins removed"`
 	// декларативные dns-апстримы (kgate-015): udp name-servers + dns-proxy
 	// tls/https — тот же структурный близнец, no-форма идемпотентна
 	if len(r.c.DNS.Upstreams) > 0 {
+		// destroy читает декларацию БЕЗ Config.Validate: на невалидном host
+		// мост-верб ПРОПУСКАЕТСЯ (пустой bridgeHost в dnshosts.go) — сырая
+		// строка host: в sh-одинарных кавычках рвала quoting скрипта вплоть
+		// до лишних команд от root (каскад security P2). Мост с таким адресом
+		// kgate владеть не мог (DNSBridgeHost — тот же гейт, что при
+		// постановке) — no-op и так; per-upstream no-вербы остаются
+		// best-effort (их токены валидированы ndmUnsafeName в model).
 		bridgeHost, err := r.c.DNSBridgeHost()
 		if err != nil {
-			bridgeHost = strings.TrimSpace(r.c.Host) // destroy best-effort: no-форма безопасна и на «кривой» адрес
+			bridgeHost = ""
 		}
 		r.step("снятие декларированных dns-апстримов (dns.upstreams)", dnsUpstreamsUnbindScript(r.c.DNS.Upstreams, bridgeHost))
 	}
