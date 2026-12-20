@@ -194,6 +194,97 @@ func (r *Runner) serverIPOrFatal() string {
 
 // ---- deploy stages ----
 
+// NDM-стадия харденинг (hotfix3 P2, два полевых деплоя 20.12 умерли
+// одинаково): ndmc в D-state ~10 мин на show-вербах, CLI-канал 12+ мин
+// 0 байт 0% CPU БЕЗ таймаута — вечное молчание вместо честного отказа.
+// Дисциплина: per-call watchdog на каждом ndmc-шаге стадии (ответил = как
+// прежде; завис >бюджета = громкая строка «ndmc не ответил за Ns — ретрай
+// k/3», идемпотентный прогон повторяется); исчерпаны попытки = финальный
+// fail-loud «ndm-стадия не пройдена — деплой прерван, движок не тронут»
+// (r.fatal: продолжать на полуприменённом ndm = полурастворённый роутер).
+// Бюджеты: ndmc под клином отвечает ~10 мин на ВЫЗОВ или не отвечает
+// никогда (поле 20.12: D-state 17:54–18:08Z сам рассосался, CLI не ожил) —
+// «медленный, но живой» ndmc отвечает секундами, поэтому per-call порог
+// ~60–90s отделяет клин от жизни без cry-wolf. Бюджет скрипта
+// ndm-commands.sh — агрегат (сотни ndmc-вызовов; шторм замедляет каждый):
+// 600s хватает живому, клин-скрипт никогда не финиширует — отсечётся.
+// Известное ограничение (осознано, hotfix-дисциплина): r.ssh.run не имеет
+// канала отмены — зависший вызов остаётся в горутине (лик ограничен
+// ndmcAttempts, процесс CLI короткоживущий), а его удалённый sh может
+// доживать параллельно ретраю; ndm-verbs идемпотентны и ndm-core
+// сериализует запись конфига — параллельный прогон безопасен по контракту
+// скрипта («идемпотентным прогоном»). Полноценная отмена = exec-сеам
+// транспорта с sess.Close — отдельный тикет, не hotfix3.
+const (
+	ndmcAttempts = 3
+	// ndmStageFailMsg — финальная fail-loud строка NDM-стадии (пин тестом).
+	ndmStageFailMsg = "ndm-стадия не пройдена — деплой прерван, движок не тронут"
+	// ndmcPtyCallTimeout — per-call watchdog pty-чтений ndmc (ssh.exec):
+	// show-верб в D-state не отвечает вечно — попытка рвётся по sess.Close,
+	// ретрай-цикл readState(Validated) отрабатывает как на обычной ошибке
+	// (3 попытки, бэкофф 2s/4s).
+	ndmcPtyCallTimeout = 75 * time.Second
+	// бюджеты шагов NDM-стадии (см. блок выше).
+	ndmScriptBudget = 600 * time.Second // ndm-commands.sh (сотни вызовов)
+	ndmProbeBudget  = 90 * time.Second  // проба Proxy0 (1 вызов)
+	ndmVerifyBudget = 120 * time.Second // verify standby (show ip route)
+	ndmCompBudget   = 300 * time.Second // components check/install/commit (3 вызова)
+	ndmSaveBudget   = 90 * time.Second  // system configuration save (1 вызов)
+)
+
+// ndmStep — шаг NDM-стадии с per-call watchdog и ретраем на зависание.
+// Консольная механика продовая (mark/длительность/вывод/счётчик failures —
+// зеркало r.step); отличие: зависание дольше budget НЕ молчит вечно, а
+// громко ретраится (ndmcAttempts) и в итоге возвращает ошибку — вызывающий
+// (NDM) роняет деплой r.fatal с ndmStageFailMsg. Ошибка транспорта/rc
+// НЕ ретраится (продовая семантика step: failures++ и вывод).
+func (r *Runner) ndmStep(label, script string, budget time.Duration) (string, error) {
+	if r.dry {
+		fmt.Printf("  %s %s (dry-run, скрипт пропущен)\n", r.mark(true), label)
+		return "", nil
+	}
+	type call struct {
+		out string
+		err error
+	}
+	for attempt := 1; attempt <= ndmcAttempts; attempt++ {
+		t0 := time.Now()
+		ch := make(chan call, 1)
+		go func() {
+			out, err := r.ssh.run(script)
+			ch <- call{out, err}
+		}()
+		var res call
+		timedOut := false
+		select {
+		case res = <-ch:
+		case <-time.After(budget):
+			timedOut = true
+		}
+		if timedOut {
+			if attempt < ndmcAttempts {
+				fmt.Printf("  %s %s: ndmc не ответил за %v — ретрай %d/%d\n", r.warnMark(), label, budget, attempt, ndmcAttempts)
+				continue
+			}
+			r.failures++
+			fmt.Printf("  %s %s: ndmc не ответил за %v ×%d попыток\n", r.mark(false), label, budget, ndmcAttempts)
+			return "", fmt.Errorf("ndmc не ответил за %v ×%d попыток (%s)", budget, ndmcAttempts, label)
+		}
+		d := time.Since(t0).Round(100 * time.Millisecond)
+		if res.err != nil {
+			r.failures++
+		}
+		fmt.Printf("  %s %s (%v)\n", r.mark(res.err == nil), label, d)
+		for _, line := range strings.Split(strings.TrimRight(res.out, "\n"), "\n") {
+			if line != "" {
+				fmt.Println("      " + line)
+			}
+		}
+		return res.out, nil
+	}
+	return "", nil // недостижимо: цикл всегда завершается return
+}
+
 func (r *Runner) Preflight() {
 	fmt.Println("→ preflight")
 	r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
@@ -256,6 +347,29 @@ func (r *Runner) Files() {
 					}
 					for _, tg := range res.Skipped {
 						fmt.Printf("      %s аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна\n", r.warnMark(), tg)
+					}
+				}
+			}
+			// DNS-POISON ИНВАРИАНТ (hotfix3, аддендум-4 TL): ВТОРОЙ РУБЕЖ
+			// перед пушем merged-конфига подписки — яд приезжает из
+			// мердж-скелета/подписки ПОСЛЕ (или помимо) рендера демона
+			// (полевой инцидент 20.12: dns.servers[0] 77.88.8.8:853 SNI
+			// dns.yandex.ru при серте *.dot.dns.yandex.net = x509 mismatch
+			// каждого обмена = CPU-шторм). Санитизация: poison вырезается,
+			// dns.final переназначается на первый чистый апстрим; fail-loud
+			// (отмена замены ДО пуша, роутер не тронут) только если вся
+			// dns-секция ядо — шипить все-ядо = шторм без изменений. Чистый
+			// конфиг — байт-в-байт. Работает и в dry-run (чистый
+			// контент-вердикт; ssh ниже по механике dry не трогается).
+			{
+				gb, rep, gerr := policy.SanitizeDNSPoison(b)
+				if gerr != nil {
+					r.fatal(fmt.Sprintf("конфиг из подписки: %v", gerr))
+				}
+				if rep.Poisoned() {
+					b = gb
+					for _, l := range rep.LoudLines() {
+						fmt.Printf("      dns-инвариант: %s\n", l)
 					}
 				}
 			}
@@ -396,7 +510,13 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 func (r *Runner) NDM() {
 	serverIP := r.serverIPOrFatal()
 	fmt.Println("→ deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
-	r.step("ndm-commands.sh идемпотентным прогоном", `{ test -f /opt/etc/ndm-commands.sh || { echo "ndm-commands.sh missing — run kgate files first"; exit 1; }; KGATE_SERVER_IP="`+serverIP+`" sh /opt/etc/ndm-commands.sh 2>&1; }`)
+	// все ndmc-шаги стадии — через ndmStep (per-call watchdog + ретрай,
+	// hotfix3 P2: два полевых клина 20.12 по 12+ мин без таймаута); любая
+	// ошибка watchdog = финальный fail-loud: продолжать деплой на
+	// полуприменённом ndm нельзя, движок остаётся на прежнем конфиге.
+	if _, err := r.ndmStep("ndm-commands.sh идемпотентным прогоном", `{ test -f /opt/etc/ndm-commands.sh || { echo "ndm-commands.sh missing — run kgate files first"; exit 1; }; KGATE_SERVER_IP="`+serverIP+`" sh /opt/etc/ndm-commands.sh 2>&1; }`, ndmScriptBudget); err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
+	}
 	// Presence-гейт ПЕРВЫМ (каскад-2, P1 — двойное подтверждение Code+Design):
 	// поле «компонент Клиент прокси не докачался» (EAEU-облако компонентов за
 	// DNS/ТСПУ-подменой провайдера). Прежний безусловный verify standby ронял
@@ -404,7 +524,10 @@ func (r *Runner) NDM() {
 	// `ip route 0.0.0.0/0 Proxy0` маршрут не создаёт. Fallback-режим демона
 	// (iptables :1081) легитимен и задокументирован — отсутствие Proxy0 =
 	// громкий WARN + skip verify, а не провал деплоя.
-	probe := r.step("проба интерфейса Proxy0 (presence-гейт)", `ndmc -c "show interface Proxy0"`)
+	probe, err := r.ndmStep("проба интерфейса Proxy0 (presence-гейт)", `ndmc -c "show interface Proxy0"`, ndmProbeBudget)
+	if err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
+	}
 	if proxy0Missing(probe) {
 		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.warnMark())
 		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
@@ -418,14 +541,18 @@ func (r *Runner) NDM() {
 		// (пустой вывод/мусор транспорта) НЕ считается отсутствием —
 		// verify остаётся (fail-closed как прежде).
 		// set -e (wave-2 F2)
-		r.step("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
+		if _, err := r.ndmStep("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
 ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
-echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`)
+echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`, ndmVerifyBudget); err != nil {
+			r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
+		}
 	}
 	// best-effort доставка компонента: manifest refresh + queue + commit.
 	// Докачка идёт фоном и применяется при следующем ребуте роутера; на
 	// ТСПУ-провайдерах канал может быть закрыт — шаг не фейлится.
-	r.step("ndm-компонент «Клиент прокси» (best-effort)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`)
+	if _, err := r.ndmStep("ndm-компонент «Клиент прокси» (best-effort)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`, ndmCompBudget); err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
+	}
 
 	// system configuration save ПОСЛЕ подъёма Proxy0: веб-переключатель читает
 	// конфиг-вью (show.sc.interface up), и для объекта, хоть раз тронутого
@@ -433,7 +560,7 @@ echo "standby default via Proxy0 present (активный дефолт = ISP п
 	// тумблер в дашборде рисует OFF при рабочем туннеле (см. investigate:
 	// kgate-session-reports/tumbler-verdict.md). Save также фиксирует intent
 	// "up" во flash — после ребута ОС уважает его.
-	r.step("system configuration save (веб-модель тумблера + intent up)", `set -e
+	if _, err := r.ndmStep("system configuration save (веб-модель тумблера + intent up)", `set -e
 # set -e + явный ассерт (wave-2 F2): провал save стопает шаг ДО записи intent —
 # иначе intent=up пишется при НЕсохранённом флеше и переживает ребут ложью
 ndmc -c "system configuration save" || { echo "ndmc save FAILED — intent НЕ записывается"; exit 1; }
@@ -444,7 +571,9 @@ if [ -f /opt/etc/kgate/intent ] && [ "$(cat /opt/etc/kgate/intent 2>/dev/null)" 
   echo "WARNING: существовал intent=down (туннель явно выключен владельцем) — deploy ПЕРЕВОРАЧИВАЕТ его в up"
   echo "WARNING: если это не ожидаемо — после deploy выполни: kgate toggle off"
 fi
-echo up > /opt/etc/kgate/intent`)
+echo up > /opt/etc/kgate/intent`, ndmSaveBudget); err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
+	}
 }
 
 func (r *Runner) Services() {
@@ -712,6 +841,19 @@ func (r *Runner) PushSubscriptionState(b []byte) error {
 func (r *Runner) PushConfig(merged []byte) error {
 	if !json.Valid(merged) {
 		return fmt.Errorf("merged config: невалидный JSON — роутер не трогаю")
+	}
+	// DNS-POISON ИНВАРИАНТ (hotfix3): push-поверхность CLI apply — тот же
+	// рубеж, что deploy.Files перед pushSubscriptionConfig (мердж-скелет
+	// несёт dns-секцию as-is; полевой инцидент 20.12). Санитизация
+	// аддендума-4 TL: poison вырезается, final → первый чистый; fail-loud
+	// (apply отменён, роутер не тронут) при все-ядо dns-секции.
+	if gb, rep, gerr := policy.SanitizeDNSPoison(merged); gerr != nil {
+		return gerr
+	} else if rep.Poisoned() {
+		merged = gb
+		for _, l := range rep.LoudLines() {
+			fmt.Printf("      dns-инвариант: %s\n", l)
+		}
 	}
 	// 1. upload to .new — живой конфиг не обрезаем in place; mkdir — чистый
 	// роутер в порядке «subscribe до deploy» (каталога ещё нет, голый cat

@@ -133,6 +133,27 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput, mtu int) ([]byte
 	return buildTunSingBoxConfigFull(skel, segs, nil, mtu, "")
 }
 
+// finishRenderedConfig — DNS-POISON ИНВАРИАНТ рендер-выхода (hotfix3, поле
+// 20.12: dns-секция едет в движковый конфиг из мердж-скелета/подписки МИМО
+// yaml-декларации; апстрим 77.88.8.8:853 + SNI dns.yandex.ru при серте
+// *.dot.dns.yandex.net = x509 hostname-mismatch каждого обмена = шторм
+// health-проб, load 25.61). Санитизация аддендума-4 TL: poison-апстрим
+// вырезается из dns.servers, dns.final/ссылки на вырезанный тег
+// переназначаются на первый ЧИСТЫЙ апстрим; fail-loud только если вся
+// dns-секция ядо (шипить все-ядо = шторм без изменений). Чистый конфиг —
+// байт-в-байт no-op. Громкие строки — в stderr демона (S99 редиректит в
+// kgate.log — наблюдаемо).
+func finishRenderedConfig(b []byte) ([]byte, error) {
+	clean, rep, err := policy.SanitizeDNSPoison(b)
+	if err != nil {
+		return nil, fmt.Errorf("dns-инвариант рендера: %w", err)
+	}
+	for _, l := range rep.LoudLines() {
+		fmt.Fprintf(os.Stderr, "kgate: %s\n", l)
+	}
+	return clean, nil
+}
+
 // buildTunSingBoxConfigFull — генерация с dns-блоком из здоровых апстримов
 // (kgate-015 п. 3). dnsUps пуст/nil → dns-секция НЕ трогается вовсе:
 //   - секция dns.upstreams пуста (легаси) — поведение байт-в-байт как сегодня;
@@ -149,7 +170,9 @@ func buildTunSingBoxConfig(skel []byte, segs []tunSegmentInput, mtu int) ([]byte
 // dns-блока (решение о применении — tunTick, см. tun_apply.go).
 func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int, bridgeHost string) ([]byte, error) {
 	if len(segs) == 0 && len(dnsUps) == 0 {
-		return skel, nil // легаси-гарантия: вывод байт-в-байт как сегодня
+		// легаси-гарантия: вывод байт-в-байт как сегодня — ДЛЯ ЧИСТОГО
+		// скелета (санитайзер no-op); poison-скелет санитизируется инвариантом
+		return finishRenderedConfig(skel)
 	}
 	// fail-closed по гранулам: конфиг с пустой подсетью/мостом сегмента
 	// маршрутизировал бы молча — отказ до записи
@@ -215,7 +238,7 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 	if err != nil {
 		return nil, fmt.Errorf("рендер конфига: %w", err)
 	}
-	return append(out, '\n'), nil
+	return finishRenderedConfig(append(out, '\n'))
 }
 
 // ---- dns-блок sing-box из здоровых апстримов (kgate-015 п. 3) ----
@@ -833,7 +856,7 @@ func legacySingBoxConfig(cur []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("рендер легаси-конфига: %w", err)
 	}
-	return append(b, '\n'), nil
+	return finishRenderedConfig(append(b, '\n'))
 }
 
 func axisOr(v, def string) string {
