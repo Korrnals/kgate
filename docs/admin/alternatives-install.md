@@ -151,7 +151,7 @@ make build && ./kgate deploy -c kgate.yaml
 [requirements.md, раздел mipsel](requirements.md).
 
 Сборка пакета (на ноутбуке с Go; движок скачивается автоматически —
-запиненный `sing-box-1.14.4-linux-mipsle-softfloat`, sha256-пин в Makefile):
+запиненный `sing-box-1.14.10-linux-mipsle-softfloat`, sha256-пин в Makefile):
 
 ```bash
 make ipk-mipsel          # → dist/kgate_<ver>-mipsel-1_mipsel-3.4.ipk

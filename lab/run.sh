@@ -203,14 +203,14 @@ cmd_udp() {
 	command -v go >/dev/null 2>&1 || die "нужен go"
 	SB="$WORK/sing-box"
 	if [ ! -x "$SB" ]; then
-		say "udp: качаю sing-box 1.14.4 amd64 в lab/work (кэш; повторный прогон оффлайн)"
+		say "udp: качаю sing-box 1.14.10 amd64 в lab/work (кэш; повторный прогон оффлайн)"
 		mkdir -p "$WORK"
 		curl -fsSL -o "$WORK/sb.tar.gz" \
-			"https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz" \
+			"https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-amd64.tar.gz" \
 			|| die "скачать sing-box не удалось (нужна сеть) — положи бинарь в $SB и повтори"
 		tar xzf "$WORK/sb.tar.gz" -C "$WORK"
-		cp "$WORK/sing-box-1.14.4-linux-amd64/sing-box" "$SB"
-		rm -rf "$WORK/sing-box-1.14.4-linux-amd64" "$WORK/sb.tar.gz"
+		cp "$WORK/sing-box-1.14.10-linux-amd64/sing-box" "$SB"
+		rm -rf "$WORK/sing-box-1.14.10-linux-amd64" "$WORK/sb.tar.gz"
 	fi
 	echo "  матрица: ndm cmd=5/any-dst, UDP-over-TCP раундтрип, control-conn t+0 (grace),"
 	echo "           cmd=5/real-dst CONNECT, BND 0.0.0.0 fallback, FRAG/malformed дроп,"

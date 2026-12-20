@@ -6,6 +6,29 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Bundled sing-box 1.14.4 → 1.14.10** (последний stable 1.14.x; ~260
+  коммитов апстрима, включая «Fix hysteria obfs corrupting retransmitted
+  connection close», «Fix SOCKS UDP relay accepting datagrams from other
+  hosts», «Fix UDP reply addresses through proxy outbounds», фиксы
+  DNS reverse-mapping — весь профиль наших транспортов). Пины обновлены:
+  `Makefile` (`SINGBOX_VER`, `SB_MIPSLE_VER`, `SB_MIPSLE_SHA256` — пересчитан
+  с официального тарболла v1.14.10 linux-mipsle-softfloat, сверен с
+  GitHub-API digest и реальным скачиванием), `scripts/install.sh` (пины
+  arm64/amd64 теперь точно musl-ассеты, которые скрипт скачивает: старый
+  amd64-пин исторически соответствовал plain glibc-ассету 1.14.4 —
+  расхождение латентное, на amd64 install падал бы checksum-гейтом),
+  `lab/run.sh` (lab UDP-сюита прогоняется против 1.14.10), UA подписки
+  поднят до `sing-box/1.14.10` (панели роутят по префиксу — совместимо).
+  Бинари движка пересоберутся при следующем поезде. Совместимость конфига
+  подтверждена `sing-box check` 1.14.10: живой конфиг роутера
+  (dns-in/hijack-dns/optimistic/detour-tls), golden-генерат
+  (`TestGoldenConfig_RealSingBoxCheck`), examples-шаблон — PASS с нулём
+  предупреждений; `certificate_public_key_pin` по-прежнему unknown field
+  (рендер через `certificate_public_key_sha256` без изменений); полная
+  lab UDP data-path матрица против реального 1.14.10 зелёная.
+
 ## [1.18.0] - 2026-12-20
 
 ### Added

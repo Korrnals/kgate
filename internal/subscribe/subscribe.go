@@ -1063,7 +1063,7 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	// UA-aware panels (Remnawave-style, field 2026-12-05: sub.srwx.app)
 	// route the response FORMAT by User-Agent: the /singbox path returns
 	// the sing-box JSON for UA "sing-box/..." and 404s a generic UA.
-	req.Header.Set("User-Agent", "sing-box/1.14.4 (kgate)")
+	req.Header.Set("User-Agent", "sing-box/1.14.10 (kgate)")
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {

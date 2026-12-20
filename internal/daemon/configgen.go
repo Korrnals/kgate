@@ -210,8 +210,9 @@ func singboxDNSType(proto string) string {
 
 // dnsTLSBlock — tls-опции dot/doh-сервера: server_name из sni (пусто =
 // host). SPKI-пин рендерится полем `certificate_public_key_sha256`:
-// sing-box 1.14.4 НЕ имеет certificate_public_key_pin (M1 field-verified
-// 16.12 — строгий json decode отверг старое имя; по исходнику тега v1.14.4
+// sing-box НЕ имеет certificate_public_key_pin (M1 field-verified 16.12 на
+// пине 1.14.4 — строгий json decode отверг старое имя; 20.12 повторено
+// check'ом 1.14.10: тот же unknown field; по исходнику тега v1.14.4
 // поле с 1.12 носит имя sha256), семантика trust-on-pin совпадает с
 // dnsprobe.spkiVerifier байт-в-байт: InsecureSkipVerify + VerifyPeerCertificate
 // = sha256(SPKI листового сертификата) — ровно значение, что валидирует
