@@ -434,18 +434,21 @@ func decodeDevice(i int, node *yaml.Node) (DevicePolicy, error) {
 // ревью P3-R1 проверяются строже — policy.ValidPolicyName (единый токен-барьер
 // с baseline и ndm-вербами; мягкий blacklist допускал бы имена вроде
 // «Home.wifi», которые пост-чтение записало бы в baseline и создало вечный
-// «baseline неизвестен»).
+// «baseline неизвестен»). Тело — делегация: канон чарсета живёт в листовом
+// package policy (ValidVerbToken, каскад волна-4 — model импортирует policy,
+// независимая копия здесь была бы третьим барьером семейства).
 func ndmUnsafeName(s string) bool {
-	return s == "" || strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+	return !policy.ValidVerbToken(s)
 }
 
 // NdmVerbTokenOK — канонический ndm/sh-барьер токена ЧУЖИХ sh-вербов
 // (unbind-скрипты destroy-стадии, rollback-сегменты демона): пустое или
-// любой sh-живой символ — отказ. Определена как отрицание ndmUnsafeName
-// (формы байт-эквивалентны); до волны-3 пакеты держали свои байт-близнецы
-// (deploy.ndmVerbTokenOK, daemon.ndmSegTokenOK) с той же дисциплиной
-// «чинить ОБА» — теперь единый источник, twin-тест пинит вердикты.
-func NdmVerbTokenOK(s string) bool { return !ndmUnsafeName(s) }
+// любой sh-живой символ — отказ. Делегация канона policy.ValidVerbToken
+// (каскад волна-4: единый источник на нижнем слое зависимостей); до волны-3
+// пакеты держали свои байт-близнецы (deploy.ndmVerbTokenOK,
+// daemon.ndmSegTokenOK) с дисциплиной «чинить ОБА» — twin-тест пинит
+// вердикты.
+func NdmVerbTokenOK(s string) bool { return policy.ValidVerbToken(s) }
 
 // checkAxes проверяет перечисления осей routing-матрицы (ADR-0002 п. 1, 14).
 // Пустая ось = дефолт (protocols=all, split=geo, ru=direct) или inherit
@@ -802,12 +805,15 @@ const (
 // iptables, ни Discovery. Внешний вид риска: порт открыт на LAN-интерфейсе
 // (равнозначно ndnproxy-пути; WAN не биндится при декларированном LAN-адресе;
 // локальность не валидируется — декларированный собственный WAN-литерал
-// роутера забиндится, см. configuration.md). IPv4-mapped IPv6
+// роутера забиндится, см. docs/admin/configuration.md). IPv4-mapped IPv6
 // (::ffff:192.0.2.1, полноформенный 0:0:0:0:0:ffff:c000:201) канонизируется
 // в dotted-quad (каскад волны-1 P2): ndm формы с двоеточиями не принимает —
 // тот же класс «invalid IP address». Локальность адреса НЕ валидируется
-// (принимается любой routable-литерал, напр. 203.0.113.9): класс адреса
-// ловит bind движка — громкий отказ на старте dns-in.
+// (принимается любой routable-литерал, напр. 203.0.113.9): ЧУЖОЙ
+// routable-литерал ловится bind'ом движка — громкий отказ на старте dns-in;
+// декларированный СОБСТВЕННЫЙ WAN-литерал роутера забиндится молча —
+// см. выше и docs/admin/configuration.md (каскад волна-4: прежний хвост
+// «класс адреса ловит bind» был не верен для собственного WAN-литерала).
 func (c *Config) DNSBridgeHost() (string, error) {
 	h := strings.TrimSpace(c.Host)
 	ip := net.ParseIP(h)
