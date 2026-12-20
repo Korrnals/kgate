@@ -784,11 +784,12 @@ func (d *Daemon) subWriteAtomic(path string, b []byte) error {
 }
 
 // subscribeProbe — одна проба egress через clash API по тегу route.final:
-// GET {base}/proxies/<tag>/delay?timeout=5000&url=gstatic-204 — механика
-// entryProbe (entry_failover.go), параметризованная тегом: в подписочном
-// доме final = sub-proxy (селектор), в статичном — hy2-out. Кеш отвечающего
-// bind'а — свой (sr.probeEP), чтобы не трогать кеш фейловера. Классификация
-// вердиктов идентична entryProbe (503/504 = смерть; 401/404/транспорт = инфра).
+// GET {base}/proxies/<PathEscape(tag)>/delay?timeout=5000&url=gstatic-204 —
+// механика и билдер URL ОБЩИЕ с entryProbe (probeDelayURL, entry_failover.go),
+// параметризованная тегом: в подписочном доме final = sub-proxy (селектор),
+// в статичном — hy2-out. Кеш отвечающего bind'а — свой (sr.probeEP), чтобы не
+// трогать кеш фейловера. Классификация вердиктов идентична entryProbe
+// (503/504 = смерть; 401/404/транспорт = инфра).
 func (d *Daemon) subscribeProbe(tag string) (entryProbeVerdict, string) {
 	eps := d.entryProbeEndpointList()
 	sr := d.subRF
@@ -814,8 +815,14 @@ func (d *Daemon) subscribeProbe(tag string) (entryProbeVerdict, string) {
 	}
 	var lastErr error
 	for _, ep := range order {
-		target := ep + "/proxies/" + tag + "/delay?timeout=" +
-			fmt.Sprint(entryProbeQueryTimeoutMS) + "&url=" + probeURLQueryEscaped
+		// билдер ОБЩИЙ с entryProbe (микро-волна-2 P2): PathEscape тега
+		// (слэши/пробелы в подписочном route.final регулярны — без экрана
+		// 404 → infra → счётчик egress заморожен, fast-path слеп) + барьер
+		// dot-сегментов (тег «..» не отправляется вовсе)
+		target, barrier := probeDelayURL(ep, tag)
+		if barrier != "" {
+			return entryProbeInfra, barrier
+		}
 		status, b, err := get(target, timeout)
 		if err != nil {
 			lastErr = err
@@ -870,9 +877,6 @@ func prodProbeGet(u string, t time.Duration) (int, []byte, error) {
 	}
 	return resp.StatusCode, body, nil
 }
-
-// probeURLQueryEscaped — цель delay-теста (generate 204 через outbound).
-const probeURLQueryEscaped = "url=" + "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
 
 // finalTagOf — тег пробы: route.final конфига (в подписочном доме sub-proxy;
 // configgen не хардкодит туннельный тег — configgen.go:146-151). Пусто/битый
