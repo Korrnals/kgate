@@ -868,9 +868,9 @@ echo "pins removed"`
 	// без строки о нессипанных; ветка красит failures симметрично blind-sweep
 	// (каскад волна-3 security: молча отчитаться «мостов нет» нельзя).
 	fmt.Println("→ destroy: структурный свип мостов dns-in")
-	if rc, ok := r.readState(`ndmc -c "show running-config"`); !ok {
+	if rc, ok := r.readStateValidated(`ndmc -c "show running-config"`); !ok {
 		r.failures++
-		fmt.Printf("  %s running-config не читается за 3 попытки — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
+		fmt.Printf("  %s running-config не читается/невалиден за 3 попытки (контент-гвард: маркер NDMC_RC/rc/сигнатура ошибки/порог конфига) — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
 	} else {
 		hosts, skipped := scanBridgeHosts(policy.StripANSI(rc))
 		if len(hosts) > 0 {
@@ -925,11 +925,16 @@ echo "ndm objects removed"`)
 	// (каскад волна-4): соседняя чужая запись `...:53546` или v6 с хвостом-
 	// гекстетом (`fd00::5354:1`) иначе давали ложное краснение — дисциплина
 	// якорения как у счётчика LEFT.
-	rc, okRC := r.readState(`ndmc -c "show running-config"`)
-	rq, okRQ := r.readState(`ndmc -c "show ip route"`)
+	// Контент-гвард (волна-6/7 P2, аддендум W6-sec): образцы читаются
+	// readStateValidated — валидны только при маркере NDMC_RC=0 (та же
+	// инвокация), без сигнатуры ошибки ndmc и с порогом конфига: текст
+	// ошибки ndmc (окна деградации ndm-core) прежде грепался счётчиками
+	// до нуля — ложный зелёный при живом осиротевшем мосте.
+	rc, okRC := r.readStateValidated(`ndmc -c "show running-config"`)
+	rq, okRQ := r.readStateValidated(`ndmc -c "show ip route"`)
 	if !okRC || !okRQ {
 		r.failures++
-		fmt.Printf("  %s running-config/ip route не читаются за 3 попытки — слепой cleanliness-гейт запрещён; проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false))
+		fmt.Printf("  %s running-config/ip route не читаются/невалидны за 3 попытки (контент-гвард: маркер NDMC_RC/rc/сигнатура ошибки/порог конфига) — слепой cleanliness-гейт запрещён; проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false))
 	} else if gate, err := cleanlinessGateScript(policy.StripANSI(rc), policy.StripANSI(rq)); err != nil {
 		r.failures++
 		fmt.Printf("  %s cleanliness-гейт не рендерится (%v) — проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false), err)
@@ -946,8 +951,11 @@ echo "ndm objects removed"`)
 // — не ndm-рендер форма; коллизия (строка буквально «KGATE_*_EOF» в
 // образце) отсекается fail-loud проверкой ниже, а не молчаливой клипацией
 // heredoc. StripANSI — обязанность вызывающего (см. комментарий на вызове).
-// Пустой образец сквозь readState не проходит (пустой = провал попытки),
-// shell-проверка [ -n ] оставлена дешёвым предохранителем blind-гейта.
+// Контент-гвард образцов — на канале readStateValidated (волна-6/7 P2):
+// текст ошибки ndmc, образец без маркера NDMC_RC и «конфиг» без секций не
+// доходят до рендера (провал попытки, 3 ретрая) — скрипт получает
+// доверенный образец; shell-проверки [ -n ] оставлены дешёвым
+// предохранителем blind-гейта.
 func cleanlinessGateScript(rc, rq string) (string, error) {
 	delim := []struct{ name, sample string }{{"KGATE_RC_EOF", rc}, {"KGATE_RQ_EOF", rq}}
 	for _, d := range delim {
