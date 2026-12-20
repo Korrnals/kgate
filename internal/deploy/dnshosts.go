@@ -272,19 +272,28 @@ var (
 	ndmcRCLineRE   = regexp.MustCompile(`^NDMC_RC=[0-9]+$`)
 )
 
-// validNDMSample — контент-гвард образца конфиг-формы (ВХОД уже StripANSI).
-// Валиден = (а) есть хвостовая маркер-строка NDMC_RC=<цифры> (последняя
-// побеждает — echo прикладывается последним, спуфинг из тела отстаёт),
-// (б) rc == 0, (в) нет сигнатуры ошибки ndmc, (г) порог конфига:
-// ≥ndmMinConfigLines содержательных строк ИЛИ ≥1 ndm-секция.
-func validNDMSample(stripped string) bool {
-	return validNDMShowSample(stripped, ndmShapeConfig)
+// ndmcGuardErrorHit — ЕДИНАЯ нога сигнатуры ошибки ndmc над registry
+// (ndmcGuardErrorSig): регистронезависимая (ToLower). Микро-раунд-8 W10-sec:
+// прежде ack-нога (ndmcAckWedgeFailed) лоуэркейсила, а валидатор show-чтений
+// матчил в сыром регистре — «единый registry» неедин: клин-текст «Unable to
+// connect…» отклонялся ack-ногой, но проходил гвард show-чтений.
+func ndmcGuardErrorHit(out string) bool {
+	return ndmcGuardErrRE.MatchString(strings.ToLower(out))
 }
 
-// validNDMShowSample — per-command гвард: те же маркер/rc/сигнатура-ноги для
-// всех форм, пороговая нога — по форме команды (конфиг: секции/порог;
-// таблица маршрутов: ≥1 bare-IP строка данных — здоровый рендер полевого
-// зонда = 11 строк, клин-текст = 0).
+// validNDMShowSample — per-command контент-гвард show-образца (ВХОД уже
+// StripANSI). Валиден = (а) есть хвостовая маркер-строка NDMC_RC=<цифры>
+// (последняя побеждает — echo прикладывается последним, спуфинг из тела
+// отстаёт), (б) rc == 0, (в) нет сигнатуры ошибки ndmc (ndmcGuardErrorHit —
+// единый с ack-ногой случай), (г) пороговая нога по форме команды (конфиг:
+// ≥ndmMinConfigLines содержательных строк ИЛИ ≥1 ndm-секция; таблица
+// маршрутов: ≥1 bare-IP строка данных — здоровый рендер полевого зонда =
+// 11 строк, клин-текст = 0). Прежняя обёртка validNDMSample(s) с
+// захардкоженной ndmShapeConfig снесена (микро-раунд-8 W10-design: единственный
+// прод-потребитель гварда — readStateValidatedRetrying → validNDMShowSample;
+// обёртку звали только тесты — два входа в гвард = будущий вызов обёртки для
+// show ip route это cry-wolf класс) — матрица тестов пиннит консервативный
+// дефолт registry явным ndmShapeConfig через РЕАЛЬНУЮ функцию.
 func validNDMShowSample(stripped string, shape ndmShowShape) bool {
 	lines := strings.Split(stripped, "\n")
 	rc := ""
@@ -314,7 +323,7 @@ func validNDMShowSample(stripped string, shape ndmShowShape) bool {
 	if rc != "0" {
 		return false // show отклонён ndm — текст ошибки образцом не служит
 	}
-	if ndmcGuardErrRE.MatchString(stripped) {
+	if ndmcGuardErrorHit(stripped) {
 		return false // сигнатура ошибки при лживом rc=0 (нормализующий посредник)
 	}
 	if shape == ndmShapeRouteTable {

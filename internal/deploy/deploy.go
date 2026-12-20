@@ -504,7 +504,7 @@ func (r *Runner) uploadErr(data []byte, cmd, label string) error {
 // обязан отменить замену конфига (тихий merge стёр бы операторские
 // аутбаунды). Тело НИКОГДА не печатается в консоль — в аутбаундах
 // uuid/пароли; stderr глушится в скрипте (exec мержит stderr в вывод).
-// Чтение — через readState (pty + 3 ретрая, как show-стадии): non-pty run()
+// Чтение — через readState (pty; 3 попытки — 2 ретрая, как show-стадии): non-pty run()
 // интермиттентно отдаёт ПУСТОЙ вывод с nil-ошибкой ssh (Entware sshd 19.12,
 // живой пробник: echo X 2/3 пусто; ptyRun 3/3 с выводом; полевой кейс
 // 2026-11-12) — на run() subscribe add падал «ssh-вывод без маркера ("")»
@@ -615,7 +615,7 @@ const routerSubStatePath = "/opt/etc/kgate/subscribe-state.json"
 // FetchSubscriptionState — чтение роутерного состояния подписки (subscribe-
 // bootstrap 19.12): CLI apply достаёт пины hostname→IP (state.Resolved) для
 // hostname-узлов, которые ноутбучный DNS не резолвит (домен под фильтром —
-// главный ротационный кейс HYST-058). Чтение через readState (pty + 3 ретрая)
+// главный ротационный кейс HYST-058). Чтение через readState (pty; 3 попытки — 2 ретрая)
 // — та же дисциплина, что FetchLiveSingBoxConfig: non-pty run() интермиттентно
 // отдаёт пустой вывод с nil-ошибкой (Entware sshd, полевой кейс 19.12).
 // absent → (nil, nil) — bootstrap, состояния ещё нет (первый apply): НЕ ошибка,
@@ -961,7 +961,14 @@ echo "ndm objects removed"`)
 // маркера NDMC_RC и рендер не по форме команды не доходят до рендера
 // (провал попытки: 3 попытки — 2 ретрая, бэкофф 2s/4s) — скрипт получает
 // доверенный образец; shell-проверки [ -n ] оставлены дешёвым
-// предохранителем blind-гейта.
+// предохранителем blind-гейта. Микро-раунд-8 W10-sec (шов PINS/trim): Go-гвард
+// валидации образца матчит bare-IP строки ПОСЛЕ TrimSpace (ndmRouteRowSig на
+// обрезанной строке), PINS-греп якорен к column-0 — легаси-индентированный
+// рендер (все строки с отступом) проходит гвард при мёртвом PINS = fail-open.
+// Гейт обязан ГРОМКО ронять такой рендер: bare-IP строки по trim есть, а
+// column-0 ноль → exit 1 «рендер с отступом — контракт column-0 нарушен»
+// (fail-closed направление; текущий полевой рендер column-0 — зонд
+// микро-раунда-7).
 func cleanlinessGateScript(rc, rq string) (string, error) {
 	delim := []struct{ name, sample string }{{"KGATE_RC_EOF", rc}, {"KGATE_RQ_EOF", rq}}
 	for _, d := range delim {
@@ -979,6 +986,12 @@ RQ=$(cat <<'KGATE_RQ_EOF'
 KGATE_RQ_EOF
 )
 [ -n "$RQ" ] || { echo "ip route query EMPTY — blind gate запрещён"; exit 1; }
+IPCOL0=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]" || true)
+IPTRIM=$(printf '%s\n' "$RQ" | sed 's/^[[:space:]]*//' | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?[[:space:]]" || true)
+if [ "$IPTRIM" -gt 0 ] && [ "$IPCOL0" -eq 0 ]; then
+	echo "рендер с отступом — контракт column-0 нарушен: bare-IP строк по trim=$IPTRIM, column-0=0 — PINS-греп (^-якорь) на индентированном рендере слеп (легаси-рендер с отступом); рендер обязан быть column-0" >&2
+	exit 1
+fi
 LEFT=$(printf '%s\n' "$RC" | grep -cE "Proxy0|VPN-TV|VPN-Laptops-Phones|DIRECT-NOVPN|(^|[[:space:]])policy VPN([[:space:]]|$)|(^|[[:space:]])policy NO-VPN([[:space:]]|$)" || true)
 PINS=$(printf '%s\n' "$RQ" | grep -cE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32 .*ISP" || true)
 NS35=$(printf '%s\n' "$RC" | grep -c "name-server .*:5354[[:space:]]*$" || true)

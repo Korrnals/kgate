@@ -25,8 +25,11 @@ var ndmcWedgeText = strings.Repeat("[E] unable to connect to /var/run/ndm.core.s
 // «===…=== / Destination Gateway Interface F Metric», данные — bare-IP
 // строки (default через Proxy0, LAN-сети, /32-пины ISP). Публичные адреса
 // ISP владельца заменены на TEST-NET (RFC 5737) с сохранением формы —
-// sha формы (не адресов) фиксируется: 11 строк данных, 0 ndm-секций, 1197Б
-// в поле. Прежние фикстуры «ip route 0.0.0.0/0 ISP» повторяли неверную веру
+// sha формы (не адресов) фиксируется: 11 строк данных, 0 ndm-секций.
+// Байты (микро-раунд-8 W10-QA, одна оговорка вместо слитых чисел): 1100Б
+// после StripANSI (фикстура), 1197Б сырых в поле — дельта = ANSI-хвосты pty
+// (\x1b[K), снимаемые StripANSI до валидации. Прежние фикстуры
+// «ip route 0.0.0.0/0 ISP» повторяли неверную веру
 // в конфиг-форму RQ — общий гвард по ним отвергал ЗДОРОВЫЙ рендер.
 const fieldRouteTable = "================================================================================\n" +
 	"Destination         Gateway          Interface                        F  Metric\n" +
@@ -58,7 +61,10 @@ const fieldRouteTableClean = "==================================================
 func TestReadStateValidated_ContentGuard(t *testing.T) {
 	hundredLines := strings.Repeat("param value option\n", 100)
 
-	t.Run("матрица validNDMSample (конфиг-форма)", func(t *testing.T) {
+	t.Run("матрица validNDMShowSample (конфиг-форма, ndmShapeConfig явно)", func(t *testing.T) {
+		// Обёртка validNDMSample снесена (микро-раунд-8 W10-design, prod-dead):
+		// матрица пиннит консервативный дефолт registry (незнакомая команда =
+		// конфиг-форма) ЯВНЫМ ndmShapeConfig через реальную функцию гварда.
 		cases := []struct {
 			name string
 			s    string
@@ -66,6 +72,7 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}{
 			{"текст ошибки ndmc + rc=1 — не образец", ndmcWedgeText + "NDMC_RC=1\n", false},
 			{"сигнатура ошибки при лживом rc=0", ndmcWedgeText + "NDMC_RC=0\n", false},
+			{"регистр клин-текста не важен (единый registry, микро-раунд-8)", strings.ToUpper(ndmcWedgeText) + "NDMC_RC=0\n", false},
 			{"нет маркера — недоверенный (чей-то текст)", "ip route 0.0.0.0/0 ISP\n", false},
 			{"короткий текст без секций и без смысла", "hello\nworld\nNDMC_RC=0\n", false},
 			{"99 строк без секций — ниже порога", strings.Repeat("param value option\n", 99) + "NDMC_RC=0\n", false},
@@ -74,8 +81,8 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 			{"спуфинг маркера из тела — последний побеждает", "NDMC_RC=0\nip route 0.0.0.0/0 ISP\nNDMC_RC=1\n", false},
 		}
 		for _, tc := range cases {
-			if got := validNDMSample(tc.s); got != tc.want {
-				t.Fatalf("%s: validNDMSample=%v, хочу %v (%q)", tc.name, got, tc.want, tc.s)
+			if got := validNDMShowSample(tc.s, ndmShapeConfig); got != tc.want {
+				t.Fatalf("%s: validNDMShowSample=%v, хочу %v (%q)", tc.name, got, tc.want, tc.s)
 			}
 		}
 	})
@@ -89,7 +96,7 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}
 		// …и отвергается конфиг-формой — это и есть прежний ложный красный
 		// (таблица не несёт ndm-секций и короче порога 100 строк)
-		if validNDMSample(fieldRouteTable + "NDMC_RC=0\n") {
+		if validNDMShowSample(fieldRouteTable+"NDMC_RC=0\n", ndmShapeConfig) {
 			t.Fatalf("таблица прошла конфиг-форму — общий гвард вернулся (регрессия P2)")
 		}
 		// клин-текст и пустая таблица формой не служат
@@ -163,6 +170,26 @@ func TestReadStateValidated_ContentGuard(t *testing.T) {
 		}
 		if _, ok := readStateValidatedRetrying(fetch, `ndmc -c "show ip route"`); ok {
 			t.Fatalf("клин-текст принят табличной формой")
+		}
+		if attempts != 3 {
+			t.Fatalf("3 попытки, было %d", attempts)
+		}
+	})
+
+	// Регистро-вариант клина (микро-раунд-8 W10-sec, «единый registry»):
+	// ack-нога (ndmcAckWedgeFailed) лоуэркейсила, валидатор show-чтений
+	// матчил ndmcGuardErrRE в сыром регистре — «Unable to connect…» проходил
+	// гвард чтений при том же тексте, отклонённом ack-ногой. Теперь одна
+	// нога ndmcGuardErrorHit — регистр не важен на readStateValidated-канале.
+	t.Run("обёртка: регистр клин-текста не важен (единый registry)", func(t *testing.T) {
+		attempts := 0
+		mixed := strings.Replace(ndmcWedgeText, "unable to connect", "Unable to connect", 1)
+		fetch := func(cmd string) (string, error) {
+			attempts++
+			return mixed + "NDMC_RC=0\n", nil
+		}
+		if _, ok := readStateValidatedRetrying(fetch, `ndmc -c "show running-config"`); ok {
+			t.Fatalf("клин-текст в смешанном регистре принят за образец")
 		}
 		if attempts != 3 {
 			t.Fatalf("3 попытки, было %d", attempts)
@@ -307,6 +334,28 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 	}
 	if !strings.Contains(out, "pins=4") {
 		t.Fatalf("PINS не досчитал 4 полевых пина:\n%s", out)
+	}
+
+	// (б-4) шов PINS/trim (микро-раунд-8, W10-sec): легаси-индентированный
+	// рендер (все bare-IP строки с отступом) проходит Go-гвард по TrimSpace
+	// (ndmRouteRowRE на обрезанной строке), но PINS-греп column-0-якорен —
+	// PINS=0 при живых пинах = fail-open. Гейт обязан краснеть ГРОМКО:
+	// bare-IP строк по trim > 0 при нуле column-0 → exit≠0 с диагнозом
+	// «рендер с отступом — контракт column-0 нарушен».
+	indented := "    " + strings.ReplaceAll(
+		strings.TrimRight(fieldRouteTableClean, "\n"), "\n", "\n    ") + "\n"
+	seamGate, err := cleanlinessGateScript(
+		"ip name-server 192.168.1.53\nNDMC_RC=0\n",
+		indented+"NDMC_RC=0\n")
+	if err != nil {
+		t.Fatalf("индентированный рендер упал: %v", err)
+	}
+	code, out = runGate(t, seamGate)
+	if code == 0 {
+		t.Fatalf("индентированный рендер обязан ронять гейт (PINS-шов fail-open):\n%s", out)
+	}
+	if !strings.Contains(out, "контракт column-0 нарушен") {
+		t.Fatalf("диагноз column-0 не напечатан:\n%s", out)
 	}
 
 	// (в) метасимвол-образец: evil$(touch …) живёт в квотированном heredoc'е —

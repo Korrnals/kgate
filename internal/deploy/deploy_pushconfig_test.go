@@ -214,7 +214,7 @@ func TestPushConfig_UploadFailRollsBack(t *testing.T) {
 }
 
 // ---- FetchLiveSingBoxConfig: маркерный протокол (P3-3) ----
-// Чтение идёт через readState = ptyRun + 3 ретрая (слайс livelfetch-pty
+// Чтение идёт через readState = ptyRun; 3 попытки — 2 ретрая (слайс livelfetch-pty
 // 19.12: non-pty run() интермиттентно отдаёт ПУСТОЙ вывод с nil-ошибкой —
 // Entware sshd 19.12, живой пробник; на run() subscribe add падал
 // «ssh-вывод без маркера ("")» 2/2 попыток в поле).
