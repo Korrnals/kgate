@@ -93,6 +93,18 @@ type Daemon struct {
 	// тестовый шов (0 = прод-дефолт relayLogSample).
 	relayLogSeq   atomic.Uint64
 	relayLogEvery int
+	// Трекинг живости relay-слушателя (тикет 358c19ff): accept-горутина при
+	// выходе закрывает relayDead (канал передан ей локально — урок 6afc8f69:
+	// никакого close по полю), relayHealthTick на тике ловит смерть и
+	// переподнявает слушатель. relayFails/relayNextRebind — бэкофф
+	// мгновенных повторных смертей (3 попытки, дальше раз в минуту).
+	// Писатели: Run (до старта тикера) и relayHealthTick (под tickMu);
+	// согласование — под relayMu.
+	relayMu         sync.Mutex
+	relayLn         net.Listener
+	relayDead       chan struct{}
+	relayFails      int
+	relayNextRebind time.Time
 	// logRotateKeep — тестовый шов размера хвоста ротации (0 = прод 10MB).
 	logRotateKeep int64
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
@@ -342,6 +354,11 @@ type proc struct {
 	// = сирота (два движка на один конфиг и порт); до ps-подтверждения смерти
 	// спавн заблокирован (ensure).
 	poisoned bool
+	// adoptWaitLogged — «живой движок найден (pid N), но health-порт не
+	// отвечает — спавн отложен» залогировано для ЭТОГО эпизода (log-once,
+	// паттерн poisonLogged; тикет b83f0d40). Сброс: движок исчез из /proc
+	// или принят (adopt).
+	adoptWaitLogged bool
 }
 
 func newProcManager(cfg *model.Config) *procManager {
@@ -360,6 +377,11 @@ type procManager struct {
 	procs []*proc
 	// psFn — seam тестов: снимок "ps w" (прод: sh()). nil = прод-путь.
 	psFn func() string
+	// liveEnginePIDFn — seam тестов adopt-ветки ensure (тикет b83f0d40):
+	// pid живого внешнего sing-box, 0 = нет. nil = прод /proc-scan
+	// (scanLiveEnginePID). Вызывается только когда adopt-гейт пройден
+	// (proc — сконфигурированный движок, relay_upstream задан).
+	liveEnginePIDFn func() int
 }
 
 // aliveCheck — ЧИСТАЯ проверка живости (pidfile → pid → /proc): proc-поля не
@@ -436,11 +458,18 @@ func (m *procManager) start(p *proc) error {
 	}
 	// reaper: collect the exit status of a dead child (otherwise zombies in /proc
 	// lie to alive); exitCh — детерминированный сигнал «отрепан» для тестов.
-	p.exitCh = make(chan struct{})
+	// Канал фиксируется ЛОКАЛЬНО (тикет 6afc8f69): прежний close(p.exitCh)
+	// читал ПОЛЕ в момент close — при crash-loop (spawn→смерть→spawn) второй
+	// start перезаписывал p.exitCh новым каналом раньше, чем первый reaper
+	// добирался до close; первый reaper закрывал УЖЕ НОВЫЙ канал, второй
+	// падал «close of closed channel» — паника валила ВЕСЬ демон (поле
+	// 01:10:13Z: стек мёртв до ручного S99 start).
+	exitCh := make(chan struct{})
+	p.exitCh = exitCh
 	p.cmd = cmd
 	go func() {
 		_ = cmd.Wait()
-		close(p.exitCh)
+		close(exitCh)
 	}()
 	p.backoff = 0
 	p.nextRetryAt = time.Time{}
@@ -498,6 +527,82 @@ func (m *procManager) processAliveByName(p *proc) bool {
 	return false
 }
 
+// liveEnginePID — pid живого внешнего sing-box (0 = нет). Seam тестов
+// liveEnginePIDFn; прод — /proc-scan по argv-токену «sing-box» (паттерн
+// processAliveByName, но по /proc — нужен именно PID для adopt'а).
+// Вызывается из ensure только после adopt-гейта (proc — сконфигурированный
+// движок).
+func (m *procManager) liveEnginePID(p *proc) int {
+	if m.liveEnginePIDFn != nil {
+		return m.liveEnginePIDFn()
+	}
+	return scanLiveEnginePID(filepath.Base(p.bin))
+}
+
+// scanLiveEnginePID — /proc-scan живого процесса по имени бинаря: argv
+// содержит точный токен name или путь, оканчивающийся на /name. Зомби
+// пропускается: запись в /proc есть, но ни bbolt-lock, ни порт зомби не
+// держит — adopt'ить нечего, спавн-путь легитимен. Ошибка чтения /proc
+// («движка нет») — spawn-путь без ложного adopt'а.
+func scanLiveEnginePID(name string) int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !isPid(e.Name()) {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err != nil {
+			continue // исчез при скане / нечитаем — мимо
+		}
+		if !cmdlineHasArg(b, name) {
+			continue
+		}
+		if st, err := os.ReadFile("/proc/" + e.Name() + "/status"); err == nil && isZombieStatus(st) {
+			continue
+		}
+		pid, _ := strconv.Atoi(e.Name())
+		return pid
+	}
+	return 0
+}
+
+// cmdlineHasArg — NUL-разделённый argv процесса содержит точный токен name
+// или путь с хвостом /name. Подстрочный Contains не годится: «…--config
+// sing-box.json…» чужого процесса дал бы ложный adopt.
+func cmdlineHasArg(cmdline []byte, name string) bool {
+	for _, f := range strings.Split(string(cmdline), "\x00") {
+		if f == name || strings.HasSuffix(f, "/"+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isZombieStatus — /proc/<pid>/status в состоянии State: … Z (зомби).
+func isZombieStatus(status []byte) bool {
+	for _, l := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(l, "State:") && strings.Contains(l, "Z") {
+			return true
+		}
+	}
+	return false
+}
+
+// engineHealthy — движок отвечает на своём порту: TCP-проба relay_upstream
+// (тот же адрес, куда стучится релей; TCP-accept = слушает и принимает —
+// «живой и здоровый» из брифа тикета b83f0d40).
+func engineHealthy(addr string) bool {
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
 func (m *procManager) ensure() []string {
 	var report []string
 	for _, p := range m.procs {
@@ -530,6 +635,38 @@ func (m *procManager) ensure() []string {
 			p.poisoned = false
 			p.poisonLogged = false // выход из poisoned-состояния — эпизод закрыт
 			report = append(report, p.name+": pidfile отравлен, процесс мёртв (ps подтверждена) — pidfile очищен, спавню заново")
+		}
+		// adopt живого движка (тикет b83f0d40): pidfile указывает на мёртвый
+		// pid, но в /proc есть живой sing-box — сирота умершего демона или
+		// внешний спавн. Он держит bbolt-lock cache-file и порт 1080: спавн
+		// конкурента = FATAL «initialize cache-file: timeout» через 9-14с,
+		// вечный crash-loop и «DEAD» в статусе при живом serving-движке.
+		// Живой и здоровый (health-порт отвечает) — берём под менеджмент:
+		// pid переписывается в pidfile, движок считается нашим. Живой, но
+		// не отвечающий — спавн всё равно бессмыслен (лок удерживается):
+		// спавн отложен до следующего тика, health может прийти — тогда
+		// adopt. Гейт: только proc, которым ЭТОТ конфиг управляет
+		// (p.bin == daemon.singbox_bin — инвариант newProcManager),
+		// health-проба требует relay_upstream; тестовые фикстуры с подменным
+		// бинарем и конфиги без адреса пробы идут легаси-путём.
+		if m.cfg != nil && filepath.Base(p.bin) == "sing-box" &&
+			p.bin == m.cfg.Daemon.SingBoxBin && m.cfg.Daemon.RelayUpstream != "" {
+			if pid := m.liveEnginePID(p); pid > 0 {
+				if engineHealthy(m.cfg.Daemon.RelayUpstream) {
+					if err := os.WriteFile(p.pidfile, []byte(strconv.Itoa(pid)), 0644); err != nil {
+						report = append(report, p.name+": живой движок (pid "+strconv.Itoa(pid)+") найден, но pidfile не записан: "+err.Error()+" — адаптация отменена")
+						continue
+					}
+					p.backoff, p.nextRetryAt, p.fastDeaths, p.deferLoggedFor = 0, time.Time{}, 0, time.Time{}
+					p.adoptWaitLogged = false
+					report = append(report, fmt.Sprintf("%s: принял уже работающий движок (pid %d, %s отвечает) — спавн конкурента отменён", p.name, pid, m.cfg.Daemon.RelayUpstream))
+				} else if !p.adoptWaitLogged {
+					p.adoptWaitLogged = true
+					report = append(report, p.name+": найден живой движок (pid "+strconv.Itoa(pid)+"), но "+m.cfg.Daemon.RelayUpstream+" не отвечает — спавн отложен до следующего тика (второго держателя cache-file не будет)")
+				}
+				continue
+			}
+			p.adoptWaitLogged = false // движок исчез из /proc — эпизод adopt-ожидания закрыт
 		}
 		// backoff-гейт (каскад P3): спавн отложен до nextRetryAt — ЗАМЕНА
 		// прежнего time.Sleep прямо в тике, который блокировал ВЕСЬ супервизор
@@ -1617,6 +1754,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		}
 	}
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
+	d.relayHealthTick(logger) // живость relay-слушателя: смерть → переподнятие (тикет 358c19ff)
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
 	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
