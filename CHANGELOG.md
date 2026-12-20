@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-20
+
 ### Changed
 
 - **Bundled sing-box 1.14.4 → 1.14.10** (последний stable 1.14.x; ~260
@@ -28,6 +30,16 @@ follows [Semantic Versioning](https://semver.org/).
   предупреждений; `certificate_public_key_pin` по-прежнему unknown field
   (рендер через `certificate_public_key_sha256` без изменений); полная
   lab UDP data-path матрица против реального 1.14.10 зелёная.
+
+### Fixed
+
+- **апстрим-фиксы движка профиля kgate** (выборка из апстрим-чейнджлога
+  1.14.5→1.14.10, релевантная нашим транспортам): «Fix hysteria obfs
+  corrupting retransmitted connection close»; «Fix SOCKS UDP relay
+  accepting datagrams from other hosts» (SOCKS UDP relay security);
+  «Fix UDP reply addresses through proxy outbounds»; фиксы DNS
+  reverse-mapping (lifetime/ECH); race/leak в cached connections и
+  sniff buffers (память-тесные роутеры — класс KN-1810 и штормовых OOM).
 
 ## [1.18.0] - 2026-12-20
 
