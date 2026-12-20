@@ -12,9 +12,13 @@ package deploy
 // deploy_pushconfig_test.go).
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+
+	"kgate/internal/policy"
 )
 
 // errFakeUpload — обрыв транспорта передачи (паттерн deploy_pushconfig_test).
@@ -145,5 +149,66 @@ func TestFilesUntarScript_RuleSetsFailLoud(t *testing.T) {
 	verifyIdx := strings.Index(script, `[ -s "$d" ]`)
 	if mkdirIdx == -1 || copyIdx == -1 || verifyIdx == -1 || mkdirIdx > copyIdx || copyIdx > verifyIdx {
 		t.Fatalf("порядок mkdir → копия → верификация нарушен:\n%s", script)
+	}
+}
+
+// WAIVER-пин bootstrap-копии config.json (волна-13): копия скелета на чистом
+// роутере — ПЯТАЯ поверхность появления конфига на диске МИМО инварианта
+// 4 поверхностей SanitizeDNSPoison; санитизации в bash нет (осознанный выбор
+// TL) — вместо неё пин чистоты скелета payload. Источник стабилен и
+// repo-owned: release-payload собирается ТОЛЬКО из examples/etc (Makefile
+// payload-release ETC_DIR=examples/etc), там же берёт скелет CLI apply
+// (go:embed subscribeSkeleton в main.go). Пин: (1) dns-секция скелета без
+// DoT/feed-производных апстримов; (2) SanitizeDNSPoison над скелетом —
+// байт-в-байт no-op; (3) copy-строка в filesUntarScript остаётся условной
+// ([ -s … ] — живой/подписочный конфиг не перетирать); (4) waiver-комментарий
+// на месте. Мутация «скелет обзавёлся DoT-апстримом» красит (1)/(2) — и это
+// сигнал вернуть гвард в filesUntarScript (см. waiver в deploy.go).
+func TestBootstrapSkeleton_NoFeedDNS(t *testing.T) {
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("скелет payload (examples/etc/sing-box/config.json) не читается: %v", err)
+	}
+	var cfg struct {
+		DNS struct {
+			Servers []struct {
+				Type   string `json:"type"`
+				Server string `json:"server"`
+				Tag    string `json:"tag"`
+			} `json:"servers"`
+			Final string `json:"final"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(skel, &cfg); err != nil {
+		t.Fatalf("скелет payload не парсится: %v", err)
+	}
+	if len(cfg.DNS.Servers) == 0 {
+		t.Fatalf("скелет payload без dns-серверов — форма скелета изменилась, переосмысли waiver и пин")
+	}
+	for _, sv := range cfg.DNS.Servers {
+		if sv.Type == "tls" || sv.Type == "dot" {
+			t.Fatalf("скелет payload обзавёлся DoT-апстримом %q — bootstrap-копия стала feed-поверхностью, верни гвард SanitizeDNSPoison в filesUntarScript: %+v", sv.Tag, sv)
+		}
+		if sv.Server == "77.88.8.8" {
+			t.Fatalf("в скелете payload ядовитый yandex-эндпоинт 77.88.8.8 — верни гвард SanitizeDNSPoison в filesUntarScript: %+v", sv)
+		}
+	}
+	clean, rep, err := policy.SanitizeDNSPoison(skel)
+	if err != nil {
+		t.Fatalf("скелет payload отклонён dns-инвариантом: %v", err)
+	}
+	if rep.Poisoned() {
+		t.Fatalf("скелет payload распознан как poison — верни гвард в filesUntarScript: %+v", rep)
+	}
+	if string(clean) != string(skel) {
+		t.Fatalf("SanitizeDNSPoison перекодировал скелет payload — ждём байт-в-байт no-op")
+	}
+	script := filesUntarScript()
+	copyLine := `if [ -s /opt/etc/sing-box/config.json ]; then echo "config.json: сохранён (существующий/подписочный)"; else cp -f root/opt/etc/sing-box/config.json /opt/etc/sing-box/config.json; fi`
+	if !strings.Contains(script, copyLine) {
+		t.Fatalf("bootstrap-копия config.json перестала быть условной ([ -s … ] — живой/подписочный конфиг не перетирать):\n%s", script)
+	}
+	if !strings.Contains(script, "WAIVER (волна-13)") || !strings.Contains(script, "верни сюда гвард") {
+		t.Fatalf("waiver-комментарий у bootstrap-копии исчез — пятая поверхность конфига снова без honest-маркировки:\n%s", script)
 	}
 }
