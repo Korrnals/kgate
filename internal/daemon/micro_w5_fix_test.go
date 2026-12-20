@@ -30,6 +30,7 @@ import (
 func TestProbeDelayURL_TraversalFailClosed(t *testing.T) {
 	const ep = "http://127.0.0.1:9090"
 	for _, tag := range []string{
+		"x%zz", "a%2", // slash-free инвалид-escape — микро-раунд-7 (заявка брифа микро-6)
 		"../x%zz", "a/b%zz", "a/b%2", // невалидный %-escape — класс находки волны-5
 		"a%2fb", "%2e%2e%2fx", "..%2F", // декод-в-слэш: lowercase / встроенный / хвостовой
 		"a/b", "/", // сырой слэш
