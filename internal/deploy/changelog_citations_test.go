@@ -43,7 +43,7 @@ var changelogCitePin = map[string]map[int]string{
 	"dnshosts.go":     {382: "readStateValidated("},
 	"dnsupstreams.go": {202: "readStateValidated("},
 	"policies.go":     {249: "readState(", 402: "bare readState"},
-	"dnshealth.go":    {404: "func (m *dnsHealthMonitor) warnOnce"},
+	"dnshealth.go":    {461: "func (m *dnsHealthMonitor) warnOnce"},
 	"routes.go":       {278: "func (e *routeEngine) warnOnce"},
 	"entry_failover.go": {
 		304: "API отвечает не-200", // якорь начала ranged-цитаты 304-478 (скобка — AST-нога micro_w6)

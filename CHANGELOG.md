@@ -235,7 +235,7 @@ follows [Semantic Versioning](https://semver.org/).
   пересчитано раундом-9 по пин-дереву с шапкой: entry_failover.go:304-478,
   fb-infra:474, fbdead:478),
   scope-out дополнен анкерами/объёмом
-  (dnsHealthMonitor.warnOnce dnshealth.go:404 — 21 вызов,
+  (dnsHealthMonitor.warnOnce dnshealth.go:461 — 21 вызов,
   routeEngine.warnOnce routes.go:278 — 17), AST clear-сторона ужесточена до
   семантики прод: полные литералы clearWarn/ksClearWarn матчатся ТОЧНЫМ
   совпадением по armed-ключу (типографский clearWarn("pin") мимо armed
