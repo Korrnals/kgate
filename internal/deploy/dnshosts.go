@@ -72,9 +72,37 @@ func DNSHostsPlan(runCfg string, want map[string]string) []dnsVerb {
 	return plan
 }
 
+// dnsFqdnRE — ndm-безопасная форма fqdn (беллист; ПОЛНЫЙ БЛИЗНЕЦ
+// model.dnsFqdnRE — она не экспортирована; при расхождении чинить ОБА в одном
+// коммите, дисциплина как у парсера running-config). Destroy-путь НЕ зовёт
+// Config.Validate (model.Load не валидирует; Validate живёт в serve и
+// apply-стадиях) — барьер на билдере unbind-скрипта последняя линия против
+// инъекции из декларации dns.hosts в root-sh (каскад волна-2 P2: fqdn с
+// $/бэктиком/кавычкой в ДВОЙНЫХ кавычках верба = command substitution от
+// root).
+var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+// ndmVerbTokenOK — ndm/sh-безопасный токен destroy-вербов (класс
+// model.ndmUnsafeName, она не экспортирована; тот же charset-барьер, что
+// daemon.ndmSegTokenOK): пустое или любой sh-живой символ — отказ.
+func ndmVerbTokenOK(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "\"'`$;&|<>\\\n\r\t ")
+}
+
+// dnsUpstreamVerbSafe — server upstream'а проходит ndm/sh-барьер. SNI/SPKI/
+// format в no-верб НЕ рендерятся (model.RemoveVerb несёт только server и
+// port-литерал) — барьер только на server; при расширении RemoveVerb новыми
+// токенами барьер расширяется тем же коммитом.
+func dnsUpstreamVerbSafe(up model.DNSUpstream) bool {
+	return ndmVerbTokenOK(up.Server)
+}
+
 // dnsUnbindScript рендерит destroy-скрипт: снимает РОВНО декларированные
 // записи (`no ip host <fqdn>` безопасен и на несуществующей записи),
 // чтобы re-apply после destroy восстанавливал заявленное состояние с нуля.
+// fqdn вне dnsFqdnRE — верб ПРОПУСКАЕТСЯ с громкой echo-строкой (не тихий
+// skip: строка печатается в консоль step'ом; сами токены отвергнутого fqdn
+// в скрипт не попадают ни в каком виде — ни вербом, ни диагностикой).
 func dnsUnbindScript(hosts map[string]string) string {
 	var b strings.Builder
 	fqdns := make([]string, 0, len(hosts))
@@ -82,7 +110,11 @@ func dnsUnbindScript(hosts map[string]string) string {
 		fqdns = append(fqdns, f)
 	}
 	sort.Strings(fqdns)
-	for _, f := range fqdns {
+	for i, f := range fqdns {
+		if !dnsFqdnRE.MatchString(f) {
+			fmt.Fprintf(&b, "echo \"UNSAFE-SKIP dns-hosts: fqdn #%d вне беллиста доменной формы — верб снятия пропущен\"\n", i+1)
+			continue
+		}
 		fmt.Fprintf(&b, "ndmc -c \"no ip host %s\"\n", f) // truth table 12.11: no-form без значения
 	}
 	b.WriteString("echo \"declarative dns hosts unbound\"\n")
@@ -105,16 +137,30 @@ func dnsDeclared(hosts map[string]string) bool {
 // (`no ip name-server <host>:<порт>`, host — LAN-адрес роутера; ndm не
 // принимает loopback — см. model.DNSBridgeHost); per-upstream no-вербы
 // остаются — вычищают легаси-хвосты конфига, жившего до перехода в детур.
-// Пустой bridgeHost (destroy best-effort: model.DNSBridgeHost отказала —
-// невалидную строку host: в sh-одинарные кавычки не ставим, она рвала
-// quoting до лишних команд от root, каскад security P2) — мост-верб
-// пропускается: мост с таким адресом kgate поставить не мог, no-op и так.
+// Барьеры (каскад волна-2 P2): destroy читает декларацию БЕЗ Config.Validate,
+// поэтому (а) server вне ndm/sh-чарсета — верб пропускается ГРОМКО
+// (`'` в одинарных кавычках верба рвал quoting до лишних команд от root —
+// тот же класс, что bridgeHost в каскаде security P2); (б) пустой bridgeHost
+// (DNSBridgeHost отказала) — мост-верб пропускается с громкой echo-строкой
+// «мост НЕ снят декларационно»: мост с таким адресом kgate поставить не мог
+// (DNSBridgeHost — тот же гейт, что при постановке), а осиротевший мост
+// (испорченный в декларации ПОСЛЕ apply) подстраховывает структурный свип
+// destroy-стадии (scanBridgeHosts по running-config, независимо от
+// декларации).
 func dnsUpstreamsUnbindScript(ups []model.DNSUpstream, bridgeHost string) string {
 	var b strings.Builder
-	if model.DetourModeOf(ups) && bridgeHost != "" {
-		fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb(bridgeHost))
+	if model.DetourModeOf(ups) {
+		if bridgeHost != "" {
+			fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb(bridgeHost))
+		} else {
+			b.WriteString("echo \"UNSAFE-SKIP dns-bridge: мост НЕ снят декларационно — host декларации невалиден\"\n")
+		}
 	}
-	for _, up := range ups {
+	for i, up := range ups {
+		if !dnsUpstreamVerbSafe(up) {
+			fmt.Fprintf(&b, "echo \"UNSAFE-SKIP dns-upstreams: апстрим #%d вне ndm-барьера токенов — верб снятия пропущен\"\n", i+1)
+			continue
+		}
 		fmt.Fprintf(&b, "ndmc -c '%s'\n", up.RemoveVerb())
 	}
 	b.WriteString("echo \"declarative dns upstreams unbound\"\n")

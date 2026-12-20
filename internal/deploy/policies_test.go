@@ -300,6 +300,11 @@ func TestPoliciesUnbindScriptSkipsInvalidTokens(t *testing.T) {
 	if !strings.Contains(s, "declarative bindings unbound") {
 		t.Fatalf("маркер окончания скрипта потерян:\n%s", s)
 	}
+	// громкий skip (каскад волна-2 — та же россыпь, что у dns-билдеров):
+	// по echo-строке на каждый отвергнутый токен, не тихо
+	if got := strings.Count(s, "UNSAFE-SKIP policies"); got != 2 {
+		t.Fatalf("ожидались 2 громкие skip-строки, получил %d:\n%s", got, s)
+	}
 }
 
 // Пустая декларация: destroy-шаг не ставится вовсе.

@@ -572,9 +572,11 @@ func (r *Runner) fetchBaselineForDestroy() bindings.Baseline {
 // управлением kgate (декларация ∪ baseline; `no policy` верб безопасен и на
 // несуществующей привязке), чтобы удаление политик не блокировалось и
 // re-apply после destroy восстанавливало заявленное состояние с нуля.
-// Токены, не прошедшие ndm-валидацию, пропускаются: в baseline они могут
-// попасть только из-под чужих рук, а невалидный токен в ndmc-вербе —
-// parse error или инъекция (fail-safe против мусора).
+// Токены, не прошедшие ndm-валидацию, пропускаются ГРОМКО (каскад волна-2 —
+// та же россыпь, что у dns-билдеров): в baseline они могут попасть только
+// из-под чужих рук, а невалидный токен в ndmc-вербе — parse error или
+// инъекция (fail-safe против мусора); echo-строка маркера печатается в
+// консоль step'ом, сами токены в скрипт не попадают ни в каком виде.
 func policiesUnbindScript(p model.Policies, b bindings.Baseline) string {
 	var build strings.Builder
 	segs := map[string]bool{}
@@ -591,15 +593,19 @@ func policiesUnbindScript(p model.Policies, b bindings.Baseline) string {
 	for mac := range b.Devices {
 		macs[strings.ToLower(strings.TrimSpace(mac))] = true
 	}
-	for _, seg := range sortedKeys(segs) {
+	for i, seg := range sortedKeys(segs) {
 		if !policy.ValidPolicyName(seg) {
-			continue // сегмент не ndm-токен — в верб не попадает (инъекция/parse error)
+			// сегмент не ndm-токен — в верб не попадает (инъекция/parse error)
+			fmt.Fprintf(&build, "echo \"UNSAFE-SKIP policies: сегмент #%d вне ndm-токен-барьера — верб снятия пропущен\"\n", i+1)
+			continue
 		}
 		fmt.Fprintf(&build, "ndmc -c \"no ip hotspot policy %s\"\n", seg) // truth table 08.11: prefix no-form, значение в no-вербе = parse error
 	}
-	for _, mac := range sortedKeys(macs) {
+	for i, mac := range sortedKeys(macs) {
 		if !policy.ValidMAC(mac) {
-			continue // MAC не по форме — в верб не попадает
+			// MAC не по форме — в верб не попадает
+			fmt.Fprintf(&build, "echo \"UNSAFE-SKIP policies: mac #%d вне формы MAC — верб снятия пропущен\"\n", i+1)
+			continue
 		}
 		fmt.Fprintf(&build, "ndmc -c \"no ip hotspot host %s policy\"\n", mac)
 	}

@@ -114,6 +114,7 @@ func TestDNSBridgeHostValidation(t *testing.T) {
 	// сырая форма с двоеточиями в вербе = ndm-класс «invalid IP address»
 	for _, cc := range []struct{ in, want string }{
 		{"::ffff:192.0.2.1", testBridgeHost},
+		{"::FFFF:192.0.2.1", testBridgeHost},        // uppercase hex — тот же dotted-quad (каскад волна-2 QA)
 		{"0:0:0:0:0:ffff:c000:201", testBridgeHost}, // полноформенный mapped → тот же dotted-quad
 	} {
 		got, err := (&Config{Host: cc.in}).DNSBridgeHost()
@@ -125,6 +126,14 @@ func TestDNSBridgeHostValidation(t *testing.T) {
 	// канонизация его не «спасает»); диагностика называет причину
 	if _, err := (&Config{Host: "::ffff:127.0.0.1"}).DNSBridgeHost(); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("mapped-loopback-отказ без причины: %v", err)
+	}
+	// QA-таблица гейта литерала (каскад волна-2): ведущие нули и внутренний
+	// пробел — не IPv4-литерал (net.ParseIP), native-IPv6 — ветка To4()==nil;
+	// все три отказывают ИМЕННО веткой «не IPv4-литерал»
+	for _, bad := range []string{"::ffff:001.002.003.004", "192.0.2. 1", "2001:db8::1"} {
+		if _, err := (&Config{Host: bad}).DNSBridgeHost(); err == nil || !strings.Contains(err.Error(), "не IPv4-литерал") {
+			t.Fatalf("host %q: ожидался отказ «не IPv4-литерал», получил %v", bad, err)
+		}
 	}
 	// локальность НЕ валидируется — принимается любой routable-литерал:
 	// класс адреса ловит bind движка (громкий отказ на старте dns-in)

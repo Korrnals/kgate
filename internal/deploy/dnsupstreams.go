@@ -22,6 +22,7 @@ package deploy
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -58,6 +59,58 @@ func parseUpstreamIDs(runCfg string) []string {
 		}
 	}
 	return ids
+}
+
+// scanBridgeHosts — hosts записей-мостов dns-in в running-config: parseUpstreamIDs
+// (канонический парсер стадии) + гейт формы `udp:<host>:<DNSInboundPort>`.
+// Структурное снятие осиротевшего моста (каскад волна-2 P3): host, валидный
+// на apply и испорченный в декларации позже, декларационным вербом не
+// снимается (dnsUpstreamsUnbindScript его пропускает) — свип находит ВСЕ
+// :5354-записи независимо от декларации. Легаси-апстрим коллизии не имеет:
+// его udp-server — голый IPv4 без порта (порт-форма у udp только у моста,
+// порт 5354 зарезервирован стеком; чужая РУЧНАЯ name-server-запись на :5354
+// будет снята — порт принадлежит мосту). Токен из running-config в sh-верб
+// рендерится только после ndmVerbTokenOK и без двоеточий в host-части —
+// defense-in-depth поверх доверия к рендеру ndm. Порядок — сортированный,
+// дубликаты схлопнуты (детерминизм destroy-скрипта).
+func scanBridgeHosts(runCfg string) []string {
+	var hosts []string
+	seen := map[string]bool{}
+	for _, id := range parseUpstreamIDs(runCfg) {
+		rest := strings.TrimPrefix(id, "udp:")
+		if rest == id {
+			continue // не udp-запись
+		}
+		i := strings.LastIndex(rest, ":")
+		if i < 0 {
+			continue // голый IPv4 — легаси-апстрим, не мост
+		}
+		host, port := rest[:i], rest[i+1:]
+		if port != strconv.Itoa(model.DNSInboundPort) {
+			continue
+		}
+		if !ndmVerbTokenOK(host) || strings.Contains(host, ":") {
+			continue // барьер: токен с sh-живыми символами/двоеточиями не рендерится
+		}
+		if !seen[host] {
+			seen[host] = true
+			hosts = append(hosts, host)
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
+}
+
+// dnsBridgeSweepScript — destroy-скрипт структурного снятия мостов:
+// `no ip name-server <host>:5354` на каждый найденный свипом host (no-форма
+// идемпотентна); hosts приходят из scanBridgeHosts — уже за барьером.
+func dnsBridgeSweepScript(hosts []string) string {
+	var b strings.Builder
+	for _, h := range hosts {
+		fmt.Fprintf(&b, "ndmc -c '%s'\n", model.DNSInboundRemoveVerb(h))
+	}
+	b.WriteString("echo \"structural dns-in bridge sweep done\"\n")
+	return b.String()
 }
 
 // DNSUpstreamsPlan — дельта: только недостающие bind-вербы. Сходимость — по

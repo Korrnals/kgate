@@ -248,5 +248,142 @@ func TestDNSUpstreamsUnbindScript_InvalidBridgeHostSkipped(t *testing.T) {
 			!strings.Contains(script, `ndmc -c 'no ip name-server 8.8.8.8'`) {
 			t.Fatalf("per-upstream no-вербы потеряны при evil-host %q: %q", evil, script)
 		}
+		// громкий маркер пропуска (каскад волна-2 P3): тихий skip вводил в
+		// заблуждение — destroy отчитывался о снятии, которого не было;
+		// подстраховка — структурный свип мостов destroy-стадии
+		if !strings.Contains(script, "UNSAFE-SKIP dns-bridge") {
+			t.Fatalf("мост-скип на невалидном host тих (нет громкой echo-строки): %q", script)
+		}
+	}
+}
+
+// Каскад волна-2 P2: server вне ndm/sh-чарсета рвёт ОДНАРНЫЕ кавычки верба
+// (`8.8.8.8'; reboot'` = лишние команды от root) — destroy читает декларацию
+// БЕЗ Config.Validate, барьер на билдере. Громкий skip; SNI в no-верб НЕ
+// рендерится (model.RemoveVerb несёт только server и порт) — потому не
+// барьерится и в скрипт не попадает (контроль в последней строке таблицы).
+func TestDNSUpstreamsUnbindScript_InvalidServerSkippedLoud(t *testing.T) {
+	ups := []model.DNSUpstream{
+		{Server: "8.8.8.8'; reboot'", Proto: model.DNSProtoUDP},
+		{Server: "1.1.1.1\nX", Proto: model.DNSProtoDOT},
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP},                   // валидный — снимается
+		{Server: "1.0.0.1", Proto: model.DNSProtoDOT, SNI: "x'; reboot'"}, // SNI не рендерится в no-верб
+	}
+	script := dnsUpstreamsUnbindScript(ups, "")
+	if strings.ContainsAny(script, "$`;&|<>\\") {
+		t.Fatalf("sh-живые символы протекли в скрипт:\n%s", script)
+	}
+	for _, evil := range []string{"reboot'", "1.1.1.1\nX", "x'; reboot'"} {
+		if strings.Contains(script, evil) {
+			t.Fatalf("токен %q протёк в скрипт:\n%s", evil, script)
+		}
+	}
+	if got := strings.Count(script, "UNSAFE-SKIP"); got != 2 {
+		t.Fatalf("ожидались 2 громких skip-строки, получил %d:\n%s", got, script)
+	}
+	if !strings.Contains(script, `ndmc -c 'no ip name-server 77.88.8.8'`) ||
+		!strings.Contains(script, `ndmc -c 'no dns-proxy tls upstream 1.0.0.1 853'`) {
+		t.Fatalf("валидные unbind-вербы потеряны:\n%s", script)
+	}
+}
+
+// Каскад волна-2 P3: структурный свип мостов — канонический парсер
+// (parseUpstreamIDs) находит ВСЕ :5354-записи running-config независимо от
+// декларации; легаси-апстрим (голый IPv4) и чужие порты — не мосты; токен с
+// sh-живыми символами за барьер не проходит.
+func TestScanBridgeHosts(t *testing.T) {
+	rc := strings.Join([]string{
+		"ip name-server 192.168.1.1:5354",  // мост
+		"ip name-server 8.8.8.8",           // легаси-апстрим — не мост
+		"ip name-server 192.168.1.1:40500", // другой порт — не мост
+		"dns-proxy tls upstream one.one.one.one 853",
+		"ip route 0.0.0.0/0 ISP",
+	}, "\n")
+	if got := scanBridgeHosts(rc); len(got) != 1 || got[0] != "192.168.1.1" {
+		t.Fatalf("свип: got %v, want [192.168.1.1]", got)
+	}
+	// несколько мостов (смена host между деплоями без cleanup) — все, отсортированно
+	multi := scanBridgeHosts("ip name-server 192.168.1.2:5354\nip name-server 192.168.1.1:5354\n")
+	if len(multi) != 2 || multi[0] != "192.168.1.1" || multi[1] != "192.168.1.2" {
+		t.Fatalf("мульти-свип: %v", multi)
+	}
+	if got := scanBridgeHosts("ip name-server evil';x:5354\n"); len(got) != 0 {
+		t.Fatalf("инъекция из running-config прошла барьер: %v", got)
+	}
+	if got := scanBridgeHosts(""); len(got) != 0 {
+		t.Fatalf("пустой running-config дал хосты: %v", got)
+	}
+}
+
+// Скрипт структурного снятия: no-форма моста + echo-маркер.
+func TestDNSBridgeSweepScript(t *testing.T) {
+	s := dnsBridgeSweepScript([]string{"192.168.1.1"})
+	if !strings.Contains(s, `ndmc -c 'no ip name-server 192.168.1.1:5354'`) ||
+		!strings.Contains(s, "structural dns-in bridge sweep done") {
+		t.Fatalf("скрипт свипа не тот: %q", s)
+	}
+}
+
+// Каскад волна-2 P2b: wiring destroy-уровня (путь main.go load() → New →
+// Destroy; прежние пины звали билдеры напрямую). Испорченная декларация
+// (evil fqdn, evil server, host невалиден) + чужой мост в running-config:
+// барьеры билдеров держат ВЕСЬ журнал скриптов, осиротевший мост снимается
+// структурно независимо от декларации, громкие маркеры доезжают до скриптов
+// (и в консоль через step).
+func TestDestroyWiring_BarriersAndBridgeSweep(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local" // DNSBridgeHost откажет — декларационный мост-верб пропустится
+	c.ServerIP = "192.0.2.10"
+	c.DNS.Hosts = map[string]string{
+		"good.abyss.lab":    "192.168.1.10",
+		"$(touch /tmp/pwn)": "192.168.1.11",
+	}
+	c.DNS.Upstreams = []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel},
+		{Server: "8.8.8.8'; reboot'", Proto: model.DNSProtoUDP},
+	}
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(script, "show running-config"):
+			return "ip name-server 192.168.1.1:5354\n", nil // осиротевший мост
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	r.Destroy()
+
+	// sh-живые символы не протекли ни в один из скриптов, собираемых ИЗ
+	// декларации (dns.hosts / dns.upstreams / свип; продовые step-скрипты
+	// вне проверки — те легитимно несут ; и && в sh-синтаксисе)
+	for _, s := range tr.scripts {
+		dnsScript := strings.Contains(s, "declarative dns") ||
+			strings.Contains(s, "structural dns-in bridge sweep")
+		if dnsScript && strings.ContainsAny(s, "$`;&|<>\\") {
+			t.Fatalf("sh-живой символ протек в dns-скрипт destroy:\n%s", s)
+		}
+	}
+	joined := strings.Join(tr.scripts, "\n")
+	for _, evil := range []string{"touch /tmp/pwn", "8.8.8.8'", "reboot'"} {
+		if strings.Contains(joined, evil) {
+			t.Fatalf("токен %q протёк в destroy-скрипты", evil)
+		}
+	}
+	// декларационные вербы валидных токенов на месте
+	if !strings.Contains(joined, `ndmc -c "no ip host good.abyss.lab"`) ||
+		!strings.Contains(joined, `ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'`) {
+		t.Fatalf("валидные unbind-вербы потеряны:\n%s", joined)
+	}
+	// громкие маркеры барьеров дошли до скриптов
+	for _, marker := range []string{"UNSAFE-SKIP dns-hosts", "UNSAFE-SKIP dns-upstreams", "UNSAFE-SKIP dns-bridge"} {
+		if !strings.Contains(joined, marker) {
+			t.Fatalf("нет громкого маркера %q в destroy-скриптах", marker)
+		}
+	}
+	// структурный свип: чужой мост снят при невалидной декларации
+	if !strings.Contains(joined, `ndmc -c 'no ip name-server 192.168.1.1:5354'`) {
+		t.Fatalf("осиротевший мост не снят структурно:\n%s", joined)
 	}
 }

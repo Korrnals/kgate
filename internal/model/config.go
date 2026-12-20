@@ -156,12 +156,14 @@ type DevicePolicy struct {
 //
 // Механика заворачивания (ADR-0002 п. 14, для реализаций ниже): ядро заводит
 // подсеть сегмента в tun ЦЕЛИКОМ (ip-rule протокол не матчит), протокольная
-// и гео-дифференциация — правилами sing-box route (source_ip_cidr: loopback
-// релея 127.0.0.0/8 + подсеть сегмента; у /32-оверрайда устройства — только
-// точный IP, relay-трафик устройству не атрибуцируется, + network +
-// geoip/geosite → выбор outbound); ICMP следует за осью all — sing-box не
-// маршрутизирует ICMP per-outbound, при protocols tcp/udp ICMP остаётся
-// напрямую.
+// и гео-дифференциация — правилами sing-box route (source_ip_cidr: relay-путь
+// идёт ВЫДЕЛЕННОЙ гранулой 127.0.0.0/8 в голове матрицы с политикой первого
+// сегмента ПОРЯДКА ДЕКЛАРАЦИИ tun.segments — loopback не размазан по
+// сегментным правилам, фикс-волна DevWave-20.12; сегментная гранула — только
+// подсеть сегмента; у /32-оверрайда устройства — только точный IP,
+// relay-трафик устройству не атрибуцируется, + network + geoip/geosite →
+// выбор outbound); ICMP следует за осью all — sing-box не маршрутизирует
+// ICMP per-outbound, при protocols tcp/udp ICMP остаётся напрямую.
 type SegmentPolicy struct {
 	Policy    string `yaml:"policy"`              // VPN | NO-VPN | none
 	IPv6      string `yaml:"ipv6,omitempty"`      // "" / inherit | tunnel | block
