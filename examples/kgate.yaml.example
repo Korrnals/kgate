@@ -119,6 +119,26 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #     #   proto: doh
 #     #   sni: cloudflare-dns.com
 #     #   on: eth3
+#   #
+#   # --- DNS-TUN (детур-режим, detour: tunnel; 1.17.4) -------------------------
+#   # Хоть один апстрим с detour: tunnel = DNS через sing-box: LAN-мост
+#   # dns-in 127.0.0.1:5354 + hijack-dns, апстримы ходят СКВОЗЬ ТУННЕЛЬ
+#   # (прямой DNS провайдер давит). detour-апстрим обязан нести IP-литерал
+#   # (петля bootstrap); ndm-поверхность сводится к мосту
+#   # `ip name-server 127.0.0.1:5354` (dot/doh-вербы ndm не генерятся).
+#   # Пример деплой-набора:
+#   # upstreams:
+#   #   - server: 1.1.1.1
+#   #     proto: dot
+#   #     detour: tunnel
+#   #     sni: cloudflare-dns.com
+#   #     # spki: <base64 SHA-256 SPKI>   # рендерится в certificate_public_key_sha256
+#   #     priority: 2
+#   #   - server: https://9.9.9.9/dns-query
+#   #     proto: doh
+#   #     detour: tunnel
+#   #     sni: dns.quad9.net
+#   #     priority: 1
 #   health:
 #     probe_interval: 60s # период раунда проб (дефолт 60s)
 #     timeout: 750ms      # таймаут одной пробы (дефолт 750ms)

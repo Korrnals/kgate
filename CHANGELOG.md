@@ -6,6 +6,24 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **DNS-TUN: DNS-апстримы через туннель (`dns.upstreams[].detour: tunnel`)**
+  — детур-режим (дизайн B, sing-box DNS inbound как LAN-апстрим): генератор
+  рендерит апстримы dns-серверами sing-box с `detour` в туннельный outbound
+  (DoT/DoH живут сквозь туннель — прямой DNS провайдер давит), ставит LAN-мост
+  direct-inbound `dns-in` (127.0.0.1:5354) + hijack-dns правило (строго первым
+  — полевой OOM-кейс отсутствия правила), включает `cache_capacity: 4096` +
+  `optimistic` (serve-stale до 3d) + `strategy: ipv4_only`, SPKI-пин рендерит
+  полем `certificate_public_key_sha256` (старое имя `certificate_public_key_pin`
+  в sing-box 1.14.4 не существует — strict decode отверг бы конфиг).
+  ndm-поверхность в этом режиме = единственная запись-мост
+  `ip name-server 127.0.0.1:5354` (dot/doh-вербы ndm не генерятся, легаси-хвосты
+  вычищаются drift-реконсилиацией); валидатор требует IP-литерал в
+  detour-апстримах (петля bootstrap); проба детур-апстрима = вся цепь
+  dns-in→туннель→апстрим. Легаси (без `detour`) — поведение байт-в-байт
+  прежнее.
+
 ## [1.17.3] - 2026-12-20
 
 ### Fixed

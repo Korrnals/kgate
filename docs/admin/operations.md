@@ -189,6 +189,19 @@ CLI-подъём его не создаёт (для чисто-CLI объект�
 
 Хвост обоих логов одной командой — `kgate logs` (через mTLS).
 
+## 🧭 DNS-TUN (детур-режим, `detour: tunnel`, 1.17.4)
+
+LAN-DNS при детур-апстримах: ndnproxy → sing-box `dns-in` (127.0.0.1:5354,
+hijack-dns) → туннель → DoT/DoH-апстрим. Полное описание —
+[dns.md](dns.md#dns-tun-апстримы-через-туннель-detour-1174).
+
+| 🔴 Симптом | 🟡 Причина | 🟢 Действие |
+|---|---|---|
+| Непинованные домены таймаутят, пиновые работают | детур-цепь мертва (туннель или апстрим); sing-box в dead-случае МОЛЧИТ (таймаут у клиентов, не SERVFAIL) | `kgate status` → поле `dns` (`dead/degraded`); `kgate logs` — пробы цепи `dns-health: …`; туннель жив? (`kgate verify`) |
+| DNS умер после deploy детур-варианта | ndnproxy смотрит не на мост | `ndmc -c "show running-config"` → ровно одна запись `ip name-server 127.0.0.1:5354`; легаси-записи (в т.ч. `127.0.0.1:40500`) снимет монитор следующими раундами или руками `ndmc -c 'no ip name-server …'` |
+| Конфиг не применяется (dns-блок) | sing-box check отверг генерат (fail-closed — живой конфиг не тронут) | `sing-box check -c /opt/etc/sing-box/config.json`; частая причина — домен в `server` detour-апстрима (валидатор пропускает только IP-литералы) |
+| Вернуть legacy-DNS | — | убрать `detour: tunnel` → deploy; монитор снимет мост и вернёт ndm-вербы ([dns.md § Как вернуть legacy](dns.md)) |
+
 ## 🧰 Инструментальные нюансы Entware / ndm
 
 - `iptables` — полный путь `/opt/sbin/iptables`; флаг `-S` не поддерживается → `-L -n`
