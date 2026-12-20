@@ -52,6 +52,7 @@ import (
 
 	"kgate/internal/dnsprobe"
 	"kgate/internal/model"
+	"kgate/internal/policy"
 )
 
 // Состояния state-машины и параметры (spec kgate-015 п. 2c).
@@ -207,12 +208,68 @@ type dnsHealthMonitor struct {
 	logger  func(string)
 }
 
+// stateLoadPort — фактический порт проб/резолва апстрима (гвард state-load
+// матчит ТО, куда демон реально стучится, а не форму декларации): dot —
+// EffPort (853 при незаданном — та же семантика DoT-дефолта, что у
+// poisonDNSHit), udp — 53 (probeUpstream и верб `ip name-server` порт не
+// носят), doh — 0 (порт не матчится, решают SNI-маркеры реестра).
+func stateLoadPort(up model.DNSUpstream) int {
+	switch up.Proto {
+	case model.DNSProtoDOT:
+		return up.EffPort()
+	case model.DNSProtoUDP:
+		return 53
+	default:
+		return 0
+	}
+}
+
+// poisonFreeUpstreams — гвард state-load (hotfix4, полевой вердикт MAIN
+// 21.12: после ndm-чистки x509-шторм возобновился со второго источника —
+// health-монитор нёс kgate-up-0 из pre-sanitize СТЕЙТА демона; гварды
+// hotfix3 огородили рендер/пуш/подписку, но собственный стейт демона
+// (yaml-декларация на роутере) чистки пережил — монитор вечно пробовал яд,
+// а детур-фид рендерил его обратно в движок).
+//
+// Каждый апстрим декларации, входящий в рабочий набор монитора (пробы,
+// remediation, фид генератора), сверяется с реестром policy.PoisonUpstreams
+// через policy.IsPoisonUpstream (единый источник правды с санитайзером).
+// Poison-апстрим НЕ попадает в рабочий набор: монитор его не пробует,
+// резолв через него не идёт, ndm-вербов для него нет. Роутер/движок гвард
+// НЕ трогает — отказ = вычёркивание при загрузке (reconciler-дисциплина
+// цела). Все-ядо декларация: монитор деградирует честно — пустой рабочий
+// набор, громкая строка здесь + штатный all-dead CRITICAL remediation,
+// не молча шипит ядом.
+func poisonFreeUpstreams(ups []model.DNSUpstream, source string, logger func(string)) []model.DNSUpstream {
+	if source == "" {
+		source = "конфиг" // программно собранный конфиг (тесты) — честный ярлык
+	}
+	clean := make([]model.DNSUpstream, 0, len(ups))
+	poisonN := 0
+	for _, up := range ups {
+		marker, hit := policy.IsPoisonUpstream(up.Server, stateLoadPort(up), up.SNI)
+		if !hit {
+			clean = append(clean, up)
+			continue
+		}
+		poisonN++
+		logger(fmt.Sprintf("kgate: poison upstream %q отклонён из стейта (маркер %q) — источник: %s", up.ID(), marker, source))
+	}
+	if poisonN > 0 && poisonN == len(ups) {
+		logger(fmt.Sprintf("kgate: все %d апстримов стейта ядовиты — монитор деградирует (проб не будет, роутер/движок не тронуты); почини декларацию: %s", poisonN, source))
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	return clean
+}
+
 // newDNSHealthMonitor — монитор по декларативной секции (вызывается только
 // при cfg.DNS.Managed()). ndm — тот же seam, что у супервизора.
 func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func(string)) *dnsHealthMonitor {
 	interval, timeout, degradedMs := cfg.DNS.Health.Params()
 	m := &dnsHealthMonitor{
-		ups:           cfg.DNS.Upstreams,
+		ups:           poisonFreeUpstreams(cfg.DNS.Upstreams, cfg.SourcePath, logger),
 		probeInterval: interval,
 		probeTimeout:  timeout,
 		degradedMs:    degradedMs,

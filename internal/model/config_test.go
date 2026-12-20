@@ -996,3 +996,31 @@ func TestAutoRefreshZeroValueIsDisabled(t *testing.T) {
 		t.Fatalf("нулевой конфиг валиден (легаси): %v", err)
 	}
 }
+
+// SourcePath — runtime-метаданные Load (hotfix4 state-load poison-guard):
+// файл-источник для громких строк гвардов; не сериализуется в yaml.
+func TestLoadSetsSourcePath(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(p, []byte("host: 192.0.2.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SourcePath != p {
+		t.Fatalf("SourcePath = %q, want %q", c.SourcePath, p)
+	}
+	// yaml:"-" — поле не участвует в сериализации (круговой маршалинг чист)
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "SourcePath") || strings.Contains(string(b), "sourcepath") {
+		t.Fatalf("SourcePath утёк в yaml-сериализацию:\n%s", b)
+	}
+	// программно собранный конфиг — пустой источник (гвард даёт честный ярлык)
+	if (&Config{}).SourcePath != "" {
+		t.Fatal("нулевая Config: SourcePath должен быть пуст")
+	}
+}

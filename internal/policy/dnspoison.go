@@ -121,6 +121,31 @@ func poisonDNSHit(entry map[string]any) *PoisonMarker {
 	return nil
 }
 
+// IsPoisonUpstream — публичный шов реестра PoisonUpstreams для потребителей
+// вне policy (hotfix4: гвард state-load dns-health демона — апстримы,
+// загружаемые демоном из своего стейта для health/probe/резолва, не должны
+// нести инцидентные подписи; санитизация hotfix3 огородила рендер/пуш/
+// подписку, но не собственный стейт демона). Семантика матчинга ТА ЖЕ, что
+// у poisonDNSHit (единый источник правды — registry PoisonUpstreams, без
+// перекодирования), форма — декларативный апстрим: server — адрес; port —
+// фактический порт проб/резолва (dot-вызывающий передаёт EffPort(): 853 при
+// незаданном — та же семантика DoT-дефолта; udp — 53; doh — 0, решают
+// SNI-маркеры); sni — предъявленное TLS-имя ("" у udp). Возврат: (имя
+// маркера, true) при попадании, ("", false) — чистый. Реестр не мутирует.
+func IsPoisonUpstream(server string, port int, sni string) (string, bool) {
+	// server_port строго float64: poisonDNSHit парсит JSON-форму (float64),
+	// целочисленная форма порт не читает — шов обязан говорить на том же
+	// языке, что движковый конфиг.
+	entry := map[string]any{"server": server, "server_port": float64(port)}
+	if sni != "" {
+		entry["tls"] = map[string]any{"server_name": sni}
+	}
+	if mk := poisonDNSHit(entry); mk != nil {
+		return mk.Name, true
+	}
+	return "", false
+}
+
 // DNSPoisonReport — отчёт санитизации: что вырезано и куда переназначено.
 // Нулевой report = конфиг чист (байт-в-байт no-op санитайзера).
 type DNSPoisonReport struct {

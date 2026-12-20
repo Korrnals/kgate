@@ -617,14 +617,18 @@ func (p *probeCounter) probe(up model.DNSUpstream, timeout time.Duration) (time.
 }
 
 func backoffTestUps() []model.DNSUpstream {
+	// мёртвый — 192.0.2.53 (RFC 5737 TEST-NET-1, не маршрутизируется):
+	// hotfix4 гвард state-load вычёркивает bare-IP 77.88.8.8:853 из рабочего
+	// набора монитора (маркер 3 реестра PoisonUpstreams) — механика бэкоффа
+	// испытывается на честно мёртвом НЕ-ядовитом адресе, интент тестов цел.
 	return []model.DNSUpstream{
-		{Proto: model.DNSProtoDOT, Server: "77.88.8.8", Port: 853}, // мёртвый (RFC5737-класс полевой жертвы)
-		{Proto: model.DNSProtoDOT, Server: "1.1.1.1", Port: 853},   // живой
+		{Proto: model.DNSProtoDOT, Server: "192.0.2.53", Port: 853}, // мёртвый (RFC 5737 TEST-NET-1)
+		{Proto: model.DNSProtoDOT, Server: "1.1.1.1", Port: 853},    // живой
 	}
 }
 
 func TestDNSHealth_DeadUpstream_ProbeBackoff(t *testing.T) {
-	pc := newProbeCounter(map[string]bool{"77.88.8.8": true, "1.1.1.1": false})
+	pc := newProbeCounter(map[string]bool{"192.0.2.53": true, "1.1.1.1": false})
 	m := newTestMonitor(t, backoffTestUps(), &healthNDM{}, pc.probe)
 	const rounds = 40
 	for i := 0; i < rounds; i++ {
@@ -638,7 +642,7 @@ func TestDNSHealth_DeadUpstream_ProbeBackoff(t *testing.T) {
 	// по формуле: fails 3→1, 4→2, 5→4, 6→8, 7+→15 (кап). Пробы после смерти =
 	// раунды − сумма пропущенных; строгая верхняя граница против регрессии на
 	// «каждый раунд» и нижняя против слишком агрессивного пропуска.
-	if got := pc.calls["77.88.8.8"]; got >= rounds/2 {
+	if got := pc.calls["192.0.2.53"]; got >= rounds/2 {
 		t.Fatalf("мёртвый апстрим пробован %d раз из %d раундов — backoff не работает (ретрай-шторм вернулся)", got, rounds)
 	}
 	// точное ожидание = симуляция того же алгоритма раунд за раундом
@@ -656,12 +660,12 @@ func TestDNSHealth_DeadUpstream_ProbeBackoff(t *testing.T) {
 			skipLeft = upstreamBackoffSkip(fails)
 		}
 	}
-	if pc.calls["77.88.8.8"] != want {
-		t.Fatalf("мёртвый апстрим пробован %d раз, по формуле backoff хочу %d", pc.calls["77.88.8.8"], want)
+	if pc.calls["192.0.2.53"] != want {
+		t.Fatalf("мёртвый апстрим пробован %d раз, по формуле backoff хочу %d", pc.calls["192.0.2.53"], want)
 	}
 	// state-машина не сломана: мёртвый остаётся dead весь цикл пропусков
 	m.mu.Lock()
-	st := m.st["dot:77.88.8.8:853"]
+	st := m.st["dot:192.0.2.53:853"]
 	state := st.state
 	skipNow := st.skipRounds
 	m.mu.Unlock()
@@ -674,27 +678,27 @@ func TestDNSHealth_DeadUpstream_ProbeBackoff(t *testing.T) {
 }
 
 func TestDNSHealth_BackoffResetsOnSuccess(t *testing.T) {
-	pc := newProbeCounter(map[string]bool{"77.88.8.8": true, "1.1.1.1": false})
+	pc := newProbeCounter(map[string]bool{"192.0.2.53": true, "1.1.1.1": false})
 	m := newTestMonitor(t, backoffTestUps(), &healthNDM{}, pc.probe)
 	// 12 раундов провалов мёртвого → глубокий backoff
 	for i := 0; i < 12; i++ {
 		m.round()
 	}
-	deep := pc.calls["77.88.8.8"]
+	deep := pc.calls["192.0.2.53"]
 	if deep >= 12 {
 		t.Fatalf("backoff не разогнался за 12 раундов провалов: %d проб", deep)
 	}
 	// апстрим ОЖИЛ: следующая же пауза не мешает пробе в свой ход, успех
 	// сбрасывает backoff — дальше проба КАЖДЫЙ раунд
-	pc.fail["77.88.8.8"] = false
+	pc.fail["192.0.2.53"] = false
 	for i := 0; i < 10; i++ {
 		m.round()
 	}
-	if got := pc.calls["77.88.8.8"]; got != deep+10 {
+	if got := pc.calls["192.0.2.53"]; got != deep+10 {
 		t.Fatalf("после успеха пробовано %d раз (до успеха %d) — backoff обязан сброситься и пробовать каждый раунд", got, deep)
 	}
 	m.mu.Lock()
-	st := m.st["dot:77.88.8.8:853"]
+	st := m.st["dot:192.0.2.53:853"]
 	state, skip := st.state, st.skipRounds
 	m.mu.Unlock()
 	if state != upHealthy || skip != 0 {
@@ -714,7 +718,7 @@ func TestDNSHealth_BackoffLogOnLevelChange(t *testing.T) {
 	m := newDNSHealthMonitor(cfg, func(string) string { return "" }, logs.add)
 	fail := true
 	m.probeFn = func(up model.DNSUpstream, _ time.Duration) (time.Duration, error) {
-		if up.Server == "77.88.8.8" && fail {
+		if up.Server == "192.0.2.53" && fail {
 			return 0, fmt.Errorf("dot handshake: мёртв")
 		}
 		return 5 * time.Millisecond, nil
