@@ -783,3 +783,76 @@ func testSelfSignedPEM(t *testing.T) []byte {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
+
+// ---- пины отчёта passthrough в refresh-цикле (мр-10 W12b-QA + W12b-sec) ----
+
+// noOperatorLiveFixture — «подписочный дом» БЕЗ операторских аутбаундов
+// (Kept пуст — потребитель отчёта обязан молчать, спама нет).
+const noOperatorLiveFixture = `{"outbounds":[` +
+	`{"type":"direct","tag":"direct"},` +
+	`{"type":"vless","tag":"sub-old","server":"203.0.113.20","server_port":443,"uuid":"old-uuid"},` +
+	`{"type":"selector","tag":"sub-proxy","outbounds":["sub-old"],"default":"sub-old"}` +
+	`],"route":{"final":"sub-proxy","rules":[]}}`
+
+// TestSubscribeRefresh_PassthroughReportLogged — третий прод-потребитель
+// отчёта (subscribe_refresh.go) запинен logger-захватом: откат потребителя
+// на `_` красит. Цикл с merge, давшим Kept (sub-op) + Skipped-дискриминацию,
+// обязан залогировать: Kept-строку (класс «passthrough сохранил операторские
+// аутбаунды», теги %q-экранированы — log-spoofing-гигиена), агрегатную
+// строку штатных замен (direct — тело байт-в-байт из live-скелета) и НЕ
+// печатать «потеря» для неизменённого тела (кри-волф канала потери, мр-10
+// W12b-sec); различающиеся тела (sub-proxy пересобран Merge'ем, sub-old
+// заменён свежим парсом) остаются настоящими построчными потерями.
+// Конструктивная граница ноги «изменённый рутинный тег»: на refresh-пути
+// direct не МОЖЕТ различаться (Merge переносит его из live-скелета
+// дословно) — различающееся тело по построению даёт sub-proxy/sub-old;
+// обе стороны дискриминации (идентичное/правленое тело) запинены на
+// subscribe-слое (TestPassthrough_SkippedUnchangedDiscriminated).
+func TestSubscribeRefresh_PassthroughReportLogged(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	env.payloads = []string{refreshFeedA}
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	env.tick()
+	env.waitFetch(t)
+	env.tick() // apply: merge + отчёт + swap
+	logs := strings.Join(env.logs, "\n")
+	if !strings.Contains(logs, "passthrough сохранил операторские аутбаунды (1)") || !strings.Contains(logs, `"sub-op"`) {
+		t.Fatalf("Kept-строка отчёта не залогирована (или без %q-экранирования): %v", "sub-op", env.logs)
+	}
+	if !strings.Contains(logs, "заменены штатно") || !strings.Contains(logs, `"direct"`) {
+		t.Fatalf("агрегатная строка штатных замен (direct без изменений) не залогирована: %v", env.logs)
+	}
+	for _, l := range env.logs {
+		if strings.Contains(l, "потеряна") && strings.Contains(l, `"direct"`) {
+			t.Fatalf("кри-волф: «потеря» для неизменённого тела direct: %s", l)
+		}
+	}
+	losses := 0
+	for _, l := range env.logs {
+		if strings.Contains(l, "потеряна") {
+			losses++
+		}
+	}
+	if losses < 2 {
+		t.Fatalf("настоящие потери (sub-proxy/sub-old) не залогированы построчно: %v", env.logs)
+	}
+}
+
+// TestSubscribeRefresh_PassthroughReport_NoKeptNoSpam — без операторских
+// аутбаундов Kept пуст: Kept-строки нет (спам = кри-волф).
+func TestSubscribeRefresh_PassthroughReport_NoKeptNoSpam(t *testing.T) {
+	env := newRefreshEnv(t, nil)
+	if err := os.WriteFile(env.livePath, []byte(noOperatorLiveFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.payloads = []string{refreshFeedA}
+	env.writeState(t, &subscribe.RouterState{URL: refreshSubURL, Nodes: []string{"sub-old"}, FeedHash: "stale"})
+	env.tick()
+	env.waitFetch(t)
+	env.tick()
+	for _, l := range env.logs {
+		if strings.Contains(l, "passthrough сохранил") {
+			t.Fatalf("спам Kept-строки при пустом Kept: %s", l)
+		}
+	}
+}

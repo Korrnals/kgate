@@ -500,16 +500,23 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	// отчёт passthrough громко логируется — третий прод-потребитель наряду
 	// с deploy.Files и CLI apply (контракт «каждый Skipped громко
 	// логируется»; прежний `_` терял факты сноса detour/чистки member и
-	// потери правок по kgate-owned тегам). Kept — одной строкой: на этом
-	// пути merged = direct + узлы свежего фида + селектор (Merge берёт из
-	// «скелета»-live только direct), операторские аутбаунды live — в т.ч.
-	// reality-out — переносятся extras'ами (обычный Kept). Циклы с
-	// неизменным фид-хэшем до merge не доходят (no-change гейт выше) —
-	// спама нет.
+	// потери правок по kgate-owned тегам). Kept — одной строкой (%q —
+	// log-spoofing-гигиена, мр-10 W12b): на этом пути merged = direct +
+	// узлы свежего фида + селектор (Merge берёт из «скелета»-live только
+	// direct), операторские аутбаунды live — в т.ч. reality-out —
+	// переносятся extras'ами (обычный Kept). Skipped с телом без изменений
+	// (SkippedUnchanged — direct байт-в-байт из live-скелета) — агрегатной
+	// строкой, per-tag «потеря» только для SkippedChanged: различающееся
+	// тело кричало бы «потеря» на каждом цикле для рутинных тегов (мр-10
+	// W12b-sec). Циклы с неизменным фид-хэшем до merge не доходят
+	// (no-change гейт выше) — спама нет.
 	if len(res.Kept) > 0 {
-		logger(fmt.Sprintf("subscribe refresh: passthrough сохранил операторские аутбаунды (%d): %s", len(res.Kept), strings.Join(res.Kept, ", ")))
+		logger(fmt.Sprintf("subscribe refresh: passthrough сохранил операторские аутбаунды (%d): %q", len(res.Kept), res.Kept))
 	}
-	for _, tg := range res.Skipped {
+	if len(res.SkippedUnchanged) > 0 {
+		logger(fmt.Sprintf("subscribe refresh: kgate-owned аутбаунды заменены штатно, тело живого без изменений (%d): %q", len(res.SkippedUnchanged), res.SkippedUnchanged))
+	}
+	for _, tg := range res.SkippedChanged() {
 		logger(fmt.Sprintf("subscribe refresh: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна", tg))
 	}
 	for _, tg := range res.Detours {
