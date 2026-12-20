@@ -492,10 +492,31 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	// direct + структуру, passthrough переносит операторские аутбаунды
 	// из того же live; fail-loud гейты (коллизия/безтеговый/дубль/пустой
 	// member-список) НЕ ослабляются для авто-режима — отложить цикл.
-	merged, _, err := subscribe.MergeLive(live, live, nodes, st.Nodes)
+	merged, res, err := subscribe.MergeLive(live, live, nodes, st.Nodes)
 	if err != nil {
 		d.subscribeCycleFailed(logger, now, "merge: "+err.Error())
 		return
+	}
+	// отчёт passthrough громко логируется — третий прод-потребитель наряду
+	// с deploy.Files и CLI apply (контракт «каждый Skipped громко
+	// логируется»; прежний `_` терял факты сноса detour/чистки member и
+	// потери правок по kgate-owned тегам). Kept — одной строкой: на этом
+	// пути merged = direct + узлы свежего фида + селектор (Merge берёт из
+	// «скелета»-live только direct), операторские аутбаунды live — в т.ч.
+	// reality-out — переносятся extras'ами (обычный Kept). Циклы с
+	// неизменным фид-хэшем до merge не доходят (no-change гейт выше) —
+	// спама нет.
+	if len(res.Kept) > 0 {
+		logger(fmt.Sprintf("subscribe refresh: passthrough сохранил операторские аутбаунды (%d): %s", len(res.Kept), strings.Join(res.Kept, ", ")))
+	}
+	for _, tg := range res.Skipped {
+		logger(fmt.Sprintf("subscribe refresh: аутбаунд %q живого конфига kgate-owned — не перенесён (заменён свежим парсом/скелетом); ручная правка по этому тегу потеряна", tg))
+	}
+	for _, tg := range res.Detours {
+		logger(fmt.Sprintf("subscribe refresh: у операторского аутбаунда %q снесён висячий detour (ссылка на убывший тег) — проверьте конфиг", tg))
+	}
+	for _, tg := range res.Members {
+		logger(fmt.Sprintf("subscribe refresh: у операторского аутбаунда %q почищен member-список (умершие члены убраны) — проверьте конфиг", tg))
 	}
 
 	if d.intentDown() {
