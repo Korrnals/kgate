@@ -390,7 +390,7 @@ func (d *Daemon) ruFailoverStart(logger func(string)) {
 		}
 	}
 	m := &ruFailoverMonitor{logger: logger, stopCh: make(chan struct{})}
-	m.dialFn = d.ruProbeDialFn
+	m.dialFn = d.ruDialFn()
 	m.resolveFn = func(lg func(string)) string { return d.ruFlipResolve(lg) }
 	m.interimFn = func(lg func(string)) string { return d.ruInterimResolve(lg) }
 	if d.cfg.Subscription.RUExit.URI != "" {
@@ -446,6 +446,9 @@ func (d *Daemon) ruModeStatusField() string {
 //     (NL-выход — весь RU кроме Яндекса);
 //  3. иначе "" — цели нет (громкая строка; рендер не меняется).
 func (d *Daemon) ruFlipResolve(logger func(string)) string {
+	if tag, stop := d.ruFlipForced(logger); stop {
+		return tag
+	}
 	tags := liveOutboundTags(d.cfg.Daemon.SingBoxConfig)
 	if tags == nil {
 		logger("ru-failover: FAIL-LOUD: живой конфиг " + d.cfg.Daemon.SingBoxConfig + " не читается — цель флипа не разрешить")
@@ -538,6 +541,10 @@ func (d *Daemon) ruExitHealthy() bool {
 // ruInterimResolve — interim-цель для отката (селектор подписки в живом
 // конфиге; без него — "" с громкой строкой).
 func (d *Daemon) ruInterimResolve(logger func(string)) string {
+	if d.cfg.Subscription.RUExit.Enabled {
+		logger("RU-EXIT: interim sub-proxy запрещён, пока российский выход включён")
+		return ""
+	}
 	tags := liveOutboundTags(d.cfg.Daemon.SingBoxConfig)
 	if tags == nil {
 		logger("ru-failover: FAIL-LOUD: живой конфиг " + d.cfg.Daemon.SingBoxConfig + " не читается — interim-цель не разрешить")
@@ -550,17 +557,10 @@ func (d *Daemon) ruInterimResolve(logger func(string)) string {
 	return ""
 }
 
-// augmentRUExitOutbound — МАШИНЕРИЯ ПОЛНОЙ ЦЕЛИ (коррекция MAIN 21.12):
-// outbound из yaml-декларации subscription.ru_exit.uri рендерится в скелет
-// под каноническим тегом ru-exit. Render-level (поверхность configgen —
-// скелет аугментируется ДО генерации, паттерн poison-guard: верхняя
-// поверхность, идемпотентно по тегу). При появлении _ru-креды всё заработает
-// конфигом: владелец декларирует URI → следующий рендер добавляет outbound →
-// флип по health репоинтит RU-правила. Приоритет декларации: тег ru-exit
-// kgate-generated — при расхождении с живым телом замещается свежим парсом.
-// uri пуст → байт-в-байт no-op (исходные байты). Ошибки парса и
-// drop_protocols-гвард — fail-loud warn-once, скелет не меняется
-// (fail-current: цель уйдёт в interim, честная строка).
+// citation pin: augmentRUExitOutbound declaration stays on the line the v1.18.4 changelog cites.
+// augmentRUExitOutbound — outbound из subscription.ru_exit.uri под тегом
+// ru-exit, идемпотентно. uri пуст → no-op. Ошибки парса и drop_protocols —
+// fail-loud, скелет не меняется. Приоритет декларации.
 func (d *Daemon) augmentRUExitOutbound(cur []byte, logger func(string)) []byte {
 	uri := d.cfg.Subscription.RUExit.URI
 	if uri == "" {
@@ -636,6 +636,14 @@ func dropProtocolsHas(list []string, proto string) bool {
 // (refresh унёс тег) → interim-фолбэк или честный no-flip, log-once per
 // состояние (паттерн ksWarnOnce).
 func (d *Daemon) ruFlipTagFor(skel []byte, logger func(string)) string {
+	if d.cfg != nil && d.cfg.Subscription.RUExit.Enabled {
+		tags := outboundTagSet(skel)
+		if tags[ruExitTag] {
+			return ruExitTag
+		}
+		d.ksWarnOnce(logger, "ru-exit:notag", "RU-EXIT: FAIL-LOUD: режим включён, но outbound ru-exit нет — не ухожу на sub-proxy/NL")
+		return ""
+	}
 	m := d.ruFO
 	if m == nil {
 		return ""

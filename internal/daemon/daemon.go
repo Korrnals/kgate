@@ -33,6 +33,7 @@ import (
 	"kgate/internal/build"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/ruexit"
 )
 
 type Daemon struct {
@@ -170,6 +171,18 @@ type Daemon struct {
 	subRestartFn         func() error
 	subStatePathOverride string
 	subRandFn            func() float64
+	// v1.18.5: прямой исход RU привязан к живому не-VPN интерфейсу;
+	// российский выход — продуктовый режим, не clash Global.
+	ruDirectArmed bool
+	ruPathMu      sync.Mutex
+	ruIface       string
+	ruPathHealthy bool
+	ruPathAt      time.Time
+	ruLog         func(string)
+	ruIfaceList   func() []string
+	ruIfaceProbe  func(string) (bool, string)
+	ruFrontProbe  func(ruexit.Front) bool
+	ruNodeSticky  string
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1787,6 +1800,10 @@ func (d *Daemon) Run() error {
 	// tun data-path (ADR-0002 п.5/6/14): пересборка конфига и цепочек ДО
 	// старта движка (первый тик не рестартует свежеподнятый sing-box).
 	// Легаси (tun-секции нет) — no-op, поведение байт-в-байт как сегодня.
+	// v1.18.5: до первого рендера найти живой не-VPN интерфейс. Проба вне tickMu.
+	d.ruLog = logger
+	d.ruDirectArm()
+	d.refreshRUDirect(logger)
 	d.tunTick(logger)
 	d.mgr.ensure()
 	// dns.aaaa: deny (1.11.0): фильтр стартует ДО iptablesApply — REDIRECT-цель
@@ -2191,6 +2208,9 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 		json.NewEncoder(w).Encode(d.status())
 	})
 	mux.Handle("/api/v1/toggle", postOnly(d.toggleHandler()))
+	mux.HandleFunc("/api/v1/ru", func(w http.ResponseWriter, r *http.Request) {
+		d.handleRU(w, r, logger)
+	})
 	mux.HandleFunc("/api/v1/ruexit", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Mode string `json:"mode"`

@@ -73,6 +73,16 @@ type Config struct {
 		// декларация мёртвого URI — шум в логе на каждый эпизод).
 		RUExit struct {
 			URI string `yaml:"uri"`
+			// Enabled — продуктовый режим v1.18.5: true = RU через ru-exit
+			// (IP российского узла), false = direct через найденный интерфейс.
+			// Пусто = выключено (совместимость с yaml v1.18.4, где было только uri).
+			Enabled bool `yaml:"enabled,omitempty"`
+			// Node — cloud.ru | beget | auto. Пусто = auto.
+			Node string `yaml:"node,omitempty"`
+			// AccountRef — ссылка на учётку, не секрет.
+			AccountRef string `yaml:"account_ref,omitempty"`
+			// Fronts — адреса фронтов без секретов. Секрет только в URI.
+			Fronts []RUExitFront `yaml:"fronts,omitempty"`
 		} `yaml:"ru_exit"`
 	} `yaml:"subscription"`
 
@@ -151,6 +161,16 @@ const (
 	KillSwitchStrict = "strict" // дефолт: ратифицированный fail-closed (ADR-0002 п. 6a)
 	KillSwitchBackup = "backup" // правило 8000 → ndm-таблица 16387 ISP (цена — утечка домашнего IP, п. 6b)
 )
+
+// RUExitFront — адрес российского фронта без секрета.
+// CDNHY2 "down" исключает узел из auto (HYST-050), явный выбор владельца не запрещает.
+type RUExitFront struct {
+	Name    string `yaml:"name"`
+	Address string `yaml:"address"`
+	Port    int    `yaml:"port,omitempty"`
+	CDNHY2  string `yaml:"cdn_hy2,omitempty"`
+	Note    string `yaml:"note,omitempty"`
+}
 
 // DevicePolicy — MAC-привязка устройства к логической политике
 // (VPN|NO-VPN|none) с оверрайдами осей routing-матрицы (ADR-0002 п. 14):

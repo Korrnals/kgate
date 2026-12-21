@@ -1,0 +1,518 @@
+package daemon
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"kgate/internal/model"
+	"kgate/internal/ruexit"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// ruDirectTag — direct-исход RU, привязанный к живому не-VPN интерфейсу.
+	ruDirectTag = "direct-ru"
+	// ruDirectReject — нет живого интерфейса: гео-ветка reject, не дефолтный WAN.
+	ruDirectReject = "ru-direct-reject"
+)
+
+// ruDialFn — прод-проба монитора: набор целей, не один TCP. Тестовый шов
+// ruProbeDialFn сохраняется.
+func (d *Daemon) ruDialFn() func(string, time.Duration) error {
+	if d.ruProbeDialFn != nil {
+		return d.ruProbeDialFn
+	}
+	return func(addr string, timeout time.Duration) error {
+		return d.prodDirectHealth(timeout)
+	}
+}
+
+// ruFlipForced — включённый российский выход. stop=true значит legacy-резолв
+// (interim sub-proxy) вызывать нельзя. При заданной учётке цель всегда ru-exit,
+// даже если тега ещё нет в файле: рендер его добавит. Пустая учётка — не NL.
+func (d *Daemon) ruFlipForced(logger func(string)) (string, bool) {
+	if d.cfg == nil || !d.cfg.Subscription.RUExit.Enabled {
+		return "", false
+	}
+	if d.cfg.Subscription.RUExit.URI == "" {
+		logger("RU-EXIT: FAIL-LOUD: учётка российского выхода не задана — не ухожу на sub-proxy/NL")
+		return "", true
+	}
+	logger("RU-EXIT: режим включён — цель ru-exit, не sub-proxy")
+	return ruExitTag, true
+}
+
+func (d *Daemon) ruDirectArm() {
+	d.ruDirectArmed = true
+	if d.ruIfaceList == nil {
+		d.ruIfaceList = listUpIfaces
+	}
+	if d.ruIfaceProbe == nil {
+		d.ruIfaceProbe = d.probeIfacePath
+	}
+}
+
+func (d *Daemon) prodDirectHealth(timeout time.Duration) error {
+	d.refreshRUDirect(d.ruLog)
+	if !d.ruPathOK() {
+		return errors.New("прямой путь не подтверждён набором проб")
+	}
+	return nil
+}
+
+func (d *Daemon) ruPathOK() bool {
+	d.ruPathMu.Lock()
+	defer d.ruPathMu.Unlock()
+	return d.ruPathHealthy && d.ruIface != ""
+}
+
+func (d *Daemon) currentRUIface() string {
+	d.ruPathMu.Lock()
+	defer d.ruPathMu.Unlock()
+	return d.ruIface
+}
+
+// refreshRUDirect обновляет кэш живого интерфейса. Вызывается вне tickMu.
+// Возвращает факт смены интерфейса.
+func (d *Daemon) refreshRUDirect(logger func(string)) bool {
+	if !d.ruDirectArmed {
+		return false
+	}
+	d.ruPathMu.Lock()
+	if !d.ruPathAt.IsZero() && time.Since(d.ruPathAt) < 3*time.Second {
+		d.ruPathMu.Unlock()
+		return false
+	}
+	current := d.ruIface
+	d.ruPathMu.Unlock()
+
+	list := d.ruIfaceList
+	if list == nil {
+		list = listUpIfaces
+	}
+	probe := d.ruIfaceProbe
+	if probe == nil {
+		probe = d.probeIfacePath
+	}
+	names := list()
+	iface, err := ruexit.SelectInterface(names, func(n string) bool {
+		ok, _ := probe(n)
+		return ok
+	}, current)
+
+	d.ruPathMu.Lock()
+	prev := d.ruIface
+	if err != nil {
+		d.ruIface = ""
+		d.ruPathHealthy = false
+	} else {
+		d.ruIface = iface
+		d.ruPathHealthy = true
+	}
+	now := d.ruIface
+	d.ruPathAt = time.Now()
+	changed := prev != now
+	d.ruPathMu.Unlock()
+	if changed && logger != nil {
+		switch {
+		case now == "":
+			logger("RU-DIRECT: FAIL-LOUD: живого не-VPN интерфейса нет — один TCP к 77.88.55.242:443 не считаю здоровьем, RU-direct не уходит в дефолтный WAN")
+		case prev == "":
+			logger("RU-DIRECT: прямой исход RU привязан к " + now + " (набор проб, не один TCP)")
+		default:
+			logger("RU-DIRECT: живой интерфейс сменился " + prev + " → " + now + ", перепривязка")
+		}
+	}
+	return changed
+}
+
+func (d *Daemon) applyRUDirect(logger func(string), cur *[]byte, segs []tunSegmentInput) {
+	if !d.ruDirectArmed {
+		return
+	}
+	iface := d.currentRUIface()
+	if iface == "" {
+		for i := range segs {
+			segs[i].RUDirectTag = ruDirectReject
+		}
+		return
+	}
+	*cur = augmentRUDirectBind(*cur, iface)
+	for i := range segs {
+		segs[i].RUDirectTag = ruDirectTag
+	}
+}
+
+// probeIfacePath — интерфейс жив, только если набор целей целиком зелёный
+// и проба привязана к нему (минуя туннель). Один TCP к ya.ru — не вердикт.
+func (d *Daemon) probeIfacePath(iface string) (bool, string) {
+	timeout := 2 * time.Second
+	results := map[string]bool{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		err := tlsBind(iface, ruexit.ProbeYaRU, "ya.ru", timeout)
+		mu.Lock()
+		results["ya.ru"] = err == nil
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		ip, err := resolveBound(iface, ruexit.ProbeLentaName, timeout)
+		ok := false
+		if err == nil {
+			ok = dialBind(iface, net.JoinHostPort(ip, "443"), timeout) == nil
+		}
+		mu.Lock()
+		results["lenta.ru"] = ok
+		mu.Unlock()
+	}()
+	wg.Wait()
+	if ruexit.PathHealthy(results) {
+		return true, ""
+	}
+	if results["ya.ru"] && !results["lenta.ru"] {
+		return false, "один TCP к " + ruexit.ProbeYaRU + " не считаю здоровьем прямого пути (lenta.ru мёртв) — интерфейс " + iface + " не выбран"
+	}
+	return false, ""
+}
+
+func listUpIfaces() []string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		out = append(out, ifi.Name)
+	}
+	return out
+}
+
+func bindControl(iface string) func(string, string, syscallRaw) error {
+	return func(network, address string, c syscallRaw) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			serr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}
+}
+
+// syscallRaw — узкий интерфейс RawConn, чтобы тесты не тащили сеть.
+type syscallRaw interface {
+	Control(func(uintptr)) error
+}
+
+func dialBind(iface, addr string, timeout time.Duration) error {
+	d := net.Dialer{Timeout: timeout, Control: func(network, address string, c syscall.RawConn) error {
+		return bindControl(iface)(network, address, c)
+	}}
+	conn, err := d.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func tlsBind(iface, addr, sni string, timeout time.Duration) error {
+	d := &net.Dialer{Timeout: timeout, Control: func(network, address string, c syscall.RawConn) error {
+		return bindControl(iface)(network, address, c)
+	}}
+	conn, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{
+		ServerName: sni,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func resolveBound(iface, name string, timeout time.Duration) (string, error) {
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: timeout, Control: func(network, address string, c syscall.RawConn) error {
+				return bindControl(iface)(network, address, c)
+			}}
+			return d.DialContext(ctx, "udp", "77.88.8.8:53")
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ips, err := r.LookupIP(ctx, "ip4", name)
+	if err != nil || len(ips) == 0 {
+		if err == nil {
+			err = errors.New("нет A-записи")
+		}
+		return "", err
+	}
+	return ips[0].String(), nil
+}
+
+func (d *Daemon) ruFronts() []ruexit.Front {
+	if d.cfg == nil || len(d.cfg.Subscription.RUExit.Fronts) == 0 {
+		return ruexit.DefaultFronts()
+	}
+	out := make([]ruexit.Front, 0, len(d.cfg.Subscription.RUExit.Fronts))
+	for _, f := range d.cfg.Subscription.RUExit.Fronts {
+		out = append(out, ruexit.Front{
+			Name: f.Name, Address: f.Address, Port: f.Port, CDNHY2: f.CDNHY2, Note: f.Note,
+		})
+	}
+	return out
+}
+
+func (d *Daemon) frontProbe(f ruexit.Front) bool {
+	if d.ruFrontProbe != nil {
+		return d.ruFrontProbe(f)
+	}
+	port := f.Port
+	if port == 0 {
+		port = 443
+	}
+	addr := net.JoinHostPort(f.Address, fmt.Sprintf("%d", port))
+	iface := d.currentRUIface()
+	if iface != "" {
+		return dialBind(iface, addr, 2*time.Second) == nil
+	}
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// pinRUExitFront переписывает server ru-exit на выбранный фронт.
+// Ошибка — не NL и не мёртвый узел.
+func (d *Daemon) pinRUExitFront(cur []byte, logger func(string)) ([]byte, error) {
+	fronts := d.ruFronts()
+	want := d.cfg.Subscription.RUExit.Node
+	selected, err := ruexit.SelectNode(fronts, want, d.ruNodeSticky, d.frontProbe)
+	if err != nil {
+		return cur, err
+	}
+	changed := d.ruNodeSticky != selected.Name
+	out, err := pinRUExitServer(cur, selected)
+	if err != nil {
+		return cur, err
+	}
+	d.ruNodeSticky = selected.Name
+	if changed && logger != nil {
+		if selected.Note != "" {
+			logger("RU-EXIT: узел " + selected.Name + " — " + selected.Note)
+		}
+		logger("RU-EXIT: выход с IP фронта " + selected.Name + " (" + selected.Address + ")")
+	}
+	return out, nil
+}
+
+func pinRUExitServer(cur []byte, front ruexit.Front) ([]byte, error) {
+	var cfg map[string]any
+	if err := json.Unmarshal(cur, &cfg); err != nil {
+		return cur, errors.New("живой конфиг не разбирается — ru-exit не пиную")
+	}
+	obs, _ := cfg["outbounds"].([]any)
+	found := false
+	port := front.Port
+	if port == 0 {
+		port = 443
+	}
+	for _, o := range obs {
+		m, _ := o.(map[string]any)
+		if tag, _ := m["tag"].(string); tag != ruExitTag {
+			continue
+		}
+		m["server"] = front.Address
+		m["server_port"] = port
+		delete(m, "server_ports") // хоп между фронтами рвёт сессии — sticky один узел
+		found = true
+		break
+	}
+	if !found {
+		return cur, errors.New("outbound ru-exit нет в скелете — цель не подставлена")
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return cur, errors.New("маршал ru-exit не удался")
+	}
+	return append(b, '\n'), nil
+}
+
+func augmentRUDirectBind(cur []byte, iface string) []byte {
+	if iface == "" {
+		return cur
+	}
+	var cfg map[string]any
+	if json.Unmarshal(cur, &cfg) != nil {
+		return cur
+	}
+	ob := map[string]any{
+		"type":           "direct",
+		"tag":            ruDirectTag,
+		"bind_interface": iface,
+	}
+	obs, _ := cfg["outbounds"].([]any)
+	for i, o := range obs {
+		m, _ := o.(map[string]any)
+		if tag, _ := m["tag"].(string); tag == ruDirectTag {
+			if m["bind_interface"] == iface {
+				return cur
+			}
+			obs[i] = ob
+			cfg["outbounds"] = obs
+			return remarshalOr(cfg, cur)
+		}
+	}
+	cfg["outbounds"] = append(obs, ob)
+	return remarshalOr(cfg, cur)
+}
+
+func remarshalOr(cfg map[string]any, orig []byte) []byte {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return orig
+	}
+	return append(b, '\n')
+}
+
+func (d *Daemon) ruState() ruexit.State {
+	st := ruexit.State{AccountRef: ruexit.AccountRef}
+	if d.cfg == nil {
+		st.Fronts = ruexit.DefaultFronts()
+		return st
+	}
+	rx := d.cfg.Subscription.RUExit
+	st.URI = rx.URI
+	st.Enabled = rx.Enabled
+	st.Node = rx.Node
+	st.Sticky = d.ruNodeSticky
+	if rx.AccountRef != "" {
+		st.AccountRef = rx.AccountRef
+	}
+	st.Fronts = d.ruFronts()
+	return st
+}
+
+func (d *Daemon) storeRUState(st ruexit.State) {
+	if d.cfg == nil {
+		d.cfg = &model.Config{}
+	}
+	d.cfg.Subscription.RUExit.URI = st.URI
+	d.cfg.Subscription.RUExit.Enabled = st.Enabled
+	d.cfg.Subscription.RUExit.Node = st.Node
+	d.cfg.Subscription.RUExit.AccountRef = st.AccountRef
+	d.ruNodeSticky = st.Sticky
+	fronts := make([]model.RUExitFront, 0, len(st.Fronts))
+	for _, f := range st.Fronts {
+		fronts = append(fronts, model.RUExitFront{
+			Name: f.Name, Address: f.Address, Port: f.Port, CDNHY2: f.CDNHY2, Note: f.Note,
+		})
+	}
+	d.cfg.Subscription.RUExit.Fronts = fronts
+}
+
+func (d *Daemon) persistRU(st ruexit.State) error {
+	if d.cfg == nil || d.cfg.SourcePath == "" {
+		return nil
+	}
+	return ruexit.WriteFile(d.cfg.SourcePath, st)
+}
+
+func (d *Daemon) ruPublic(res ruexit.Result) map[string]any {
+	fronts := make([]map[string]any, 0, len(res.Fronts))
+	for _, f := range res.Fronts {
+		fronts = append(fronts, map[string]any{
+			"name":    f.Name,
+			"address": f.Address,
+			"port":    f.Port,
+			"auto":    f.AutoEligible(),
+			"note":    f.Note,
+		})
+	}
+	return map[string]any{
+		"mode":        res.Mode,
+		"node":        res.Node,
+		"address":     res.Address,
+		"account":     res.Account,
+		"note":        res.Note,
+		"iface":       d.currentRUIface(),
+		"account_ref": resAccountRef(d),
+		"fronts":      fronts,
+	}
+}
+
+func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(string)) {
+	if logger == nil {
+		logger = func(string) {}
+	}
+	if r.Method == http.MethodGet {
+		_, res, _ := ruexit.Apply(d.ruState(), "status", "", "", nil)
+		json.NewEncoder(w).Encode(d.ruPublic(res))
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "метод "+r.Method+" запрещён", http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct {
+		Op   string `json:"op"`
+		Node string `json:"node"`
+		URI  string `json:"uri"`
+	}
+	decErr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in)
+	if decErr != nil && decErr.Error() != "EOF" {
+		http.Error(w, "тело запроса не разбирается", http.StatusBadRequest)
+		return
+	}
+	st, res, err := ruexit.Apply(d.ruState(), in.Op, in.Node, in.URI, d.frontProbe)
+	if err != nil {
+		http.Error(w, sanitizeRUErr(err), http.StatusBadRequest)
+		return
+	}
+	d.storeRUState(st)
+	if err := d.persistRU(st); err != nil {
+		http.Error(w, "не записал локальный yaml", http.StatusInternalServerError)
+		return
+	}
+	logger("RU-EXIT: режим " + res.Mode + " узел " + res.Node + " учётка " + res.Account)
+	if len(d.cfg.Tun.Segments) > 0 {
+		d.ruRerender(logger)
+	}
+	json.NewEncoder(w).Encode(d.ruPublic(res))
+}
+
+func sanitizeRUErr(err error) string {
+	msg := err.Error()
+	if strings.Contains(msg, "://") || strings.Contains(msg, "password") {
+		return "учётка российского выхода не разбирается"
+	}
+	return msg
+}
+
+func resAccountRef(d *Daemon) string {
+	if d.cfg != nil && d.cfg.Subscription.RUExit.AccountRef != "" {
+		return d.cfg.Subscription.RUExit.AccountRef
+	}
+	return ruexit.AccountRef
+}

@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:304-478 — карта волны-5 ошибочно звала entry_fallback.go)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:306-480 — карта волны-5 ошибочно звала entry_fallback.go)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
@@ -69,10 +69,12 @@ package daemon
 //	marks                     killswitch эпизод            ndm-fwmark обнаружены (tun_apply.go)
 //	sysctl:read               killswitch эпизод            sysctl-буферы прочитаны (sysctls.go)
 //	sysctl                    killswitch эпизод            применение sysctl сошлось (sysctls.go)
+//	ru-exit:noselect          killswitch lifetime          не гасится (режим включён, фронт/outbound не выбран — не NL)
+//	ru-direct:none            killswitch lifetime          не гасится (нет живого не-VPN интерфейса)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 304-478): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:304-478 — правка
+// файл+семейство без границ ЛИБО точный диапазон 306-480): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:306-480 — правка
 // микро-раунда-7 остановилась за 9 строк: fb-infra:474, fbdead:478;
 // пересчёт по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали
 // по дереву ДО вставки +13 строк шапки раунда-8; якорь бракетится

@@ -191,6 +191,22 @@ daemon:                  # секция для `kgate serve` (на роутер�
 # `kgate subscribe apply` с ноутбука (устанавливает состояние на роутер).
 #   subscription:
 #     url: https://provider.example/sub/key
+#     # ru_exit (v1.18.5): адреса фронтов без секретов. Секрет — только uri
+#     # в локальном yaml, его пишет `kgate ru on --from FILE`, не этот пример.
+#     # auto не выбирает beget, пока cdn_hy2: down.
+#     # ru_exit:
+#     #   enabled: false
+#     #   node: auto
+#     #   account_ref: sub:60147712cdea
+#     #   fronts:
+#     #     - name: cloud.ru
+#     #       address: 176.109.101.84
+#     #       port: 443
+#     #     - name: beget
+#     #       address: 45.147.176.185
+#     #       port: 443
+#     #       cdn_hy2: down
+#     #       note: прямой адрес жив, через cdn hy2 нет
 #     auto_refresh:
 #       enabled: true
 #       interval: 30m

@@ -315,6 +315,90 @@ func PolicyAllDirect(c *model.Config) {
 	fmt.Println(pretty(b))
 }
 
+// RUStatus печатает режим российского выхода. URI не запрашивается и не печатается.
+func RUStatus(c *model.Config) {
+	b, code := api(c, "GET", "/api/v1/ru", nil)
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRU(b))
+}
+
+// RUApply включает/выключает российский выход или выбирает узел.
+// uri — уже прочитанная учётка; пустая строка не подставляется. В лог не пишется.
+func RUApply(c *model.Config, op, node, uri string) {
+	payload := map[string]string{"op": op}
+	if node != "" {
+		payload["node"] = node
+	}
+	if strings.TrimSpace(uri) != "" {
+		payload["uri"] = strings.TrimSpace(uri)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		fatal("не собрал запрос")
+	}
+	b, code := api(c, "POST", "/api/v1/ru", bytes.NewReader(body))
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRU(b))
+}
+
+func formatRU(b []byte) string {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return string(b)
+	}
+	delete(m, "uri")
+	delete(m, "password")
+	var lines []string
+	mode, _ := m["mode"].(string)
+	switch mode {
+	case "on":
+		lines = append(lines, "режим:     включен — RU через российский узел, зарубежное через внешние узлы")
+	case "off":
+		lines = append(lines, "режим:     выключен — RU напрямую через живой интерфейс, зарубежное через туннель")
+	default:
+		lines = append(lines, "режим:     "+mode)
+	}
+	if v, ok := m["node"].(string); ok {
+		lines = append(lines, "узел:      "+v)
+	}
+	if v, ok := m["address"].(string); ok && v != "" {
+		lines = append(lines, "адрес:     "+v)
+	}
+	if v, ok := m["account"].(string); ok {
+		lines = append(lines, "учётка:    "+v)
+	}
+	if v, ok := m["account_ref"].(string); ok && v != "" {
+		lines = append(lines, "ссылка:    "+v)
+	}
+	if v, ok := m["iface"].(string); ok && v != "" {
+		lines = append(lines, "интерфейс: "+v)
+	}
+	if v, ok := m["note"].(string); ok && v != "" {
+		lines = append(lines, "пометка:   "+v)
+	}
+	if fronts, ok := m["fronts"].([]any); ok {
+		lines = append(lines, "узлы:")
+		for _, raw := range fronts {
+			fm, _ := raw.(map[string]any)
+			name, _ := fm["name"].(string)
+			addr, _ := fm["address"].(string)
+			auto, _ := fm["auto"].(bool)
+			note, _ := fm["note"].(string)
+			line := "  " + name + "  " + addr
+			if auto {
+				line += "  auto=да"
+			} else {
+				line += "  auto=нет"
+			}
+			if note != "" {
+				line += "  " + note
+			}
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func Ruexit(c *model.Config, mode string) {
 	b, code := api(c, "POST", "/api/v1/ruexit",
 		strings.NewReader(`{"mode":"`+mode+`"}`))
