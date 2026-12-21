@@ -75,6 +75,19 @@ func stdoutIsTTY() bool {
 	return st.Mode()&os.ModeCharDevice != 0
 }
 
+// readRUAccount читает учётку из локального файла. Пустой путь — учётка не передана
+// (демон возьмёт уже записанную). Содержимое не печатается.
+func readRUAccount(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("не прочитал файл учётки: %w", err)
+	}
+	return string(b), nil
+}
+
 func load() *model.Config {
 	c, err := model.Load(cfgPath)
 	if err != nil {
@@ -365,7 +378,7 @@ func newRootCmd() *cobra.Command {
   update   — самобновление бинарника из GitHub Releases
   man      — man-страница kgate(1)
   policy   — политики трафика устройств/сегментов: VPN / NO-VPN / напрямую (policy-v2)
-  status/verify/toggle/ruexit/logs/reboot — mTLS-клиент с ноутбука`,
+	status/verify/toggle/ru/ruexit/logs/reboot — mTLS-клиент с ноутбука`,
 		SilenceUsage: true,
 	}
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", defaultCfgPath(), "yaml-конфиг (или $KGATE_CONFIG)")
@@ -893,6 +906,124 @@ Read-only диагностика: показывает, что реально в
 		Short: "тумблер HYST VPN",
 		RunE:  func(cmd *cobra.Command, args []string) error { client.Toggle(load(), args[0]); return nil }}
 	root.AddCommand(toggle)
+	ruNode := ""
+	ruFrom := ""
+	ruCmd := &cobra.Command{
+		Use:   "ru",
+		Short: "российский выход RU-сегмента: напрямую или через российский узел",
+		Long: `Показывает режим и даёт включить, выключить и выбрать узел.
+
+  kgate ru                         режим сейчас
+  kgate ru off                     RU напрямую через найденный живой интерфейс
+  kgate ru on                      RU через российский узел (нужна учётка)
+  kgate ru on --node cloud.ru      явно cloud.ru
+  kgate ru on --node beget         явно beget
+  kgate ru on --node auto          здоровый узел, не mid-flow; beget не берётся, пока cdn hy2 down
+  kgate ru node auto|cloud.ru|beget
+  kgate ru on --from FILE          прочитать учётку из локального файла (не печатается)
+
+Без реально прочитанной учётки включение отказывается: «учётка российского выхода не задана».
+На NL/sub-proxy молча не уходит. Секрет остаётся только в локальном yaml.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUStatus(load())
+			return nil
+		},
+	}
+	ruOn := &cobra.Command{
+		Use:   "on",
+		Short: "RU через российский узел (выход с его IP)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uri, err := readRUAccount(ruFrom)
+			if err != nil {
+				return err
+			}
+			client.RUApply(load(), "on", ruNode, uri)
+			return nil
+		},
+	}
+	ruOff := &cobra.Command{
+		Use:   "off",
+		Short: "RU напрямую через живой интерфейс, зарубежное через туннель",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUApply(load(), "off", ruNode, "")
+			return nil
+		},
+	}
+	ruNodeCmd := &cobra.Command{
+		Use:   "node <auto|cloud.ru|beget>",
+		Short: "выбрать узел российского выхода",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUApply(load(), "node", args[0], "")
+			return nil
+		},
+	}
+	ruOn.Flags().StringVar(&ruNode, "node", "", "cloud.ru | beget | auto")
+	ruOn.Flags().StringVar(&ruFrom, "from", "", "локальный файл учётки (URI или base64); содержимое не печатается")
+	ruOff.Flags().StringVar(&ruNode, "node", "", "запомнить узел, не включая выход")
+	ruCmd.AddCommand(ruOn, ruOff, ruNodeCmd)
+	root.AddCommand(ruCmd)
+	tunnelCmd := &cobra.Command{
+		Use:   "tunnel",
+		Short: "туннель: on | off | status (kgate toggle — рабочий синоним)",
+		RunE:  func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil },
+	}
+	tunnelOn := &cobra.Command{Use: "on", Short: "поднять туннель",
+		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "on"); return nil }}
+	tunnelOff := &cobra.Command{Use: "off", Short: "опустить туннель",
+		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "off"); return nil }}
+	tunnelStatus := &cobra.Command{Use: "status", Short: "состояние туннеля и стека",
+		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }}
+	tunnelCmd.AddCommand(tunnelOn, tunnelOff, tunnelStatus)
+	root.AddCommand(tunnelCmd)
+	routeCmd := &cobra.Command{
+		Use:   "route",
+		Short: "маршрутизация сегментов: таблица режимов и здоровья",
+		Long: `Каноничная команда маршрутизации (v1.18.5).
+
+  kgate route                          таблица: сегмент → режим + здоровье
+  kgate route ru direct                RU напрямую через живой интерфейс (= kgate ru off)
+  kgate route ru ru-node               RU через российский узел (= kgate ru on)
+  kgate route ru auto                  RU через здоровый российский узел (auto не берёт beget, пока cdn hy2 down)
+  kgate route ru proxy                 не поддержан: RU идёт direct или на российский узел
+  kgate route ru node auto|cloud.ru|beget
+  kgate route exit|media|all …         в этом слайсе не переключается (громкий отказ)
+
+Контракты неизменны: без учётки — громкий отказ «учётка российского выхода не задана»;
+проба прямого пути — набор ya.ru+lenta.ru TLS, не один TCP; интерфейс не захардкожен.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RouteTable(load())
+			return nil
+		},
+	}
+	for _, seg := range []string{"ru", "exit", "media", "all"} {
+		seg := seg
+		sc := &cobra.Command{Use: seg, Short: "сегмент " + seg}
+		for _, mode := range []string{"direct", "proxy", "ru-node", "auto"} {
+			mode := mode
+			mc := &cobra.Command{
+				Use:   mode,
+				Short: "режим сегмента " + seg + ": " + mode,
+				RunE: func(cmd *cobra.Command, args []string) error {
+					client.RouteSet(load(), seg, mode)
+					return nil
+				},
+			}
+			sc.AddCommand(mc)
+		}
+		nodeCmd := &cobra.Command{
+			Use:   "node <auto|cloud.ru|beget>",
+			Args:  cobra.ExactArgs(1),
+			Short: "узел российского выхода",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				client.RouteNode(load(), seg, args[0])
+				return nil
+			},
+		}
+		sc.AddCommand(nodeCmd)
+		routeCmd.AddCommand(sc)
+	}
+	root.AddCommand(routeCmd)
 	ruexit := &cobra.Command{Use: "ruexit <on|off>", Args: cobra.ExactArgs(1),
 		Short: "RU-анонимизация (global/rule; нужен серверный RU-rule)",
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/ruexit"
 )
 
 // ---- 1. пороги и асимметричный гистерезис (чистые переходы) ----
@@ -132,7 +132,7 @@ func TestRUFailover_LoudLinesAndRerender(t *testing.T) {
 	for i := 0; i < ruFailThreshold; i++ {
 		m2.probeRound()
 	}
-	const wantNoTarget = "RU-FAILOVER: direct мёртв (3 пробы) — цели флипа нет (нет ru-exit/sub-proxy) — рендер не меняется"
+	const wantNoTarget = "RU-FAILOVER: direct мёртв (3 пробы) — цели флипа нет (режим off или учётка не задана) — рендер не меняется"
 	if capLogs2.count(wantNoTarget) != 1 {
 		t.Fatalf("строка «цели нет» не найдена; логи: %v", capLogs2.lines)
 	}
@@ -146,69 +146,60 @@ func TestRUFailover_RetargetByHealth(t *testing.T) {
 	var rerMu sync.Mutex
 	bump := func() { rerMu.Lock(); rerenders++; rerMu.Unlock() }
 	count := func() int { rerMu.Lock(); defer rerMu.Unlock(); return rerenders }
+	// Решение TL v1.18.5: эпизод ON стартует с целью ru-exit (принудительный
+	// резолв). Отката на interim больше нет: красные delay-пробы дают громкую
+	// строку «замены нет», цель и рендер остаются на ru-exit.
 	m := &ruFailoverMonitor{logger: capLogs.add, rerender: bump}
 	m.mu.Lock()
 	m.on = true
-	m.target = ruFlipInterimTag
+	m.target = ruExitTag
 	m.mu.Unlock()
 
-	green := true
-	m.healthFn = func() bool { return green }
-	m.interimFn = func(func(string)) string { return ruFlipInterimTag }
+	red := true
+	m.healthFn = func() bool { return !red }              // красная delay-проба
+	m.interimFn = func(func(string)) string { return "" } // NL-откат закрыт
 
-	// 2 зелёных delay-пробы → повышение до ru-exit + ререндер
+	// анти-дребезг: одна красная не «откатывает»
+	m.mu.Lock()
+	m.retargetLocked()
+	m.mu.Unlock()
+	if m.targetLocked() != ruExitTag {
+		t.Fatal("одна красная delay-проба не должна трогать цель")
+	}
+	// 3 красных → громкая строка «замены нет», цель остаётся ru-exit
 	m.mu.Lock()
 	m.retargetLocked()
 	m.retargetLocked()
 	m.mu.Unlock()
 	if m.targetLocked() != ruExitTag {
-		t.Fatalf("после %d зелёных цель %q, хочу %q", ruHealthUpStreak, m.targetLocked(), ruExitTag)
+		t.Fatalf("после %d красных цель %q, хочу ru-exit без NL-отката", ruFailThreshold, m.targetLocked())
 	}
-	if count() != 1 {
-		t.Fatalf("ререндеров при повышении: %d, хочу 1", count())
+	if capLogs.count("замены нет, цель остаётся ru-exit") != 1 {
+		t.Fatalf("громкая строка «замены нет» не найдена; логи: %v", capLogs.lines)
 	}
-	if capLogs.count("цель флипа повышена до ru-exit") != 1 {
-		t.Fatalf("громкая строка повышения не найдена; логи: %v", capLogs.lines)
-	}
-	// анти-дребезг: одна красная не откатывает
-	green = false
-	m.mu.Lock()
-	m.retargetLocked()
-	m.mu.Unlock()
-	if m.targetLocked() != ruExitTag || count() != 1 {
-		t.Fatal("одна красная delay-проба не должна откатывать цель")
-	}
-	// 3 красных → откат на interim + ререндер
-	m.mu.Lock()
-	m.retargetLocked()
-	m.retargetLocked()
-	m.mu.Unlock()
-	if m.targetLocked() != ruFlipInterimTag {
-		t.Fatalf("после %d красных цель %q, хочу откат на %q", ruFailThreshold, m.targetLocked(), ruFlipInterimTag)
-	}
-	if count() != 2 {
-		t.Fatalf("ререндеров при откате: %d, хочу 2 (повышение + откат)", count())
-	}
-	if capLogs.count("цель флипа откатилась на sub-proxy") != 1 {
-		t.Fatalf("громкая строка отката не найдена; логи: %v", capLogs.lines)
-	}
-	// interim и дальше красный ru-exit не поднимает цель (проба продолжает
-	// считаться, но target != ru-exit — повышения без 2 зелёных не будет)
-	green = true
-	m.mu.Lock()
-	m.retargetLocked() // green #1
-	m.mu.Unlock()
-	if m.targetLocked() != ruFlipInterimTag {
-		t.Fatal("одна зелёная не должна поднимать цель")
-	}
-	// без healthFn (декларации нет) retarget не должен вызываться из probeRound —
-	// проверяется гейтом: healthFn nil → retargetLocked молчит
-	m2 := &ruFailoverMonitor{on: true, target: ruFlipInterimTag, logger: capLogs.add, rerender: bump}
+	// без назначенной цели (off: резолв пуст) retarget молчит даже с зелёной
+	// пробой — мёртвый direct не имеет права поднять цель вне продуктового on
+	m2 := &ruFailoverMonitor{on: true, target: "", logger: capLogs.add, rerender: bump}
+	greenProbe := false
+	m2.healthFn = func() bool { return greenProbe }
+	greenProbe = true
 	m2.mu.Lock()
 	m2.retargetLocked()
+	m2.retargetLocked()
 	m2.mu.Unlock()
-	if m2.targetLocked() != ruFlipInterimTag {
+	if m2.targetLocked() != "" {
+		t.Fatalf("пустой резолв (off): retarget поднял цель %q — автоматика вне on запрещена", m2.targetLocked())
+	}
+	// без healthFn retarget тоже молчит
+	m3 := &ruFailoverMonitor{on: true, target: ruExitTag, logger: capLogs.add, rerender: bump}
+	m3.mu.Lock()
+	m3.retargetLocked()
+	m3.mu.Unlock()
+	if m3.targetLocked() != ruExitTag {
 		t.Fatal("retarget без healthFn не должен менять цель")
+	}
+	if count() != 0 {
+		t.Fatalf("ререндеров при гашении автоматики: %d, хочу 0", count())
 	}
 }
 
@@ -302,44 +293,33 @@ func TestRUFailover_RenderFlip(t *testing.T) {
 	}
 }
 
-// ---- 7. валидация цели флипа против живого скелета ----
+// ---- 7. валидация цели ru-exit против живого скелета (решение TL v1.18.5) ----
 
 func TestRUFailover_RuFlipTagFor(t *testing.T) {
 	capLogs := &logcap{}
-	skel := []byte(`{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"sub-proxy","outbounds":["direct"]}]}`)
-	// nil-монитор — OFF
-	if got := (&Daemon{cfg: &model.Config{}}).ruFlipTagFor(skel, capLogs.add); got != "" {
-		t.Fatalf("nil-монитор: цель %q, хочу пусто", got)
+	// цель есть в скелете → как есть
+	skelRU := []byte(`{"outbounds":[{"tag":"direct"},{"tag":"ru-exit"}]}`)
+	if got := (&Daemon{cfg: &model.Config{}}).ruFlipTagFor(skelRU, capLogs.add); got != ruExitTag {
+		t.Fatalf("валидная цель: %q, хочу ru-exit", got)
 	}
+	// тег пропал (refresh унёс outbound) → честный no-flip, НЕ фолбэк на
+	// sub-proxy: автоматический увод RU на NL удалён решением TL
+	skel := []byte(`{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"sub-proxy","outbounds":["direct"]}]}`)
+	if got := (&Daemon{cfg: &model.Config{}}).ruFlipTagFor(skel, capLogs.add); got != "" {
+		t.Fatalf("тег пропал: %q, хочу пусто (reject на рендере), не interim", got)
+	}
+	if capLogs.count("не ухожу на sub-proxy/NL") != 1 {
+		t.Fatalf("громкая строка no-flip не найдена; логи: %v", capLogs.lines)
+	}
+	// монитор с эпизодом не участвует: цель монитора при рендере игнорируется
 	d := &Daemon{cfg: &model.Config{}}
 	m := &ruFailoverMonitor{logger: capLogs.add}
 	m.mu.Lock()
 	m.target = ruExitTag
 	m.mu.Unlock()
 	d.ruFO = m
-	// preference есть в скелете → как есть
-	skelRU := []byte(`{"outbounds":[{"tag":"direct"},{"tag":"ru-exit"}]}`)
-	if got := d.ruFlipTagFor(skelRU, capLogs.add); got != ruExitTag {
-		t.Fatalf("валидная цель: %q, хочу ru-exit", got)
-	}
-	// preference исчез из конфига, interim есть → фолбэк + громкая строка
-	if got := d.ruFlipTagFor(skel, capLogs.add); got != ruFlipInterimTag {
-		t.Fatalf("фолбэк: %q, хочу sub-proxy", got)
-	}
-	if capLogs.count("исчезла из живого конфига — interim-фолбэк") != 1 {
-		t.Fatalf("громкая строка фолбэка не найдена; логи: %v", capLogs.lines)
-	}
-	// замены нет → честный no-flip
-	skelBare := []byte(`{"outbounds":[{"tag":"direct"}]}`)
-	if got := d.ruFlipTagFor(skelBare, capLogs.add); got != "" {
-		t.Fatalf("без замен: %q, хочу пусто (рендер как прежде)", got)
-	}
-	// preference пуст (эпизод без цели) → рендер не меняется
-	m.mu.Lock()
-	m.target = ""
-	m.mu.Unlock()
-	if got := d.ruFlipTagFor(skelRU, capLogs.add); got != "" {
-		t.Fatalf("цели нет: %q, хочу пусто", got)
+	if got := d.ruFlipTagFor(skel, capLogs.add); got != "" {
+		t.Fatalf("цель монитора при отсутствии тега: %q, хочу пусто", got)
 	}
 }
 
@@ -418,85 +398,48 @@ func TestRUFailover_Augment(t *testing.T) {
 // ---- 9. резолв цели флипа по health ----
 
 func TestRUFailover_FlipResolvePriority(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	writeCfg := func(t *testing.T, outbounds string) {
-		t.Helper()
-		if err := os.WriteFile(cfgPath, []byte(`{"outbounds":[`+outbounds+`]}`), 0600); err != nil {
-			t.Fatal(err)
-		}
+	capLogs := &logcap{}
+	// off (Enabled=false, даже с декларацией) — RU-FAILOVER погашен: пусто,
+	// громкая строка «погашен режимом off», никакой автоматики
+	offCfg := &model.Config{}
+	offCfg.Subscription.RUExit.URI = ruExitTestURI
+	if got := (&Daemon{cfg: offCfg}).ruFlipResolve(capLogs.add); got != "" {
+		t.Fatalf("off: %q, хочу пусто", got)
 	}
-	newDaemon := func(uri string) *Daemon {
+	if capLogs.count("погашен режимом off") != 1 {
+		t.Fatalf("громкая строка off-гашения не найдена; логи: %v", capLogs.lines)
+	}
+	// on без учётки — громкий отказ, не NL и не пустой успех
+	onNoURI := &model.Config{}
+	onNoURI.Subscription.RUExit.Enabled = true
+	capLogs2 := &logcap{}
+	if got := (&Daemon{cfg: onNoURI}).ruFlipResolve(capLogs2.add); got != "" {
+		t.Fatalf("on без учётки: %q, хочу пусто", got)
+	}
+	if capLogs2.count(ruexit.AccountMissing) != 1 {
+		t.Fatalf("отказ «учётка не задана» не найден; логи: %v", capLogs2.lines)
+	}
+	// on с учёткой — цель всегда ru-exit: и когда outbound ещё не отрендерен
+	// (тег поставит augment тем же тиком), и при красной delay-пробе
+	newOn := func() *Daemon {
 		cfg := &model.Config{}
-		cfg.Daemon.SingBoxConfig = cfgPath
-		cfg.Subscription.RUExit.URI = uri
+		cfg.Subscription.RUExit.Enabled = true
+		cfg.Subscription.RUExit.URI = ruExitTestURI
+		cfg.Daemon.SingBoxConfig = filepath.Join(t.TempDir(), "missing.json")
 		d := &Daemon{cfg: cfg}
 		d.entryProbeBases = []string{"http://127.0.0.1:9090"}
+		// красная delay-проба — резолв цели её больше не слушает
+		d.entryProbeGet = func(string, time.Duration) (int, []byte, error) {
+			return http.StatusServiceUnavailable, []byte(`{"message":"error in the delay test"}`), nil
+		}
 		return d
 	}
-	delay := func(n int) func(string, time.Duration) (int, []byte, error) {
-		return func(string, time.Duration) (int, []byte, error) {
-			return http.StatusOK, []byte(fmt.Sprintf(`{"delay":%d}`, n)), nil
-		}
-	}
-	capLogs := &logcap{}
-	// целей нет вообще — громкая строка, пусто
-	writeCfg(t, `{"type":"direct","tag":"direct"}`)
-	if got := newDaemon("").ruFlipResolve(capLogs.add); got != "" {
-		t.Fatalf("без целей: %q, хочу пусто", got)
-	}
-	if capLogs.count("цели флипа нет") != 1 {
-		t.Fatalf("громкая строка «цели нет» не найдена; логи: %v", capLogs.lines)
-	}
-	// interim: селектор в конфиге, декларации нет → sub-proxy
-	writeCfg(t, `{"type":"direct","tag":"direct"},{"type":"selector","tag":"sub-proxy","outbounds":["direct"]}`)
-	capLogs2 := &logcap{}
-	if got := newDaemon("").ruFlipResolve(capLogs2.add); got != ruFlipInterimTag {
-		t.Fatalf("interim: %q, хочу sub-proxy", got)
-	}
-	if capLogs2.count("(interim: NL-выход — весь RU кроме Яндекса)") != 1 {
-		t.Fatalf("строка interim-цели не найдена; логи: %v", capLogs2.lines)
-	}
-	// декларация есть, ru-exit ещё не отрендерен → interim + честная строка
 	capLogs3 := &logcap{}
-	if got := newDaemon(ruExitTestURI).ruFlipResolve(capLogs3.add); got != ruFlipInterimTag {
-		t.Fatalf("ru-exit отсутствует в конфиге: %q, хочу interim", got)
+	if got := newOn().ruFlipResolve(capLogs3.add); got != ruExitTag {
+		t.Fatalf("on с учёткой (конфиг нечитаем, проба красная): %q, хочу ru-exit", got)
 	}
-	if capLogs3.count("ещё нет (аугментация поедет со следующим рендером)") != 1 {
-		t.Fatalf("честная строка «ru-exit ещё не отрендерен» не найдена; логи: %v", capLogs3.lines)
-	}
-	// ru-exit в конфиге + зелёная delay-проба → полная цель
-	writeCfg(t, `{"type":"direct","tag":"direct"},{"type":"selector","tag":"sub-proxy","outbounds":["direct"]},{"type":"hysteria2","tag":"ru-exit","server":"176.109.101.84","server_port":443}`)
-	d := newDaemon(ruExitTestURI)
-	d.entryProbeGet = delay(42)
-	capLogs4 := &logcap{}
-	if got := d.ruFlipResolve(capLogs4.add); got != ruExitTag {
-		t.Fatalf("ru-exit зелёный: %q, хочу ru-exit", got)
-	}
-	if capLogs4.count("delay-проба зелёная") != 1 {
-		t.Fatalf("строка полной цели не найдена; логи: %v", capLogs4.lines)
-	}
-	// красная delay-проба → откат цели на interim (репоинт по health)
-	d.entryProbeGet = func(string, time.Duration) (int, []byte, error) {
-		return http.StatusServiceUnavailable, []byte(`{"message":"error in the delay test"}`), nil
-	}
-	capLogs5 := &logcap{}
-	if got := d.ruFlipResolve(capLogs5.add); got != ruFlipInterimTag {
-		t.Fatalf("ru-exit красный: %q, хочу interim", got)
-	}
-	if capLogs5.count("delay-проба красная") != 1 {
-		t.Fatalf("строка красной пробы не найдена; логи: %v", capLogs5.lines)
-	}
-	// живой конфиг не читается — fail-loud, пусто
-	cfg := &model.Config{}
-	cfg.Daemon.SingBoxConfig = filepath.Join(dir, "missing.json")
-	cfg.Subscription.RUExit.URI = ruExitTestURI
-	capLogs6 := &logcap{}
-	if got := (&Daemon{cfg: cfg}).ruFlipResolve(capLogs6.add); got != "" {
-		t.Fatalf("нечитаемый конфиг: %q, хочу пусто", got)
-	}
-	if capLogs6.count("не читается") != 1 {
-		t.Fatalf("громкая строка нечитаемого конфига не найдена; логи: %v", capLogs6.lines)
+	if capLogs3.count("режим включён — цель ru-exit, не sub-proxy") != 1 {
+		t.Fatalf("строка принудительной цели не найдена; логи: %v", capLogs3.lines)
 	}
 }
 

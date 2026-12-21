@@ -315,6 +315,159 @@ func PolicyAllDirect(c *model.Config) {
 	fmt.Println(pretty(b))
 }
 
+// RUStatus печатает режим российского выхода. URI не запрашивается и не печатается.
+func RUStatus(c *model.Config) {
+	b, code := api(c, "GET", "/api/v1/ru", nil)
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRU(b))
+}
+
+// RUApply включает/выключает российский выход или выбирает узел.
+// uri — уже прочитанная учётка; пустая строка не подставляется. В лог не пишется.
+func RUApply(c *model.Config, op, node, uri string) {
+	payload := map[string]string{"op": op}
+	if node != "" {
+		payload["node"] = node
+	}
+	if strings.TrimSpace(uri) != "" {
+		payload["uri"] = strings.TrimSpace(uri)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		fatal("не собрал запрос")
+	}
+	b, code := api(c, "POST", "/api/v1/ru", bytes.NewReader(body))
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRU(b))
+}
+
+func formatRU(b []byte) string {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return string(b)
+	}
+	delete(m, "uri")
+	delete(m, "password")
+	var lines []string
+	mode, _ := m["mode"].(string)
+	switch mode {
+	case "on":
+		lines = append(lines, "режим:     включен — RU через российский узел, зарубежное через внешние узлы")
+	case "off":
+		lines = append(lines, "режим:     выключен — RU напрямую через живой интерфейс, зарубежное через туннель")
+	default:
+		lines = append(lines, "режим:     "+mode)
+	}
+	if v, ok := m["node"].(string); ok {
+		lines = append(lines, "узел:      "+v)
+	}
+	if v, ok := m["address"].(string); ok && v != "" {
+		lines = append(lines, "адрес:     "+v)
+	}
+	if v, ok := m["account"].(string); ok {
+		lines = append(lines, "учётка:    "+v)
+	}
+	if v, ok := m["account_ref"].(string); ok && v != "" {
+		lines = append(lines, "ссылка:    "+v)
+	}
+	if v, ok := m["iface"].(string); ok && v != "" {
+		lines = append(lines, "интерфейс: "+v)
+	}
+	if reject, _ := m["reject"].(bool); reject {
+		lines = append(lines, "прямой путь: мёртв — RU в reject (включите route ru auto|ru-node)")
+	}
+	if v, ok := m["note"].(string); ok && v != "" {
+		lines = append(lines, "пометка:   "+v)
+	}
+	if fronts, ok := m["fronts"].([]any); ok {
+		lines = append(lines, "узлы:")
+		for _, raw := range fronts {
+			fm, _ := raw.(map[string]any)
+			name, _ := fm["name"].(string)
+			addr, _ := fm["address"].(string)
+			auto, _ := fm["auto"].(bool)
+			note, _ := fm["note"].(string)
+			line := "  " + name + "  " + addr
+			if auto {
+				line += "  auto=да"
+			} else {
+				line += "  auto=нет"
+			}
+			if note != "" {
+				line += "  " + note
+			}
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---- kgate route: каноничная команда маршрутизации (v1.18.5) ----
+// Сегменты: ru, exit, media, all. В этом слайсе переключается только ru;
+// остальные — заготовка иерархии, громкий отказ. Синонимы: kgate ru off ==
+// route ru direct, kgate ru on == route ru ru-node.
+
+var routeSegments = []string{"ru", "exit", "media", "all"}
+
+// RouteSet — kgate route <сегмент> direct|proxy|ru-node|auto.
+func RouteSet(c *model.Config, segment, mode string) {
+	if segment != "ru" {
+		fatal("route %s: сегмент не входит в этот слайс — переключается только ru (exit/media/all — заготовка иерархии)", segment)
+	}
+	switch mode {
+	case "direct":
+		RUApply(c, "off", "", "")
+	case "ru-node":
+		RUApply(c, "on", "", "")
+	case "auto":
+		RUApply(c, "on", "auto", "")
+	default:
+		fatal("route ru %s: режим не поддержан — RU идёт direct или на российский узел (ru-node); proxy для RU — это kgate ruexit, не этот путь", mode)
+	}
+}
+
+// RouteNode — kgate route <сегмент> node auto|cloud.ru|beget.
+func RouteNode(c *model.Config, segment, node string) {
+	if segment != "ru" {
+		fatal("route %s: сегмент не входит в этот слайс — переключается только ru", segment)
+	}
+	RUApply(c, "node", node, "")
+}
+
+// RouteTable — kgate route без аргументов: сегмент → режим + здоровье.
+func RouteTable(c *model.Config) {
+	b, code := api(c, "GET", "/api/v1/ru", nil)
+	b = apiAssertOK(code, b)
+	var m struct {
+		Mode  string `json:"mode"`
+		Node  string `json:"node"`
+		Iface string `json:"iface"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		fatal("статус /api/v1/ru не разобрать")
+	}
+	if m.Node == "" {
+		m.Node = "auto"
+	}
+	health := m.Iface
+	if health == "" {
+		health = "нет живого интерфейса"
+	}
+	fmt.Println("=== route: сегмент → режим + здоровье ===")
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "СЕГМЕНТ\tРЕЖИМ\tУЗЕЛ\tЗДОРОВЬЕ")
+	fmt.Fprintf(w, "ru\t%s\t%s\t%s\n", m.Mode, m.Node, health)
+	for _, seg := range routeSegments {
+		if seg == "ru" {
+			continue
+		}
+		fmt.Fprintf(w, "%s\t—\t—\t— (не в этом слайсе)\n", seg)
+	}
+	w.Flush()
+	fmt.Println()
+	fmt.Println(formatRU(b))
+}
+
 func Ruexit(c *model.Config, mode string) {
 	b, code := api(c, "POST", "/api/v1/ruexit",
 		strings.NewReader(`{"mode":"`+mode+`"}`))

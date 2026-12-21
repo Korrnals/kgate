@@ -254,7 +254,7 @@ func (m *ruFailoverMonitor) onFlipLocked(streak int) {
 			line = fmt.Sprintf("RU-FAILOVER: direct мёртв (%d %s) — RU-трафик переведён в туннель (цель: %s)",
 				streak, ruProbePlural(streak), m.target)
 		} else {
-			line = fmt.Sprintf("RU-FAILOVER: direct мёртв (%d %s) — цели флипа нет (нет ru-exit/sub-proxy) — рендер не меняется",
+			line = fmt.Sprintf("RU-FAILOVER: direct мёртв (%d %s) — цели флипа нет (режим off или учётка не задана) — рендер не меняется",
 				streak, ruProbePlural(streak))
 		}
 		m.logLocked(line)
@@ -276,7 +276,13 @@ func (m *ruFailoverMonitor) onFlipLocked(streak int) {
 // откат цели на interim; оздоровление (ruHealthUpStreak зелёных) → повышение
 // до ru-exit. Смена цели = ререндер (fail-closed apply).
 func (m *ruFailoverMonitor) retargetLocked() {
-	if m.healthFn == nil {
+	// Решение TL (v1.18.5): репоинт жив только при назначенной цели — в off
+	// (пустой резолв) повышение до ru-exit по зелёной delay-пробе запрещено,
+	// иначе мёртвый direct поднимал бы цель без продуктового режима.
+	// Инвариант: цель монитора и рендер согласованы — пустой резолв значит
+	// «off», и никакая проба не возвращает автоматику; включение цели
+	// возможно только продуктовым on (kgate route ru auto|ru-node).
+	if m.healthFn == nil || m.target == "" {
 		return
 	}
 	if !m.healthFn() {
@@ -310,11 +316,12 @@ func (m *ruFailoverMonitor) retargetLockedDown() {
 	}
 	if next != "" {
 		m.logLocked("RU-FAILOVER: ru-exit деградировал (" + strconv.Itoa(ruFailThreshold) + " красных delay-проб) — цель флипа откатилась на " + next)
+		m.target = next
+		m.rerenderLocked() // рендер меняется только при реальной смене цели
 	} else {
-		m.logLocked("RU-FAILOVER: ru-exit деградировал (" + strconv.Itoa(ruFailThreshold) + " красных delay-проб) — замены нет, RU-оси рендерится как прежде до следующего эпизода")
+		// NL-откат погашен (решение TL): цель и рендер остаются на ru-exit
+		m.logLocked("RU-FAILOVER: ru-exit деградировал (" + strconv.Itoa(ruFailThreshold) + " красных delay-проб) — замены нет, цель остаётся ru-exit, рендер не меняется")
 	}
-	m.target = next
-	m.rerenderLocked()
 }
 
 // rerenderLocked — триггер ререндера (nil-safe).
@@ -390,7 +397,7 @@ func (d *Daemon) ruFailoverStart(logger func(string)) {
 		}
 	}
 	m := &ruFailoverMonitor{logger: logger, stopCh: make(chan struct{})}
-	m.dialFn = d.ruProbeDialFn
+	m.dialFn = d.ruDialFn()
 	m.resolveFn = func(lg func(string)) string { return d.ruFlipResolve(lg) }
 	m.interimFn = func(lg func(string)) string { return d.ruInterimResolve(lg) }
 	if d.cfg.Subscription.RUExit.URI != "" {
@@ -399,7 +406,7 @@ func (d *Daemon) ruFailoverStart(logger func(string)) {
 	m.rerender = func() { d.ruRerender(logger) }
 	d.ruFO = m
 	go m.run()
-	logger(fmt.Sprintf("ru-failover: монитор стартовал (проба %s TCP, timeout %v, интервал %v; пороги: %d подряд неудач → failover, %d подряд успехов → direct; цель: ru-exit по health | %s | без цели; состояние re-деривится пробами — без файла)", ruProbeAddr, ruProbeTimeout, ruProbeInterval, ruFailThreshold, ruOkThreshold, ruFlipInterimTag))
+	logger(fmt.Sprintf("ru-failover: монитор стартовал (проба прямого пути — набор целей ya.ru TLS 77.88.55.242:443 + lenta.ru TLS с привязкой к живому не-VPN интерфейсу, один TCP порт — не здоровье; timeout %v, интервал %v; пороги: %d подряд неудач → failover, %d подряд успехов → direct; цель: ru-exit по health | %s | без цели; состояние re-деривится пробами — без файла)", ruProbeTimeout, ruProbeInterval, ruFailThreshold, ruOkThreshold, ruFlipInterimTag))
 }
 
 // ruRerender — ререндер+push конфига при флипе/смене цели: тот же reconciler
@@ -436,38 +443,33 @@ func (d *Daemon) ruModeStatusField() string {
 	return ruModeDirect
 }
 
-// ---- цель флипа: резолв по health + аугментация ru-exit outbound ----
-
-// ruFlipResolve — ЦЕЛЬ ФЛИПА ПО HEALTH (коррекция MAIN 21.12; вызывается
-// при флипе ON и на откатах цели — one-shot за решение, не на тик):
-//  1. subscription.ru_exit.uri задекларирован + outbound «ru-exit» в живом
-//     конфиге + delay-проба clash API зелёная → «ru-exit» (полная цель);
-//  2. иначе outbound селектора подписки в живом конфиге → interim
-//     (NL-выход — весь RU кроме Яндекса);
-//  3. иначе "" — цели нет (громкая строка; рендер не меняется).
+// ---- цель флипа: резолв по режиму + аугментация ru-exit outbound ----
+// ruFlipResolve — решение TL v1.18.5: off гасит автоматику, on держит ru-exit.
 func (d *Daemon) ruFlipResolve(logger func(string)) string {
-	tags := liveOutboundTags(d.cfg.Daemon.SingBoxConfig)
-	if tags == nil {
-		logger("ru-failover: FAIL-LOUD: живой конфиг " + d.cfg.Daemon.SingBoxConfig + " не читается — цель флипа не разрешить")
+	// Решение TL (v1.18.5, семантика владельца): RU-FAILOVER в off глошится —
+	// off = детерминированный direct, automatic цель не назначается; прямой
+	// путь мёртв → громкий reject на рендере (tun_apply), не молча ru-exit.
+	if d.cfg == nil || !d.cfg.Subscription.RUExit.Enabled {
+		logger("RU-FAILOVER: погашен режимом off — direct детерминирован, цели не назначаю (direct мёртв → reject; включите kgate route ru auto|ru-node)")
 		return ""
 	}
-	if uri := d.cfg.Subscription.RUExit.URI; uri != "" {
-		if tags[ruExitTag] {
-			if d.ruExitHealthy() {
-				logger("ru-failover: цель флипа — " + ruExitTag + " (delay-проба зелёная; RU-адрес выхода — чинит и Яндекса)")
-				return ruExitTag
-			}
-			logger("ru-failover: ru-exit задекларирован, но delay-проба красная — цель по interim (репоинт по health)")
-		} else {
-			logger("ru-failover: ru_exit.uri задекларирован, но outbound " + ruExitTag + " в живом конфиге ещё нет (аугментация поедет со следующим рендером) — цель по interim")
-		}
+	// on: цель всегда ru-exit — учётка обязательна (пустая = громкий отказ
+	// ruFlipForced), sub-proxy/NL недостижимы: тег ru-exit ставится тем же
+	// тиком (augment до резолва), валидацию против скелета держит
+	// ruFlipTagFor (apply fail-closed), репоинт по delay-пробе снят.
+	if tag, stop := d.ruFlipForced(logger); stop {
+		return tag
 	}
-	if tags[ruFlipInterimTag] {
-		logger("ru-failover: цель флипа — " + ruFlipInterimTag + " (interim: NL-выход — весь RU кроме Яндекса)")
-		return ruFlipInterimTag
-	}
-	logger("ru-failover: FAIL-LOUD: цели флипа нет (в живом конфиге нет ни " + ruExitTag + ", ни " + ruFlipInterimTag + ") — RU-оси рендер не меняет, RU-трафик остаётся на direct; заведите подписку или задекларируйте subscription.ru_exit.uri")
-	return ""
+	return ruExitTag
+	// История тела: interim-фолбэк на sub-proxy (по отсутствию тега/красной
+	// delay-пробе), репоинт по health и громкая строка «цели флипа нет» для
+	// пустого ландшафта убраны решением TL как автоматический увод RU на NL.
+	// Нечитаемый живой конфиг резолву цели больше не нужен: рендер
+	// валидирует тег отдельно и при пропаже ru-exit честно уходит в reject.
+	// Монитор при пустом резолве логирует «цели флипа нет» (текст приведён
+	// к режимам в onFlipLocked) и рендер не меняет — инвариант прежний.
+	// Статусная нога: ruModeStatusField в off-режиме с пустым резолвом
+	// показывает direct — отдельного «failover-tunnel» в off больше нет.
 }
 
 // liveOutboundTags — множество тегов outbounds живого конфига (nil = файл
@@ -535,32 +537,30 @@ func (d *Daemon) ruExitHealthy() bool {
 	return false
 }
 
-// ruInterimResolve — interim-цель для отката (селектор подписки в живом
-// конфиге; без него — "" с громкой строкой).
+// ruInterimResolve — interim-цель отката. Решение TL (v1.18.5): sub-proxy
+// недостижим ни в одном режиме — off гасит автоматику целиком, on держит
+// ru-exit без NL-отката; деградация = громкая строка «замены нет» (в
+// retargetLockedDown), рендер не меняется, цель остаётся ru-exit.
 func (d *Daemon) ruInterimResolve(logger func(string)) string {
-	tags := liveOutboundTags(d.cfg.Daemon.SingBoxConfig)
-	if tags == nil {
-		logger("ru-failover: FAIL-LOUD: живой конфиг " + d.cfg.Daemon.SingBoxConfig + " не читается — interim-цель не разрешить")
-		return ""
-	}
-	if tags[ruFlipInterimTag] {
-		return ruFlipInterimTag
-	}
-	logger("ru-failover: FAIL-LOUD: interim-замены нет (в живом конфиге нет " + ruFlipInterimTag + ") — RU-оси рендер не меняет до следующего эпизода")
+	logger("RU-FAILOVER: interim sub-proxy запрещён — off гасит автоматику, on держит ru-exit (рендер не меняется)")
 	return ""
 }
 
-// augmentRUExitOutbound — МАШИНЕРИЯ ПОЛНОЙ ЦЕЛИ (коррекция MAIN 21.12):
-// outbound из yaml-декларации subscription.ru_exit.uri рендерится в скелет
-// под каноническим тегом ru-exit. Render-level (поверхность configgen —
-// скелет аугментируется ДО генерации, паттерн poison-guard: верхняя
-// поверхность, идемпотентно по тегу). При появлении _ru-креды всё заработает
-// конфигом: владелец декларирует URI → следующий рендер добавляет outbound →
-// флип по health репоинтит RU-правила. Приоритет декларации: тег ru-exit
-// kgate-generated — при расхождении с живым телом замещается свежим парсом.
-// uri пуст → байт-в-байт no-op (исходные байты). Ошибки парса и
-// drop_protocols-гвард — fail-loud warn-once, скелет не меняется
-// (fail-current: цель уйдёт в interim, честная строка).
+// История тела: прежний резолв селектора в живом конфиге (interim NL-выход)
+// и громкая строка «interim-замены нет» удалены как dead-путь — вызов
+// возможен только из retargetLockedDown в on-режиме, где Enabled=true.
+// Прежний гвард Enabled («запрещён, пока включён») стал тотальным: до
+// решения TL interim был легальным фолбэком выключенного режима, теперь
+// off резолв цели не вызывает вовсе (см. ruFlipResolve).
+// Пин тега sub-proxy жив тестом литерала (константа цитируется сообщением
+// отказа ruFlipTagFor и пин-тестом эквивалентности с подпиской).
+// Вызов с nil-логгером безопасен (logger монитора задаётся при старте).
+// healthFn (URI задекларирован) пробует ru-exit в on-режиме: деградация
+// видна в логе, трафик остаётся на ru-exit. augment ниже — пин цитаты.
+
+// augmentRUExitOutbound — outbound из subscription.ru_exit.uri под тегом
+// ru-exit, идемпотентно. uri пуст → no-op. Ошибки парса и drop_protocols —
+// fail-loud, скелет не меняется. Приоритет декларации.
 func (d *Daemon) augmentRUExitOutbound(cur []byte, logger func(string)) []byte {
 	uri := d.cfg.Subscription.RUExit.URI
 	if uri == "" {
@@ -629,30 +629,18 @@ func dropProtocolsHas(list []string, proto string) bool {
 	return false
 }
 
-// ruFlipTagFor — цель флипа для рендера: preference эпизода монитора,
-// ВАЛИДИРОВАННАЯ против живого скелета (несуществующий outbound-тег sing-box
-// check отверг бы — apply fail-closed уронил бы весь ререндер; честнее
-// рендерить direct + громкая строка). Preference откатился из конфига
-// (refresh унёс тег) → interim-фолбэк или честный no-flip, log-once per
-// состояние (паттерн ksWarnOnce).
+// ruFlipTagFor — валидация цели ru-exit против живого скелета (apply
+// fail-closed: несуществующий outbound-тег sing-box check отверг бы —
+// честнее рендерить reject + громкая строка, чем ронять весь ререндер).
+// Решение TL (v1.18.5): цель монитора при рендере не участвует — off гасит
+// автоматику, on держит ru-exit; interim-фолбэк на sub-proxy удалён как
+// dead-путь. Вызывается только из on-ветки тика (tun_apply).
 func (d *Daemon) ruFlipTagFor(skel []byte, logger func(string)) string {
-	m := d.ruFO
-	if m == nil {
-		return ""
-	}
-	pref := m.targetLocked()
-	if pref == "" {
-		return ""
-	}
 	tags := outboundTagSet(skel)
-	if tags[pref] {
-		return pref
+	if tags[ruExitTag] {
+		return ruExitTag
 	}
-	if pref != ruFlipInterimTag && tags[ruFlipInterimTag] {
-		d.ksWarnOnce(logger, "ru-tag:"+pref, "ru-failover: цель "+pref+" исчезла из живого конфига — interim-фолбэк на "+ruFlipInterimTag)
-		return ruFlipInterimTag
-	}
-	d.ksWarnOnce(logger, "ru-tag:"+pref, "ru-failover: цель "+pref+" исчезла из живого конфига, замены нет — RU-оси рендерится как прежде (direct) до следующего эпизода")
+	d.ksWarnOnce(logger, "ru-exit:notag", "RU-EXIT: FAIL-LOUD: режим включён, но outbound ru-exit нет — не ухожу на sub-proxy/NL")
 	return ""
 }
 
@@ -671,4 +659,16 @@ func outboundTagSet(skel []byte) map[string]bool {
 		tags[ob.Tag] = true
 	}
 	return tags
+}
+
+// reset — сброс эпизода монитора при продуктовом переключении ru on → off
+// (v1.18.5): устаревшая цель (ru-exit/sub-proxy) не должна держать RU-правила
+// после выключения режима. Счётчики обнуляются — следующая серия проб начнётся
+// с чистого состояния (re-деривация, философия «состояние без файла»).
+func (m *ruFailoverMonitor) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.on = false
+	m.target = ""
+	m.fails, m.oks, m.rounds, m.ruRed, m.ruGreen = 0, 0, 0, 0, 0
 }

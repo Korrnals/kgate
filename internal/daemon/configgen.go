@@ -127,8 +127,8 @@ type tunSegmentInput struct {
 	// непустой тег — гео-ветка целятся в failover-outbound). Ставится тиком
 	// из эпизода монитора (валидирован против живого скелета). Устройства
 	// наследуют тег сегмента (флип глобален).
-	RUFailoverTag string
-	Devices       []tunDeviceInput
+	RUFailoverTag, RUDirectTag string // RUDirectTag: direct-ru | reject; пусто = legacy direct
+	Devices                    []tunDeviceInput
 }
 
 // buildTunSingBoxConfig строит конфиг tun-режима из скелета. skel — текущий
@@ -643,16 +643,16 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	if len(segs) > 0 {
 		// владелец политики relay — первый сегмент ПОРЯДКА ДЕКЛАРАЦИИ
 		owner := segs[0]
-		rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR}, owner.Protocols, owner.Split, owner.RU, tunnelTag, owner.RUFailoverTag)...)
+		rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR}, owner.Protocols, owner.Split, owner.RU, tunnelTag, owner.RUFailoverTag, owner.RUDirectTag)...)
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, dev := range sortDevices(seg.Devices) {
-			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag, seg.RUFailoverTag)...)
+			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag, seg.RUFailoverTag, seg.RUDirectTag)...)
 		}
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, cidr := range seg.CIDR4s {
-			rules = append(rules, tunGranuleRules([]string{cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag, seg.RUFailoverTag)...)
+			rules = append(rules, tunGranuleRules([]string{cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag, seg.RUFailoverTag, seg.RUDirectTag)...)
 		}
 	}
 	return rules
@@ -670,7 +670,7 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 //     direct, ru_failover.go);
 //   - ICMP: правил не генерится — следует за осью all на уровне ядра
 //     (sing-box не маршрутизирует ICMP per-outbound).
-func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag string) []map[string]any {
+func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag, ruDirectTag string) []map[string]any {
 	wrapped := func(network string) map[string]any {
 		r := map[string]any{"source_ip_cidr": srcs}
 		if protocols != model.ProtocolsAll {
@@ -691,11 +691,16 @@ func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag str
 		if protocols != model.ProtocolsAll {
 			r["network"] = []string{protocols}
 		}
-		out := directOutbound
-		if ruFOTag != "" {
-			out = ruFOTag // RU-FAILOVER: гео-ветка — в failover-цель
+		switch {
+		case ruFOTag != "":
+			r["outbound"] = ruFOTag // RU-FAILOVER: гео-ветка — в failover-цель
+		case ruDirectTag == ruDirectReject:
+			r["action"] = "reject" // нет живого интерфейса — честный fail, не дефолтный WAN
+		case ruDirectTag != "":
+			r["outbound"] = ruDirectTag
+		default:
+			r["outbound"] = directOutbound
 		}
-		r["outbound"] = out
 		return r
 	}
 	geoPair := func() []map[string]any {

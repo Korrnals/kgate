@@ -65,10 +65,40 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
 	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
 	cur = d.augmentRUExitOutbound(cur, logger)
-	if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
-		for i := range segs {
-			segs[i].RUFailoverTag = ruTag
+	if d.cfg.Subscription.RUExit.Enabled {
+		d.ruPrevEnabled = true
+		pinned, pinErr := d.pinRUExitFront(cur, logger)
+		if pinErr != nil {
+			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — не ухожу на sub-proxy/NL")
+			for i := range segs {
+				segs[i].RUDirectTag = ruDirectReject
+			}
+		} else {
+			cur = pinned
+			if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
+				for i := range segs {
+					segs[i].RUFailoverTag = ruTag
+				}
+			} else {
+				for i := range segs {
+					segs[i].RUDirectTag = ruDirectReject
+				}
+			}
 		}
+	} else {
+		// off — детерминированный direct (решение TL по семантике владельца):
+		// сброс перехода ДО любых решений рендера; цель монитора при рендере
+		// игнорируется — никакого автоматического увода на ru-exit/sub-proxy,
+		// прямой путь мёртв → громкий reject, не молча ru-exit.
+		d.ruTransitionOff(logger)
+		if d.ruDirectArmed && d.currentRUIface() == "" {
+			if d.cfg.Subscription.RUExit.URI != "" {
+				d.ksWarnOnce(logger, "ru-direct:dead-uri", "RU-EXIT: прямой путь мёртв — RU в reject, не молча ru-exit; включите auto или ru-node (kgate route ru auto)")
+			} else {
+				d.ksWarnOnce(logger, "ru-direct:none", "RU-DIRECT: FAIL-LOUD: живого не-VPN интерфейса нет — RU-direct не уходит в дефолтный WAN")
+			}
+		}
+		d.applyRUDirect(logger, &cur, segs)
 	}
 	// dns-блок (kgate-015): генерируется ТОЛЬКО из healthy-апстримов и ТОЛЬКО
 	// в составе полной перегенерации. Пустой healthy (все деградировали/мертвы
