@@ -40,23 +40,50 @@ import (
 )
 
 // changelogCitePin — пин-таблица цитат текущего дерева: basename → строка →
-// обязательная подстрока этой строки.
+// обязательная подстрока этой строки. АКТИВНАЯ поверхность — цитаты ТЕКУЩЕГО
+// цикла (скан идёт по [Unreleased], при фризе — по младшей релизной секции;
+// обратная нога ждёт каждую запись в отсканированной секции). Цитаты ПРОШЛЫХ
+// циклов заморожены в своих релизных секциях (секции релизов не
+// редактируются — чинить их при дрейфе строк нельзя), поэтому при фризе
+// очередного релиза они уходят в changelogHistoricalCites (честная
+// аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
+// живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	"main.go":         {171: "func printPassthroughReport("},
-	"dnshosts.go":     {382: "readStateValidated("},
-	"dnsupstreams.go": {202: "readStateValidated("},
-	"policies.go":     {249: "readState(", 402: "bare readState"},
-	"dnshealth.go":    {461: "func (m *dnsHealthMonitor) warnOnce"},
-	"routes.go":       {278: "func (e *routeEngine) warnOnce"},
-	"entry_failover.go": {
-		304: "API отвечает не-200", // якорь начала ranged-цитаты 304-478 (скобка — AST-нога micro_w6)
+	// ---- цикл v1.18.4 (RU-FAILOVER; каждый пин проверен на диске
+	// релизной ветки release/v1.18.4 @ aaff288) ----
+	"ru_failover.go": {
+		168: "func prodRUProbeDial(",                   // проба прямого пути провайдера
+		181: "func (m *ruFailoverMonitor) step(",       // гистерезис 3/10
+		448: "func (d *Daemon) ruFlipResolve(",         // цели флипа по health
+		564: "func (d *Daemon) augmentRUExitOutbound(", // аугментация ru-exit из декларации
+	},
+	"configgen.go": {
+		673: "func tunGranuleRules(", // флип-сайт: geo-ветка гранулы
+	},
+	"tun_apply.go": {
+		67: "cur = d.augmentRUExitOutbound(cur, logger)", // скелет-аугментация в тике
+	},
+	"config.go": {
+		74: "RUExit struct {", // декларация subscription.ru_exit.uri
 	},
 }
 
 // changelogHistoricalCites — исторические значения, намеренно не с
-// текущего дерева (см. шапку).
+// текущего дерева (см. шапку): ranged-цитата волны-5/раунда-7 и цитаты
+// цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
+// пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.3: заморожены в [1.18.3], значения сверены с диском
+	// на ветке release/v1.18.4 @ aaff288 при переводе в historical ----
+	"main.go:171":           "цитата цикла v1.18.3 (frozen в [1.18.3]; printPassthroughReport)",
+	"dnshosts.go:382":       "цитата цикла v1.18.3 (frozen в [1.18.3]; DNSHosts-дельта readStateValidated)",
+	"dnsupstreams.go:202":   "цитата цикла v1.18.3 (frozen в [1.18.3]; DNSUpstreams-дельта readStateValidated)",
+	"policies.go:249":       "цитата цикла v1.18.3 (frozen в [1.18.3]; policyState)",
+	"policies.go:402":       "цитата цикла v1.18.3 (frozen в [1.18.3]; baseline-пост)",
+	"dnshealth.go:461":      "цитата цикла v1.18.3 (frozen в [1.18.3]; dnsHealthMonitor.warnOnce)",
+	"routes.go:278":         "цитата цикла v1.18.3 (frozen в [1.18.3]; routeEngine.warnOnce)",
+	"entry_failover.go:304": "цитата цикла v1.18.3 (frozen в [1.18.3]; якорь ranged-цитаты 304-478)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
