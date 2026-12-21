@@ -172,6 +172,36 @@ type RUExitFront struct {
 	Note    string `yaml:"note,omitempty"`
 }
 
+// RUExitDeclared — блок ru_exit задекларирован в конфиге. Deploy merge
+// (v1.18.5, контракт roundtrip-рендера — класс «deploy теряет поля»,
+// вишлист №3): отсутствующий на ноутбуке блок не гасит роутерное
+// включение; задекларированный побеждает осознанно.
+func (c *Config) RUExitDeclared() bool {
+	rx := &c.Subscription.RUExit
+	return rx.URI != "" || rx.Enabled || rx.Node != "" || rx.AccountRef != "" || len(rx.Fronts) > 0
+}
+
+// MergeRUExitFrom — deploy merge ru_exit: блок живёт на роутере. Локальный
+// конфиг БЕЗ блока принимает роутерный целиком (enabled+uri+node+fronts) —
+// включение переживает deploy; локальный блок побеждает осознанно.
+func (c *Config) MergeRUExitFrom(router *Config) {
+	if c.RUExitDeclared() || router == nil || !router.RUExitDeclared() {
+		return
+	}
+	c.Subscription.RUExit = router.Subscription.RUExit
+}
+
+// Parse декодирует конфиг из байт (deploy: чтение текущего роутерного yaml
+// для merge ru_exit без промежуточного файла). Ноутбучные подстановки
+// applyEnv/expandHomes не применяются — роутерный yaml их не несёт.
+func Parse(b []byte) (*Config, error) {
+	c := &Config{}
+	if err := yamlUnmarshal(b, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // DevicePolicy — MAC-привязка устройства к логической политике
 // (VPN|NO-VPN|none) с оверрайдами осей routing-матрицы (ADR-0002 п. 14):
 // устройство переопределяет СООТВЕТСТВУЮЩУЮ ось сегмента, пустое поле =

@@ -18,7 +18,7 @@ func TestParseVer(t *testing.T) {
 		{"1.2", 1, true},
 	}
 	for _, c := range cases {
-		v, ok := parseVer(c.in)
+		v, _, ok := parseVer(c.in)
 		if ok != c.ok {
 			t.Fatalf("parseVer(%q): ok=%v, want %v", c.in, ok, c.ok)
 		}
@@ -39,6 +39,17 @@ func TestCompare(t *testing.T) {
 		{"dev", "v1.2.0", -1},     // lexicographic fallback: local build updates
 		{"v0.9.9", "v0.10.0", -1}, // numeric, not lexicographic
 		{"zzz", "aaa", 1},
+		// prerelease (semver §11): dev-маркер младше релиза той же тройки —
+		// поле 1.18.5-dev.2 обязано апгрейдиться до 1.18.5, а релиз 1.18.5
+		// не должен предлагать dev.2 как «новее»
+		{"1.18.5-dev.2", "1.18.5", -1},
+		{"1.18.5", "1.18.5-dev.2", 1},
+		{"1.18.5", "1.18.6", -1},
+		{"1.18.5", "1.18.5", 0},
+		{"1.18.5-dev.1", "1.18.5-dev.2", -1},
+		{"v1.18.5-dev.2", "1.18.5", -1},
+		{"1.18.5-dev.2+x", "1.18.5", -1},   // build-метаданные не участвуют
+		{"1.18.5-rc.1", "1.18.5-dev.2", 1}, // rc > dev (лексикографика строк)
 	}
 	for _, c := range cases {
 		got := Compare(c.a, c.b)

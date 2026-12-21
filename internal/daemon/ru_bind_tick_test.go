@@ -12,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"kgate/internal/model"
 	"kgate/internal/ruexit"
+
+	"gopkg.in/yaml.v3"
 )
 
 func ruTickScenario(t *testing.T, ifaceAlive bool) (*Daemon, *logcap, string, *ruFailoverMonitor) {
@@ -190,5 +193,66 @@ func TestTunTick_OffLiveIface_BoundNotRUExit(t *testing.T) {
 	}
 	if v, _ := pub["iface"].(string); v != "ppp0" {
 		t.Fatalf("iface %q, хочу ppp0", v)
+	}
+}
+
+// Поле: deploy из локального конфига БЕЗ блока ru_exit перетёр включение.
+// Merge-семантика: laptop.MergeRUExitFrom(router) → roundtrip через
+// model.Load → демон на merged-конфиге стартует on и тик держит RU на ru-exit.
+func TestTunTick_MergedRUExitStaysOn(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubRuleSetDiskFixture(t)
+
+	// deploy merge: локальный конфиг без блока + роутерный с ru on
+	laptop := &model.Config{}
+	router := &model.Config{}
+	router.Subscription.RUExit.Enabled = true
+	router.Subscription.RUExit.URI = "hysteria2://acct:not-a-secret@cdn.example:443,20000-50000/?sni=ru.example"
+	router.Subscription.RUExit.Node = ruexit.NodeAuto
+	laptop.MergeRUExitFrom(router)
+	if !laptop.RUExitDeclared() {
+		t.Fatal("merge не принёс блок ru_exit")
+	}
+	// roundtrip через model.Load: рендер-форма merge-конфига читается целиком
+	yb, err := yaml.Marshal(laptop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedPath := filepath.Join(dir, "merged.yaml")
+	if err := os.WriteFile(mergedPath, yb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := model.Load(mergedPath)
+	if err != nil {
+		t.Fatalf("model.Load merged-конфига: %v", err)
+	}
+	rx := loaded.Subscription.RUExit
+	if !rx.Enabled || !strings.Contains(rx.URI, "443,20000-50000") || rx.Node != ruexit.NodeAuto {
+		t.Fatalf("roundtrip потерял включение: enabled=%v uri=%q node=%q", rx.Enabled, rx.URI, rx.Node)
+	}
+
+	// тик: демон на merged-конфиге держит RU на ru-exit (direct мёртв — не меняет)
+	d, logs, _ := tunTickDriverCfg(t, cfgFile, loaded)
+	d.ruDirectArm()
+	d.ruIfaceList = func() []string { return []string{"ppp0"} }
+	d.ruIfaceProbe = func(string) (bool, string) { return false, "" }
+	d.ruFrontProbe = func(f ruexit.Front) bool { return f.Name == ruexit.NodeCloud }
+	d.tunTick(logs.add)
+	geo := geoOutbounds(t, cfgFile)
+	if len(geo) == 0 {
+		t.Fatalf("geo-правила RU не найдены после deploy-merge; логи тика: %v", logs.lines)
+	}
+	for _, out := range geo {
+		if out != ruExitTag {
+			t.Fatalf("после deploy-merge: geo-правило %q, хочу %q — включение не пережило deploy", out, ruExitTag)
+		}
 	}
 }

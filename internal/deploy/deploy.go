@@ -501,6 +501,21 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	rc.API.CA = "/opt/etc/kgate/ca.crt"
 	rc.API.Cert = "/opt/etc/kgate/client.crt"
 	rc.API.Key = "/opt/etc/kgate/client.key"
+	// ru_exit живёт на роутере (v1.18.5, контракт roundtrip-рендера — класс
+	// «deploy теряет поля», вишлист №3): локальный конфиг БЕЗ блока ru_exit
+	// не гасит включение — блок мерджится из текущего роутерного yaml
+	// (enabled+uri+node+fronts). Локальный блок побеждает осознанно:
+	// владелец явно перенёс выбор с ноутбука.
+	if !rc.RUExitDeclared() {
+		if cur, err := r.routerConfig(); err == nil {
+			if cur.RUExitDeclared() {
+				rc.MergeRUExitFrom(cur)
+				fmt.Printf("  %s deploy: ru_exit сохранён из роутерного yaml (в локальном блоке нет) — включение переживает deploy\n", r.mark(true))
+			}
+		} else {
+			fmt.Printf("  %s deploy: роутерный yaml не прочитан (%v) — merge ru_exit пропущен (новая установка?)\n", r.warnMark(), err)
+		}
+	}
 	yml, _ := yamlMarshal(&rc)
 	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
 	if r.dry {
@@ -530,6 +545,19 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 		r.upload(b, `cat > `+pair[1], "загрузка "+pair[1])
 	}
 	r.step("chmod 600 ключей (server+client)", `chmod 600 /opt/etc/kgate/server.key /opt/etc/kgate/client.key`)
+}
+
+// routerConfig — текущий yaml роутера (deploy merge ru_exit). Пусто/ошибка
+// = «нечего мерджить» (новая установка): деплоится локальный конфиг как прежде.
+func (r *Runner) routerConfig() (*model.Config, error) {
+	out, err := r.ssh.run(`cat /opt/etc/kgate/kgate.yaml 2>/dev/null`)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, fmt.Errorf("роутерный yaml пуст или отсутствует")
+	}
+	return model.Parse([]byte(out))
 }
 
 func (r *Runner) NDM() {
