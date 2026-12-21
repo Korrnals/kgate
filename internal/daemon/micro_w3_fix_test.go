@@ -170,6 +170,7 @@ func TestTunTick_DnsDeferConvergesExternalApply(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // генерации тиков и «внешний деплой» требуют .srs — диск герметичен
 	d, logs, scripts := tunTickDriver(t, cfgFile)
 	d.cfg.Host = testBridgeHost
 	checks := func() int {

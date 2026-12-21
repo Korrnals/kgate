@@ -312,8 +312,11 @@ func TestTunTick_GenFailWarnPerCause(t *testing.T) {
 	if c := logs.count("генерация конфига не удалась"); c != 2 {
 		t.Fatalf("смена причины не отлогирована (%d, хочу 2): %v", c, logs.lines)
 	}
-	// успех гасит оба ключа: повтор причины A после успеха — снова громкий
-	ruleSetDiskProbe = prodRuleSetDiskProbe
+	// успех гасит оба ключа: повтор причины A после успеха — снова громкий.
+	// «Успех» = герметичная tmp-фикстура (прод-проба зависела бы от хоста:
+	// /opt/etc/sing-box/rulesets есть только на dev-боксе — verify-гейт
+	// поезда v1.18.2, GWS-под)
+	stubRuleSetDiskFixture(t)
 	d.tunTick(logs.add)
 	if c := logs.count("генерация конфига не удалась"); c != 2 {
 		t.Fatalf("успех должен молчать (%d): %v", c, logs.lines)
@@ -337,6 +340,7 @@ func TestTunTick_BridgeHostWarnPerCause(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // финальная «успешная» фаза доходит до генерации — диск герметичен
 	d, logs, _ := tunTickDriver(t, cfgFile)
 
 	d.cfg.Host = "not-an-ip" // причина A: не IPv4-литерал
@@ -380,6 +384,7 @@ func TestTunTick_DnsDeferReArmAfterApply(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // полные генерации тиков 1/3/4 требуют .srs — диск герметичен
 	d, logs, scripts := tunTickDriver(t, cfgFile)
 	d.cfg.Host = testBridgeHost
 	checks := func() int {

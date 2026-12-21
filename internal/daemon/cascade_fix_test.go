@@ -106,6 +106,7 @@ func TestTunTick_DriverSkipBranches(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // happy-path нога (4) гонит генерацию из шаблона — диск герметичен
 
 	// (1) hotspot недоступен: конфиг и цепочки не трогаются
 	d, logs, scripts := tunTickDriver(t, cfgFile)
@@ -172,6 +173,7 @@ func TestTunTick_ChainsRelaidDespiteCheckReject(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // check-отклонённая ветка требует УСПЕХА генерации
 	d, logs, scripts := tunTickDriver(t, cfgFile)
 	d.shRunFn = func(script string) string {
 		if strings.Contains(script, "check -c") {
@@ -245,8 +247,11 @@ func TestTunTick_GenFailStillMaintainsChains(t *testing.T) {
 	if c := logs.count("генерация конфига не удалась"); c != 1 {
 		t.Fatalf("genfail-строк %d, хочу 1 (log-once per состояние): %v", c, logs.lines)
 	}
-	// .srs вернулись: warn пере-вооружается (восстановление молчит), конфиг пересобран
-	ruleSetDiskProbe = prodRuleSetDiskProbe
+	// .srs вернулись: warn пере-вооружается (восстановление молчит), конфиг
+	// пересобран. Восстановление = герметичная tmp-фикстура (прод-проба здесь
+	// зависела бы от хоста: на dev-боксе /opt/etc есть, в чистой среде нет —
+	// verify-гейт поезда v1.18.2)
+	stubRuleSetDiskFixture(t)
 	d.tunTick(logs.add)
 	if c := logs.count("генерация конфига не удалась"); c != 1 {
 		t.Fatalf("после восстановления строк отказа %d, хочу по-прежнему 1: %v", c, logs.lines)
@@ -272,6 +277,7 @@ func TestTunTick_BridgeHostWarnOnce(t *testing.T) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // тик с валидным host доходит до генерации — диск герметичен
 	d, logs, _ := tunTickDriver(t, cfgFile)
 	d.cfg.Host = "127.0.0.1" // loopback: ndm отвергает класс целиком (error[22544486])
 	d.tunTick(logs.add)
@@ -382,6 +388,7 @@ func tunTickIPTablesDaemon(t *testing.T, f *fakeIPTables) (*Daemon, *logcap) {
 	if err := os.WriteFile(cfgFile, skel, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // shipped-шаблон несёт роутерные .srs — диск герметичен
 	cfg := &model.Config{}
 	cfg.Tun.Segments = []string{"Home"}
 	cfg.Tun.KillSwitch = model.KillSwitchStrict

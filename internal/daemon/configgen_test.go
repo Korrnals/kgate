@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -31,6 +32,33 @@ func testSkeleton(t *testing.T) []byte {
 		t.Fatalf("шаблон examples/etc/sing-box/config.json: %v", err)
 	}
 	return b
+}
+
+// stubRuleSetDiskFixture — сеам ruleSetDiskProbe на TMP-фикстуру для ног,
+// гонящих генерацию из shipped-шаблона МИМО testSkeleton (драйвер tunTick,
+// applyGeneratedConfig, rollback-скрипты): проба делает реальный os.Stat по
+// существующему непустому файлу в t.TempDir() — герметичная модель «.srs на
+// диске есть» (класс шапки testSkeleton: без сеама тесты зависели бы от
+// содержимого хоста — на dev-боксе /opt/etc/sing-box/rulesets есть и сюита
+// зелёная слепо, в чистой среде генерация fail-closed падает: verify-гейт
+// поезда v1.18.2, GWS-под). t.Cleanup возвращает прод-пробу. Gen-fail-ноги
+// ставят свой отсутствующий/нечитаемый путь отдельным стабом (os.ErrNotExist
+// / os.ErrPermission) — см. TestTunTick_GenFailStillMaintainsChains.
+func stubRuleSetDiskFixture(t *testing.T) {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "geosite-category-ru.srs")
+	if err := os.WriteFile(f, []byte("kgate-test-rule-set-stub"), 0600); err != nil {
+		t.Fatalf("tmp-фикстура rule_set: %v", err)
+	}
+	old := ruleSetDiskProbe
+	ruleSetDiskProbe = func(string) (int64, error) {
+		st, err := os.Stat(f)
+		if err != nil {
+			return 0, err
+		}
+		return st.Size(), nil
+	}
+	t.Cleanup(func() { ruleSetDiskProbe = old })
 }
 
 // tunRule — урезанная view route-правила для структурных ассертов.
@@ -1033,6 +1061,7 @@ func tunApplyDaemon(t *testing.T, bin string) (*Daemon, string) {
 	if err := os.WriteFile(cfgPath, b, 0644); err != nil {
 		t.Fatal(err)
 	}
+	stubRuleSetDiskFixture(t) // shipped-шаблон несёт роутерные .srs — диск герметичен
 	cfg := &model.Config{}
 	cfg.Daemon.SingBoxConfig = cfgPath
 	cfg.Daemon.SingBoxBin = bin
