@@ -87,37 +87,45 @@ func ArchiveName(ver, goos, goarch string) string {
 	return "kgate_" + ver + "_" + goos + "_" + goarch + ".tar.gz"
 }
 
-// parseVer turns "v1.2.0", "1.2.0-1" or "1.2.0-dev" into a triple.
-func parseVer(s string) ([3]int, bool) {
+// parseVer turns "v1.2.0", "1.2.0-1" or "1.2.0-dev.2" into a triple plus
+// the prerelease marker (build metadata after "+" is cut: semver §10 —
+// в сравнении не участвует).
+func parseVer(s string) ([3]int, string, bool) {
 	s = strings.TrimPrefix(s, "v")
-	if i := strings.IndexAny(s, "-+"); i >= 0 {
+	if i := strings.Index(s, "+"); i >= 0 {
+		s = s[:i]
+	}
+	pre := ""
+	if i := strings.Index(s, "-"); i >= 0 {
+		pre = s[i+1:]
 		s = s[:i]
 	}
 	parts := strings.Split(s, ".")
 	if len(parts) == 0 || len(parts) > 3 {
-		return [3]int{}, false
+		return [3]int{}, "", false
 	}
 	var out [3]int
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 {
-			return [3]int{}, false
+			return [3]int{}, "", false
 		}
 		out[i] = n
 	}
-	return out, true
+	return out, pre, true
 }
 
-// Compare returns -1/0/1 for dotted versions; unparseable input falls back to
-// lexicographic order (a locally built "dev" binary always updates).
+// Compare — semver-порядок (§11): одна тройка с prerelease СТАРШЕ релиза той
+// же тройки (1.18.5-dev.2 < 1.18.5): dev-маркер не блокирует апгрейд на
+// релиз и сам не предлагается как «новее» релиза. Без prerelease > с
+// prerelease; обе — сравнение dot-идентификаторов (числа численно, строки
+// лексикографически; короче список — младше). Непарсируемое —
+// лексикографический фолбэк (a locally built "dev" binary always updates).
 func Compare(a, b string) int {
-	av, aok := parseVer(a)
-	bv, bok := parseVer(b)
+	av, apre, aok := parseVer(a)
+	bv, bpre, bok := parseVer(b)
 	if !aok || !bok {
 		return strings.Compare(a, b)
-	}
-	if av == bv {
-		return 0
 	}
 	for i := range av {
 		if av[i] != bv[i] {
@@ -126,6 +134,50 @@ func Compare(a, b string) int {
 			}
 			return 1
 		}
+	}
+	if apre == bpre {
+		return 0
+	}
+	if apre == "" {
+		return 1 // релиз старше prerelease-собрата
+	}
+	if bpre == "" {
+		return -1 // prerelease младше релиза той же тройки
+	}
+	return comparePre(apre, bpre)
+}
+
+// comparePre — prerelease-идентификаторы по semver §11.4: числа сравниваются
+// численно (и старше буквенных), строки — лексикографически, короче список —
+// младше.
+func comparePre(a, b string) int {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		an, aerr := strconv.Atoi(as[i])
+		bn, berr := strconv.Atoi(bs[i])
+		switch {
+		case aerr == nil && berr == nil:
+			if an != bn {
+				if an < bn {
+					return -1
+				}
+				return 1
+			}
+		case aerr == nil:
+			return 1
+		case berr == nil:
+			return -1
+		default:
+			if c := strings.Compare(as[i], bs[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(as) != len(bs) {
+		if len(as) < len(bs) {
+			return -1
+		}
+		return 1
 	}
 	return 0
 }

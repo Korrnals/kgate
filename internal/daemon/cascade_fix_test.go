@@ -60,10 +60,23 @@ func TestResolveTunSegments_MissingBindingAndEmptyId(t *testing.T) {
 // tunTickDriver — Daemon с полным набором сеамов: ndm/подсети/файл-конфиг/sh
 // (запись скриптов без реального shell).
 func tunTickDriver(t *testing.T, cfgFile string) (*Daemon, *logcap, *[]string) {
-	t.Helper()
 	cfg := &model.Config{}
 	cfg.Tun.Segments = []string{"Home"}
 	cfg.Policies.SegmentBindings = map[string]model.SegmentPolicy{"Home": {Policy: policy.PolicyVPN}}
+	return tunTickDriverCfg(t, cfgFile, cfg)
+}
+
+// tunTickDriverCfg — вариант с внешним конфигом (деплой-лега v1.18.5:
+// cfg из model.Load merged-конфига — ru_exit живёт как есть). Сегменты и
+// SingBoxConfig доукомплектовываются, остальное не трогается.
+func tunTickDriverCfg(t *testing.T, cfgFile string, cfg *model.Config) (*Daemon, *logcap, *[]string) {
+	t.Helper()
+	if len(cfg.Tun.Segments) == 0 {
+		cfg.Tun.Segments = []string{"Home"}
+	}
+	if len(cfg.Policies.SegmentBindings) == 0 {
+		cfg.Policies.SegmentBindings = map[string]model.SegmentPolicy{"Home": {Policy: policy.PolicyVPN}}
+	}
 	cfg.Daemon.SingBoxConfig = cfgFile
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg)}
 	d.ndmcFn = func(cmd string) string {

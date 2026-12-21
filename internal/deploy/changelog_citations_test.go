@@ -49,20 +49,17 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.5 (RU-выход; каждый пин проверен на диске
-	// release/v1.18.5 @ 8acd4a2) ----
+	// ---- цикл v1.18.6 (deploy ru_exit survive + semver Compare; каждый пин
+	// проверен на диске release/v1.18.6 @ 92ecb6b) ----
 	"main.go": {
-		912: `Use:   "ru",`, // командная поверхность kgate ru
+		490: `Use:     "deploy",`, // CLI деплоя с ноутбука
+		876: `Use:   "update",`,   // CLI самообновления (потребитель Compare)
 	},
-	"select.go": {
-		19:  "AccountMissing = \"учётка российского выхода не задана\"", // вербатим отказа без учётки
-		109: "func SelectInterface(",                                    // off: живой не-VPN интерфейс
-		137: "func SelectNode(",                                         // node auto|cloud.ru|beget
-		185: "func NormalizeAccount(",                                   // машина разбора учётки
+	"deploy.go": {
+		512: "rc.MergeRUExitFrom(cur)", // до-мердж ru_exit из роутерного yaml
 	},
-	"ru_bind.go": {
-		65:  "func (d *Daemon) prodDirectHealth(", // честная проба набором целей
-		206: "func (d *Daemon) ruTransitionOff(",  // детерминированный off
+	"update.go": {
+		124: "func Compare(", // semver prerelease-порядок
 	},
 }
 
@@ -92,6 +89,16 @@ var changelogHistoricalCites = map[string]string{
 	"configgen.go:673":   "цитата цикла v1.18.4 (frozen в [1.18.4]; tunGranuleRules)",
 	"tun_apply.go:67":    "цитата цикла v1.18.4 (frozen в [1.18.4]; скелет-аугментация в тике)",
 	"config.go:74":       "цитата цикла v1.18.4 (frozen в [1.18.4]; RUExit-декларация)",
+	// ---- цикл v1.18.5: заморожены в [1.18.5], значения пересверены с диском
+	// на ветке release/v1.18.6 @ 92ecb6b при переводе в historical (все 7
+	// несут свои токены и на текущем дереве) ----
+	"main.go:912":        "цитата цикла v1.18.5 (frozen в [1.18.5]; командная поверхность kgate ru)",
+	"select.go:19":       "цитата цикла v1.18.5 (frozen в [1.18.5]; AccountMissing вербатим)",
+	"select.go:109":      "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectInterface)",
+	"select.go:137":      "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectNode)",
+	"select.go:185":      "цитата цикла v1.18.5 (frozen в [1.18.5]; NormalizeAccount)",
+	"ru_bind.go:65":      "цитата цикла v1.18.5 (frozen в [1.18.5]; prodDirectHealth)",
+	"ru_bind.go:206":     "цитата цикла v1.18.5 (frozen в [1.18.5]; ruTransitionOff)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
