@@ -293,6 +293,11 @@ func TestGoldenConfig_Blocklist_RealSingBoxCheck(t *testing.T) {
 	if bin == "" {
 		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
 	}
+	// P3 ревью: «бинаря нет — это не reject»: невалидный путь — внятный SKIP,
+	// существующий бинарь + ERR от check — честный FAIL.
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("KGATE_SINGBOX_BIN указан, но бинаря нет (%v) — это не reject движка, golden-проба пропущена", err)
+	}
 	d := &Daemon{cfg: &model.Config{Host: testBridgeHost}}
 	d.cfg.DNS.Upstreams = []model.DNSUpstream{
 		{Server: "9.9.9.9", Proto: model.DNSProtoUDP, Detour: model.DNSDetourTunnel},
@@ -368,10 +373,39 @@ func TestTunTick_PinChange_LandsInFile(t *testing.T) {
 		t.Fatalf("первый пин: server %q, хочу %q", got, ruexit.CloudAddr)
 	}
 
-	// владелец меняет узел (осознанный выбор beget — проба не требуется)
-	d.cfg.Subscription.RUExit.Node = ruexit.NodeBeget
+	// владелец меняет узел как реальный Apply: ПЕРЕПИСЫВАЕТСЯ URI в yaml
+	// (kate-URI beget — хост фронта в учётке), конфиг перечитывается
+	// (класс reload/deploy-merge), второй тик сажает новый фронт
+	mergedPath := filepath.Join(dir, "merged.yaml")
+	mergedYaml := `host: 192.168.1.1
+dns:
+  upstreams:
+    - server: 9.9.9.9
+      proto: udp
+      detour: tunnel
+subscription:
+  ru_exit:
+    enabled: true
+    uri: hysteria2://acct:not-a-secret@` + ruexit.BegetAddr + `:443/?sni=ru.example
+    node: ` + ruexit.NodeBeget + `
+`
+	if err := os.WriteFile(mergedPath, []byte(mergedYaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := model.Load(mergedPath)
+	if err != nil {
+		t.Fatalf("model.Load beget-URI: %v", err)
+	}
+	if !strings.Contains(reloaded.Subscription.RUExit.URI, ruexit.BegetAddr) {
+		t.Fatalf("beget-URI не дочитан: %q", reloaded.Subscription.RUExit.URI)
+	}
+	reloaded.Daemon.SingBoxConfig = cfgFile // fixture-нога драйвера
+	reloaded.Tun.Segments = cfg.Tun.Segments
+	reloaded.Policies = cfg.Policies
+	d.cfg = reloaded
+
 	d.tunTick(logs.add)
 	if got := ruExitServer(); got != ruexit.BegetAddr {
-		t.Fatalf("посадка пина: server %q, хочу %q — pin-only смена не доехала до файла (SKIP-класс)", got, ruexit.BegetAddr)
+		t.Fatalf("посадка пина: server %q, хочу %q — URI/pin-only смена не доехала до файла (SKIP-класс)", got, ruexit.BegetAddr)
 	}
 }

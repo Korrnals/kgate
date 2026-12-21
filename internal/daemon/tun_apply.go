@@ -59,18 +59,12 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
-	// RU-FAILOVER v1.18.4 (ru_failover.go), две ноги против живого скелета:
-	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
-	// (машинерия полной цели; no-op байт-в-байт при пустой декларации/совпадении);
-	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
-	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
-	cur = d.augmentRUExitOutbound(cur, logger)
-	// ВАЖНО (P2-блокер ревью): снапшот байтов живого файла — ДО аугментаций
-	// и пина ru-exit: «изменился ли рендер» сравнивается с ФАЙЛОМ, не с
-	// мутированной копией — иначе pin-only смена узла (route ru node beget)
-	// давала gen == curFile → SKIP → старый фронт в движке при успехе клиенту.
-	// Same class: вкл/выкл/смена DNS-BLOCKLIST.
+	// P2-блокер: curFile — байты живого файла, снятые ДО аугментации и пина:
+	// «изменился ли рендер» сравнивается с ФАЙЛОМ, не с мутированной копией —
+	// иначе URI/pin-only смена узла (route ru node beget) скипала посадку
+	// нового фронта; Same class: вкл/выкл/смена DNS-BLOCKLIST.
 	curFile := cur
+	cur = d.augmentRUExitOutbound(cur, logger)
 	if d.cfg.Subscription.RUExit.Enabled {
 		d.ruPrevEnabled = true
 		pinned, pinErr := d.pinRUExitFront(cur, logger)

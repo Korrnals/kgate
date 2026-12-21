@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<!-- GWS MERGE-NOTE (поезд v1.18.7; ветки feat/dns-failover-v1186 и
+     feat/dns-blocklist-v1187, обе от 8065de6):
+     1. гейт-фикс «apply-гейт против байтов файла до аугментаций» (curFile
+        после ReadFile, до augment и пина) несёт ТОЛЬКО blocklist-ветка —
+        при мерже сохранить её вариант гейта, compatible с dnsUpsForFailover
+        хуком failover-ветки (оба хука после healthyDNSUpstreams, строки
+        сохраняются обе);
+     2. dnsStatusField правят ОБЕ ветки: совмещённая форма — failover-строка
+        (dnsFO ON) НЕ съедает blocklist=N суффикс (суффикс добавляется после
+        выбора базовой строки);
+     3. тун_apply: у каждой ветки свой хук после healthyDNSUpstreams —
+        сохранить оба; пины v1.18.4 (строки 67/73/168/181/448/564/673/74)
+        проверены на диске в обеих ветках. -->
+
 ### Added
 
 - **DNS-BLOCKLIST — опциональный блок-лист рекламных/трекер-доменов** (фича a9efe4be; кейс: Яндекс ТВ Станция — эфирная реклама/advid/счётчики): декларация `dns.blocklist` (domains и/или include-файл; enabled-флаг) — резолв домена из списка движок отвечает NXDOMAIN (dns-правило predefined rcode 3, первый приоритет в dns.rules — блок не зависит от DNS-FAILOVER и выбора апстрима). Include-файл читается на каждый рендер — правки доезжают без рестарта; мусорные строки вычёркиваются с громкой строкой (fail-closed по домену); включение без содержимого или без dns.upstreams — fail-loud в Validate. Громкие строки «DNS-BLOCKLIST: применён (N доменов)» / «снят»; статус несёт счётчик blocklist=N. Выключение — чистый рендер без списка (roundtrip-класс). Глобально на LAN; per-device — следующая итерация.
