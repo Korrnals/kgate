@@ -187,6 +187,10 @@ type Daemon struct {
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
+	// dnsBL — состояние громких строк/счётчика DNS-BLOCKLIST
+	// (dns_blocklist.go); в памяти, без файла. nil = тик ещё не был —
+	// ленивая инициализация в dnsBlocklistTick.
+	dnsBL *dnsBLState
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1622,7 +1626,12 @@ func (d *Daemon) dnsStatusField() string {
 	if d.dnsH == nil {
 		return "unmanaged"
 	}
-	return d.dnsH.statusString()
+	field := d.dnsH.statusString()
+	// DNS-BLOCKLIST счётчик (v1.18.7): «blocklist=N» хвостом.
+	if n := d.dnsBlocklistCount(); n > 0 {
+		field += fmt.Sprintf(" blocklist=%d", n)
+	}
+	return field
 }
 
 // pinsISPRe — прежний grep -cE "/32 .*ISP" пробы pins: строки ISP-пинов в

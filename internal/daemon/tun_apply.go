@@ -105,6 +105,12 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
 	// последний живой блок продолжает работать).
 	dnsUps := d.healthyDNSUpstreams()
+	// DNS-BLOCKLIST (dns_blocklist.go): домены из декларации/include-файла,
+	// громкие строки применён/снят по факту состояния. Смена состояния —
+	// содержательное изменение: dns-only-дефер ниже её не гасит (владельческое
+	// намерение обязано доехать до движка этим же тиком).
+	bl := d.dnsBlocklistDomains(logger)
+	blChanged := d.dnsBlocklistTick(bl, logger)
 	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
 	// (валидация в Config.Validate на старте демона; невалидный host здесь —
 	// fail-closed генерации: конфиг не пишется). Причина НЕ глотается: ветка
@@ -129,6 +135,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// отказа — ndm снёс цепочки, трафик шёл мимо kill-switch). Шум — log-once
 	// per состояние (персистентная пропажа .srs не штормит строкой каждые ~15с;
 	// соседи стоят на ksWarnOnce).
+	// DNS-BLOCKLIST: NXDOMAIN-правило в dns.rules (паттерн skel-аугментации,
+	// идемпотентно по контенту; OFF — чистка артефактов = снятие).
+	// ВАЖНО: байты живого файла снимаются ДО аугментации — «изменился ли
+	// рендер» сравнивается с ФАЙЛОМ, не с аугментированной копией (иначе
+	// смены/снятие блок-листа и пина ru-exit скипались бы молча: build
+	// байт-стабилен к аугментации, gen == cur₂ каждый тик).
+	curFile := cur
+	cur = d.augmentDNSBlocklist(cur, bl, logger)
 	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
@@ -138,13 +152,13 @@ func (d *Daemon) tunTick(logger func(string)) {
 			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
 		d.ksClearWarnPrefix("genfail")
-		if !bytes.Equal(gen, cur) {
+		if !bytes.Equal(gen, curFile) {
 			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
 			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
 			// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
 			// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
 			genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
-			if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
+			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {
 				// дефер разрешён применением: dns-блок уезжает в составе полной

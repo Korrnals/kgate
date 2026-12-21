@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **DNS-BLOCKLIST — опциональный блок-лист рекламных/трекер-доменов** (фича a9efe4be; кейс: Яндекс ТВ Станция — эфирная реклама/advid/счётчики): декларация `dns.blocklist` (domains и/или include-файл; enabled-флаг) — резолв домена из списка движок отвечает NXDOMAIN (dns-правило predefined rcode 3, первый приоритет в dns.rules — блок не зависит от DNS-FAILOVER и выбора апстрима). Include-файл читается на каждый рендер — правки доезжают без рестарта; мусорные строки вычёркиваются с громкой строкой (fail-closed по домену); включение без содержимого или без dns.upstreams — fail-loud в Validate. Громкие строки «DNS-BLOCKLIST: применён (N доменов)» / «снят»; статус несёт счётчик blocklist=N. Выключение — чистый рендер без списка (roundtrip-класс). Глобально на LAN; per-device — следующая итерация.
+
 ## [1.18.6] - 2026-12-21
 
 ### Fixed
