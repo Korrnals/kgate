@@ -6,9 +6,31 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.5] - 2026-12-21
+
 ### Added
 
-- Российский выход RU-сегмента без ручной правки yaml: `kgate ru` показывает режим, `kgate ru off` оставляет RU на прямом пути через найденный живой не-VPN интерфейс (интерфейс не зашит), `kgate ru on` и `kgate ru node auto|cloud.ru|beget` переводят RU через outbound ru-exit (IP выбранного фронта), зарубежный трафик по-прежнему выходит через внешние узлы. Включение без реально прочитанной учётки отказывается текстом «учётка российского выхода не задана» и не уходит на NL. auto держит один здоровый узел и не выбирает beget, пока cdn hy2 down. Здоровье прямого пути — набор целей, один TCP к пину ya.ru больше не считается достаточным. Автоматика RU-FAILOVER v1.18.4 (флип на sub-proxy/ru-exit и откат цели по delay-пробе) погашена: off — детерминированный direct с громким reject при мёртвом прямом пути, on — ru-exit, NL-фолбэка нет ни в одном режиме.
+- **Российский выход RU-сегмента без ручной правки yaml**: `kgate ru`
+  показывает режим (main.go:912), `kgate ru off` оставляет RU на прямом
+  пути через найденный живой не-VPN интерфейс (интерфейс не зашит —
+  SelectInterface internal/ruexit/select.go:109), `kgate ru on` и
+  `kgate ru node auto|cloud.ru|beget` переводят RU через outbound
+  ru-exit (IP выбранного фронта — SelectNode
+  internal/ruexit/select.go:137), зарубежный трафик по-прежнему выходит
+  через внешние узлы. Включение без реально прочитанной учётки
+  отказывается вербатимом «учётка российского выхода не задана»
+  (AccountMissing internal/ruexit/select.go:19) и не уходит на NL;
+  учётка нормализуется и проходит через машину разбора подписки
+  (NormalizeAccount internal/ruexit/select.go:185, гейт коммита 0bd3c80
+  на subscribe.Parse). auto держит один здоровый узел и не выбирает
+  beget, пока cdn hy2 down. Здоровье прямого пути — набор целей, один
+  TCP к пину ya.ru больше не считается достаточным (prodDirectHealth
+  internal/daemon/ru_bind.go:65 — «прямой путь не подтверждён набором
+  проб»). Автоматика RU-FAILOVER v1.18.4 (флип на sub-proxy/ru-exit и
+  откат цели по delay-пробе) погашена: off — детерминированный direct с
+  громким reject при мёртвом прямом пути (ruTransitionOff
+  internal/daemon/ru_bind.go:206), on — ru-exit, NL-фолбэка нет ни в
+  одном режиме.
 
 ## [1.18.4] - 2026-12-21
 

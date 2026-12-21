@@ -49,22 +49,20 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.4 (RU-FAILOVER; каждый пин проверен на диске
-	// релизной ветки release/v1.18.4 @ aaff288) ----
-	"ru_failover.go": {
-		168: "func prodRUProbeDial(",                   // проба прямого пути провайдера
-		181: "func (m *ruFailoverMonitor) step(",       // гистерезис 3/10
-		448: "func (d *Daemon) ruFlipResolve(",         // цели флипа по health
-		564: "func (d *Daemon) augmentRUExitOutbound(", // аугментация ru-exit из декларации
+	// ---- цикл v1.18.5 (RU-выход; каждый пин проверен на диске
+	// release/v1.18.5 @ 8acd4a2) ----
+	"main.go": {
+		912: `Use:   "ru",`, // командная поверхность kgate ru
 	},
-	"configgen.go": {
-		673: "func tunGranuleRules(", // флип-сайт: geo-ветка гранулы
+	"select.go": {
+		19:  "AccountMissing = \"учётка российского выхода не задана\"", // вербатим отказа без учётки
+		109: "func SelectInterface(",                                    // off: живой не-VPN интерфейс
+		137: "func SelectNode(",                                         // node auto|cloud.ru|beget
+		185: "func NormalizeAccount(",                                   // машина разбора учётки
 	},
-	"tun_apply.go": {
-		67: "cur = d.augmentRUExitOutbound(cur, logger)", // скелет-аугментация в тике
-	},
-	"config.go": {
-		74: "RUExit struct {", // декларация subscription.ru_exit.uri
+	"ru_bind.go": {
+		65:  "func (d *Daemon) prodDirectHealth(", // честная проба набором целей
+		206: "func (d *Daemon) ruTransitionOff(",  // детерминированный off
 	},
 }
 
@@ -84,6 +82,16 @@ var changelogHistoricalCites = map[string]string{
 	"dnshealth.go:461":      "цитата цикла v1.18.3 (frozen в [1.18.3]; dnsHealthMonitor.warnOnce)",
 	"routes.go:278":         "цитата цикла v1.18.3 (frozen в [1.18.3]; routeEngine.warnOnce)",
 	"entry_failover.go:304": "цитата цикла v1.18.3 (frozen в [1.18.3]; якорь ranged-цитаты 304-478)",
+	// ---- цикл v1.18.4: заморожены в [1.18.4], значения пересверены с диском
+	// на ветке release/v1.18.5 @ 8acd4a2 при переводе в historical (все 7
+	// несут свои токены и на текущем дереве) ----
+	"ru_failover.go:168": "цитата цикла v1.18.4 (frozen в [1.18.4]; prodRUProbeDial)",
+	"ru_failover.go:181": "цитата цикла v1.18.4 (frozen в [1.18.4]; гистерезис step)",
+	"ru_failover.go:448": "цитата цикла v1.18.4 (frozen в [1.18.4]; ruFlipResolve)",
+	"ru_failover.go:564": "цитата цикла v1.18.4 (frozen в [1.18.4]; augmentRUExitOutbound)",
+	"configgen.go:673":   "цитата цикла v1.18.4 (frozen в [1.18.4]; tunGranuleRules)",
+	"tun_apply.go:67":    "цитата цикла v1.18.4 (frozen в [1.18.4]; скелет-аугментация в тике)",
+	"config.go:74":       "цитата цикла v1.18.4 (frozen в [1.18.4]; RUExit-декларация)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
