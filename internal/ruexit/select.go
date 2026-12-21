@@ -8,10 +8,10 @@ package ruexit
 import (
 	"encoding/base64"
 	"errors"
-	"net"
-	"net/url"
 	"strconv"
 	"strings"
+
+	"kgate/internal/subscribe"
 )
 
 const (
@@ -223,6 +223,9 @@ func NormalizeAccount(raw string) (string, error) {
 }
 
 // RewriteServer подставляет адрес фронта в URI, учётку не трогает и не логирует.
+// Валидация — машиной kgate (subscribe.Parse, тот же путь, что ест подписку):
+// hop-список портов в authority легален (ADR-0030/0033, решение владельца),
+// голый url.Parse такой URI отвергает — из гейта убран (поле, SRE-вердикт).
 func RewriteServer(raw, address string, port int) (string, error) {
 	account, err := NormalizeAccount(raw)
 	if err != nil {
@@ -231,15 +234,65 @@ func RewriteServer(raw, address string, port int) (string, error) {
 	if address == "" || address == DeadBegetIP {
 		return "", errors.New("адрес фронта пуст или мёртв")
 	}
-	u, err := url.Parse(account)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	rewritten, err := rewriteURIHost(account, address, port)
+	if err != nil {
+		return "", err
+	}
+	nodes, err := subscribe.Parse([]byte(rewritten))
+	if err != nil || len(nodes) != 1 {
+		return "", errors.New("учётка российского выхода не разбирается машиной подписки")
+	}
+	ob := nodes[0].Outbound
+	if ob == nil {
+		return "", errors.New("учётка российского выхода не разбирается машиной подписки")
+	}
+	if pw, _ := ob["password"].(string); strings.TrimSpace(pw) == "" {
+		return "", errors.New("в учётке российского выхода нет пароля")
+	}
+	if ob["server"] != address {
+		return "", errors.New("подмена адреса фронта не подтвердилась")
+	}
+	return rewritten, nil
+}
+
+// rewriteURIHost меняет ТОЛЬКО host в authority; порт-спецификация — включая
+// hop-список «443,20000-50000» — и хвост URI сохраняются байт-в-байт.
+// Руками ничего не валидируем до конца: итог разбирает subscribe.Parse.
+func rewriteURIHost(uri, address string, port int) (string, error) {
+	schemeEnd := strings.Index(uri, "://")
+	if schemeEnd < 0 {
 		return "", errors.New("учётка российского выхода не разбирается")
 	}
-	if port <= 0 {
-		port = 443
+	rest := uri[schemeEnd+3:]
+	authority, tail := rest, ""
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		authority, tail = rest[:slash], rest[slash:]
 	}
-	u.Host = net.JoinHostPort(address, strconv.Itoa(port))
-	return u.String(), nil
+	userinfo := ""
+	hostspec := authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostspec = authority[:at+1], authority[at+1:]
+	}
+	host, spec := hostspec, ""
+	if strings.HasPrefix(hostspec, "[") { // IPv6-литерал в скобках
+		end := strings.Index(hostspec, "]")
+		if end < 0 {
+			return "", errors.New("учётка российского выхода не разбирается")
+		}
+		host, spec = hostspec[:end+1], hostspec[end+1:]
+	} else if c := strings.Index(hostspec, ":"); c >= 0 {
+		host, spec = hostspec[:c], hostspec[c:]
+	}
+	if host == "" {
+		return "", errors.New("в учётке российского выхода пустой адрес узла")
+	}
+	if spec == "" {
+		if port <= 0 {
+			port = 443
+		}
+		spec = ":" + strconv.Itoa(port)
+	}
+	return uri[:schemeEnd+3] + userinfo + address + spec + tail, nil
 }
 
 // State — то, что команда пишет в yaml. URI — секрет, в ответ команды не входит.

@@ -366,18 +366,15 @@ func pinRUExitServer(cur []byte, front ruexit.Front) ([]byte, error) {
 	}
 	obs, _ := cfg["outbounds"].([]any)
 	found := false
-	port := front.Port
-	if port == 0 {
-		port = 443
-	}
 	for _, o := range obs {
 		m, _ := o.(map[string]any)
 		if tag, _ := m["tag"].(string); tag != ruExitTag {
 			continue
 		}
+		// пин трогает ТОЛЬКО host: server_port и hop-список server_ports
+		// (защита от DPI — ADR-0030/0033, решение владельца) едут из учётки
+		// как есть; sticky = один сервер, не отказ от хоп-списка
 		m["server"] = front.Address
-		m["server_port"] = port
-		delete(m, "server_ports") // хоп между фронтами рвёт сессии — sticky один узел
 		found = true
 		break
 	}

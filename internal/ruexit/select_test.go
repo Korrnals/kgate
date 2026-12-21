@@ -3,8 +3,11 @@ package ruexit
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"kgate/internal/subscribe"
 )
 
 func TestSelectInterface_ProbeNotHardcodedWAN(t *testing.T) {
@@ -203,5 +206,62 @@ func TestWriteFile_DoesNotLeakOtherSecret(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v, want 0600", info.Mode().Perm())
+	}
+}
+
+// Поле/SRE: hop-список портов в authority — штатная форма (ADR-0030/0033),
+// subscribe.Parse его ест; голый url.Parse отвергал — дефект гейта, убран.
+func TestRewrite_KeepsPortHopping(t *testing.T) {
+	const secret = "hysteria2://acct%3Apw@cdn.example:443,20000-50000/?obfs=salamander&obfs-password=obfspw&sni=cdn.example"
+	out, err := RewriteServer(secret, CloudAddr, 443)
+	if err != nil {
+		t.Fatalf("hop-учётка отвергнута: %v", err)
+	}
+	if !strings.Contains(out, CloudAddr+":443,20000-50000") {
+		t.Fatalf("hop-список потерян: %s", out)
+	}
+	nodes, err := subscribe.Parse([]byte(out))
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("subscribe.Parse результата: %v", err)
+	}
+	if nodes[0].Outbound["server"] != CloudAddr {
+		t.Fatalf("server: %+v", nodes[0].Outbound["server"])
+	}
+	if nodes[0].Outbound["server_port"] != 443 {
+		t.Fatalf("server_port: %+v", nodes[0].Outbound["server_port"])
+	}
+	want := []string{"443:443", "20000:50000"}
+	if !reflect.DeepEqual(nodes[0].ServerPorts, want) {
+		t.Fatalf("ServerPorts = %v, want %v", nodes[0].ServerPorts, want)
+	}
+	if !reflect.DeepEqual(nodes[0].Outbound["server_ports"], want) {
+		t.Fatalf("outbound server_ports: %+v", nodes[0].Outbound["server_ports"])
+	}
+	// продуктовый on с hop-учёткой проходит, hop-список доезжает до yaml-uri
+	st, _, err := Apply(State{}, "on", NodeCloud, secret, func(f Front) bool { return f.Name == NodeCloud })
+	if err != nil || !st.Enabled {
+		t.Fatalf("on с hop-учёткой: %v", err)
+	}
+	if !strings.Contains(st.URI, "20000-50000") {
+		t.Fatalf("hop-список не доехал до st.URI: %s", st.URI)
+	}
+}
+
+func TestRewrite_Negatives(t *testing.T) {
+	// голый текст без схемы/base64 — громкий отказ, режим не включается
+	st, _, err := Apply(State{}, "on", NodeAuto, "просто какой-то текст без схемы", nil)
+	if err == nil || st.Enabled {
+		t.Fatalf("голый текст принят: err=%v enabled=%v", err, st.Enabled)
+	}
+	if !strings.Contains(err.Error(), "не разбирается") {
+		t.Fatalf("текст отказа: %v", err)
+	}
+	// пустой пароль — громкий отказ
+	_, res, err := Apply(State{}, "on", NodeCloud, "hysteria2://@"+CloudAddr+":443/", func(Front) bool { return true })
+	if err == nil || res.Mode == ModeOn {
+		t.Fatalf("учётка без пароля принята: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(err.Error(), "нет пароля") {
+		t.Fatalf("текст отказа: %v", err)
 	}
 }

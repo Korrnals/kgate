@@ -275,3 +275,28 @@ func TestRUTransitionOff_ResetsMonitorEpisode(t *testing.T) {
 		t.Fatalf("пере-лог вне перехода: %v", logs)
 	}
 }
+
+// Пин трогает только host: hop-список server_ports (защита от DPI,
+// ADR-0030/0033) и server_port едут из учётки как есть.
+func TestPinRUExitServer_PreservesPortHopping(t *testing.T) {
+	d := &Daemon{cfg: &model.Config{}}
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.Node = ruexit.NodeCloud
+	d.cfg.Subscription.RUExit.URI = "hysteria2://acct:not-a-secret@cdn.example:443,20000-50000/?sni=ru.example"
+	d.ruFrontProbe = func(f ruexit.Front) bool { return f.Name == ruexit.NodeCloud }
+	skel := []byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`)
+	cur := d.augmentRUExitOutbound(skel, func(string) {})
+	pinned, err := d.pinRUExitFront(cur, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pinned, []byte(ruexit.CloudAddr)) {
+		t.Fatalf("host не подменён: %s", pinned)
+	}
+	if !bytes.Contains(pinned, []byte("20000:50000")) || !bytes.Contains(pinned, []byte("443:443")) {
+		t.Fatalf("hop-список потерян при пине: %s", pinned)
+	}
+	if !bytes.Contains(pinned, []byte(`"server_port": 443`)) {
+		t.Fatalf("server_port потерян: %s", pinned)
+	}
+}
