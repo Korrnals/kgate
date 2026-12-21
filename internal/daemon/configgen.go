@@ -122,7 +122,13 @@ type tunSegmentInput struct {
 	Protocols string   // all|tcp|udp
 	Split     string   // geo|off
 	RU        string   // direct|tunnel (применяется при split: geo)
-	Devices   []tunDeviceInput
+	// RUFailoverTag — RU-FAILOVER v1.18.4 (ru_failover.go): цель флипа
+	// RU-geo-правил этой гранулы ("" = OFF — гео-ветка → direct как прежде;
+	// непустой тег — гео-ветка целятся в failover-outbound). Ставится тиком
+	// из эпизода монитора (валидирован против живого скелета). Устройства
+	// наследуют тег сегмента (флип глобален).
+	RUFailoverTag string
+	Devices       []tunDeviceInput
 }
 
 // buildTunSingBoxConfig строит конфиг tun-режима из скелета. skel — текущий
@@ -637,16 +643,16 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	if len(segs) > 0 {
 		// владелец политики relay — первый сегмент ПОРЯДКА ДЕКЛАРАЦИИ
 		owner := segs[0]
-		rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR}, owner.Protocols, owner.Split, owner.RU, tunnelTag)...)
+		rules = append(rules, tunGranuleRules([]string{relayLoopbackCIDR}, owner.Protocols, owner.Split, owner.RU, tunnelTag, owner.RUFailoverTag)...)
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, dev := range sortDevices(seg.Devices) {
-			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag)...)
+			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag, seg.RUFailoverTag)...)
 		}
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, cidr := range seg.CIDR4s {
-			rules = append(rules, tunGranuleRules([]string{cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag)...)
+			rules = append(rules, tunGranuleRules([]string{cidr}, seg.Protocols, seg.Split, seg.RU, tunnelTag, seg.RUFailoverTag)...)
 		}
 	}
 	return rules
@@ -659,10 +665,12 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 //   - ось split=off: гео-правил гранулы нет — всё в tun (в т.ч. RU-класс);
 //   - ось split=geo + ru=tunnel: гео-правил гранулы нет — RU-класс идёт
 //     обычным hy2-out вместе с foreign;
-//   - ось split=geo + ru=direct: geosite-category-ru / geoip-ru → direct;
+//   - ось split=geo + ru=direct: geosite-category-ru / geoip-ru → direct
+//     (RU-FAILOVER v1.18.4: при непустом ruFOTag — в failover-цель вместо
+//     direct, ru_failover.go);
 //   - ICMP: правил не генерится — следует за осью all на уровне ядра
 //     (sing-box не маршрутизирует ICMP per-outbound).
-func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag string) []map[string]any {
+func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag string) []map[string]any {
 	wrapped := func(network string) map[string]any {
 		r := map[string]any{"source_ip_cidr": srcs}
 		if protocols != model.ProtocolsAll {
@@ -683,7 +691,11 @@ func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag string) []ma
 		if protocols != model.ProtocolsAll {
 			r["network"] = []string{protocols}
 		}
-		r["outbound"] = directOutbound
+		out := directOutbound
+		if ruFOTag != "" {
+			out = ruFOTag // RU-FAILOVER: гео-ветка — в failover-цель
+		}
+		r["outbound"] = out
 		return r
 	}
 	geoPair := func() []map[string]any {

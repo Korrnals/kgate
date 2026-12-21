@@ -59,6 +59,17 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
+	// RU-FAILOVER v1.18.4 (ru_failover.go), две ноги против живого скелета:
+	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
+	// (машинерия полной цели; no-op байт-в-байт при пустой декларации/совпадении);
+	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
+	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
+	cur = d.augmentRUExitOutbound(cur, logger)
+	if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
+		for i := range segs {
+			segs[i].RUFailoverTag = ruTag
+		}
+	}
 	// dns-блок (kgate-015): генерируется ТОЛЬКО из healthy-апстримов и ТОЛЬКО
 	// в составе полной перегенерации. Пустой healthy (все деградировали/мертвы
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:

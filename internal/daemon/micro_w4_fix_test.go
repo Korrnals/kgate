@@ -183,7 +183,7 @@ func TestPanel_StatusJSONKeySet(t *testing.T) {
 		got = append(got, k)
 	}
 	sort.Strings(got)
-	want := []string{"exit_ip", "failover", "mode", "proxy0", "relay", "singbox", "uptime", "version"}
+	want := []string{"exit_ip", "failover", "mode", "proxy0", "relay", "ru_mode", "singbox", "uptime", "version"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("key-set статуса панели дрейфует:\n got  %v\n want %v", got, want)
 	}
