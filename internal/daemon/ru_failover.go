@@ -399,7 +399,7 @@ func (d *Daemon) ruFailoverStart(logger func(string)) {
 	m.rerender = func() { d.ruRerender(logger) }
 	d.ruFO = m
 	go m.run()
-	logger(fmt.Sprintf("ru-failover: монитор стартовал (проба %s TCP, timeout %v, интервал %v; пороги: %d подряд неудач → failover, %d подряд успехов → direct; цель: ru-exit по health | %s | без цели; состояние re-деривится пробами — без файла)", ruProbeAddr, ruProbeTimeout, ruProbeInterval, ruFailThreshold, ruOkThreshold, ruFlipInterimTag))
+	logger(fmt.Sprintf("ru-failover: монитор стартовал (проба прямого пути — набор целей ya.ru TLS 77.88.55.242:443 + lenta.ru TLS с привязкой к живому не-VPN интерфейсу, один TCP порт — не здоровье; timeout %v, интервал %v; пороги: %d подряд неудач → failover, %d подряд успехов → direct; цель: ru-exit по health | %s | без цели; состояние re-деривится пробами — без файла)", ruProbeTimeout, ruProbeInterval, ruFailThreshold, ruOkThreshold, ruFlipInterimTag))
 }
 
 // ruRerender — ререндер+push конфига при флипе/смене цели: тот же reconciler
@@ -679,4 +679,16 @@ func outboundTagSet(skel []byte) map[string]bool {
 		tags[ob.Tag] = true
 	}
 	return tags
+}
+
+// reset — сброс эпизода монитора при продуктовом переключении ru on → off
+// (v1.18.5): устаревшая цель (ru-exit/sub-proxy) не должна держать RU-правила
+// после выключения режима. Счётчики обнуляются — следующая серия проб начнётся
+// с чистого состояния (re-деривация, философия «состояние без файла»).
+func (m *ruFailoverMonitor) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.on = false
+	m.target = ""
+	m.fails, m.oks, m.rounds, m.ruRed, m.ruGreen = 0, 0, 0, 0, 0
 }

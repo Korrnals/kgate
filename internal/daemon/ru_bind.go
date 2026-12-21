@@ -154,26 +154,36 @@ func (d *Daemon) applyRUDirect(logger func(string), cur *[]byte, segs []tunSegme
 }
 
 // probeIfacePath — интерфейс жив, только если набор целей целиком зелёный
-// и проба привязана к нему (минуя туннель). Один TCP к ya.ru — не вердикт.
+// и проба привязана к нему (минуя туннель). Обе цели — ПОЛНЫЙ TLS-handshake
+// с SNI сайта: SYN-ACK без живого сайта — тот же класс лжи, что и голый TCP
+// (поле 21.12: 10 успехов TCP-проб при мёртвых ya.ru и lenta.ru).
 func (d *Daemon) probeIfacePath(iface string) (bool, string) {
 	timeout := 2 * time.Second
+	tlsProbe := d.ruProbeTLS
+	if tlsProbe == nil {
+		tlsProbe = tlsBind
+	}
+	resolve := d.ruProbeResolve
+	if resolve == nil {
+		resolve = resolveBound
+	}
 	results := map[string]bool{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		err := tlsBind(iface, ruexit.ProbeYaRU, "ya.ru", timeout)
+		err := tlsProbe(iface, ruexit.ProbeYaRU, "ya.ru", timeout)
 		mu.Lock()
 		results["ya.ru"] = err == nil
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
-		ip, err := resolveBound(iface, ruexit.ProbeLentaName, timeout)
+		ip, err := resolve(iface, ruexit.ProbeLentaName, timeout)
 		ok := false
 		if err == nil {
-			ok = dialBind(iface, net.JoinHostPort(ip, "443"), timeout) == nil
+			ok = tlsProbe(iface, net.JoinHostPort(ip, "443"), "lenta.ru", timeout) == nil
 		}
 		mu.Lock()
 		results["lenta.ru"] = ok
@@ -184,9 +194,32 @@ func (d *Daemon) probeIfacePath(iface string) (bool, string) {
 		return true, ""
 	}
 	if results["ya.ru"] && !results["lenta.ru"] {
-		return false, "один TCP к " + ruexit.ProbeYaRU + " не считаю здоровьем прямого пути (lenta.ru мёртв) — интерфейс " + iface + " не выбран"
+		return false, "TLS до ya.ru прошёл, живого сайта lenta.ru нет — открытый порт не значит живой сайт (интерфейс " + iface + " не выбран)"
 	}
 	return false, ""
+}
+
+// ruTransitionOff — переход продуктового режима ru on → off: сброс эпизода
+// фейловера (устаревшая цель ru-exit/sub-proxy не должна держать правила
+// после выключения) + громкая строка возврата на прямой исход. no-op вне
+// перехода. Вызывается из off-ветки тика (tun_apply.go) под tickMu.
+func (d *Daemon) ruTransitionOff(logger func(string)) {
+	if !d.ruPrevEnabled {
+		return
+	}
+	d.ruPrevEnabled = false
+	if d.ruFO != nil {
+		d.ruFO.reset()
+	}
+	if logger == nil {
+		return
+	}
+	iface := d.currentRUIface()
+	if iface != "" {
+		logger("RU-EXIT: выключен — RU-сегмент вернулся на прямой исход через " + iface + " (набор проб, не один TCP)")
+	} else {
+		logger("RU-EXIT: выключен — живого интерфейса нет, прямой исход в reject до появления (не дефолтный WAN)")
+	}
 }
 
 func listUpIfaces() []string {
@@ -490,6 +523,10 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 		http.Error(w, sanitizeRUErr(err), http.StatusBadRequest)
 		return
 	}
+	if res.Mode == ruexit.ModeOn && len(d.cfg.Tun.Segments) == 0 {
+		http.Error(w, "RU-поверхности рендера нет (tun-секция пуста) — включение не подтверждено", http.StatusBadRequest)
+		return
+	}
 	d.storeRUState(st)
 	if err := d.persistRU(st); err != nil {
 		http.Error(w, "не записал локальный yaml", http.StatusInternalServerError)
@@ -498,6 +535,13 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 	logger("RU-EXIT: режим " + res.Mode + " узел " + res.Node + " учётка " + res.Account)
 	if len(d.cfg.Tun.Segments) > 0 {
 		d.ruRerender(logger)
+	}
+	// P2b: «включен» отдаётся только по применённому рендеру — верю живому
+	// конфигу, не памяти. Нет outbound ru-exit в применённом конфиге —
+	// честный отказ, а не успех.
+	if res.Mode == ruexit.ModeOn && !liveOutboundTags(d.cfg.Daemon.SingBoxConfig)[ruExitTag] {
+		http.Error(w, "RU-EXIT: FAIL-LOUD: в применённом конфиге нет outbound ru-exit — режим не подтверждаю", http.StatusInternalServerError)
+		return
 	}
 	json.NewEncoder(w).Encode(d.ruPublic(res))
 }

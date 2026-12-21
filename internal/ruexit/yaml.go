@@ -30,7 +30,7 @@ func WriteFile(path string, st State) error {
 	root := doc.Content[0]
 	sub := ensureMap(root, "subscription")
 	exit := ensureMap(sub, "ru_exit")
-	setScalar(exit, "enabled", strconv.FormatBool(st.Enabled))
+	setBool(exit, "enabled", st.Enabled)
 	node := st.Node
 	if node == "" {
 		node = NodeAuto
@@ -81,18 +81,43 @@ func mapValue(m *yaml.Node, key string) (*yaml.Node, int) {
 	return nil, -1
 }
 
-func setScalar(m *yaml.Node, key, value string) {
+func ensureScalar(m *yaml.Node, key string) *yaml.Node {
 	if v, _ := mapValue(m, key); v != nil {
-		v.Kind = yaml.ScalarNode
-		v.Tag = "!!str"
-		v.Value = value
-		v.Content = nil
-		return
+		return v
 	}
+	v := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str"}
 	m.Content = append(m.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"},
-		&yaml.Node{Kind: yaml.ScalarNode, Value: value, Tag: "!!str"},
+		v,
 	)
+	return v
+}
+
+func setScalar(m *yaml.Node, key, value string) {
+	v := ensureScalar(m, key)
+	v.Kind = yaml.ScalarNode
+	v.Tag = "!!str"
+	v.Value = value
+	v.Content = nil
+}
+
+// setBool / setInt — теги обязаны соответствовать типу: yaml.v3 НЕ грузит
+// !!str в bool/int (поле-находка ревью: enabled: "true" ронял model.Load
+// целиком, демон не поднимался после рестарта).
+func setBool(m *yaml.Node, key string, value bool) {
+	v := ensureScalar(m, key)
+	v.Kind = yaml.ScalarNode
+	v.Tag = "!!bool"
+	v.Value = strconv.FormatBool(value)
+	v.Content = nil
+}
+
+func setInt(m *yaml.Node, key string, value int) {
+	v := ensureScalar(m, key)
+	v.Kind = yaml.ScalarNode
+	v.Tag = "!!int"
+	v.Value = strconv.Itoa(value)
+	v.Content = nil
 }
 
 func setFronts(m *yaml.Node, fronts []Front) {
@@ -105,7 +130,7 @@ func setFronts(m *yaml.Node, fronts []Front) {
 		if port == 0 {
 			port = 443
 		}
-		setScalar(item, "port", strconv.Itoa(port))
+		setInt(item, "port", port)
 		if f.CDNHY2 != "" {
 			setScalar(item, "cdn_hy2", f.CDNHY2)
 		}

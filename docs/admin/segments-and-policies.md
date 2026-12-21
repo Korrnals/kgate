@@ -261,6 +261,8 @@ KILLSWITCH4/6 закрывают утечку при дрейфе ndm. Дета�
 
 `auto` держит один здоровый узел и не переключает его mid-flow. beget в auto не входит, пока в декларации `cdn_hy2: down` (прямой адрес жив, через cdn hy2 нет). Включение без учётки в `subscription.ru_exit.uri` или без `--from` — громкий отказ, не тихий NL.
 
+Иерархия команд (v1.18.5): `kgate tunnel on|off|status` (kgate toggle — рабочий синоним) → `kgate route` — каноничная команда маршрутизации (`kgate route` — таблица сегмент → режим + здоровье; `kgate route ru direct|proxy|ru-node|auto`; `kgate route ru node auto|cloud.ru|beget`). Синонимы сохранены: `kgate ru off` == `kgate route ru direct`, `kgate ru on` == `kgate route ru ru-node`. Сегменты exit/media/all в этом слайсе не переключаются — громкий отказ. Обе цели пробы прямого пути — полный TLS-handshake с SNI сайта: открытый порт без живого сайта здоровьем не считается.
+
 ## 🔗 Взаимодействие со стеком kgate
 
 - Трафик устройства с привязкой VPN → политика → tun2socks → relay → sing-box

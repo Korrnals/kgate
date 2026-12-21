@@ -66,6 +66,7 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
 	cur = d.augmentRUExitOutbound(cur, logger)
 	if d.cfg.Subscription.RUExit.Enabled {
+		d.ruPrevEnabled = true
 		pinned, pinErr := d.pinRUExitFront(cur, logger)
 		if pinErr != nil {
 			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — не ухожу на sub-proxy/NL")
@@ -89,10 +90,16 @@ func (d *Daemon) tunTick(logger func(string)) {
 			segs[i].RUFailoverTag = ruTag
 		}
 	} else {
+		d.ruTransitionOff(logger)
 		if d.ruDirectArmed && d.currentRUIface() == "" {
 			d.ksWarnOnce(logger, "ru-direct:none", "RU-DIRECT: FAIL-LOUD: живого не-VPN интерфейса нет — RU-direct не уходит в дефолтный WAN")
 		}
 		d.applyRUDirect(logger, &cur, segs)
+		if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
+			for i := range segs {
+				segs[i].RUFailoverTag = ruTag
+			}
+		}
 	}
 	// dns-блок (kgate-015): генерируется ТОЛЬКО из healthy-апстримов и ТОЛЬКО
 	// в составе полной перегенерации. Пустой healthy (все деградировали/мертвы

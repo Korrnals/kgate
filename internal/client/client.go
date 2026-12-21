@@ -399,6 +399,72 @@ func formatRU(b []byte) string {
 	return strings.Join(lines, "\n")
 }
 
+// ---- kgate route: каноничная команда маршрутизации (v1.18.5) ----
+// Сегменты: ru, exit, media, all. В этом слайсе переключается только ru;
+// остальные — заготовка иерархии, громкий отказ. Синонимы: kgate ru off ==
+// route ru direct, kgate ru on == route ru ru-node.
+
+var routeSegments = []string{"ru", "exit", "media", "all"}
+
+// RouteSet — kgate route <сегмент> direct|proxy|ru-node|auto.
+func RouteSet(c *model.Config, segment, mode string) {
+	if segment != "ru" {
+		fatal("route %s: сегмент не входит в этот слайс — переключается только ru (exit/media/all — заготовка иерархии)", segment)
+	}
+	switch mode {
+	case "direct":
+		RUApply(c, "off", "", "")
+	case "ru-node":
+		RUApply(c, "on", "", "")
+	case "auto":
+		RUApply(c, "on", "auto", "")
+	default:
+		fatal("route ru %s: режим не поддержан — RU идёт direct или на российский узел (ru-node); proxy для RU — это kgate ruexit, не этот путь", mode)
+	}
+}
+
+// RouteNode — kgate route <сегмент> node auto|cloud.ru|beget.
+func RouteNode(c *model.Config, segment, node string) {
+	if segment != "ru" {
+		fatal("route %s: сегмент не входит в этот слайс — переключается только ru", segment)
+	}
+	RUApply(c, "node", node, "")
+}
+
+// RouteTable — kgate route без аргументов: сегмент → режим + здоровье.
+func RouteTable(c *model.Config) {
+	b, code := api(c, "GET", "/api/v1/ru", nil)
+	b = apiAssertOK(code, b)
+	var m struct {
+		Mode  string `json:"mode"`
+		Node  string `json:"node"`
+		Iface string `json:"iface"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		fatal("статус /api/v1/ru не разобрать")
+	}
+	if m.Node == "" {
+		m.Node = "auto"
+	}
+	health := m.Iface
+	if health == "" {
+		health = "нет живого интерфейса"
+	}
+	fmt.Println("=== route: сегмент → режим + здоровье ===")
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "СЕГМЕНТ\tРЕЖИМ\tУЗЕЛ\tЗДОРОВЬЕ")
+	fmt.Fprintf(w, "ru\t%s\t%s\t%s\n", m.Mode, m.Node, health)
+	for _, seg := range routeSegments {
+		if seg == "ru" {
+			continue
+		}
+		fmt.Fprintf(w, "%s\t—\t—\t— (не в этом слайсе)\n", seg)
+	}
+	w.Flush()
+	fmt.Println()
+	fmt.Println(formatRU(b))
+}
+
 func Ruexit(c *model.Config, mode string) {
 	b, code := api(c, "POST", "/api/v1/ruexit",
 		strings.NewReader(`{"mode":"`+mode+`"}`))

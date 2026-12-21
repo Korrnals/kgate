@@ -183,6 +183,10 @@ type Daemon struct {
 	ruIfaceProbe  func(string) (bool, string)
 	ruFrontProbe  func(ruexit.Front) bool
 	ruNodeSticky  string
+	ruPrevEnabled bool
+	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
+	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
+	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
