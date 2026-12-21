@@ -347,9 +347,10 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 	// `import "kgate/internal/policy"` и безымянный член группы
 	// `"kgate/internal/policy"`; алиас/dot/blank красит осознанно в любой
 	// позиции — и в группе, и в одиночной форме `import pol "kgate/internal/policy"`;
-	// хвостовой коммент строки (gofmt сохраняет трейлинг-комменты импортов)
-	// обходом не служит.
-	aliasRe := regexp.MustCompile(`^(?:import\s+)?([A-Za-z_.][A-Za-z0-9_.]*)\s+"kgate/internal/policy"(\s*//.*)?$`)
+	// хвост строки после кавычки — замкнутый класс: пусто / `//…` / `/*…`
+	// (в т.ч. `/* x */ // y`; gofmt сохраняет трейлинг-комменты импортов);
+	// хвост любой коммент-формы (`//` или `/* */`) обходом не служит.
+	aliasRe := regexp.MustCompile(`^(?:import\s+)?([A-Za-z_.][A-Za-z0-9_.]*)\s+"kgate/internal/policy"(\s*(?://.*|/\*.*))?$`)
 	for rel := range wantSanitize {
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
@@ -361,6 +362,16 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 			if m := aliasRe.FindStringSubmatch(tl); m != nil && m[1] != "import" {
 				t.Fatalf("алиас/dot-import пакета policy в %s (%q) — импорт обязан быть каноническим \"kgate/internal/policy\": квалифицированная форма policy.SanitizeDNSPoison — часть контракта карты; обнови пин осознанно", rel, tl)
 			}
+		}
+	}
+	// негативные пробы ноги: алиас с блочным коммент-хвостом обязан
+	// окрашиваться так же, как со строчным — форма коммента не обход гварда
+	for _, probe := range []string{
+		`pol "kgate/internal/policy" /* why */`,
+		`import pol "kgate/internal/policy" /* why */`,
+	} {
+		if m := aliasRe.FindStringSubmatch(probe); m == nil || m[1] == "import" {
+			t.Fatalf("алиас пакета policy с блочным коммент-хвостом не окрашен (%q) — хвост любой коммент-формы (`//` или `/* */`) обязан красить осознанно", probe)
 		}
 	}
 	// (2) поверхность 5: state-load гвард — ровно decl+1 вызов, вызов из
