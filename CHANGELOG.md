@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-21
+
 ### Fixed
 
 - **hotfix4 poison-гвард на state-load dns-health монитора (полевой вердикт
