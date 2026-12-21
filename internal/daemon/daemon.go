@@ -156,6 +156,14 @@ type Daemon struct {
 	// subRF — состояние автообновления подписки (v1.17.0, subscribe_refresh.go).
 	// nil = фича выключена декларацией (легаси: ни горутины, ни state-файла).
 	subRF *subRefreshState
+	// ruFO — RU-FAILOVER монитор (v1.18.4, ru_failover.go): проба прямого
+	// пути провайдера + гистерезис + триггер ререндера при флипе. nil =
+	// tun-секция пуста (легаси/fallback — поверхности RU-оси нет, поведение
+	// байт-в-байт).
+	ruFO *ruFailoverMonitor
+	// ruProbeDialFn — сеам TCP-пробы RU-FAILOVER (тесты: детерминированный
+	// вердикт без сети). nil = прод prodRUProbeDial.
+	ruProbeDialFn func(addr string, timeout time.Duration) error
 	// Сеамы автообновления (nil = прод): фетч, рестарт движка, путь
 	// state-файла, рандом jitter — детерминированные тесты цикла.
 	subFetchFn           func(url string, timeout time.Duration) ([]byte, error)
@@ -1515,6 +1523,11 @@ type Status struct {
 	// клиентом словаря как off-класс. ТОЛЬКО в конце структуры
 	// (совместимость, как DNS выше).
 	Failover string `json:"failover"`
+	// RUMode — RU-FAILOVER v1.18.4 (bookkeeping, ru_failover.go): direct |
+	// failover-tunnel | «—» (легаси/нет tun-секции — RU-поверхности рендера
+	// нет). Режим re-деривится пробами (без файла). ТОЛЬКО в конце структуры
+	// (совместимость, как Failover выше).
+	RUMode string `json:"ru_mode"`
 }
 
 func (d *Daemon) status() Status {
@@ -1582,6 +1595,7 @@ func (d *Daemon) status() Status {
 		KillSwitch: killSwitch,
 		DNS:        d.dnsStatusField(),
 		Failover:   d.failoverStatusField(),
+		RUMode:     d.ruModeStatusField(),
 	}
 }
 
@@ -1870,6 +1884,11 @@ func (d *Daemon) Run() error {
 	// плановый цикл на первом тике; выключено декларацией = одна строка лога
 	d.subscribeRefreshStart(logger)
 
+	// RU-FAILOVER (v1.18.4): старт ПОСЛЕ стартового tunTick и запуска тикера —
+	// флип-ререндер всегда сериализуется tickMu против живого reconciler-цикла
+	// (легаси tun-секции нет = не стартует, поведение байт-в-байт).
+	d.ruFailoverStart(logger)
+
 	interval := model.Dur(d.cfg.Daemon.Interval, 15*time.Second)
 	tick := time.NewTicker(interval)
 	go func() {
@@ -2067,6 +2086,12 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	// после ребута роутер возвращается к deploy-базе (ndm-commands.sh).
 	if d.dnsH != nil {
 		d.dnsH.stop()
+	}
+	// RU-FAILOVER (v1.18.4): монитор останавливаем; ререндер после stopping
+	// отсечён гейтом ruRerender (состояние re-деривится пробами — откат не
+	// нужен, RU-ось рендерится из живого стейта при следующем старте).
+	if d.ruFO != nil {
+		d.ruFO.stop()
 	}
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()

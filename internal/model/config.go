@@ -61,6 +61,19 @@ type Config struct {
 		// единственный путь, незапиненный hostname остаётся как есть под
 		// health-gate/rollback. Клиент не использует (резолв — ноутбучный).
 		BootstrapDNS []string `yaml:"bootstrap_dns"`
+		// RUExit — выделенный RU-EXIT outbound (RU-FAILOVER v1.18.4,
+		// коррекция MAIN 21.12): URI hysteria-узла с _ru-кредой (ADR-0026
+		// §10: суффикс _ru → server-side direct-out = трафик выходит С
+		// РУ-АДРЕСА сервера — чинит даже Яндекса). URI парсится тем же
+		// кодом, что подписка (subscribe.Parse); outbound рендерится демоном
+		// под тегом ru-exit на каждом рендере (идемпотентно, render-level).
+		// Пусто = машинерия спит: interim-цель флипа — селектор подписки
+		// (sub-proxy, NL-выход). Декларировать только после выдачи креды
+		// hysteria-проектом (репоинт по health отсечёт красный ru-exit, но
+		// декларация мёртвого URI — шум в логе на каждый эпизод).
+		RUExit struct {
+			URI string `yaml:"uri"`
+		} `yaml:"ru_exit"`
 	} `yaml:"subscription"`
 
 	// Policies — декларативные hotspot-привязки (1.8.0): применяются стадией
