@@ -373,6 +373,9 @@ func formatRU(b []byte) string {
 	if v, ok := m["iface"].(string); ok && v != "" {
 		lines = append(lines, "интерфейс: "+v)
 	}
+	if reject, _ := m["reject"].(bool); reject {
+		lines = append(lines, "прямой путь: мёртв — RU в reject (включите route ru auto|ru-node)")
+	}
 	if v, ok := m["note"].(string); ok && v != "" {
 		lines = append(lines, "пометка:   "+v)
 	}

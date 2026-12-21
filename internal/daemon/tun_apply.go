@@ -85,21 +85,20 @@ func (d *Daemon) tunTick(logger func(string)) {
 				}
 			}
 		}
-	} else if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
-		for i := range segs {
-			segs[i].RUFailoverTag = ruTag
-		}
 	} else {
+		// off — детерминированный direct (решение TL по семантике владельца):
+		// сброс перехода ДО любых решений рендера; цель монитора при рендере
+		// игнорируется — никакого автоматического увода на ru-exit/sub-proxy,
+		// прямой путь мёртв → громкий reject, не молча ru-exit.
 		d.ruTransitionOff(logger)
 		if d.ruDirectArmed && d.currentRUIface() == "" {
-			d.ksWarnOnce(logger, "ru-direct:none", "RU-DIRECT: FAIL-LOUD: живого не-VPN интерфейса нет — RU-direct не уходит в дефолтный WAN")
-		}
-		d.applyRUDirect(logger, &cur, segs)
-		if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
-			for i := range segs {
-				segs[i].RUFailoverTag = ruTag
+			if d.cfg.Subscription.RUExit.URI != "" {
+				d.ksWarnOnce(logger, "ru-direct:dead-uri", "RU-EXIT: прямой путь мёртв — RU в reject, не молча ru-exit; включите auto или ru-node (kgate route ru auto)")
+			} else {
+				d.ksWarnOnce(logger, "ru-direct:none", "RU-DIRECT: FAIL-LOUD: живого не-VPN интерфейса нет — RU-direct не уходит в дефолтный WAN")
 			}
 		}
+		d.applyRUDirect(logger, &cur, segs)
 	}
 	// dns-блок (kgate-015): генерируется ТОЛЬКО из healthy-апстримов и ТОЛЬКО
 	// в составе полной перегенерации. Пустой healthy (все деградировали/мертвы

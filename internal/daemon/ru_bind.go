@@ -491,6 +491,9 @@ func (d *Daemon) ruPublic(res ruexit.Result) map[string]any {
 		"iface":       d.currentRUIface(),
 		"account_ref": resAccountRef(d),
 		"fronts":      fronts,
+		// reject=true: off-режим, живого интерфейса нет — RU-правила в reject
+		// (громкий fail по набору проб, не дефолтный WAN и не молча ru-exit).
+		"reject": d.cfg != nil && !d.cfg.Subscription.RUExit.Enabled && d.currentRUIface() == "",
 	}
 }
 
