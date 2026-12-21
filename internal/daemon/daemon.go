@@ -2127,6 +2127,7 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	// нужен, RU-ось рендерится из живого стейта при следующем старте).
 	if d.ruFO != nil {
 		d.ruFO.stop()
+		d.dnsFO.stop() // nil-safe: DNS-FAILOVER не заведён — no-op
 	}
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()

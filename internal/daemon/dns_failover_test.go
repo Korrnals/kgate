@@ -152,11 +152,13 @@ func TestDNSFailover_Render_TunnelAliveDeclarationOnly(t *testing.T) {
 	}
 }
 
+// item 2: кастомный direct 1.1.1.1 udp:53 c SPKI + DoT-вариант декларации —
+// декларация владельца живёт при ON без синтетического клона.
 func TestDNSFailover_Dedup_OwnDeclarationUsed(t *testing.T) {
 	d, logs, cfgFile := dnsFailoverTickScenario(t)
-	// владелец сам декларировал direct 1.1.1.1:53 — фейловер рендерит ЕГО
+	const spki = "RklYTUU9PT0xMjM0NTY3ODkwMTIzNA=="
 	d.cfg.DNS.Upstreams = append(d.cfg.DNS.Upstreams,
-		model.DNSUpstream{Server: dnsFOFallbackServer, Proto: model.DNSProtoUDP, Port: dnsFOFallbackPort})
+		model.DNSUpstream{Server: dnsFOFallbackServer, Proto: model.DNSProtoUDP, Port: dnsFOFallbackPort, SPKI: spki, On: "probe-hint"})
 	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logs.add)
 	m := &dnsFailoverMonitor{stopCh: make(chan struct{})}
 	m.mu.Lock()
@@ -169,10 +171,90 @@ func TestDNSFailover_Dedup_OwnDeclarationUsed(t *testing.T) {
 	joined := strings.Join(servers, ",")
 	n := strings.Count(joined, dnsFOFallbackServer)
 	if n != 1 {
-		t.Fatalf("экземпляров %s: %d, хочу ровно 1 (декларация, не синтетический клон): %v", dnsFOFallbackServer, n, servers)
+		t.Fatalf("экземпляров %s: %d, хочу ровно 1 (декларация владельца, не синтетический клон): %v", dnsFOFallbackServer, n, servers)
 	}
 	if strings.Contains(joined, "9.9.9.9") {
 		t.Fatalf("detour-апстрим при ON не убран: %v", servers)
+	}
+	// синтетик не появился: ровно один сервер 1.1.1.1 в секции (декларация)
+	b, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(b), `"server": "`+dnsFOFallbackServer+`"`) != 1 {
+		t.Fatalf("декларированный udp 1.1.1.1 продублирован синтетикой:\n%s", b)
+	}
+}
+
+// item 4 (TL-решение): ON сохраняет ВСЕ direct-апстримы декларации со
+// всеми полями (SPKI-пин DoT, кастомный 8.8.8.8) — «не терять поля
+// владельца»; синтетик добавляется только если direct-апстримов нет.
+func TestDNSFailover_CustomDirectKeepsFields(t *testing.T) {
+	d, logs, cfgFile := dnsFailoverTickScenario(t)
+	const spki = "RklYTUU9PT0xMjM0NTY3ODkwMTIzNA=="
+	d.cfg.DNS.Upstreams = []model.DNSUpstream{
+		{Server: "9.9.9.9", Proto: model.DNSProtoDOT, Port: 853, Detour: model.DNSDetourTunnel}, // умирает с туннелем
+		{Server: "8.8.8.8", Proto: model.DNSProtoUDP, Port: 53},                                 // кастомный direct владельца
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 853, SPKI: spki},                    // DoT-direct с пином
+	}
+	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logs.add)
+	m := &dnsFailoverMonitor{stopCh: make(chan struct{})}
+	m.mu.Lock()
+	m.on = true
+	m.mu.Unlock()
+	d.dnsFO = m
+
+	d.tunTick(logs.add)
+	b, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := string(b)
+	if strings.Contains(payload, "9.9.9.9") {
+		t.Fatalf("detour-апстрим при ON не убран:\n%s", payload)
+	}
+	if !strings.Contains(payload, `"server": "8.8.8.8"`) {
+		t.Fatalf("кастомный direct 8.8.8.8 владельца потерян:\n%s", payload)
+	}
+	if !strings.Contains(payload, spki) {
+		t.Fatalf("SPKI-пин DoT-direct потерян при ON:\n%s", payload)
+	}
+	// DoT-direct 1.1.1.1:853 владельца жив (dot-вариант декларации)
+	if !strings.Contains(payload, `"server": "1.1.1.1"`) {
+		t.Fatalf("DoT-direct 1.1.1.1:853 владельца потерян:\n%s", payload)
+	}
+	// синтетика не добавлена: direct-апстримы есть — udp 1.1.1.1:53 в секции
+	// нет (dot 1.1.1.1:853 — это декларация владельца, не он)
+	for _, s := range dnsServers(t, cfgFile) {
+		if s == dnsFOFallbackServer {
+			t.Fatalf("синтетический udp %s добавлен при живых direct-апстримах: %v", dnsFOFallbackServer, s)
+		}
+	}
+}
+
+// item 4, вторая нога: mixed-декларация — кастомный direct 8.8.8.8 жив при
+// ON, detour-апстрим убран, синтетик не добавлен.
+func TestDNSFailover_MixedDeclaration_CustomDirectSurvives(t *testing.T) {
+	d, logs, cfgFile := dnsFailoverTickScenario(t)
+	d.cfg.DNS.Upstreams = []model.DNSUpstream{
+		{Server: "9.9.9.9", Proto: model.DNSProtoUDP, Detour: model.DNSDetourTunnel},
+		{Server: "8.8.8.8", Proto: model.DNSProtoUDP, Port: 53},
+	}
+	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logs.add)
+	m := &dnsFailoverMonitor{stopCh: make(chan struct{})}
+	m.mu.Lock()
+	m.on = true
+	m.mu.Unlock()
+	d.dnsFO = m
+
+	d.tunTick(logs.add)
+	servers := dnsServers(t, cfgFile)
+	joined := strings.Join(servers, ",")
+	if !strings.Contains(joined, "8.8.8.8") {
+		t.Fatalf("кастомный direct 8.8.8.8 потерян при ON: %v", servers)
+	}
+	if strings.Contains(joined, "9.9.9.9") || strings.Contains(joined, dnsFOFallbackServer) {
+		t.Fatalf("лишние серверы при живом direct владельца: %v", servers)
 	}
 }
 
@@ -223,8 +305,8 @@ func TestDNSFailover_StartGate(t *testing.T) {
 	if d2.dnsFO != nil {
 		t.Fatal("фейловер завёлся без tun-секции")
 	}
-	if !strings.Contains(strings.Join(logs.lines, "\n"), "dns-failover: монитор стартовал") {
-		// тишина легаси — ни одной стартовой строки для незаведённых мониторов
+	if strings.Contains(strings.Join(logs.lines, "\n"), "dns-failover: монитор стартовал") {
+		t.Fatalf("стартовая строка при незаведённом мониторе: %v", logs.lines)
 	}
 }
 

@@ -9,13 +9,14 @@ package daemon
 // RU-направление.
 //
 // СЕМАНТИКА: при подтверждённой смерти туннеля dns-блок движка
-// ПЕРЕСОБИРАЕТСЯ из одного direct-апстрима (plain udp 1.1.1.1:53, минуя
-// туннель — форма legacy-direct), LAN-резолв жив; при оживлении туннеля
-// dns-блок возвращается к декларации. ЗАМЕНА, не добавка: detour-апстримы
-// мёртвого туннеля в блоке вешают запросы — остаточная секция хуже честного
-// failover. Дедуп: если в декларации уже есть идентичный direct-апстрим,
-// фейловер рендерит ЕГО (в секции ровно один такой сервер — «DNS не
-// дублируется»).
+// ПЕРЕСОБИРАЕТСЯ из direct-апстримов ДЕКЛАРАЦИИ владельца (минуя туннель —
+// форма legacy-direct) — LAN-резолв жив; кастомные апстримы (8.8.8.8, SPKI-
+// пины, SNI) сохраняются со всеми полями — контракт «не терять поля
+// владельца» выше literal 1.1.1.1 (TL-решение, волна GO-с-оговорками).
+// Detour-апстримы из блока убираются: запросы в мёртвый туннель вешают
+// LAN. Синтетический legacy-direct (plain udp 1.1.1.1:53) добавляется
+// ТОЛЬКО если direct-апстримов в декларации нет. При оживлении туннеля
+// dns-блок возвращается к декларации целиком («DNS не дублируется»).
 //
 // ПРОБА: clash delay живого route.final (туннельный outbound движка),
 // timeout 3s, интервал 5s, ноль ndmc. ГИСТЕРЕЗИС по образцу RU-FAILOVER:
@@ -155,8 +156,11 @@ func (m *dnsFailoverMonitor) run() {
 	}
 }
 
-// stop — останов цикла.
+// stop — останов цикла (nil-safe: Stop зовёт его без проверки).
 func (m *dnsFailoverMonitor) stop() {
+	if m == nil {
+		return
+	}
 	m.stopOnce.Do(func() {
 		if m.stopCh != nil {
 			close(m.stopCh)
@@ -231,28 +235,24 @@ func (d *Daemon) prodDNSFailoverProbe() bool {
 	return false
 }
 
-// dnsUpsForFailover — рендер dns-блока с учётом фейловера: ON → ровно один
-// direct-апстрим (минуя туннель); OFF → декларация как прежде. Дедуп: если
-// декларация уже содержит идентичный direct-апстрим, рендерится она
-// (синтетический клон не появляется — «DNS не дублируется»).
-func (d *Daemon) dnsUpsForFailover(ups []model.DNSUpstream, logger func(string)) []model.DNSUpstream {
+// dnsUpsForFailover — рендер dns-блока с учётом фейловера: ON → direct-
+// апстримы декларации владельца целиком (со всеми полями — SPKI/SNI/порт;
+// TL-решение: кастомные не режутся), синтетический legacy-direct только
+// если direct-апстримов нет; OFF → декларация как прежде.
+func (d *Daemon) dnsUpsForFailover() []model.DNSUpstream {
 	if !d.dnsFO.onState() {
-		return ups
+		return d.healthyDNSUpstreams()
 	}
-	fail := model.DNSUpstream{Server: dnsFOFallbackServer, Proto: model.DNSProtoUDP, Port: dnsFOFallbackPort}
+	var keep []model.DNSUpstream
 	for _, u := range d.cfg.DNS.Upstreams {
-		if sameDirectUpstream(u, fail) {
-			return []model.DNSUpstream{u}
+		if u.Detour != model.DNSDetourTunnel {
+			keep = append(keep, u) // direct: туннель не участвует — переживает смерть
 		}
 	}
-	return []model.DNSUpstream{fail}
-}
-
-// sameDirectUpstream — идентичность direct-апстримов (server+proto+port;
-// detour оба пустые — иначе это не легаси-direct).
-func sameDirectUpstream(a, b model.DNSUpstream) bool {
-	return a.Server == b.Server && a.Proto == b.Proto && a.EffPort() == b.EffPort() &&
-		a.Detour != model.DNSDetourTunnel && b.Detour != model.DNSDetourTunnel
+	if len(keep) > 0 {
+		return keep
+	}
+	return []model.DNSUpstream{{Server: dnsFOFallbackServer, Proto: model.DNSProtoUDP, Port: dnsFOFallbackPort}}
 }
 
 // dnsFOStatusActive — фейловер активен (поле dns статуса).
