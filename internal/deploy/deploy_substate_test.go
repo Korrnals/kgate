@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -264,8 +265,15 @@ func TestBootstrapSkeleton_PayloadReleaseExamplesEtc(t *testing.T) {
 // поверхностей dns-гвара (волна-15, design F2; стиль micro_w13 — якоря в
 // исходнике, без исполнения прод-кода). КАРТА ПОВЕРХНОСТЕЙ живёт в шапке
 // internal/policy/dnspoison.go; пин сверяет дерево с картой:
-//  1. ровно 4 вызова policy.SanitizeDNSPoison( вне _test.go — configgen.go,
-//     subscribe_refresh.go, deploy.go ×2 (состав поверхностей 1-4);
+//  1. ровно 4 call-site'а SanitizeDNSPoison( вне _test.go — configgen.go,
+//     subscribe_refresh.go, deploy.go ×2 (состав поверхностей 1-4) плюс
+//     декларация в dnspoison.go; счёт НЕЙТРАЛЕН к квалификации — алиасный/
+//     dot-import/переименованный call-site красит тем же расхождением
+//     (одноимённых чужих символов в дереве нет — появление такого тоже
+//     красит);
+//     1b. импорт-гигиена затронутых файлов: пакет policy не алиасится и не
+//     импортируется точкой (каноническая форма policy.SanitizeDNSPoison —
+//     читаемость карты поверхностей);
 //  2. ровно один вызов poisonFreeUpstreams( — из newDNSHealthMonitor
 //     (поверхность 5, state-load гвард hotfix4);
 //  3. якорь «КАРТА ПОВЕРХНОСТЕЙ» в dnspoison.go на месте.
@@ -305,7 +313,9 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 		if rerr != nil {
 			return rerr
 		}
-		if n := strings.Count(s, "policy.SanitizeDNSPoison("); n > 0 {
+		// нейтральный счёт имени: квалификация (каноническая/алиас/dot-import)
+		// не важна — обход через алиас пин не проходит
+		if n := strings.Count(s, "SanitizeDNSPoison("); n > 0 {
 			sanitize[rel] = n
 		}
 		if n := strings.Count(s, "poisonFreeUpstreams("); n > 0 {
@@ -317,14 +327,34 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 		t.Fatalf("обход дерева не удался: %v", walkErr)
 	}
 	// (1) состав поверхностей санитизации 1-4: configgen, subscribe_refresh,
-	// deploy ×2 — любой новый/перенесённый call-site красит.
+	// deploy ×2 — любой новый/перенесённый call-site красит. Декларация в
+	// dnspoison.go считается наравне с call-site'ами (нейтральный счёт
+	// имени её же и находит).
 	wantSanitize := map[string]int{
+		"internal/policy/dnspoison.go":         1,
 		"internal/daemon/configgen.go":         1,
 		"internal/daemon/subscribe_refresh.go": 1,
 		"internal/deploy/deploy.go":            2,
 	}
 	if !reflect.DeepEqual(sanitize, wantSanitize) {
-		t.Fatalf("состав call-site'ов policy.SanitizeDNSPoison( разошёлся с картой поверхностей (dnspoison.go, КАРТА ПОВЕРХНОСТЕЙ): got %v, want %v — новый путь записи движкового конфига обязан идти через гвард, карту обнови осознанно", sanitize, wantSanitize)
+		t.Fatalf("состав вхождений SanitizeDNSPoison( (декларация + call-sites поверхностей 1-4) разошёлся с картой поверхностей (dnspoison.go, КАРТА ПОВЕРХНОСТЕЙ): got %v, want %v — новый путь записи движкового конфига обязан идти через гвард, карту обнови осознанно", sanitize, wantSanitize)
+	}
+	// (1b) импорт-гигиена: алиас/dot-import пакета policy в затронутых
+	// файлах запрещён — нейтральный счёт от квалификации не зависит, но
+	// каноническая форма policy.SanitizeDNSPoison — часть читаемости карты;
+	// появление алиаса красит осознанно.
+	aliasRe := regexp.MustCompile(`^[A-Za-z_.][A-Za-z0-9_.]*\s+"kgate/internal/policy"$`)
+	for rel := range wantSanitize {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("файл поверхности %s не читается: %v", rel, err)
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			tl := strings.TrimSpace(ln)
+			if aliasRe.MatchString(tl) {
+				t.Fatalf("алиас/dot-import пакета policy в %s (%q) — импорт обязан быть каноническим \"kgate/internal/policy\": квалифицированная форма policy.SanitizeDNSPoison — часть контракта карты; обнови пин осознанно", rel, tl)
+			}
+		}
 	}
 	// (2) поверхность 5: state-load гвард — ровно decl+1 вызов, вызов из
 	// newDNSHealthMonitor (не из стороннего места).
@@ -336,9 +366,19 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dnshealth.go не читается: %v", err)
 	}
-	iMonitor := strings.Index(string(dh), "func newDNSHealthMonitor(")
-	iCall := strings.Index(string(dh), "poisonFreeUpstreams(cfg.DNS.Upstreams")
-	if iMonitor < 0 || iCall < 0 || iCall < iMonitor {
+	src := string(dh)
+	iMonitor := strings.Index(src, "func newDNSHealthMonitor(")
+	iCall := strings.Index(src, "poisonFreeUpstreams(cfg.DNS.Upstreams")
+	// окно конструктора: от декларации до следующей top-level "\nfunc " —
+	// прежняя позиционная нога (iCall ниже декларации) пропускала вызов,
+	// переехавший в ЛЮБУЮ функцию ниже по файлу; пин теперь scoped телом
+	iBodyEnd := len(src)
+	if iMonitor >= 0 {
+		if iNext := strings.Index(src[iMonitor:], "\nfunc "); iNext >= 0 {
+			iBodyEnd = iMonitor + iNext
+		}
+	}
+	if iMonitor < 0 || iCall < 0 || iCall < iMonitor || iCall >= iBodyEnd {
 		t.Fatalf("вызов poisonFreeUpstreams( ушёл из newDNSHealthMonitor (или декларация переехала): monitor=%d call=%d — поверхность 5 карты обязана оставаться в конструкторе монитора", iMonitor, iCall)
 	}
 	// (3) якорь карты поверхностей в шапке dnspoison.go.

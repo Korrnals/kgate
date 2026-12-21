@@ -801,3 +801,51 @@ func TestDNSHealth_InvalidBridgeHost_FailClosed(t *testing.T) {
 		t.Errorf("после 4 раундов отказов пробы состояние %q (ok=%v), хочу dead", state, ok)
 	}
 }
+
+// TestStateLoadPort_Table — caller-стопа шва state-load (design F2): гвард
+// матчит ТО, куда демон реально стучится, а не форму декларации — dot →
+// EffPort (853 при незаданном, явный при заданном), udp → 53 (probeUpstream
+// и верб `ip name-server` порт декларации не носят), doh → 0
+// (URL-производный порт dial'а не восстанавливается — решают SNI-маркеры
+// реестра, задекларированное сужение шва dnspoison.go).
+func TestStateLoadPort_Table(t *testing.T) {
+	cases := []struct {
+		name string
+		up   model.DNSUpstream
+		want int
+	}{
+		{"dot без явного порта → 853 (дефолт DoT, == EffPort)", model.DNSUpstream{Server: "192.0.2.53", Proto: model.DNSProtoDOT}, 853},
+		{"dot с явным портом → явный порт", model.DNSUpstream{Server: "192.0.2.53", Proto: model.DNSProtoDOT, Port: 5353}, 5353},
+		{"udp → 53 (порт декларации не матчится: dial всегда 53)", model.DNSUpstream{Server: "192.0.2.53", Proto: model.DNSProtoUDP, Port: 5353}, 53},
+		{"doh → 0 (порт-ноги реестра 2/3 форму не видят)", model.DNSUpstream{Server: "https://192.0.2.53/dns-query", Proto: model.DNSProtoDOH}, 0},
+	}
+	for _, c := range cases {
+		if got := stateLoadPort(c.up); got != c.want {
+			t.Fatalf("%s: stateLoadPort = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestDNSHealth_StartLine_DualDigit — contains-пин старт-строки (design F3):
+// формат «N в декларации, M в работе» пинен — операторские grep'ы по
+// старт-строке стабильны, расхождение цифр = сработавший state-load гвард
+// (смена формата молча ломает grep'ы по старой форме «(N апстримов,» —
+// CHANGELOG hotfix4 называет смену). Фикстура TEST-NET-only + ndmcFn-заглушка
+// "" (remediation no-op): фоновый первый раунд run() не бьёт ни в живой
+// роутер, ни в интернет; монитор остановлен до выхода из теста.
+func TestDNSHealth_StartLine_DualDigit(t *testing.T) {
+	logs := &logcap{}
+	cfg := &model.Config{
+		Host: testBridgeHost,
+		DNS:  model.DNS{Upstreams: []model.DNSUpstream{{Server: "192.0.2.53", Proto: model.DNSProtoDOT}}},
+	}
+	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), ndmcFn: func(string) string { return "" }, pinWarned: map[string]bool{}, ksKillWarned: map[string]bool{}}
+	d.dnsHealthStart(logs.add)
+	if d.dnsH == nil {
+		t.Fatal("монитор не стартовал при managed dns-секции")
+	}
+	defer d.dnsH.stop()
+	if c := logs.count("в декларации, "); c != 1 {
+		t.Fatalf("старт-строка потеряла dual-digit формат «N в декларации, M в работе» (совпадений %d): %v — операторские grep'ы по формату ломаются; меняй синхронно CHANGELOG/докс", c, logs.lines)
+	}
+}
