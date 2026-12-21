@@ -105,6 +105,10 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
 	// последний живой блок продолжает работать).
 	dnsUps := d.healthyDNSUpstreams()
+	// DNS-FAILOVER (dns_failover.go): смерть туннеля вешала LAN-резолв
+	// (detour-апстримы через мёртвый транспорт). ON — dns-блок из одного
+	// direct-апстрима (минуя туннель, замена не добавка); OFF — декларация.
+	dnsUps = d.dnsUpsForFailover(dnsUps, logger)
 	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
 	// (валидация в Config.Validate на старте демона; невалидный host здесь —
 	// fail-closed генерации: конфиг не пишется). Причина НЕ глотается: ветка

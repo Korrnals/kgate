@@ -187,6 +187,10 @@ type Daemon struct {
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
+	// dnsFO — DNS-FAILOVER монитор (dns_failover.go): смерть туннеля вешала
+	// LAN-резолв (detour-апстримы через мёртвый транспорт). nil = DNS не
+	// через туннель или секция не управляется — фейловер не заводится.
+	dnsFO *dnsFailoverMonitor
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1619,6 +1623,12 @@ func (d *Daemon) status() Status {
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
 // dns.upstreams пуста = unmanaged (легаси — честно, а не «healthy»).
 func (d *Daemon) dnsStatusField() string {
+	// DNS-FAILOVER ON: показания dns-health относятся к декларации на
+	// мёртвом транспорте — «dead» вводил бы в заблуждение; честный
+	// индикатор — фейловер («dns: dead» уходит).
+	if d.dnsFOStatusActive() {
+		return dnsFOStatusField
+	}
 	if d.dnsH == nil {
 		return "unmanaged"
 	}
@@ -1909,6 +1919,10 @@ func (d *Daemon) Run() error {
 	// флип-ререндер всегда сериализуется tickMu против живого reconciler-цикла
 	// (легаси tun-секции нет = не стартует, поведение байт-в-байт).
 	d.ruFailoverStart(logger)
+
+	// DNS-FAILOVER (dns_failover.go): та же дисциплина — старт после
+	// dnsHealthStart и движка; детур-DNS не заведён = не стартует.
+	d.dnsFailoverStart(logger)
 
 	interval := model.Dur(d.cfg.Daemon.Interval, 15*time.Second)
 	tick := time.NewTicker(interval)
