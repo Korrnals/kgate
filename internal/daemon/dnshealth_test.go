@@ -830,14 +830,19 @@ func TestStateLoadPort_Table(t *testing.T) {
 // формат «N в декларации, M в работе» пинен — операторские grep'ы по
 // старт-строке стабильны, расхождение цифр = сработавший state-load гвард
 // (смена формата молча ломает grep'ы по старой форме «(N апстримов,» —
-// CHANGELOG hotfix4 называет смену). Фикстура TEST-NET-only + ndmcFn-заглушка
-// "" (remediation no-op): фоновый первый раунд run() не бьёт ни в живой
-// роутер, ни в интернет; монитор остановлен до выхода из теста.
+// CHANGELOG hotfix4 называет смену). Фикстура — яд-подпись реестра
+// (bare-IP 77.88.8.8:853 DoT, маркер yandex-dot-853-bare-ip) + ndmcFn-
+// заглушка "" (remediation no-op): гвард вычёркивает яд при state-load →
+// строка «1 в декларации, 0 в работе» — N≠M, и перестановка аргументов
+// Sprintf красит (свап дал бы «0 в декларации, 1 в работе»); при N==M
+// (прежняя TEST-NET фикстура) свап был бы байт-невидим. Проб ноль:
+// рабочий набор пуст — апстримы не dial'ятся вовсе, единственная проба —
+// ndnproxy 127.0.0.1 (loopback); монитор остановлен до выхода из теста.
 func TestDNSHealth_StartLine_DualDigit(t *testing.T) {
 	logs := &logcap{}
 	cfg := &model.Config{
 		Host: testBridgeHost,
-		DNS:  model.DNS{Upstreams: []model.DNSUpstream{{Server: "192.0.2.53", Proto: model.DNSProtoDOT}}},
+		DNS:  model.DNS{Upstreams: []model.DNSUpstream{{Server: "77.88.8.8", Port: 853, Proto: model.DNSProtoDOT}}},
 	}
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), ndmcFn: func(string) string { return "" }, pinWarned: map[string]bool{}, ksKillWarned: map[string]bool{}}
 	d.dnsHealthStart(logs.add)
@@ -847,5 +852,11 @@ func TestDNSHealth_StartLine_DualDigit(t *testing.T) {
 	defer d.dnsH.stop()
 	if c := logs.count("в декларации, "); c != 1 {
 		t.Fatalf("старт-строка потеряла dual-digit формат «N в декларации, M в работе» (совпадений %d): %v — операторские grep'ы по формату ломаются; меняй синхронно CHANGELOG/докс", c, logs.lines)
+	}
+	if c := logs.count("в работе, "); c != 1 {
+		t.Fatalf("старт-строка потеряла вторую цифру «M в работе» (совпадений %d): %v — grep'ы по рабочему набору ломаются; меняй синхронно CHANGELOG/докс", c, logs.lines)
+	}
+	if c := logs.count("1 в декларации, 0 в работе"); c != 1 {
+		t.Fatalf("старт-строка потеряла расхождение N≠M от state-load гвара (совпадений %d): %v — фикстура обязана давать «1 в декларации, 0 в работе» (яд-подпись 77.88.8.8:853 вычеркнута); иначе перестановка цифр неотличима от честной строки", c, logs.lines)
 	}
 }

@@ -343,7 +343,13 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 	// файлах запрещён — нейтральный счёт от квалификации не зависит, но
 	// каноническая форма policy.SanitizeDNSPoison — часть читаемости карты;
 	// появление алиаса красит осознанно.
-	aliasRe := regexp.MustCompile(`^[A-Za-z_.][A-Za-z0-9_.]*\s+"kgate/internal/policy"$`)
+	// Контракт ноги: канонический импорт проходит в обеих формах — одиночный
+	// `import "kgate/internal/policy"` и безымянный член группы
+	// `"kgate/internal/policy"`; алиас/dot/blank красит осознанно в любой
+	// позиции — и в группе, и в одиночной форме `import pol "kgate/internal/policy"`;
+	// хвостовой коммент строки (gofmt сохраняет трейлинг-комменты импортов)
+	// обходом не служит.
+	aliasRe := regexp.MustCompile(`^(?:import\s+)?([A-Za-z_.][A-Za-z0-9_.]*)\s+"kgate/internal/policy"(\s*//.*)?$`)
 	for rel := range wantSanitize {
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
@@ -351,7 +357,8 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 		}
 		for _, ln := range strings.Split(string(b), "\n") {
 			tl := strings.TrimSpace(ln)
-			if aliasRe.MatchString(tl) {
+			// "import" в слоте алиаса = каноническая одиночная форма — легальна
+			if m := aliasRe.FindStringSubmatch(tl); m != nil && m[1] != "import" {
 				t.Fatalf("алиас/dot-import пакета policy в %s (%q) — импорт обязан быть каноническим \"kgate/internal/policy\": квалифицированная форма policy.SanitizeDNSPoison — часть контракта карты; обнови пин осознанно", rel, tl)
 			}
 		}
