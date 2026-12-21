@@ -65,6 +65,12 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
 	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
 	cur = d.augmentRUExitOutbound(cur, logger)
+	// ВАЖНО (P2-блокер ревью): снапшот байтов живого файла — ДО аугментаций
+	// и пина ru-exit: «изменился ли рендер» сравнивается с ФАЙЛОМ, не с
+	// мутированной копией — иначе pin-only смена узла (route ru node beget)
+	// давала gen == curFile → SKIP → старый фронт в движке при успехе клиенту.
+	// Same class: вкл/выкл/смена DNS-BLOCKLIST.
+	curFile := cur
 	if d.cfg.Subscription.RUExit.Enabled {
 		d.ruPrevEnabled = true
 		pinned, pinErr := d.pinRUExitFront(cur, logger)
@@ -137,11 +143,6 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// соседи стоят на ksWarnOnce).
 	// DNS-BLOCKLIST: NXDOMAIN-правило в dns.rules (паттерн skel-аугментации,
 	// идемпотентно по контенту; OFF — чистка артефактов = снятие).
-	// ВАЖНО: байты живого файла снимаются ДО аугментации — «изменился ли
-	// рендер» сравнивается с ФАЙЛОМ, не с аугментированной копией (иначе
-	// смены/снятие блок-листа и пина ru-exit скипались бы молча: build
-	// байт-стабилен к аугментации, gen == cur₂ каждый тик).
-	curFile := cur
 	cur = d.augmentDNSBlocklist(cur, bl, logger)
 	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if gerr != nil {

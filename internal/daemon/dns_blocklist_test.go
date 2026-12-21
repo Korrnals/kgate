@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"kgate/internal/model"
+	"kgate/internal/ruexit"
 )
 
 // стартовые домены владельца (документированы в examples/kgate.yaml.example;
@@ -265,8 +266,23 @@ func TestDNSBlocklist_ValidateFailLoud(t *testing.T) {
 		t.Fatalf("содержимое есть — отвергнуто: %v", err)
 	}
 	c.DNS.Upstreams = nil
+	c.DNS.Blocklist.Domains = []string{"an.yandex.ru"}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "dns.upstreams") {
 		t.Fatalf("включён без dns.upstreams — не отвергнут: %v", err)
+	}
+	// форма токена: мусорный домен (пробелы/$/пустой) — fail-loud с подсказкой
+	for _, junk := range []string{"", "плохой домен", "$(touch /tmp/pwn)", "a b", "dom;ain"} {
+		c.DNS.Upstreams = []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoUDP}}
+		c.DNS.Blocklist.Domains = []string{"an.yandex.ru", junk}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "dns.blocklist[") {
+			t.Fatalf("мусорный домен %q не отвергнут: %v", junk, err)
+		}
+	}
+	// валидные формы проходят: plain, поддоменный "+.", многоуровневый с дефисом
+	c.DNS.Blocklist.Domains = []string{"an.yandex.ru", "+.yandexadexchange.net", "a-b.c.example"}
+	c.DNS.Upstreams = []model.DNSUpstream{{Server: "1.1.1.1", Proto: model.DNSProtoUDP}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("валидные формы отвергнуты: %v", err)
 	}
 }
 
@@ -295,5 +311,67 @@ func TestGoldenConfig_Blocklist_RealSingBoxCheck(t *testing.T) {
 	check := sh(shQuote(bin) + " check -c " + shQuote(path))
 	if strings.HasPrefix(check, "ERR(") {
 		t.Fatalf("blocklist-конфиг отвергнут sing-box check: %s", check)
+	}
+}
+
+// P2-блокер ревью: pin-only смена узла (route ru node beget) обязана доехать
+// до файла — снапшот curFile снят ДО пина, gen != curFile → apply. До фикса
+// снапшот стоял после пина: gen == curFile → SKIP → старый фронт в движке
+// при рапорте успеха клиенту.
+func TestTunTick_PinChange_LandsInFile(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := dir + "/config.json"
+	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, skel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubRuleSetDiskFixture(t)
+	cfg := &model.Config{}
+	cfg.Host = "192.168.1.1"
+	cfg.DNS.Upstreams = []model.DNSUpstream{
+		{Server: "9.9.9.9", Proto: model.DNSProtoUDP, Detour: model.DNSDetourTunnel},
+	}
+	cfg.Subscription.RUExit.Enabled = true
+	cfg.Subscription.RUExit.URI = "hysteria2://acct:not-a-secret@176.109.101.84:443/?sni=ru.example"
+	cfg.Subscription.RUExit.Node = ruexit.NodeCloud
+	d, logs, _ := tunTickDriverCfg(t, cfgFile, cfg)
+	d.dnsH = newDNSHealthMonitor(cfg, d.ndm, logs.add)
+	d.ruFrontProbe = func(f ruexit.Front) bool { return f.Name == ruexit.NodeCloud }
+
+	d.tunTick(logs.add)
+	ruExitServer := func() string {
+		b, err := os.ReadFile(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Outbounds []struct {
+				Tag    string `json:"tag"`
+				Server string `json:"server"`
+			} `json:"outbounds"`
+		}
+		if json.Unmarshal(b, &cfg) != nil {
+			t.Fatalf("живой конфиг не JSON: %s", b)
+		}
+		for _, ob := range cfg.Outbounds {
+			if ob.Tag == ruExitTag {
+				return ob.Server
+			}
+		}
+		t.Fatalf("outbound ru-exit не найден в применённом конфиге:\n%s", b)
+		return ""
+	}
+	if got := ruExitServer(); got != ruexit.CloudAddr {
+		t.Fatalf("первый пин: server %q, хочу %q", got, ruexit.CloudAddr)
+	}
+
+	// владелец меняет узел (осознанный выбор beget — проба не требуется)
+	d.cfg.Subscription.RUExit.Node = ruexit.NodeBeget
+	d.tunTick(logs.add)
+	if got := ruExitServer(); got != ruexit.BegetAddr {
+		t.Fatalf("посадка пина: server %q, хочу %q — pin-only смена не доехала до файла (SKIP-класс)", got, ruexit.BegetAddr)
 	}
 }
