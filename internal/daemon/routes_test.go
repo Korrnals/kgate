@@ -665,6 +665,7 @@ func TestRouteEngineRollbackScript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("шаблон: %v", err)
 	}
+	stubRuleSetDiskFixture(t) // shipped-шаблон несёт роутерные .srs — диск герметичен
 	tunCfg, err := buildTunSingBoxConfig(skel, []tunSegmentInput{{
 		Name: "Home", Iface: "Bridge0", CIDR4s: []string{"192.168.1.0/24"},
 		IPv6: model.IPv6Tunnel, Protocols: "all", Split: "geo", RU: "direct",
