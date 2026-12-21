@@ -92,13 +92,13 @@ var changelogHistoricalCites = map[string]string{
 	// ---- цикл v1.18.5: заморожены в [1.18.5], значения пересверены с диском
 	// на ветке release/v1.18.6 @ 92ecb6b при переводе в historical (все 7
 	// несут свои токены и на текущем дереве) ----
-	"main.go:912":        "цитата цикла v1.18.5 (frozen в [1.18.5]; командная поверхность kgate ru)",
-	"select.go:19":       "цитата цикла v1.18.5 (frozen в [1.18.5]; AccountMissing вербатим)",
-	"select.go:109":      "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectInterface)",
-	"select.go:137":      "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectNode)",
-	"select.go:185":      "цитата цикла v1.18.5 (frozen в [1.18.5]; NormalizeAccount)",
-	"ru_bind.go:65":      "цитата цикла v1.18.5 (frozen в [1.18.5]; prodDirectHealth)",
-	"ru_bind.go:206":     "цитата цикла v1.18.5 (frozen в [1.18.5]; ruTransitionOff)",
+	"main.go:912":    "цитата цикла v1.18.5 (frozen в [1.18.5]; командная поверхность kgate ru)",
+	"select.go:19":   "цитата цикла v1.18.5 (frozen в [1.18.5]; AccountMissing вербатим)",
+	"select.go:109":  "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectInterface)",
+	"select.go:137":  "цитата цикла v1.18.5 (frozen в [1.18.5]; SelectNode)",
+	"select.go:185":  "цитата цикла v1.18.5 (frozen в [1.18.5]; NormalizeAccount)",
+	"ru_bind.go:65":  "цитата цикла v1.18.5 (frozen в [1.18.5]; prodDirectHealth)",
+	"ru_bind.go:206": "цитата цикла v1.18.5 (frozen в [1.18.5]; ruTransitionOff)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
