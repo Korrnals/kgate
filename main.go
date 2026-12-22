@@ -203,13 +203,14 @@ func printPassthroughReport(res subscribe.PassthroughResult) {
 func configCmd() *cobra.Command {
 	cfg := &cobra.Command{
 		Use:   "config",
-		Short: "работа с yaml-конфигом (create/view/path/edit)",
+		Short: "работа с yaml-конфигом (create/view/path/edit/lint)",
 		Long: `Конфиг по дефолтному пути: ~/.kgate/kgate.yaml (переопределяется -c и $KGATE_CONFIG).
 
   kgate config create — создать конфиг из встроенного шаблона и открыть редактор
   kgate config view   — показать текущий конфиг
   kgate config path   — напечатать путь к конфигу
-  kgate config edit   — открыть конфиг в редакторе`,
+  kgate config edit   — открыть конфиг в редакторе
+  kgate config lint   — roundtrip-проверка рендера (потерянные/изменённые поля)`,
 	}
 	create := &cobra.Command{
 		Use:   "create",
@@ -278,10 +279,117 @@ func configCmd() *cobra.Command {
 			return runEditor(cfgPath)
 		},
 	}
-	for _, c := range []*cobra.Command{create, view, path, edit} {
+	// config lint — roundtrip-гарантия рендера (wishlist №3, тикет 68a885ef
+	// п.3): рендер дважды терял декларации молча (detour — DNS мимо туннеля;
+	// mtu — откат на 1500). lint исполняет прод-конвейер рендера офлайн и
+	// репортит каждое поле декларации, не доехавшее до конфига движка, и
+	// каждый лист скелета, потерянный rebuild-степами.
+	lintSkeletonPath := ""
+	lintJSON := false
+	lint := &cobra.Command{
+		Use:   "lint",
+		Short: "roundtrip-проверка рендера: yaml → конфиг движка, репорт потерянных/изменённых полей",
+		Long: `Roundtrip-гарантия рендера (класс молчаливых потерь detour/mtu).
+
+parse текущего yaml → тот же рендер, что у тика демона на роутере
+(блоклист-аугмент + генерация + dns-инвариант) → diff → репорт:
+  ПОТЕРЯНО — поле декларации не доехало до конфига движка (или лист
+             скелета снёс rebuild-степ);
+  ИЗМЕНЕНО — доехало, но со значением, отличным от декларации/скелета.
+
+Проверяются поля декларации, за которые отвечает рендер: tun.mtu,
+dns.upstreams[] (server/port/sni/spki/detour), dns.blocklist.domains;
+остальное — обход листьев скелета вне зон собственности рендера
+(outbounds, experimental, …). Матрица tun — синтетический lint-сегмент:
+политики устройств/сегментов требуют живой таблицы ndm и проверяются
+демоном на роутере.
+
+Скелет (вход рендера):
+  --skeleton <path>          — явный путь (напр. копия /opt/etc/sing-box/config.json);
+  иначе daemon.singbox_config с диска — на роутере это живой конфиг;
+  на ноутбуке скопируй живой конфиг: ssh router 'cat /opt/etc/sing-box/config.json' > /tmp/config.json.
+
+Код возврата 1 = есть находки (годится в CI/пре-деплой-проверку).`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			if err := c.Validate(); err != nil {
+				return fmt.Errorf("конфиг %s не прошёл валидацию — lint отклонён: %v", cfgPath, err)
+			}
+			skel, src, err := lintSkeletonBytes(c, lintSkeletonPath)
+			if err != nil {
+				return err
+			}
+			bridgeHost, bridgeErr := c.DNSBridgeHost()
+			if bridgeErr != nil {
+				bridgeHost = "" // fail-closed рендера скажет сам, если детур-режим требует мост
+			}
+			rep, err := daemon.LintRender(daemon.LintInput{
+				Skeleton:          skel,
+				Upstreams:         c.DNS.Upstreams,
+				MTU:               c.Tun.MTU,
+				BlocklistDomains:  c.DNS.Blocklist.Domains,
+				BlocklistDeclared: c.DNS.Blocklist.Declared(),
+				BridgeHost:        bridgeHost,
+			})
+			if err != nil {
+				return fmt.Errorf("config lint: %v", err)
+			}
+			rep.Skeleton = src
+			if lintJSON {
+				b, jerr := json.MarshalIndent(rep, "", "  ")
+				if jerr != nil {
+					return fmt.Errorf("config lint: json: %v", jerr)
+				}
+				fmt.Println(string(b))
+			} else {
+				fmt.Printf("скелет: %s\n%s\n", src, rep.Note)
+				fmt.Printf("проверено: деклараций %d, листьев скелета %d\n", rep.Checked, rep.Leaves)
+				if len(rep.Findings) == 0 {
+					fmt.Println("OK: потерь/изменений не найдено")
+				}
+				for _, f := range rep.Findings {
+					fmt.Printf("%s  %s\n    %s\n", lintKindLabel(f.Kind), f.Path, f.Detail)
+				}
+			}
+			if len(rep.Findings) > 0 {
+				return fmt.Errorf("config lint: %d находок (потеряно/изменено) — рендер не гарантирован", len(rep.Findings))
+			}
+			return nil
+		},
+	}
+	lint.Flags().StringVar(&lintSkeletonPath, "skeleton", "", "путь к config.json движка (скелет рендера; дефолт: daemon.singbox_config с диска)")
+	lint.Flags().BoolVar(&lintJSON, "json", false, "репорт в JSON (для скриптов/CI)")
+	for _, c := range []*cobra.Command{create, view, path, edit, lint} {
 		cfg.AddCommand(c)
 	}
 	return cfg
+}
+
+// lintSkeletonBytes — вход рендера lint: явный --skeleton, иначе путь
+// daemon.singbox_config с диска (на роутере это живой конфиг). На ноутбуке
+// файла нет — громкая подсказка вместо молчаливой подмены скелета.
+func lintSkeletonBytes(c *model.Config, flagPath string) ([]byte, string, error) {
+	path := flagPath
+	if path == "" {
+		path = c.Daemon.SingBoxConfig
+	}
+	if path == "" {
+		return nil, "", fmt.Errorf("скелет рендера не найден: ни --skeleton, ни daemon.singbox_config в конфиге — укажи путь к config.json движка")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("скелет %s не читается (%v) — на ноутбуке скопируй живой конфиг с роутера: ssh <router> 'cat /opt/etc/sing-box/config.json' > /tmp/config.json и передай --skeleton /tmp/config.json", path, err)
+	}
+	return b, path, nil
+}
+
+// lintKindLabel — человекочитаемая метка находки.
+func lintKindLabel(kind string) string {
+	if kind == "lost" {
+		return "ПОТЕРЯНО"
+	}
+	return "ИЗМЕНЕНО"
 }
 
 func policyCmd() *cobra.Command {

@@ -167,7 +167,13 @@ func dnsBLDomainPlural(n int) string {
 // скелета (см. шапку). cur без dns — секция создаётся. Отказ разбора —
 // fail-current: исходные байты + громкая строка.
 func (d *Daemon) augmentDNSBlocklist(cur []byte, domains []string, logger func(string)) []byte {
-	if len(domains) == 0 && !d.cfg.DNS.Blocklist.Declared() {
+	return augmentDNSBlocklistBytes(cur, domains, d.cfg.DNS.Blocklist.Declared(), logger)
+}
+
+// augmentDNSBlocklistBytes — ядро аугмента без демона (config lint, тикет
+// 68a885ef п.3: lint рендерит ТОТ ЖЕ конвейер, что тик демона, офлайн).
+func augmentDNSBlocklistBytes(cur []byte, domains []string, declared bool, logger func(string)) []byte {
+	if len(domains) == 0 && !declared {
 		return cur
 	}
 	var cfg map[string]any
