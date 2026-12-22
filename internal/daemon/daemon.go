@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -607,6 +608,13 @@ func (m *procManager) start(p *proc) error {
 	// (SysProcAttr.Rlimit is unavailable on arm64, and busybox ash chokes on the
 	// sh-wrap ulimit form.)
 	cmd := exec.Command(p.bin, p.args...)
+	// capacity (v1.18.8): GOMEMLIMIT движку — рендер limits.memory_mb в cmd.Env
+	// (sing-box — Go-процесс, своей конфиг-ручки memory-limit не имеет; env
+	// при спавне — продуктовый путь). off → nil → наследование env демона
+	// как прежде; on → явный ключ в хвосте os.Environ() (Go dedup: последний
+	// ключ выигрывает — лимит детерминирован независимо от того, как
+	// стартовал сам демон; internal/model/limits.go).
+	cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -1553,6 +1561,11 @@ type Status struct {
 	// нет). Режим re-деривится пробами (без файла). ТОЛЬКО в конце структуры
 	// (совместимость, как Failover выше).
 	RUMode string `json:"ru_mode"`
+	// MemoryLimit — capacity v1.18.8 (кнопка памяти): софт-лимит кучи НА
+	// ПРОЦЕСС из limits.memory_mb, «NMiB» или «off» (число или off —
+	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
+	// (совместимость, как RUMode выше).
+	MemoryLimit string `json:"memory_limit"`
 }
 
 func (d *Daemon) status() Status {
@@ -1604,23 +1617,24 @@ func (d *Daemon) status() Status {
 		killSwitch = "—" // секции нет в конфиге
 	}
 	return Status{
-		Version:    build.Version,
-		SingBox:    boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
-		Relay:      boolStr(d.relayAlive()),
-		FDLimit:    strings.TrimSpace(fd),
-		Proxy0:     d.proxyState(),
-		Stack:      map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
-		Pins:       strings.TrimSpace(pin),
-		DNSRules:   strings.TrimSpace(dns),
-		AAAA:       aaaaMode,
-		Mode:       d.clashState(),
-		Uptime:     strings.Fields(up)[0] + "s",
-		Debug:      "raw=" + strconv.Quote(debugRaw),
-		Tun:        tunState,
-		KillSwitch: killSwitch,
-		DNS:        d.dnsStatusField(),
-		Failover:   d.failoverStatusField(),
-		RUMode:     d.ruModeStatusField(),
+		Version:     build.Version,
+		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
+		Relay:       boolStr(d.relayAlive()),
+		FDLimit:     strings.TrimSpace(fd),
+		Proxy0:      d.proxyState(),
+		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
+		Pins:        strings.TrimSpace(pin),
+		DNSRules:    strings.TrimSpace(dns),
+		AAAA:        aaaaMode,
+		Mode:        d.clashState(),
+		Uptime:      strings.Fields(up)[0] + "s",
+		Debug:       "raw=" + strconv.Quote(debugRaw),
+		Tun:         tunState,
+		KillSwitch:  killSwitch,
+		DNS:         d.dnsStatusField(),
+		Failover:    d.failoverStatusField(),
+		RUMode:      d.ruModeStatusField(),
+		MemoryLimit: d.cfg.MemoryLimitField(),
 	}
 }
 
@@ -1815,6 +1829,16 @@ func (d *Daemon) Run() error {
 		if f != nil {
 			f.WriteString(line)
 		}
+	}
+
+	// capacity (v1.18.8): мягкий лимит кучи САМОГО демона — debug.SetMemoryLimit
+	// из limits.memory_mb. Это точка «демон стартует себя»: работает при любом
+	// старте `kgate serve` (S99, ручной запуск, Entware-обёртка без экспорта
+	// env), GOMEMLIMIT-переменная при этом не обязательна. 0 = off — вызова
+	// нет, поведение легаси (internal/model/limits.go).
+	if b := d.cfg.MemoryLimitBytes(); b > 0 {
+		debug.SetMemoryLimit(b)
+		logger(fmt.Sprintf("memory limit: %dMiB (debug.SetMemoryLimit; движку — GOMEMLIMIT в cmd.Env, limits.memory_mb)", d.cfg.Limits.MemoryMB))
 	}
 
 	// once at startup: clear foreign processes and take ownership of the stack

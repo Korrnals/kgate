@@ -138,6 +138,10 @@ type Config struct {
 		LogMaxMB        int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
 		LogTZ           string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
+
+	// Limits — ресурсы стека (кнопка памяти v1.18.8): семантика и точки
+	// приложения лимита — шапка internal/model/limits.go; 0 = off (обратимость).
+	Limits Limits `yaml:"limits"`
 }
 
 // Оси routing-матрицы и сопутствующие enum-значения (ADR-0002 п. 1–2, 14).
@@ -700,6 +704,12 @@ func (c *Config) Validate() error {
 		if net.ParseIP(strings.TrimSpace(r)) == nil {
 			return fmt.Errorf("subscription.bootstrap_dns[%d]: %q — не IP-адрес (ожидался голый IP, напр. 9.9.9.9)", i, r)
 		}
+	}
+	// limits.memory_mb (кнопка памяти v1.18.8): границы 128–512 MiB на классе
+	// 1ГБ-коробок; 0 = off. Валидация на старте — громкий отказ вместо тихого
+	// no-op (internal/model/limits.go).
+	if err := c.Limits.Validate(); err != nil {
+		return err
 	}
 	return nil
 }
