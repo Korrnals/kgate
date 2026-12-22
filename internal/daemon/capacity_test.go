@@ -141,6 +141,9 @@ func TestS99_CapacityEnvRender(t *testing.T) {
 		{"host: r\nlimits:\n  memory_mb: 0\n", "unset"},
 		{"host: r\n", "unset"},                                     // секции нет — легаси
 		{"host: r\nlimits:\n  memory_mb: \"256\"\n", "set:256MiB"}, // кавычки (setScalar-стиль)
+		// inline-коммент (P3-2 ревью 22.12): sed S99 не сматчит → S99-нога off;
+		// лимит ДОЛЖЕН выживать через daemon-ноги — ассерт ниже (model.Load).
+		{"host: r\nlimits:\n  memory_mb: 256 # x\n", "unset"},
 	}
 	for i, tc := range cases {
 		cfgFile := filepath.Join(dir, "c.yaml")
@@ -154,6 +157,19 @@ func TestS99_CapacityEnvRender(t *testing.T) {
 		if got := strings.TrimSpace(string(out)); got != tc.want {
 			t.Errorf("case %d (%q): рендер %q, want %q", i, tc.yaml, got, tc.want)
 		}
+	}
+	// inline-коммент: S99-нога off, daemon-ноги ON — model.Load парсит 256,
+	// SetMemoryLimit/cmd.Env применяют лимит независимо от S99-экспорта.
+	legacy := filepath.Join(dir, "inline.yaml")
+	if err := os.WriteFile(legacy, []byte("host: r\nlimits:\n  memory_mb: 256 # x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := model.Load(legacy)
+	if err != nil {
+		t.Fatalf("model.Load c inline-комментом: %v", err)
+	}
+	if cfg.Limits.MemoryMB != 256 || cfg.MemoryLimitField() != "256MiB" {
+		t.Fatalf("inline-коммент: daemon-нога потеряла лимит (%d/%q), want 256/256MiB", cfg.Limits.MemoryMB, cfg.MemoryLimitField())
 	}
 }
 
