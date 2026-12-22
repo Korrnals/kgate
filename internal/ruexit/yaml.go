@@ -129,10 +129,10 @@ func setInt(m *yaml.Node, key string, value int) {
 // subscription.ru_exit.exit_devices в локальном yaml. Прочие поля (включая
 // чужие секции) не трогаются; файл атомарно заменяется (tmp+rename), mode
 // 0600. Список нормализуется единым барьером model.ValidExitDeviceNames
-// ДО записи: писатель не кладёт в yaml то, что завалит загрузку/валидацию
-// демона (класс урока ef28ffc7 — продукт писателя обязан перевариваться
-// model.Load целиком, что ловит roundtrip-тест). Пустой список рендерит
-// явную пустую последовательность ([] = ru-exit-правила не рендерятся вовсе).
+// ДО записи (hostname-токен, без пустых записей и дублей). Честная граница
+// контракта: список без tun.segments писатель ЗАПИШЕТ — громкий отказ даст
+// Config.Validate на загрузке демона (P3-4 ревью); то, что ломает сам
+// model.Load (теги скаляров, ef28ffc7), писатель не производит — roundtrip.
 func SetExitDevices(path string, devices []string) error {
 	names, err := model.ValidExitDeviceNames(devices)
 	if err != nil {

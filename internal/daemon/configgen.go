@@ -903,7 +903,11 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 					continue // другой сегмент / гранула уже собрана в цикле devices
 				}
 				if seenIP[ed.host.IP] {
-					continue // два MAC на один IP: первое правило приоритетно
+					// два MAC на один IP (первое правило приоритетно) — но
+					// молчаливый пропуск opt-in запрещён: громкая строка с
+					// именем (P3-3 ревью слайса), как в пре-пасе
+					warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(ed.name)+": IP "+ed.host.IP+" занят другим MAC — ru-exit-гранула пропущена")
+					continue
 				}
 				seenIP[ed.host.IP] = true
 				addedMAC[normMAC(ed.host.MAC)] = true

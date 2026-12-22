@@ -1074,6 +1074,45 @@ func TestResolveTunSegments_ExitDevicesLoudWarns(t *testing.T) {
 	if !found {
 		t.Errorf("хочу громкую строку о неприменимости opt-in при ru=tunnel: %v", warns)
 	}
+
+	// P3-3: silent IP-shadowing — IP списочного устройства уже несёт чужую
+	// гранулу (два MAC на один IP, первое правило приоритетно): громкая
+	// строка с именем, гранулы у списочного устройства нет
+	shadow := `          interface: Bridge0
+             description: "Home"
+                  active: yes
+
+              hostname: "pc"
+                   mac: aa:bb:cc:dd:ee:01
+                    ip: 192.168.1.50
+                 policy: VPN
+                  active: yes
+
+              hostname: "clonelap"
+                   mac: aa:bb:cc:dd:ee:09
+                    ip: 192.168.1.50
+                 policy: VPN
+                  active: yes
+`
+	d = testTunDaemon(t, shadow, subnetRender) // pc-оверрайд собирает /32 первым
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.ExitDevices = []string{"clonelap"}
+	segs, warns, err = d.resolveTunSegments(policy.ParseHotspot(shadow))
+	if err != nil {
+		t.Fatalf("IP-shadowing не должен валить резолв: %v", err)
+	}
+	found = false
+	for _, w := range warns {
+		if strings.Contains(w, "clonelap") && strings.Contains(w, "занят другим MAC") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("хочу громкую строку о занятом IP списочного устройства: %v", warns)
+	}
+	if len(segs) != 1 || len(segs[0].Devices) != 1 || segs[0].Devices[0].MAC != "aa:bb:cc:dd:ee:01" {
+		t.Errorf("shadow-устройство не должно давать /32-гранулу: %+v", segs[0].Devices)
+	}
 }
 
 // Рендер матрицы: RUExit-гранула с валидированным тегом целятся в него

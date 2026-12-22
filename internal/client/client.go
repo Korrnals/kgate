@@ -373,6 +373,22 @@ func formatRU(b []byte) string {
 	if v, ok := m["iface"].(string); ok && v != "" {
 		lines = append(lines, "интерфейс: "+v)
 	}
+	// per-device RU-EXIT v1.18.8 (P3-1 ревью): список виден без чтения yaml.
+	// Пустой список ЛЕГАЛЕН (по умолчанию все устройства RU напрямую) —
+	// констатация, не аларм.
+	if devs, ok := m["exit_devices"].([]any); ok {
+		var names []string
+		for _, raw := range devs {
+			if n, ok := raw.(string); ok {
+				names = append(names, n)
+			}
+		}
+		if len(names) == 0 {
+			lines = append(lines, "ru-exit:    список устройств пуст — ru-exit-правил нет (по умолчанию все устройства RU напрямую)")
+		} else {
+			lines = append(lines, fmt.Sprintf("ru-exit:    %d устройств через российский узел: %s", len(names), strings.Join(names, ", ")))
+		}
+	}
 	if reject, _ := m["reject"].(bool); reject {
 		lines = append(lines, "прямой путь: мёртв — RU в reject (включите route ru auto|ru-node)")
 	}

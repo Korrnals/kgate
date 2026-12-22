@@ -257,6 +257,12 @@ func TestTunTick_OffLiveIface_BoundNotRUExit(t *testing.T) {
 	if v, _ := pub["iface"].(string); v != "ppp0" {
 		t.Fatalf("iface %q, хочу ppp0", v)
 	}
+	// P3-1: статус несёт exit_devices (пустой список легален — виден без
+	// чтения yaml, без аларма)
+	devs, ok := pub["exit_devices"].([]string)
+	if !ok || len(devs) != 0 {
+		t.Fatalf("exit_devices в статусе: %v, хочу пустой [] (списка нет)", pub["exit_devices"])
+	}
 }
 
 // Поле: deploy из локального конфига БЕЗ блока ru_exit перетёр включение.
@@ -361,6 +367,11 @@ func TestTunTick_ExitDevices_PerDeviceMatrix(t *testing.T) {
 	}
 	if devTarget != ruExitTag {
 		t.Fatalf("устройство pc из списка → %q, хочу %q", devTarget, ruExitTag)
+	}
+	// P3-1: статус несёт список (непустой — имена как в декларации)
+	pub := d.ruPublic(ruexit.Result{Mode: ruexit.ModeOn})
+	if devs, ok := pub["exit_devices"].([]string); !ok || len(devs) != 1 || devs[0] != "pc" {
+		t.Fatalf("статус потерял opt-in список: %v", pub["exit_devices"])
 	}
 	// сегментная гранула (покрывает VPN-устройства ВНЕ списка, напр. phone):
 	// RU напрямую через живой интерфейс
