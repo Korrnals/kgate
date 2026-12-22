@@ -76,10 +76,16 @@ const (
 // Приоритеты и таблицы kgate (ADR-0002 п. 5, «к п. 5»). Приоритеты НИЖЕ
 // ndm-mark 100–105 и выше main (32766); диапазон 7850/7900/8000 — эксклюзивная
 // собственность kgate: sweep снимает с этих приоритетов всё чужое/устаревшее.
+// 96/97 (v1.18.9, routes_exit.go) — НАД ndm-марками (живое поле 22.12: ndm
+// на 100/101/1150–1153; диапазон 1–99 пуст) — единственный способ провести
+// exit-устройство в tun-in мимо ndm-политики; тоже собственность kgate.
 const (
 	prefLAN   = 7850 // from S to S → main
 	prefTun   = 7900 // from S → 5401/5403
 	prefBlock = 8000 // from S → 5402/5404 (strict) | 16387 (backup)
+
+	prefExitLAN = 96 // exit-устройство: from IP/32 to subnet → main (LAN мимо tun)
+	prefExitTun = 97 // exit-устройство: from IP/32 → 5401 (tun-in, src сохраняется)
 
 	tblMain = "main"
 
@@ -93,7 +99,7 @@ const (
 )
 
 // ourPrefs — приоритеты, которые engine считает своими и свипает.
-var ourPrefs = map[int]bool{prefLAN: true, prefTun: true, prefBlock: true}
+var ourPrefs = map[int]bool{prefLAN: true, prefTun: true, prefBlock: true, prefExitLAN: true, prefExitTun: true}
 
 // routeFamily — семейство правил/маршрутов; v6 вербы несут флаг -6.
 type routeFamily int
@@ -196,10 +202,15 @@ type routeSegment struct {
 // реалы, тесты подменяют).
 type routeEngine struct {
 	cfg       *model.Config
-	transport routeTransport                        // живое состояние + мутации (kgate-017)
-	run       func(string) string                   // sh — только iptables-листинг downgrade-пути
-	hotspot   func() ([]routeSegment, error)        // сегмент → iface (прод: show ip hotspot)
-	watchFn   func(chan<- struct{}) (func(), error) // netlink NEWADDR/DELADDR (прод: netlinkWatch)
+	transport routeTransport                 // живое состояние + мутации (kgate-017)
+	run       func(string) string            // sh — только iptables-листинг downgrade-пути
+	hotspot   func() ([]routeSegment, error) // сегмент → iface (прод: show ip hotspot)
+	// hosts — host-таблица для exit-правил (v1.18.9, routes_exit.go): прод —
+	// тот же show ip hotspot; зовётся ТОЛЬКО при непустом списке exit_devices
+	// и включённом режиме (типичный ландшафт = ноль ndmc-вызовов). Тесты —
+	// фейки над policy.ParseHotspot.
+	hosts   func() (policy.Table, error)
+	watchFn func(chan<- struct{}) (func(), error) // netlink NEWADDR/DELADDR (прод: netlinkWatch)
 
 	warned    map[string]bool // log-once per состояние (паттерн pinWarned)
 	stopCh    chan struct{}
@@ -231,6 +242,16 @@ func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
 		transport: transportForEnv(),
 	}
 	e.hotspot = func() ([]routeSegment, error) { return hotspotSegments(ndm) }
+	// exit-правила (v1.18.9, routes_exit.go): та же ndmc-команда, отдельный
+	// парс — host-таблица нужна целиком (имя→IP/MAC/сегмент), а не только
+	// сегменты; зовётся лениво — только при непустом opt-in списке
+	e.hosts = func() (policy.Table, error) {
+		out := ndm(policy.ShowHotspotCmd)
+		if ndmExecFailed(out) {
+			return policy.Table{}, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
+		}
+		return policy.ParseHotspot(out), nil
+	}
 	return e
 }
 
@@ -490,6 +511,16 @@ func (e *routeEngine) plan(logger func(string)) (routePlan, error) {
 
 	var rules []routeRule
 	var resolved []string
+	// per-device RU-EXIT src-fix v1.18.9 (routes_exit.go): резолв opt-in
+	// списка один на план (пустой список/off — ноль работы); правила
+	// кладутся в цикле сегментов — только для сегментов с резолвнутыми
+	// подсетями (device в сегменте без подсетей правил не получит — громко
+	// и в другом месте: сегмент и так пропущен с warnOnce iface:).
+	exitHosts := e.exitDeviceHosts(logger)
+	exitBySeg := map[string][]exitDeviceHost{}
+	for _, h := range exitHosts {
+		exitBySeg[h.Segment] = append(exitBySeg[h.Segment], h)
+	}
 	for _, want := range e.cfg.Tun.Segments {
 		seg, ok := byName[want]
 		if !ok {
@@ -532,6 +563,18 @@ func (e *routeEngine) plan(logger func(string)) (routePlan, error) {
 				rules = append(rules, routeRule{famV6, prefTun, s, "", tblTunV6})
 			}
 			rules = append(rules, routeRule{famV6, prefBlock, s, "", blockV6})
+		}
+		// per-device RU-EXIT src-fix v1.18.9 (routes_exit.go): exit-устройства
+		// этого сегмента — пара 96/97 ВЫШЕ ndm-марок: VPN-политика перестаёт
+		// уводить трафик в релей (Proxy0→hev→mixed-in, src=127.0.0.1), tun-in
+		// видит реальный src, /32-гранулы матчатся. v4-хосты только
+		// (/32-форма v4-only); не-v4 — громкая строка, правил нет.
+		for _, h := range exitBySeg[want] {
+			if ip := net.ParseIP(h.IP); ip == nil || ip.To4() == nil {
+				logger("routes: exit-правила: устройство " + strconv.Quote(h.Name) + ": IP " + h.IP + " не v4 — /32-форма v4-only, правила не ставлю (громко, не молча)")
+				continue
+			}
+			rules = append(rules, exitRouteRules(h, v4)...)
 		}
 	}
 	// Таблицы — производные от правил: ставится только используемое; unused

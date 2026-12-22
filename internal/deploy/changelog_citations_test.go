@@ -68,7 +68,7 @@ var changelogCitePin = map[string]map[int]string{
 	},
 	"configgen.go": {
 		669: "if dev.RUExit {",                               // гео-ветка списочного устройства
-		777: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка
+		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (v1.18.9: пре-пас вынесен в resolveExitDeviceHosts, routes_exit.go)
 	},
 	"tun_apply.go": {
 		100: "d.applyRUDirect(logger, &cur, segs)", // RU-нога всех гранул в on-ветке
