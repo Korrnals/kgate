@@ -191,6 +191,10 @@ type Daemon struct {
 	// LAN-резолв (detour-апстримы через мёртвый транспорт). nil = DNS не
 	// через туннель или секция не управляется — фейловер не заводится.
 	dnsFO *dnsFailoverMonitor
+	// dnsBL — состояние громких строк/счётчика DNS-BLOCKLIST
+	// (dns_blocklist.go); в памяти, без файла. nil = тик ещё не был —
+	// ленивая инициализация в dnsBlocklistTick.
+	dnsBL *dnsBLState
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1623,16 +1627,28 @@ func (d *Daemon) status() Status {
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
 // dns.upstreams пуста = unmanaged (легаси — честно, а не «healthy»).
 func (d *Daemon) dnsStatusField() string {
+	// Совмещённая форма (MERGE-NOTE v1.18.8 п.2): суффикс blocklist=N
+	// добавляется ПОСЛЕ выбора базовой строки — failover-строка его
+	// НЕ съедает (ранний return до append'а — дефект auto-merge).
+	var field string
 	// DNS-FAILOVER ON: показания dns-health относятся к декларации на
 	// мёртвом транспорте — «dead» вводил бы в заблуждение; честный
 	// индикатор — фейловер («dns: dead» уходит).
 	if d.dnsFOStatusActive() {
-		return dnsFOStatusField
-	}
-	if d.dnsH == nil {
+		field = dnsFOStatusField
+	} else if d.dnsH == nil {
+		// nil-монитор = секция dns.upstreams пуста = unmanaged (легаси —
+		// честно, а не «healthy»); blocklist без upstream невозможен
+		// (fail-loud в Validate) — суффикс здесь не достижим по смыслу.
 		return "unmanaged"
+	} else {
+		field = d.dnsH.statusString()
 	}
-	return d.dnsH.statusString()
+	// DNS-BLOCKLIST счётчик: «blocklist=N» хвостом ПОСЛЕ базовой строки.
+	if n := d.dnsBlocklistCount(); n > 0 {
+		field += fmt.Sprintf(" blocklist=%d", n)
+	}
+	return field
 }
 
 // pinsISPRe — прежний grep -cE "/32 .*ISP" пробы pins: строки ISP-пинов в

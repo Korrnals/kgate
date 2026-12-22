@@ -829,6 +829,27 @@ type DNS struct {
 	AAAA      string            `yaml:"aaaa"`      // ""|allow|deny|auto (1.11.0 + ADR-0002 п. 4)
 	Upstreams []DNSUpstream     `yaml:"upstreams"` // kgate-015: управляемые апстримы ndnproxy
 	Health    DNSHealth         `yaml:"health"`    // kgate-015: параметры пробника
+	// Blocklist — опциональный блок-лист рекламных/трекер-доменов (v1.18.7,
+	// фича a9efe4be): резолв домена → NXDOMAIN (dns-правило predefined
+	// rcode 3 движка sing-box 1.14). Глобально (per-device — следующая
+	// итерация). См. DNSBlocklist.
+	Blocklist DNSBlocklist `yaml:"blocklist,omitempty"`
+}
+
+// DNSBlocklist — декларация блок-листа: Domains +/или File (include: по
+// одному домену на строку, `#` — комментарий, читается демоном на каждый
+// рендер — правка файла доезжает без рестарта). Enabled=false или пустой
+// блок — чистый рендер без списка.
+type DNSBlocklist struct {
+	Enabled bool     `yaml:"enabled,omitempty"`
+	Domains []string `yaml:"domains,omitempty"`
+	File    string   `yaml:"file,omitempty"`
+}
+
+// Declared — блок-лист задекларирован (есть хоть что-то, кроме выключенного
+// флага): используется валидацией и громкими строками.
+func (b DNSBlocklist) Declared() bool {
+	return b.Enabled || len(b.Domains) > 0 || strings.TrimSpace(b.File) != ""
 }
 
 // Оси proto DNS-апстримов (kgate-015). Отдельного tcp НЕТ: ndm не
@@ -1075,6 +1096,22 @@ func OrderedUpstreams(ups []DNSUpstream) []DNSUpstream {
 	return out
 }
 
+// dnsBlocklistTokenRE — допустимая форма домена блок-листа: буквы/цифры,
+// точки, дефисы, опциональный префикс "+." (поддомены, форма sing-box
+// domain_suffix). Всё прочее (пробелы, $, кавычки, ;) — fail-loud в
+// Validate и вычёркивание при рендере (include-файл может нести мусор —
+// там вычёркивание, не отказ всего рендера).
+var dnsBlocklistTokenRE = regexp.MustCompile(`^(\+\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+
+// dnsBlocklistTokenOK — форма домена блок-листа (lowercase уже на входе).
+func dnsBlocklistTokenOK(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	return dnsBlocklistTokenRE.MatchString(s)
+}
+
 // dnsFqdnRE — ndm-безопасная форма fqdn: только [a-z0-9.-], метки без
 // ведущего/хвостового дефиса, ровно по одной точке между метками (кавычки,
 // метасимволы и shell-токены отсечены самим charset'ом — тот же дух, что
@@ -1103,6 +1140,24 @@ func (d *DNS) Validate() error {
 	case "", "allow", "deny", "auto":
 	default:
 		return fmt.Errorf("dns.aaaa: %q — разрешены allow|deny|auto (deny = фильтр AAAA-ответов для LAN)", d.AAAA)
+	}
+	// DNS-BLOCKLIST (v1.18.7): структурные ошибки декларации — fail-loud на
+	// старте (включённый блок без содержимого и без dns.upstreams = kgate не
+	// владеет dns-блоком движка, правило некуда рендерить). Отсутствие
+	// include-файла на старте НЕ ошибка: файл может появиться позже — чтение
+	// идёт на каждый рендер, отказ читается громко (dns_blocklist.go).
+	if d.Blocklist.Enabled {
+		if len(d.Blocklist.Domains) == 0 && strings.TrimSpace(d.Blocklist.File) == "" {
+			return fmt.Errorf("dns.blocklist: включён, но ни доменов, ни include-файла не задано — перечислите домены или укажите файл (см. examples/kgate.yaml.example)")
+		}
+		if !d.Managed() {
+			return fmt.Errorf("dns.blocklist: требует dns.upstreams — kgate рендерит блок-лист только в свой dns-блок движка (легаси-режим без апстримов блок не носит)")
+		}
+	}
+	for _, dm := range d.Blocklist.Domains {
+		if !dnsBlocklistTokenOK(dm) {
+			return fmt.Errorf("dns.blocklist[%q]: не похоже на домен (разрешены буквы/цифры, точки, дефисы; опциональный префикс \"+.\" для поддоменов)", dm)
+		}
 	}
 	for fqdn, ip := range d.Hosts {
 		if !dnsFqdnRE.MatchString(fqdn) {

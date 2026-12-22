@@ -59,11 +59,11 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
-	// RU-FAILOVER v1.18.4 (ru_failover.go), две ноги против живого скелета:
-	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
-	// (машинерия полной цели; no-op байт-в-байт при пустой декларации/совпадении);
-	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
-	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
+	// P2-блокер: curFile — байты живого файла, снятые ДО аугментации и пина:
+	// «изменился ли рендер» сравнивается с ФАЙЛОМ, не с мутированной копией —
+	// иначе URI/pin-only смена узла (route ru node beget) скипала посадку
+	// нового фронта; Same class: вкл/выкл/смена DNS-BLOCKLIST.
+	curFile := cur
 	cur = d.augmentRUExitOutbound(cur, logger)
 	if d.cfg.Subscription.RUExit.Enabled {
 		d.ruPrevEnabled = true
@@ -110,6 +110,12 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// апстримов декларации владельца (поля сохраняются), синтетик — только
 	// при их отсутствии; OFF — декларация.
 	dnsUps = d.dnsUpsForFailover()
+	// DNS-BLOCKLIST (dns_blocklist.go): домены из декларации/include-файла,
+	// громкие строки применён/снят по факту состояния. Смена состояния —
+	// содержательное изменение: dns-only-дефер ниже её не гасит (владельческое
+	// намерение обязано доехать до движка этим же тиком).
+	bl := d.dnsBlocklistDomains(logger)
+	blChanged := d.dnsBlocklistTick(bl, logger)
 	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
 	// (валидация в Config.Validate на старте демона; невалидный host здесь —
 	// fail-closed генерации: конфиг не пишется). Причина НЕ глотается: ветка
@@ -134,6 +140,9 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// отказа — ndm снёс цепочки, трафик шёл мимо kill-switch). Шум — log-once
 	// per состояние (персистентная пропажа .srs не штормит строкой каждые ~15с;
 	// соседи стоят на ksWarnOnce).
+	// DNS-BLOCKLIST: NXDOMAIN-правило в dns.rules (паттерн skel-аугментации,
+	// идемпотентно по контенту; OFF — чистка артефактов = снятие).
+	cur = d.augmentDNSBlocklist(cur, bl, logger)
 	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
@@ -143,13 +152,13 @@ func (d *Daemon) tunTick(logger func(string)) {
 			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
 		d.ksClearWarnPrefix("genfail")
-		if !bytes.Equal(gen, cur) {
+		if !bytes.Equal(gen, curFile) {
 			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
 			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
 			// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
 			// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
 			genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
-			if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
+			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {
 				// дефер разрешён применением: dns-блок уезжает в составе полной
