@@ -83,6 +83,16 @@ type Config struct {
 			AccountRef string `yaml:"account_ref,omitempty"`
 			// Fronts — адреса фронтов без секретов. Секрет только в URI.
 			Fronts []RUExitFront `yaml:"fronts,omitempty"`
+			// ExitDevices — per-device RU-EXIT v1.18.8 (решение владельца,
+			// инцидент 2e7193f4): opt-in список ИМЁН устройств (hostname из
+			// ndm host-таблицы), чей RU-класс идёт через ru-exit. Пусто/нет
+			// поля = ru-exit-правила НЕ рендерятся вовсе: ВСЕ устройства —
+			// RU напрямую (провайдер), зарубежное VPN-политики — туннель как
+			// прежде. Устройство из списка обязано резолвиться в VPN-политику
+			// и IP (per-device матрица, resolveTunSegments) — нерезолвленное
+			// имя = громкая строка, не молчаливый пропуск. off перекрывает
+			// список: правил нет независимо от него.
+			ExitDevices []string `yaml:"exit_devices,omitempty"`
 		} `yaml:"ru_exit"`
 	} `yaml:"subscription"`
 
@@ -711,7 +721,48 @@ func (c *Config) Validate() error {
 	if err := c.Limits.Validate(); err != nil {
 		return err
 	}
+	// ru_exit.exit_devices (per-device RU-EXIT v1.18.8): структурные барьеры
+	// opt-in списка (единая нормализация с писателем ruexit.SetExitDevices).
+	// Резолв имени в VPN-политику и IP — РАНТАЙМ-нога (host-таблица ndm живёт
+	// только на роутере): нерезолвленное имя = громкая строка тика с именем,
+	// не молчаливый пропуск (resolveTunSegments).
+	names, err := ValidExitDeviceNames(c.Subscription.RUExit.ExitDevices)
+	if err != nil {
+		return err
+	}
+	// поверхность рендера: ru-exit-правила существуют только в tun-режиме —
+	// список без tun.segments был бы мёртвой декларацией с МОЛЧАЛИВЫМ
+	// неприменением (тип не доезжает до resolveTunSegments), а тот класс
+	// запрещён (громкая ошибка загрузки вместо тишины)
+	if len(names) > 0 && len(c.Tun.Segments) == 0 {
+		return fmt.Errorf("subscription.ru_exit.exit_devices: список задан, но tun.segments пуст — ru-exit-правила рендерятся только в tun-режиме, поверхности нет")
+	}
 	return nil
+}
+
+// ValidExitDeviceNames — структурная нормализация opt-in списка
+// exit_devices (trim, hostname-токен — единый барьер ValidEntryToken с
+// tun.entry_failover: charset без шелл-метасимволов; в шелл имя не
+// встраивается, но мусор/пробелы ловим на границе, а не на тике — без
+// пустых записей и дублей). Вызывают Config.Validate и писатель
+// ruexit.SetExitDevices: писатель не кладёт в yaml то, что завалит
+// загрузку/валидацию демона (класс урока ef28ffc7 — файл писателя обязан
+// перевариваться целиком).
+func ValidExitDeviceNames(devices []string) ([]string, error) {
+	out := make([]string, 0, len(devices))
+	seen := map[string]bool{}
+	for i, d := range devices {
+		name := strings.TrimSpace(d)
+		if !ValidEntryToken(name) {
+			return nil, fmt.Errorf("subscription.ru_exit.exit_devices[%d]: %q — не имя устройства (hostname-токен: буквы/цифры/./-, 1..253, без пустых записей)", i, d)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("subscription.ru_exit.exit_devices[%d]: устройство %q указано дважды — списку нужна одна запись", i, name)
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
 }
 
 // Дефолты автообновления подписки (ратифицированы TL, дизайн-спека 19.12):

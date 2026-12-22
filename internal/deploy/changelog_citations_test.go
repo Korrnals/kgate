@@ -49,14 +49,29 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.8 (capacity: кнопка памяти limits.memory_mb; каждый пин
-	// проверен на диске feat/capacity-memlimit-v1188) ----
+	// ---- цикл v1.18.8 (DNS-пара цитат не несёт; capacity + ru-exit per-device;
+	// каждый пин проверен на диске своей ветки; позиции перепинены по гейту
+	// на композиции) ----
 	"limits.go": {
 		35: "MemoryLimitMinMB = 128", // границы валидации limits.memory_mb (128–512)
 	},
 	"daemon.go": {
-		609:  "cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())", // GOMEMLIMIT движку при спавне
-		1814: "debug.SetMemoryLimit(b)",                      // лимит себе при любом старте serve
+		617:  "cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())", // GOMEMLIMIT движку при спавне
+		1840: "debug.SetMemoryLimit(b)",                      // лимит себе при любом старте serve
+	},
+	"config.go": {
+		95:  `ExitDevices []string`,       // декларация opt-in списка
+		751: "func ValidExitDeviceNames(", // единый барьер имён списка
+	},
+	"yaml.go": {
+		136: "func SetExitDevices(", // писатель списка (!!str-гигиена)
+	},
+	"configgen.go": {
+		669: "if dev.RUExit {",                               // гео-ветка списочного устройства
+		777: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка
+	},
+	"tun_apply.go": {
+		100: "d.applyRUDirect(logger, &cur, segs)", // RU-нога всех гранул в on-ветке
 	},
 }
 

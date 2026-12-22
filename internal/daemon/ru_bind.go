@@ -480,12 +480,26 @@ func (d *Daemon) ruPublic(res ruexit.Result) map[string]any {
 		})
 	}
 	return map[string]any{
-		"mode":        res.Mode,
-		"node":        res.Node,
-		"address":     res.Address,
-		"account":     res.Account,
-		"note":        res.Note,
-		"iface":       d.currentRUIface(),
+		"mode":    res.Mode,
+		"node":    res.Node,
+		"address": res.Address,
+		"account": res.Account,
+		"note":    res.Note,
+		"iface":   d.currentRUIface(),
+		// exit_devices — per-device RU-EXIT v1.18.8: opt-in список поверхностью
+		// статуса (P3-1 ревью слайса). Пустой список ЛЕГАЛЕН (по умолчанию все
+		// устройства RU напрямую) — без аларма, но виден оператору без чтения
+		// yaml; nil отдаётся как [] (JSON null не рендерится клиентом как список).
+		"exit_devices": func() []string {
+			if d.cfg == nil {
+				return []string{}
+			}
+			devs := d.cfg.Subscription.RUExit.ExitDevices
+			if len(devs) == 0 {
+				return []string{}
+			}
+			return devs
+		}(),
 		"account_ref": resAccountRef(d),
 		"fronts":      fronts,
 		// reject=true: off-режим, живого интерфейса нет — RU-правила в reject

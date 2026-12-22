@@ -20,9 +20,9 @@ follows [Semantic Versioning](https://semver.org/).
   (internal/model/limits.go:35); 0 / секция отсутствует = байт-в-байт
   легаси — лимит не применяется вовсе. Точки приложения (одно значение
   `memory_mb`): демон применяет лимит себе при ЛЮБОМ старте `kgate serve`
-  (debug.SetMemoryLimit, internal/daemon/daemon.go:1814 — работает и без
+  (debug.SetMemoryLimit, internal/daemon/daemon.go:1840 — работает и без
   S99), sing-box получает `GOMEMLIMIT` в env при спавне движка
-  (internal/daemon/daemon.go:609 — своей конфиг-ручки memory-limit у
+  (internal/daemon/daemon.go:617 — своей конфиг-ручки memory-limit у
   sing-box 1.14 нет, env при спавне — продуктовый путь), S99kgate
   дополнительно экспортирует `GOMEMLIMIT` перед стартом демона (разбор
   `limits.memory_mb` из yaml тем же sed-стилем, что host/dns_filter_listen
@@ -30,6 +30,33 @@ follows [Semantic Versioning](https://semver.org/).
   `memory_limit` («256MiB» или «off»; новое поле в конце Status-JSON —
   совместимость клиентов). Рекомендации для 1ГБ-коробки и follow-up
   (GOGC-тюнинг, буферы sing-box) — раздел Capacity в docs/admin/operations.md.
+
+- **RU-exit per-device (opt-in по устройствам, v1.18.8)**: RU-выход cloud.ru
+  рендерится ТОЛЬКО для устройств, явно перечисленных в
+  `subscription.ru_exit.exit_devices` (имена из `show ip hotspot`;
+  декларация internal/model/config.go:95, единый барьер имён
+  ValidExitDeviceNames internal/model/config.go:751, писатель
+  SetExitDevices internal/ruexit/yaml.go:136 с roundtrip-гейтом через
+  model.Load). По умолчанию ВСЕ устройства — RU-трафик напрямую
+  (провайдер): пустой/отсутствующий список = ru-exit-правила не рендерятся
+  вовсе; зарубежное VPN-политики — туннель как прежде; `ru off` перекрывает
+  список. Резолв списка — через существующую per-device матрицу
+  (resolveTunSegments internal/daemon/configgen.go:777: имя → host-таблица
+  → VPN-политика → IP; нерезолвленное имя/не-VPN политика/сегмент вне
+  tun.segments/неприменимые оси = громкая строка с именем, не молчаливый
+  пропуск); гео-ветка /32-гранулы списочного устройства целятся в
+  валидированный тег ru-exit (internal/daemon/configgen.go:669), сегментная
+  нога всех прочих гранул — direct-ru (привязка к живому интерфейсу) или
+  громкий reject при мёртвом прямом пути (on-ветка тика
+  internal/daemon/tun_apply.go:100). Причины смены LAN-wide формы
+  («правила 8/9»: source 192.168.1.0/24 + RU → ru-exit — весь RU-трафик
+  сегмента выходил с датацентрового IP cloud.ru): антифрод-пейволл OTT-подписок
+  при валидной учётке (инцидент 22.12, TV Station Pro 55). Отказ выбора
+  фронта бьёт только списочные устройства; монитор RU-FAILOVER, аугментация
+  outbound и семантика `ru on/off/node` сохранены. Диагностика и матрица
+  егресса — docs/admin/operations.md; структурные барьеры списка
+  (hostname-токен, без пустых записей и дублей, поверхность tun.segments) —
+  Config.Validate.
 
 ## [1.18.6] - 2026-12-21
 

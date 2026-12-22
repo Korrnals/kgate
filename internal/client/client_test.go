@@ -32,3 +32,22 @@ func TestApiAssertOK_OKPassthrough(t *testing.T) {
 		t.Fatalf("body = %q", string(b))
 	}
 }
+
+// per-device RU-EXIT v1.18.8 (P3-1 ревью): статус несёт opt-in список —
+// непустой рендерится с числом и именами, пустой — видимой констатацией
+// без аларма (легальное состояние по умолчанию).
+func TestFormatRU_ExitDevices(t *testing.T) {
+	nonEmpty := formatRU([]byte(`{"mode":"on","exit_devices":["abyss","phone"]}`))
+	if !strings.Contains(nonEmpty, "2 устройств") || !strings.Contains(nonEmpty, "abyss, phone") {
+		t.Fatalf("непустой список не отрендерился: %s", nonEmpty)
+	}
+	empty := formatRU([]byte(`{"mode":"on","exit_devices":[]}`))
+	if !strings.Contains(empty, "список устройств пуст") || !strings.Contains(empty, "все устройства RU напрямую") {
+		t.Fatalf("пустой список не виден в статусе: %s", empty)
+	}
+	// поле нет (легаси-демон) — строка не появляется вовсе
+	legacy := formatRU([]byte(`{"mode":"off"}`))
+	if strings.Contains(legacy, "ru-exit:") {
+		t.Fatalf("легаси-ответ не должен рендерить строку списка: %s", legacy)
+	}
+}

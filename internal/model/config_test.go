@@ -500,6 +500,12 @@ func TestStrictSchemaErrors(t *testing.T) {
 		{"shell in entry token", "tun:\n  entry_failover:\n    - \"a$(reboot).x\"\n", "validate", "не IP/hostname-токен"},
 		{"colon in entry token", "tun:\n  entry_failover:\n    - \"1.2.3.4:4443\"\n", "validate", "не IP/hostname-токен"},
 		{"dup entry", "tun:\n  entry_failover:\n    - 1.2.3.4\n    - 1.2.3.4\n", "validate", "дважды"},
+		// ru_exit.exit_devices (per-device RU-EXIT v1.18.8): hostname-токен,
+		// без пустых записей и дублей; без tun.segments — мёртвая декларация
+		{"shell in exit device", "tun:\n  segments:\n    - Home\nsubscription:\n  ru_exit:\n    exit_devices:\n      - \"a$(reboot)\"\n", "validate", "не имя устройства"},
+		{"empty exit device", "tun:\n  segments:\n    - Home\nsubscription:\n  ru_exit:\n    exit_devices:\n      - \"\"\n", "validate", "не имя устройства"},
+		{"dup exit device", "tun:\n  segments:\n    - Home\nsubscription:\n  ru_exit:\n    exit_devices:\n      - pc\n      - pc\n", "validate", "дважды"},
+		{"exit devices without tun", "subscription:\n  ru_exit:\n    exit_devices:\n      - pc\n", "validate", "поверхности нет"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -918,6 +924,54 @@ func TestTunEntryFailover_Absent_IsOffAndOmitted(t *testing.T) {
 	}
 	if strings.Contains(string(b), "entry_failover") {
 		t.Fatalf("fillDefaults пишет в entry_failover — байт-в-байт совместимость сломана: %s", b)
+	}
+}
+
+// ---- subscription.ru_exit.exit_devices (per-device RU-EXIT v1.18.8) ----
+
+// Opt-in список имён: разбирается, валидируется, порядок сохраняется,
+// round-trip через marshal возвращает поле. Пустой/отсутствующий список —
+// легаси-форма (байт-в-байт совместимость с v1.18.7).
+func TestRUExitDevices_Declaration(t *testing.T) {
+	body := "tun:\n  segments:\n    - Home\nsubscription:\n  ru_exit:\n    enabled: true\n    exit_devices:\n      - abyss\n      - My-Host1.example\n"
+	path := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("декларация с exit_devices должна разбираться: %v", err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("валидный список отвергнут: %v", err)
+	}
+	want := []string{"abyss", "My-Host1.example"}
+	if len(c.Subscription.RUExit.ExitDevices) != 2 ||
+		c.Subscription.RUExit.ExitDevices[0] != want[0] || c.Subscription.RUExit.ExitDevices[1] != want[1] {
+		t.Fatalf("порядок opt-in списка потерян: %v", c.Subscription.RUExit.ExitDevices)
+	}
+	// round-trip: marshal возвращает то же поле
+	b, err := yaml.Marshal(&c.Subscription.RUExit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "exit_devices:") {
+		t.Fatalf("marshal потерял exit_devices: %s", b)
+	}
+	// отсутствие поля = легаси-форма: пустой слайс, omitempty не рендерит
+	c2, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c2.Subscription.RUExit.ExitDevices) != 0 {
+		t.Fatalf("легаси-конфиг обязан иметь пустой ExitDevices, получено %v", c2.Subscription.RUExit.ExitDevices)
+	}
+	b2, err := yaml.Marshal(&c2.Subscription.RUExit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b2), "exit_devices") {
+		t.Fatalf("omitempty нарушен — пустой список рендерит exit_devices: %s", b2)
 	}
 }
 
