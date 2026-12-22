@@ -525,25 +525,50 @@ Read-only диагностика: показывает, что реально в
 				r.DNSUpstreams() // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
 			}
 			if only("services") {
+				// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
+				// VPN-устройства переживают рестарт на direct. Идемпотентно;
+				// без VPN-привязок — no-op; dry-run печатает план.
+				r.RideThroughOpen()
 				r.Services()
 			}
+			// DEPLOY-АВТОГЕЙТ (v1.18.9 б2, wishlist №2 68a885ef): финальный вердикт
+			// ЛЮБОГО недря-деплоя — proxy0 up + egress жив, ОДИН автотоггл-ретрай,
+			// иначе громкий FAIL (прецедент 23.12 21:48Z: rc=0 при Proxy0 down).
+			// Окно ride-through закрывается при ЛЮБОМ исходе гейта — деплой не
+			// меняет policy-стейт молча; крах CLI посреди окна закрывает тик демона.
+			waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+			probe := func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      egress: %v\n", err)
+					return false
+				}
+				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+				return true
+			}
+			gateErr := r.PostDeployGate(waitUp, probe)
+			r.RideThroughClose()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
 				os.Exit(1)
 			}
-			if !dryRun && onlyStage == "all" {
-				fmt.Println("=== ждём демона и подъём туннеля (до 90с) ===")
-				if client.WaitProxyUp(c, 90*time.Second) {
-					fmt.Println("=== туннель поднят — верифицируем ===")
-					time.Sleep(3 * time.Second)
-					client.Status(c)
-					client.Verify(c)
+			if gateErr != nil {
+				// наследник wave-1 MINOR-4: недоказанный туннель невидим для скриптов
+				// быть не должен — гейт всегда оканчивается вердиктом и rc != 0
+				var gf *deploy.DeployGateFailure
+				if errors.As(gateErr, &gf) {
+					fmt.Println("=== DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН ===")
+					fmt.Println(gateErr.Error())
 				} else {
-					// wave-1 review MINOR-4: таймаут невидим для скриптов —
-					// стек установлен, но туннель не подтверждён → ненулевой exit
-					fmt.Println("туннель не поднялся за 90с — стек установлен, НО туннель НЕ подтверждён; диагностика: kgate verify, kgate logs")
-					os.Exit(1)
+					fmt.Println("deploy завершён с ошибкой автогейта:", gateErr)
 				}
+				os.Exit(1)
+			}
+			if !dryRun && onlyStage == "all" {
+				fmt.Println("=== туннель подтверждён автогейтом — финальная верификация ===")
+				time.Sleep(3 * time.Second)
+				client.Status(c)
+				client.Verify(c)
 			}
 			return nil
 		},

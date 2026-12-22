@@ -2042,6 +2042,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		logger("supervisor: " + l)
 	}
 	d.flapSelfHeal(logger)
+	d.rideThroughTick(logger) // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up)
 	d.syncServerPin(logger)
 	if d.proxyUnavailable() {
 		d.fallbackApply(logger) // DHCP-смены IP устройств — пересборка цепочки
@@ -2212,6 +2213,17 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			http.Error(w, fmt.Sprintf("запись intent (%s) не удалась: %v — toggle НЕ выполнен (off-switch не удержится)", d.intentFile(), err), http.StatusInternalServerError)
 			return
 		}
+		// RIDE-THROUGH (v1.18.9 б1): окно открывается ДО опускания интерфейса —
+		// VPN-устройства переживают выключение/рестарт на direct. Ошибка окна
+		// НЕ блокирует toggle (окно — оптимизация отказоустойчивости). Если
+		// сам toggle вниз отклонит ndm (Proxy0 останется up) — открытые зря
+		// привязки вернёт rideThroughTick за один тик (Proxy0 up → close).
+		if in.State == "off" {
+			rtLog := func(s string) { fmt.Println("kgate: " + s) }
+			if err := d.rideThroughOpen(rtLog); err != nil {
+				fmt.Printf("kgate: ride-through НЕ ОТКРЫТ (%v) — toggle продолжается (VPN-устройства в окне останутся без пути)\n", err)
+			}
+		}
 		out := d.toggle(verb)
 		d.markSelfToggle()
 		if ndmcFailed(out) {
@@ -2219,6 +2231,14 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			// must surface the ndmc rejection, not fake success (wave-1 C4)
 			http.Error(w, "ndmc отклонил toggle: "+strings.TrimSpace(out), http.StatusInternalServerError)
 			return
+		}
+		// RIDE-THROUGH: туннель поднялся — захваченные привязки возвращаются
+		// сразу; при провале (ndmc-клин) файл остаётся, тик повторит.
+		if in.State == "on" {
+			rtLog := func(s string) { fmt.Println("kgate: " + s) }
+			if err := d.rideThroughClose(rtLog); err != nil {
+				fmt.Printf("kgate: ride-through закрытие не завершено (%v) — тик повторит при Proxy0 up\n", err)
+			}
 		}
 		// keep the sc view/dashboard switch truthful for on-toggles
 		time.Sleep(1 * time.Second)
