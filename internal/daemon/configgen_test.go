@@ -940,6 +940,179 @@ func TestResolveTunSegments_FailClosed(t *testing.T) {
 	}
 }
 
+// ---- per-device RU-EXIT v1.18.8: резолв exit_devices (шов resolveTunSegments) ----
+
+// Список по именам: устройство БЕЗ записи в policies.devices получает /32-
+// гранулу с effective-осями; устройство с оверрайдом и в списке — одну
+// гранулу (нет дубля /32); off не ставит маркер (правил нет независимо
+// от списка).
+func TestResolveTunSegments_ExitDevices(t *testing.T) {
+	// exit: "phone" (записи в policies.devices нет) при on
+	d := testTunDaemon(t, hotspotRender, subnetRender)
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.ExitDevices = []string{"phone"}
+	segs, warns, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("резолв: %v", err)
+	}
+	if len(warns) != 0 {
+		t.Errorf("валидный список не должен шуметь: %v", warns)
+	}
+	var phone, pc *tunDeviceInput
+	for i := range segs[0].Devices {
+		switch segs[0].Devices[i].MAC {
+		case "aa:bb:cc:dd:ee:02":
+			phone = &segs[0].Devices[i]
+		case "aa:bb:cc:dd:ee:01":
+			pc = &segs[0].Devices[i]
+		}
+	}
+	if phone == nil {
+		t.Fatalf("списочное устройство без записи в policies.devices не получило /32: %+v", segs[0].Devices)
+	}
+	if phone.IP != "192.168.1.51" || !phone.RUExit {
+		t.Errorf("phone: %+v, хочу IP 192.168.1.51 и маркер RUExit", phone)
+	}
+	if phone.Split != model.SplitGeo || phone.RU != model.RUDirect || phone.Protocols != model.ProtocolsTCP {
+		t.Errorf("effective-оси списочного устройства: %+v, хочу tcp/geo/direct (сегмент)", phone)
+	}
+	if pc == nil || pc.RUExit {
+		t.Errorf("устройство вне списка: %+v — маркера RUExit быть не должно", pc)
+	}
+
+	// то же при off: маркера нет; списочное устройство БЕЗ оверрайдов гранулы
+	// не получает вовсе (сегментная гранула покрывает)
+	d.cfg.Subscription.RUExit.Enabled = false
+	segs, _, err = d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("резолв (off): %v", err)
+	}
+	for _, dev := range segs[0].Devices {
+		if dev.RUExit {
+			t.Errorf("off перекрывает список: маркер RUExit на %+v", dev)
+		}
+		if dev.MAC == "aa:bb:cc:dd:ee:02" {
+			t.Errorf("off: списочное устройство без оверрайдов не должно получать /32: %+v", dev)
+		}
+	}
+
+	// устройство И с оверрайдом, И в списке — ровно одна /32-гранула
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Policies.Devices = append(d.cfg.Policies.Devices,
+		model.DevicePolicy{MAC: "aa:bb:cc:dd:ee:02", Policy: policy.PolicyVPN, Protocols: model.ProtocolsUDP})
+	segs, _, err = d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("резолв: %v", err)
+	}
+	n := 0
+	for _, dev := range segs[0].Devices {
+		if dev.MAC == "aa:bb:cc:dd:ee:02" {
+			n++
+			if !dev.RUExit || dev.Protocols != model.ProtocolsUDP {
+				t.Errorf("списочное устройство с оверрайдом: %+v, хочу RUExit + udp", dev)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("дубль /32-гранулы списочного устройства: %d", n)
+	}
+}
+
+// Громкие строки вместо молчаливого пропуска: фантомное имя, не-VPN
+// политика списка, имя в сегменте вне tun.segments, opt-in при оси
+// ru=tunnel/split=off. Резолв не валится (offline — транзиент).
+func TestResolveTunSegments_ExitDevicesLoudWarns(t *testing.T) {
+	d := testTunDaemon(t, hotspotRender, subnetRender)
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.ExitDevices = []string{"ghost", "phone"}
+	segs, warns, err := d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("нерезолвленное имя не должно валить резолв: %v", err)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "ghost") || !strings.Contains(warns[0], "не резолвится в host-таблицу/IP") {
+		t.Errorf("хочу громкую строку с именем фантома: %v", warns)
+	}
+	if len(segs) != 1 || len(segs[0].Devices) != 2 {
+		t.Errorf("рендер при фантомном имени должен собираться (pc-оверрайд + phone из списка): %+v", segs)
+	}
+
+	// устройство списка с явной NO-VPN политикой: громкая строка, гранулы нет
+	d = testTunDaemon(t, hotspotRender, subnetRender)
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.ExitDevices = []string{"phone"}
+	d.cfg.Policies.Devices = append(d.cfg.Policies.Devices,
+		model.DevicePolicy{MAC: "aa:bb:cc:dd:ee:02", Policy: policy.PolicyNoVPN})
+	_, warns, err = d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("NO-VPN устройство списка не должно валить резолв: %v", err)
+	}
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w, "phone") && strings.Contains(w, "NO-VPN") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("хочу громкую строку о не-VPN политике списочного устройства: %v", warns)
+	}
+
+	// opt-in при оси ru=tunnel (оверарайд владельца): opt-in неприменим по
+	// форме гранулы — громко, не молча
+	d = testTunDaemon(t, hotspotRender, subnetRender) // pc имеет RU: tunnel оверрайд
+	d.cfg.Subscription.RUExit.Enabled = true
+	d.cfg.Subscription.RUExit.ExitDevices = []string{"pc"}
+	_, warns, err = d.resolveTunSegments(policy.ParseHotspot(hotspotRender))
+	if err != nil {
+		t.Fatalf("ru=tunnel устройство списка не должно валить резолв: %v", err)
+	}
+	found = false
+	for _, w := range warns {
+		if strings.Contains(w, "ru=tunnel") && strings.Contains(w, "не рендерится") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("хочу громкую строку о неприменимости opt-in при ru=tunnel: %v", warns)
+	}
+}
+
+// Рендер матрицы: RUExit-гранула с валидированным тегом целятся в него
+// (ru-exit), без тега — громкий reject (fail-closed, не молча direct);
+// не-списочные гранулы сегментную ногу не теряют.
+func TestTunMatrixRules_ExitDevicesGranule(t *testing.T) {
+	seg := baseSeg()
+	seg.Devices = []tunDeviceInput{
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.0.2.10", Protocols: model.ProtocolsAll, Split: model.SplitGeo, RU: model.RUDirect, RUExit: true},
+	}
+	seg.ExitDevicesTag = ruExitTag
+	out, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация: %v", err)
+	}
+	v := unmarshalGen(t, out)
+	dev := rulesWithSource(v, "192.0.2.10/32")
+	if len(dev) == 0 {
+		t.Fatalf("RUExit-гранула не найдена: %+v", v.Route.Rules)
+	}
+	for _, r := range dev {
+		if len(r.RuleSet) > 0 && r.Outbound != ruExitTag {
+			t.Fatalf("RUExit-гранула: geo-ветка → %q, хочу %q", r.Outbound, ruExitTag)
+		}
+	}
+	// без тега: маркер есть, outbound недоступен — reject (не молча direct)
+	seg.ExitDevicesTag = ""
+	out, err = buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{seg}, tunMTU)
+	if err != nil {
+		t.Fatalf("генерация без тега: %v", err)
+	}
+	v = unmarshalGen(t, out)
+	for _, r := range rulesWithSource(v, "192.0.2.10/32") {
+		if len(r.RuleSet) > 0 && r.Action != "reject" {
+			t.Fatalf("RUExit-гранула без тега: geo-ветка → outbound %q, хочу action:reject (fail-closed)", r.Outbound)
+		}
+	}
+}
+
 func TestReadIfaceSubnets_Parse(t *testing.T) {
 	// единый источник подсетей (каскад P2): все v4-CIDR + глобальные v6,
 	// link-local отсеян, host-форма → сетевая

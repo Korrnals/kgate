@@ -49,17 +49,21 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.6 (deploy ru_exit survive + semver Compare; каждый пин
-	// проверен на диске release/v1.18.6 @ 92ecb6b) ----
-	"main.go": {
-		490: `Use:     "deploy",`, // CLI деплоя с ноутбука
-		876: `Use:   "update",`,   // CLI самообновления (потребитель Compare)
+	// ---- цикл v1.18.8 (ru-exit per-device; каждый пин проверен на диске
+	// feat/ru-exit-per-device-v1188) ----
+	"config.go": {
+		95:  `ExitDevices []string`,       // декларация opt-in списка
+		741: "func ValidExitDeviceNames(", // единый барьер имён списка
 	},
-	"deploy.go": {
-		512: "rc.MergeRUExitFrom(cur)", // до-мердж ru_exit из роутерного yaml
+	"yaml.go": {
+		136: "func SetExitDevices(", // писатель списка (!!str-гигиена)
 	},
-	"update.go": {
-		124: "func Compare(", // semver prerelease-порядок
+	"configgen.go": {
+		669: "if dev.RUExit {",                               // гео-ветка списочного устройства
+		777: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка
+	},
+	"tun_apply.go": {
+		95: "d.applyRUDirect(logger, &cur, segs)", // RU-нога всех гранул в on-ветке
 	},
 }
 
@@ -69,6 +73,12 @@ var changelogCitePin = map[string]map[int]string{
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.6: заморожены в [1.18.6], значения пересверены с диском
+	// при переводе в historical (все несут свои токены и на текущем дереве) ----
+	"main.go:490":   "цитата цикла v1.18.6 (frozen в [1.18.6]; CLI деплоя, потребитель Compare)",
+	"main.go:876":   "цитата цикла v1.18.6 (frozen в [1.18.6]; CLI самообновления, потребитель Compare)",
+	"deploy.go:512": "цитата цикла v1.18.6 (frozen в [1.18.6]; до-мердж ru_exit из роутерного yaml)",
+	"update.go:124": "цитата цикла v1.18.6 (frozen в [1.18.6]; semver prerelease-порядок Compare)",
 	// ---- цикл v1.18.3: заморожены в [1.18.3], значения сверены с диском
 	// на ветке release/v1.18.4 @ aaff288 при переводе в historical ----
 	"main.go:171":           "цитата цикла v1.18.3 (frozen в [1.18.3]; printPassthroughReport)",

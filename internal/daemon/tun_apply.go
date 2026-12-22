@@ -59,30 +59,43 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
-	// RU-FAILOVER v1.18.4 (ru_failover.go), две ноги против живого скелета:
+	// RU-FAILOVER v1.18.4 (ru_failover.go) + per-device RU-EXIT v1.18.8
+	// (решение владельца, инцидент 2e7193f4):
 	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
 	// (машинерия полной цели; no-op байт-в-байт при пустой декларации/совпадении);
-	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
-	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
+	// (2) цель флипа — per-device: RU-класс ВСЕХ гранул несёт сегментную ногу
+	// direct-ru (провайдер, привязка к живому интерфейсу; мёртв — громкий
+	// reject), а opt-in список exit_devices перекрывает её на ru-exit ТОЛЬКО
+	// у перечисленных устройств (/32-гранулы, валидация тега против живого
+	// скелета ruFlipTagFor — несуществующий тег = check отверг бы конфиг).
+	// Прежний LAN-wide продюсер (RUFailoverTag=ru-exit на все сегменты,
+	// «правила 8/9» source 192.168.1.0/24) заменён: датацентровый RU-егресс
+	// cloud.ru по умолчанию для всего LAN = антифрод-пейволл OTT-подписок
+	// при валидной учётке. RUFailoverTag остаётся формой рендера гранулы
+	// (тесты/будущие цели), продюсера в тике больше нет.
+	// Пустой список = ноль ru-exit-правил при любом режиме (on ≡ off по
+	// поверхности правил, outbound рендерится как раньше).
 	cur = d.augmentRUExitOutbound(cur, logger)
 	if d.cfg.Subscription.RUExit.Enabled {
 		d.ruPrevEnabled = true
 		pinned, pinErr := d.pinRUExitFront(cur, logger)
+		exitTag := ""
 		if pinErr != nil {
-			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — не ухожу на sub-proxy/NL")
-			for i := range segs {
-				segs[i].RUDirectTag = ruDirectReject
-			}
+			// отказ выбора фронта бьёт только списочные устройства (их
+			// гранулы — reject ниже: ExitDevicesTag не ставится); RU-нога
+			// остальных — direct-ru/провайдер, от здоровья ru-exit не зависит
+			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — устройства exit_devices в reject, не ухожу на sub-proxy/NL")
 		} else {
 			cur = pinned
-			if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
-				for i := range segs {
-					segs[i].RUFailoverTag = ruTag
-				}
-			} else {
-				for i := range segs {
-					segs[i].RUDirectTag = ruDirectReject
-				}
+			exitTag = d.ruFlipTagFor(cur, logger)
+		}
+		// RU-нога всех гранул — direct-ru (провайдер) или reject, когда живого
+		// интерфейса нет (громкая строка в applyRUDirect): матрица владельца
+		// «по умолчанию ВСЕ устройства — RU напрямую».
+		d.applyRUDirect(logger, &cur, segs)
+		if exitTag != "" {
+			for i := range segs {
+				segs[i].ExitDevicesTag = exitTag
 			}
 		}
 	} else {
