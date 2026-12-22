@@ -108,6 +108,13 @@ type tunDeviceInput struct {
 	Protocols string // all|tcp|udp
 	Split     string // geo|off
 	RU        string // direct|tunnel
+	// RUExit — per-device RU-EXIT v1.18.8 (решение владельца, инцидент
+	// 2e7193f4): устройство из opt-in списка subscription.ru_exit.exit_devices,
+	// разрешённое в VPN-политику и IP, при ВКЛЮЧЁННОМ режиме (off = правил
+	// нет независимо от списка). Гео-ветка /32-гранулы целятся в
+	// ExitDevicesTag сегмента вместо сегментной ноги; тега нет (outbound
+	// ru-exit недоступен) — гранула в reject (fail-closed, не молча direct).
+	RUExit bool
 }
 
 // tunSegmentInput — сегмент tun-матрицы с резолвнутыми подсетями. Подсети —
@@ -128,7 +135,13 @@ type tunSegmentInput struct {
 	// из эпизода монитора (валидирован против живого скелета). Устройства
 	// наследуют тег сегмента (флип глобален).
 	RUFailoverTag, RUDirectTag string // RUDirectTag: direct-ru | reject; пусто = legacy direct
-	Devices                    []tunDeviceInput
+	// ExitDevicesTag — per-device RU-EXIT v1.18.8 (tun_apply, on-ветка):
+	// цель гео-ветки устройств с RUExit=true (валидированный тег ru-exit
+	// против живого скелета, ruFlipTagFor; "" = ru-exit-ноги нет — RUExit-
+	// гранулы в reject, fail-closed). Ставится тиком на ВСЕ сегменты —
+	// свойство режима, не сегмента.
+	ExitDevicesTag string
+	Devices        []tunDeviceInput
 }
 
 // buildTunSingBoxConfig строит конфиг tun-режима из скелета. skel — текущий
@@ -647,7 +660,20 @@ func tunMatrixRules(segs []tunSegmentInput, tunnelTag string) []map[string]any {
 	}
 	for _, seg := range sortSegments(segs) {
 		for _, dev := range sortDevices(seg.Devices) {
-			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag, seg.RUFailoverTag, seg.RUDirectTag)...)
+			// per-device RU-EXIT v1.18.8: устройство из opt-in списка
+			// перекрывает сегментную RU-ногу на ExitDevicesTag (валидация
+			// тега — тик, ruFlipTagFor); маркер есть, а тега нет (on, но
+			// outbound ru-exit недоступен) — reject, fail-closed (не молча
+			// direct: владелец объявил устройству RU-выход через cloud.ru).
+			fo, dr := seg.RUFailoverTag, seg.RUDirectTag
+			if dev.RUExit {
+				if seg.ExitDevicesTag != "" {
+					fo = seg.ExitDevicesTag
+				} else {
+					fo, dr = "", ruDirectReject
+				}
+			}
+			rules = append(rules, tunGranuleRules([]string{dev.IP + "/32"}, dev.Protocols, dev.Split, dev.RU, tunnelTag, fo, dr)...)
 		}
 	}
 	for _, seg := range sortSegments(segs) {
@@ -739,6 +765,64 @@ func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag, ru
 func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []string, error) {
 	var segs []tunSegmentInput
 	var warns []string
+	// ---- per-device RU-EXIT v1.18.8: резолв opt-in списка exit_devices ----
+	// Имя (hostname из ndm host-таблицы) → host → политика. Не резолвится в
+	// host-таблицу/IP или политика не VPN — ГРОМКАЯ строка с именем, тик не
+	// валится (offline/аренда ушла — транзиент, гранула соберётся при
+	// появлении; опечатка шумит на каждом тике): молчаливый пропуск класса
+	// «владелец думает, что устройство на ru-exit, а оно не на нём» запрещён
+	// (решение владельца, инцидент 2e7193f4). Список не пуст, а режим off —
+	// резолв и warns идут как есть (гигиена декларации), маркер RUExit
+	// гранулы не получает: off = правил нет независимо от списка.
+	ruExitOn := d.cfg.Subscription.RUExit.Enabled
+	type exitDevice struct {
+		name string // имя из декларации — токен владельца для громких строк
+		host policy.Host
+	}
+	var exitResolved []exitDevice // порядок декларации (детерминизм warns)
+	exitMAC := map[string]bool{}  // MAC → в списке (первая запись решает)
+	for _, devName := range d.cfg.Subscription.RUExit.ExitDevices {
+		h := hostByName(tbl, devName)
+		if h == nil || h.IP == "" || net.ParseIP(h.IP) == nil {
+			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" не резолвится в host-таблицу/IP — ru-exit-гранула не рендерится (offline/аренда ушла/опечатка; громкая строка вместо молчаливого пропуска)")
+			continue
+		}
+		pol := exitDevicePolicy(d.cfg.Policies, h.MAC, h.Segment)
+		if pol != policy.PolicyVPN {
+			shown := pol
+			if shown == "" {
+				shown = "не задана"
+			}
+			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" — политика "+strconv.Quote(shown)+", ru-exit рендерится только для VPN-устройств (громкая строка вместо молчаливого пропуска)")
+			continue
+		}
+		inTun := false
+		for _, sn := range d.cfg.Tun.Segments {
+			if sn == h.Segment {
+				inTun = true
+				break
+			}
+		}
+		if !inTun {
+			// host живёт в сегменте вне tun.segments: гранулы не будет НИГДЕ
+			// (сегмент не маршрутизируется туннелем) — opt-in остался бы
+			// неприменённым молча
+			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" живёт в сегменте "+strconv.Quote(h.Segment)+" вне tun.segments — ru-exit-гранулы не будет")
+			continue
+		}
+		// effective-оси без гео-ветки (оверарайды владельца): opt-in
+		// неприменим по форме гранулы — громко, не молча
+		if sp := d.cfg.Policies.EffectiveSplit(h.MAC, h.Segment); sp == model.SplitOff {
+			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+": ось split=off — гео-ветки у /32-гранулы нет, ru-exit для устройства не рендерится")
+		} else if ru := d.cfg.Policies.EffectiveRU(h.MAC, h.Segment); ru == model.RUTunnel {
+			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+": ось ru=tunnel — RU-класс идёт в туннель по оверрайду владельца, ru-exit для устройства не рендерится")
+		}
+		if exitMAC[normMAC(h.MAC)] {
+			continue // два имени на один host (алиасы ndm) — первая запись решает
+		}
+		exitMAC[normMAC(h.MAC)] = true
+		exitResolved = append(exitResolved, exitDevice{name: devName, host: *h})
+	}
 	for _, name := range d.cfg.Tun.Segments {
 		sp, ok := d.cfg.Policies.SegmentBindings[name]
 		if !ok {
@@ -772,8 +856,10 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 			RU:        axisOr(sp.RU, model.RUDirect),
 		}
 		seenIP := map[string]bool{}
+		addedMAC := map[string]bool{}
 		for _, dev := range d.cfg.Policies.Devices {
-			if dev.Protocols == "" && dev.Split == "" && dev.RU == "" {
+			isExit := exitMAC[normMAC(dev.MAC)]
+			if !isExit && dev.Protocols == "" && dev.Split == "" && dev.RU == "" {
 				continue // без оверрайда узел покрыт сегментной гранулой
 			}
 			if dev.Policy == policy.PolicyNoVPN || dev.Policy == policy.PolicyNone {
@@ -781,6 +867,12 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 			}
 			h := hostByMAC(tbl, dev.MAC)
 			if h == nil || h.IP == "" || net.ParseIP(h.IP) == nil {
+				if isExit {
+					// устройству из списка нужен /32, а MAC не резолвится:
+					// громкая строка уже есть от пре-паса (имя → host) — здесь
+					// только продолжаем, гранулу соберёт exit-хвост по имени
+					continue
+				}
 				warns = append(warns, "tun: устройство "+dev.MAC+" не резолвится в IP (offline/аренда ушла) — /32-оверрайд соберётся при появлении в host-таблице")
 				continue
 			}
@@ -791,13 +883,43 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 				continue // два MAC на один IP: первое правило приоритетно
 			}
 			seenIP[h.IP] = true
+			addedMAC[normMAC(h.MAC)] = true
 			s.Devices = append(s.Devices, tunDeviceInput{
 				MAC:       h.MAC,
 				IP:        h.IP,
 				Protocols: d.cfg.Policies.EffectiveProtocols(dev.MAC, name),
 				Split:     d.cfg.Policies.EffectiveSplit(dev.MAC, name),
 				RU:        d.cfg.Policies.EffectiveRU(dev.MAC, name),
+				RUExit:    isExit && ruExitOn,
 			})
+		}
+		// exit_devices: устройства списка БЕЗ записи в policies.devices (или с
+		// пропущенной гранулой) — /32-гранула даже без оверрайдов осей (оси —
+		// Effective*); устройство в сегменте вне tun.segments гранулы не
+		// получает нигде (громкая строка по имени — в пре-пасе).
+		if ruExitOn {
+			for _, ed := range exitResolved {
+				if ed.host.Segment != name || addedMAC[normMAC(ed.host.MAC)] {
+					continue // другой сегмент / гранула уже собрана в цикле devices
+				}
+				if seenIP[ed.host.IP] {
+					// два MAC на один IP (первое правило приоритетно) — но
+					// молчаливый пропуск opt-in запрещён: громкая строка с
+					// именем (P3-3 ревью слайса), как в пре-пасе
+					warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(ed.name)+": IP "+ed.host.IP+" занят другим MAC — ru-exit-гранула пропущена")
+					continue
+				}
+				seenIP[ed.host.IP] = true
+				addedMAC[normMAC(ed.host.MAC)] = true
+				s.Devices = append(s.Devices, tunDeviceInput{
+					MAC:       ed.host.MAC,
+					IP:        ed.host.IP,
+					Protocols: d.cfg.Policies.EffectiveProtocols(ed.host.MAC, name),
+					Split:     d.cfg.Policies.EffectiveSplit(ed.host.MAC, name),
+					RU:        d.cfg.Policies.EffectiveRU(ed.host.MAC, name),
+					RUExit:    true,
+				})
+			}
 		}
 		segs = append(segs, s)
 	}
@@ -891,6 +1013,40 @@ func hostByMAC(tbl policy.Table, mac string) *policy.Host {
 		}
 	}
 	return nil
+}
+
+// hostByName — host по hostname (case-insensitive, как hostByMAC): per-device
+// RU-EXIT v1.18.8 адресует устройства ИМЕНАМИ из opt-in списка
+// subscription.ru_exit.exit_devices (имя — токен владельца; MAC-формы список
+// не принимает — машинный идентификатор, а не имя). nil = имени нет.
+func hostByName(tbl policy.Table, name string) *policy.Host {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for i := range tbl.Hosts {
+		if strings.ToLower(strings.TrimSpace(tbl.Hosts[i].Hostname)) == name {
+			return &tbl.Hosts[i]
+		}
+	}
+	return nil
+}
+
+// normMAC — идентичность MAC в картах резолва (как в deploy-стадии и
+// model.deviceByMAC: strings.ToLower(strings.TrimSpace)).
+func normMAC(mac string) string { return strings.ToLower(strings.TrimSpace(mac)) }
+
+// exitDevicePolicy — политика устройства из opt-in списка (config truth, как
+// во всей матрице): явная привязка policies.devices по MAC сильнее, иначе
+// политика сегмента, где host живёт (пустая = не определена — вызывающий
+// отказывается громко, дефолтной догадки нет).
+func exitDevicePolicy(p model.Policies, mac, segment string) string {
+	for i := range p.Devices {
+		if normMAC(p.Devices[i].MAC) == normMAC(mac) {
+			return p.Devices[i].Policy
+		}
+	}
+	if sp, ok := p.SegmentBindings[segment]; ok {
+		return sp.Policy
+	}
+	return ""
 }
 
 // sortSegments/sortDevices — детерминированный порядок гранул (имя сегмента /

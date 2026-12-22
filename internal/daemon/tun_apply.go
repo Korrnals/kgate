@@ -59,30 +59,48 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
 		return
 	}
-	// RU-FAILOVER v1.18.4 (ru_failover.go), две ноги против живого скелета:
+	// RU-FAILOVER v1.18.4 (ru_failover.go) + per-device RU-EXIT v1.18.8
+	// (решение владельца, инцидент 2e7193f4):
 	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
 	// (машинерия полной цели; no-op байт-в-байт при пустой декларации/совпадении);
-	// (2) цель флипа на сегментах — preference эпизода монитора, валидированная
-	// против outbounds скелета (несуществующий тег = check отверг бы конфиг).
+	// (2) цель флипа — per-device: RU-класс ВСЕХ гранул несёт сегментную ногу
+	// direct-ru (провайдер, привязка к живому интерфейсу; мёртв — громкий
+	// reject), а opt-in список exit_devices перекрывает её на ru-exit ТОЛЬКО
+	// у перечисленных устройств (/32-гранулы, валидация тега против живого
+	// скелета ruFlipTagFor — несуществующий тег = check отверг бы конфиг).
+	// Прежний LAN-wide продюсер (RUFailoverTag=ru-exit на все сегменты,
+	// «правила 8/9» source 192.168.1.0/24) заменён: датацентровый RU-егресс
+	// cloud.ru по умолчанию для всего LAN = антифрод-пейволл OTT-подписок
+	// при валидной учётке. RUFailoverTag остаётся формой рендера гранулы
+	// (тесты/будущие цели), продюсера в тике больше нет.
+	// Пустой список = ноль ru-exit-правил при любом режиме (on ≡ off по
+	// поверхности правил, outbound рендерится как раньше).
+	// P2-блокер: curFile — байты живого файла, снятые ДО аугментации и пина:
+	// «изменился ли рендер» сравнивается с ФАЙЛОМ, не с мутированной копией —
+	// иначе URI/pin-only смена узла (route ru node beget) скипала посадку
+	// нового фронта; Same class: вкл/выкл/смена DNS-BLOCKLIST.
+	curFile := cur
 	cur = d.augmentRUExitOutbound(cur, logger)
 	if d.cfg.Subscription.RUExit.Enabled {
 		d.ruPrevEnabled = true
 		pinned, pinErr := d.pinRUExitFront(cur, logger)
+		exitTag := ""
 		if pinErr != nil {
-			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — не ухожу на sub-proxy/NL")
-			for i := range segs {
-				segs[i].RUDirectTag = ruDirectReject
-			}
+			// отказ выбора фронта бьёт только списочные устройства (их
+			// гранулы — reject ниже: ExitDevicesTag не ставится); RU-нога
+			// остальных — direct-ru/провайдер, от здоровья ru-exit не зависит
+			d.ksWarnOnce(logger, "ru-exit:noselect", "RU-EXIT: FAIL-LOUD: "+pinErr.Error()+" — устройства exit_devices в reject, не ухожу на sub-proxy/NL")
 		} else {
 			cur = pinned
-			if ruTag := d.ruFlipTagFor(cur, logger); ruTag != "" {
-				for i := range segs {
-					segs[i].RUFailoverTag = ruTag
-				}
-			} else {
-				for i := range segs {
-					segs[i].RUDirectTag = ruDirectReject
-				}
+			exitTag = d.ruFlipTagFor(cur, logger)
+		}
+		// RU-нога всех гранул — direct-ru (провайдер) или reject, когда живого
+		// интерфейса нет (громкая строка в applyRUDirect): матрица владельца
+		// «по умолчанию ВСЕ устройства — RU напрямую».
+		d.applyRUDirect(logger, &cur, segs)
+		if exitTag != "" {
+			for i := range segs {
+				segs[i].ExitDevicesTag = exitTag
 			}
 		}
 	} else {
@@ -105,6 +123,17 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// или проб ещё не было) → nil → dns-секция скелета не тронута (fail-current:
 	// последний живой блок продолжает работать).
 	dnsUps := d.healthyDNSUpstreams()
+	// DNS-FAILOVER (dns_failover.go): смерть туннеля вешала LAN-резолв
+	// (detour-апстримы через мёртвый транспорт). ON — dns-блок из direct-
+	// апстримов декларации владельца (поля сохраняются), синтетик — только
+	// при их отсутствии; OFF — декларация.
+	dnsUps = d.dnsUpsForFailover()
+	// DNS-BLOCKLIST (dns_blocklist.go): домены из декларации/include-файла,
+	// громкие строки применён/снят по факту состояния. Смена состояния —
+	// содержательное изменение: dns-only-дефер ниже её не гасит (владельческое
+	// намерение обязано доехать до движка этим же тиком).
+	bl := d.dnsBlocklistDomains(logger)
+	blChanged := d.dnsBlocklistTick(bl, logger)
 	// адрес моста ndnproxy→dns-in: один источник истины — host декларации
 	// (валидация в Config.Validate на старте демона; невалидный host здесь —
 	// fail-closed генерации: конфиг не пишется). Причина НЕ глотается: ветка
@@ -129,6 +158,9 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// отказа — ndm снёс цепочки, трафик шёл мимо kill-switch). Шум — log-once
 	// per состояние (персистентная пропажа .srs не штормит строкой каждые ~15с;
 	// соседи стоят на ksWarnOnce).
+	// DNS-BLOCKLIST: NXDOMAIN-правило в dns.rules (паттерн skel-аугментации,
+	// идемпотентно по контенту; OFF — чистка артефактов = снятие).
+	cur = d.augmentDNSBlocklist(cur, bl, logger)
 	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
@@ -138,13 +170,13 @@ func (d *Daemon) tunTick(logger func(string)) {
 			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
 		d.ksClearWarnPrefix("genfail")
-		if !bytes.Equal(gen, cur) {
+		if !bytes.Equal(gen, curFile) {
 			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
 			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
 			// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
 			// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
 			genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
-			if berr == nil && tunDnsOnlyDiff(gen, genBase, cur) {
+			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {
 				// дефер разрешён применением: dns-блок уезжает в составе полной

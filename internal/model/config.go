@@ -83,6 +83,16 @@ type Config struct {
 			AccountRef string `yaml:"account_ref,omitempty"`
 			// Fronts — адреса фронтов без секретов. Секрет только в URI.
 			Fronts []RUExitFront `yaml:"fronts,omitempty"`
+			// ExitDevices — per-device RU-EXIT v1.18.8 (решение владельца,
+			// инцидент 2e7193f4): opt-in список ИМЁН устройств (hostname из
+			// ndm host-таблицы), чей RU-класс идёт через ru-exit. Пусто/нет
+			// поля = ru-exit-правила НЕ рендерятся вовсе: ВСЕ устройства —
+			// RU напрямую (провайдер), зарубежное VPN-политики — туннель как
+			// прежде. Устройство из списка обязано резолвиться в VPN-политику
+			// и IP (per-device матрица, resolveTunSegments) — нерезолвленное
+			// имя = громкая строка, не молчаливый пропуск. off перекрывает
+			// список: правил нет независимо от него.
+			ExitDevices []string `yaml:"exit_devices,omitempty"`
 		} `yaml:"ru_exit"`
 	} `yaml:"subscription"`
 
@@ -138,6 +148,10 @@ type Config struct {
 		LogMaxMB        int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
 		LogTZ           string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
+
+	// Limits — ресурсы стека (кнопка памяти v1.18.8): семантика и точки
+	// приложения лимита — шапка internal/model/limits.go; 0 = off (обратимость).
+	Limits Limits `yaml:"limits"`
 }
 
 // Оси routing-матрицы и сопутствующие enum-значения (ADR-0002 п. 1–2, 14).
@@ -701,7 +715,54 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("subscription.bootstrap_dns[%d]: %q — не IP-адрес (ожидался голый IP, напр. 9.9.9.9)", i, r)
 		}
 	}
+	// limits.memory_mb (кнопка памяти v1.18.8): границы 128–512 MiB на классе
+	// 1ГБ-коробок; 0 = off. Валидация на старте — громкий отказ вместо тихого
+	// no-op (internal/model/limits.go).
+	if err := c.Limits.Validate(); err != nil {
+		return err
+	}
+	// ru_exit.exit_devices (per-device RU-EXIT v1.18.8): структурные барьеры
+	// opt-in списка (единая нормализация с писателем ruexit.SetExitDevices).
+	// Резолв имени в VPN-политику и IP — РАНТАЙМ-нога (host-таблица ndm живёт
+	// только на роутере): нерезолвленное имя = громкая строка тика с именем,
+	// не молчаливый пропуск (resolveTunSegments).
+	names, err := ValidExitDeviceNames(c.Subscription.RUExit.ExitDevices)
+	if err != nil {
+		return err
+	}
+	// поверхность рендера: ru-exit-правила существуют только в tun-режиме —
+	// список без tun.segments был бы мёртвой декларацией с МОЛЧАЛИВЫМ
+	// неприменением (тип не доезжает до resolveTunSegments), а тот класс
+	// запрещён (громкая ошибка загрузки вместо тишины)
+	if len(names) > 0 && len(c.Tun.Segments) == 0 {
+		return fmt.Errorf("subscription.ru_exit.exit_devices: список задан, но tun.segments пуст — ru-exit-правила рендерятся только в tun-режиме, поверхности нет")
+	}
 	return nil
+}
+
+// ValidExitDeviceNames — структурная нормализация opt-in списка
+// exit_devices (trim, hostname-токен — единый барьер ValidEntryToken с
+// tun.entry_failover: charset без шелл-метасимволов; в шелл имя не
+// встраивается, но мусор/пробелы ловим на границе, а не на тике — без
+// пустых записей и дублей). Вызывают Config.Validate и писатель
+// ruexit.SetExitDevices: писатель не кладёт в yaml то, что завалит
+// загрузку/валидацию демона (класс урока ef28ffc7 — файл писателя обязан
+// перевариваться целиком).
+func ValidExitDeviceNames(devices []string) ([]string, error) {
+	out := make([]string, 0, len(devices))
+	seen := map[string]bool{}
+	for i, d := range devices {
+		name := strings.TrimSpace(d)
+		if !ValidEntryToken(name) {
+			return nil, fmt.Errorf("subscription.ru_exit.exit_devices[%d]: %q — не имя устройства (hostname-токен: буквы/цифры/./-, 1..253, без пустых записей)", i, d)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("subscription.ru_exit.exit_devices[%d]: устройство %q указано дважды — списку нужна одна запись", i, name)
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
 }
 
 // Дефолты автообновления подписки (ратифицированы TL, дизайн-спека 19.12):
@@ -829,6 +890,27 @@ type DNS struct {
 	AAAA      string            `yaml:"aaaa"`      // ""|allow|deny|auto (1.11.0 + ADR-0002 п. 4)
 	Upstreams []DNSUpstream     `yaml:"upstreams"` // kgate-015: управляемые апстримы ndnproxy
 	Health    DNSHealth         `yaml:"health"`    // kgate-015: параметры пробника
+	// Blocklist — опциональный блок-лист рекламных/трекер-доменов (v1.18.7,
+	// фича a9efe4be): резолв домена → NXDOMAIN (dns-правило predefined
+	// rcode 3 движка sing-box 1.14). Глобально (per-device — следующая
+	// итерация). См. DNSBlocklist.
+	Blocklist DNSBlocklist `yaml:"blocklist,omitempty"`
+}
+
+// DNSBlocklist — декларация блок-листа: Domains +/или File (include: по
+// одному домену на строку, `#` — комментарий, читается демоном на каждый
+// рендер — правка файла доезжает без рестарта). Enabled=false или пустой
+// блок — чистый рендер без списка.
+type DNSBlocklist struct {
+	Enabled bool     `yaml:"enabled,omitempty"`
+	Domains []string `yaml:"domains,omitempty"`
+	File    string   `yaml:"file,omitempty"`
+}
+
+// Declared — блок-лист задекларирован (есть хоть что-то, кроме выключенного
+// флага): используется валидацией и громкими строками.
+func (b DNSBlocklist) Declared() bool {
+	return b.Enabled || len(b.Domains) > 0 || strings.TrimSpace(b.File) != ""
 }
 
 // Оси proto DNS-апстримов (kgate-015). Отдельного tcp НЕТ: ndm не
@@ -1075,6 +1157,22 @@ func OrderedUpstreams(ups []DNSUpstream) []DNSUpstream {
 	return out
 }
 
+// dnsBlocklistTokenRE — допустимая форма домена блок-листа: буквы/цифры,
+// точки, дефисы, опциональный префикс "+." (поддомены, форма sing-box
+// domain_suffix). Всё прочее (пробелы, $, кавычки, ;) — fail-loud в
+// Validate и вычёркивание при рендере (include-файл может нести мусор —
+// там вычёркивание, не отказ всего рендера).
+var dnsBlocklistTokenRE = regexp.MustCompile(`^(\+\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+
+// dnsBlocklistTokenOK — форма домена блок-листа (lowercase уже на входе).
+func dnsBlocklistTokenOK(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	return dnsBlocklistTokenRE.MatchString(s)
+}
+
 // dnsFqdnRE — ndm-безопасная форма fqdn: только [a-z0-9.-], метки без
 // ведущего/хвостового дефиса, ровно по одной точке между метками (кавычки,
 // метасимволы и shell-токены отсечены самим charset'ом — тот же дух, что
@@ -1103,6 +1201,24 @@ func (d *DNS) Validate() error {
 	case "", "allow", "deny", "auto":
 	default:
 		return fmt.Errorf("dns.aaaa: %q — разрешены allow|deny|auto (deny = фильтр AAAA-ответов для LAN)", d.AAAA)
+	}
+	// DNS-BLOCKLIST (v1.18.7): структурные ошибки декларации — fail-loud на
+	// старте (включённый блок без содержимого и без dns.upstreams = kgate не
+	// владеет dns-блоком движка, правило некуда рендерить). Отсутствие
+	// include-файла на старте НЕ ошибка: файл может появиться позже — чтение
+	// идёт на каждый рендер, отказ читается громко (dns_blocklist.go).
+	if d.Blocklist.Enabled {
+		if len(d.Blocklist.Domains) == 0 && strings.TrimSpace(d.Blocklist.File) == "" {
+			return fmt.Errorf("dns.blocklist: включён, но ни доменов, ни include-файла не задано — перечислите домены или укажите файл (см. examples/kgate.yaml.example)")
+		}
+		if !d.Managed() {
+			return fmt.Errorf("dns.blocklist: требует dns.upstreams — kgate рендерит блок-лист только в свой dns-блок движка (легаси-режим без апстримов блок не носит)")
+		}
+	}
+	for _, dm := range d.Blocklist.Domains {
+		if !dnsBlocklistTokenOK(dm) {
+			return fmt.Errorf("dns.blocklist[%q]: не похоже на домен (разрешены буквы/цифры, точки, дефисы; опциональный префикс \"+.\" для поддоменов)", dm)
+		}
 	}
 	for fqdn, ip := range d.Hosts {
 		if !dnsFqdnRE.MatchString(fqdn) {

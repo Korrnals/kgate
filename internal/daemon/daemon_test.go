@@ -891,8 +891,9 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	// деградации новых полей на легаси-конфиге: tun absent, kill_switch «—»,
 	// dns unmanaged (kgate-015: секции dns.upstreams нет — честное unmanaged),
 	// failover off (тун. entry_failover пуст — фича выключена, тикет 4697e8f6),
-	// ru_mode «—» (RU-FAILOVER v1.18.4: tun-секции нет — RU-поверхности нет)
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—"}`
+	// ru_mode «—» (RU-FAILOVER v1.18.4: tun-секции нет — RU-поверхности нет),
+	// memory_limit «off» (capacity v1.18.8: секции limits нет — лимит выключен)
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off"}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

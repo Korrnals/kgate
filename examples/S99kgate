@@ -218,6 +218,16 @@ case "$1" in
     SIZE0=$(wc -c < "$BOOTLOG" 2>/dev/null) || SIZE0=0
     [ -n "$SIZE0" ] || SIZE0=0
     SIZE0=$((SIZE0 + 0))  # нормализация возможных пробелов в выводе wc
+    # capacity (v1.18.8): рендер GOMEMLIMIT из limits.memory_mb (0/секция нет
+    # = off). Go-рантайм читает GOMEMLIMIT на старте процесса; демон дублирует
+    # лимит себе через debug.SetMemoryLimit (работает и без этого экспорта —
+    # ручной `kgate serve`), а sing-box получает лимит через cmd.Env при
+    # спавне (daemon.go procManager.start). Форма разбора — как ROUTER_IP/
+    # LISTEN_PORT ниже (sed по $CFG, кавычки опциональны); экспорт защищает
+    # от обрезанного env rc.unslung при буте. Парсер чисел — валидация Go
+    # (model.Limits.Validate): мусор/вне границ 128-512 = громкий отказ старта.
+    MEM_MB=$(sed -n 's/^[[:space:]]*memory_mb:[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' $CFG 2>/dev/null | head -n 1)
+    case "$MEM_MB" in ''|0) unset GOMEMLIMIT ;; *) export GOMEMLIMIT="${MEM_MB}MiB" ;; esac
     $DAEMON serve -c $CFG >> $BOOTLOG 2>&1 &
     NEWPID=$!
     echo $NEWPID > $PIDFILE

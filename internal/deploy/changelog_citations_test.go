@@ -49,17 +49,29 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.6 (deploy ru_exit survive + semver Compare; каждый пин
-	// проверен на диске release/v1.18.6 @ 92ecb6b) ----
-	"main.go": {
-		490: `Use:     "deploy",`, // CLI деплоя с ноутбука
-		876: `Use:   "update",`,   // CLI самообновления (потребитель Compare)
+	// ---- цикл v1.18.8 (DNS-пара цитат не несёт; capacity + ru-exit per-device;
+	// каждый пин проверен на диске своей ветки; позиции перепинены по гейту
+	// на композиции) ----
+	"limits.go": {
+		35: "MemoryLimitMinMB = 128", // границы валидации limits.memory_mb (128–512)
 	},
-	"deploy.go": {
-		512: "rc.MergeRUExitFrom(cur)", // до-мердж ru_exit из роутерного yaml
+	"daemon.go": {
+		617:  "cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())", // GOMEMLIMIT движку при спавне
+		1840: "debug.SetMemoryLimit(b)",                      // лимит себе при любом старте serve
 	},
-	"update.go": {
-		124: "func Compare(", // semver prerelease-порядок
+	"config.go": {
+		95:  `ExitDevices []string`,       // декларация opt-in списка
+		751: "func ValidExitDeviceNames(", // единый барьер имён списка
+	},
+	"yaml.go": {
+		136: "func SetExitDevices(", // писатель списка (!!str-гигиена)
+	},
+	"configgen.go": {
+		669: "if dev.RUExit {",                               // гео-ветка списочного устройства
+		777: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка
+	},
+	"tun_apply.go": {
+		100: "d.applyRUDirect(logger, &cur, segs)", // RU-нога всех гранул в on-ветке
 	},
 }
 
@@ -69,6 +81,13 @@ var changelogCitePin = map[string]map[int]string{
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.6: заморожены в [1.18.6], значения пересверены с диском
+	// main @ 8065de6 при переводе в historical (переход цикла: [Unreleased]
+	// получил цитаты capacity-слайса — скан switched на [Unreleased]) ----
+	"main.go:490":   "цитата цикла v1.18.6 (frozen в [1.18.6]; CLI деплоя, потребитель Compare)",
+	"main.go:876":   "цитата цикла v1.18.6 (frozen в [1.18.6]; CLI самообновления, потребитель Compare)",
+	"deploy.go:512": "цитата цикла v1.18.6 (frozen в [1.18.6]; до-мердж ru_exit из роутерного yaml)",
+	"update.go:124": "цитата цикла v1.18.6 (frozen в [1.18.6]; semver prerelease-порядок Compare)",
 	// ---- цикл v1.18.3: заморожены в [1.18.3], значения сверены с диском
 	// на ветке release/v1.18.4 @ aaff288 при переводе в historical ----
 	"main.go:171":           "цитата цикла v1.18.3 (frozen в [1.18.3]; printPassthroughReport)",

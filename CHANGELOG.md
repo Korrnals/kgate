@@ -6,6 +6,60 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.8] - 2026-12-22
+
+### Added
+
+- **DNS-FAILOVER — LAN-резолв переживает смерть туннеля**: kgate перехватывает DNS LAN на dns-in и вёл все декларированные DoT-апстримы через туннель — при смерти туннеля (auth) резолв умирал целиком, включая веб-панель роутера; RU-FAILOVER тут бессилен (умер транспорт). Теперь при подтверждённой смерти туннеля (clash delay route.final, гистерезис 3 неудач / 10 успехов, интервал 5s) dns-блок движка пересобирается из одного direct-апстрима (plain udp 1.1.1.1:53, минуя туннель — замена, не добавка: detour-апстримы мёртвого туннеля вешали запросы), при оживлении декларация возвращается; direct-апстримы декларации владельца сохраняются со всеми полями (кастомные 8.8.8.8, SPKI/SNI-пины не режутся — TL-решение), синтетический legacy-direct добавляется только если direct-апстримов нет (DNS не дублируется); громкие строки переключения; статус «dns: dead» при фейловере уходит, показывается «failover (direct 1.1.1.1:53)»; состояние без файла, рендер fail-closed под tickMu.
+
+- **DNS-BLOCKLIST — опциональный блок-лист рекламных/трекер-доменов** (фича a9efe4be; кейс: Яндекс ТВ Станция — эфирная реклама/advid/счётчики): декларация `dns.blocklist` (domains и/или include-файл; enabled-флаг) — резолв домена из списка движок отвечает NXDOMAIN (dns-правило predefined rcode 3, первый приоритет в dns.rules — блок не зависит от DNS-FAILOVER и выбора апстрима). Include-файл читается на каждый рендер — правки доезжают без рестарта; мусорные строки вычёркиваются с громкой строкой (fail-closed по домену); включение без содержимого или без dns.upstreams — fail-loud в Validate. Громкие строки «DNS-BLOCKLIST: применён (N доменов)» / «снят»; статус несёт счётчик blocklist=N. Выключение — чистый рендер без списка (roundtrip-класс). Глобально на LAN; per-device — следующая итерация.
+
+- **Кнопка памяти стека (capacity, v1.18.8)**: `limits.memory_mb` — мягкий
+  лимит Go-кучи НА ПРОЦЕСС (GOMEMLIMIT-семантика) для обеих кухонь стека —
+  демона kgate и sing-box. Корень: heaps kgate+sing-box растут без предела
+  на 1ГБ-коробке → kswapd-шторм → волны TCP-connect (рестарт лечил ~10
+  минут). Границы 128–512 MiB с громкой валидацией на старте
+  (internal/model/limits.go:35); 0 / секция отсутствует = байт-в-байт
+  легаси — лимит не применяется вовсе. Точки приложения (одно значение
+  `memory_mb`): демон применяет лимит себе при ЛЮБОМ старте `kgate serve`
+  (debug.SetMemoryLimit, internal/daemon/daemon.go:1840 — работает и без
+  S99), sing-box получает `GOMEMLIMIT` в env при спавне движка
+  (internal/daemon/daemon.go:617 — своей конфиг-ручки memory-limit у
+  sing-box 1.14 нет, env при спавне — продуктовый путь), S99kgate
+  дополнительно экспортирует `GOMEMLIMIT` перед стартом демона (разбор
+  `limits.memory_mb` из yaml тем же sed-стилем, что host/dns_filter_listen
+  в stop-пути). Статус-поверхность: `kgate status` показывает
+  `memory_limit` («256MiB» или «off»; новое поле в конце Status-JSON —
+  совместимость клиентов). Рекомендации для 1ГБ-коробки и follow-up
+  (GOGC-тюнинг, буферы sing-box) — раздел Capacity в docs/admin/operations.md.
+
+- **RU-exit per-device (opt-in по устройствам, v1.18.8)**: RU-выход cloud.ru
+  рендерится ТОЛЬКО для устройств, явно перечисленных в
+  `subscription.ru_exit.exit_devices` (имена из `show ip hotspot`;
+  декларация internal/model/config.go:95, единый барьер имён
+  ValidExitDeviceNames internal/model/config.go:751, писатель
+  SetExitDevices internal/ruexit/yaml.go:136 с roundtrip-гейтом через
+  model.Load). По умолчанию ВСЕ устройства — RU-трафик напрямую
+  (провайдер): пустой/отсутствующий список = ru-exit-правила не рендерятся
+  вовсе; зарубежное VPN-политики — туннель как прежде; `ru off` перекрывает
+  список. Резолв списка — через существующую per-device матрицу
+  (resolveTunSegments internal/daemon/configgen.go:777: имя → host-таблица
+  → VPN-политика → IP; нерезолвленное имя/не-VPN политика/сегмент вне
+  tun.segments/неприменимые оси = громкая строка с именем, не молчаливый
+  пропуск); гео-ветка /32-гранулы списочного устройства целятся в
+  валидированный тег ru-exit (internal/daemon/configgen.go:669), сегментная
+  нога всех прочих гранул — direct-ru (привязка к живому интерфейсу) или
+  громкий reject при мёртвом прямом пути (on-ветка тика
+  internal/daemon/tun_apply.go:100). Причины смены LAN-wide формы
+  («правила 8/9»: source 192.168.1.0/24 + RU → ru-exit — весь RU-трафик
+  сегмента выходил с датацентрового IP cloud.ru): антифрод-пейволл OTT-подписок
+  при валидной учётке (инцидент 22.12, TV Station Pro 55). Отказ выбора
+  фронта бьёт только списочные устройства; монитор RU-FAILOVER, аугментация
+  outbound и семантика `ru on/off/node` сохранены. Диагностика и матрица
+  егресса — docs/admin/operations.md; структурные барьеры списка
+  (hostname-токен, без пустых записей и дублей, поверхность tun.segments) —
+  Config.Validate.
+
 ## [1.18.6] - 2026-12-21
 
 ### Fixed
@@ -2584,7 +2638,9 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.8...HEAD
+[1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8
+[1.18.6]: https://github.com/Korrnals/kgate/compare/v1.18.5...v1.18.6
 [1.15.0]: https://github.com/Korrnals/kgate/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/Korrnals/kgate/compare/v1.13.1...v1.14.0
 [1.13.0]: https://github.com/Korrnals/kgate/compare/v1.12.0...v1.13.0

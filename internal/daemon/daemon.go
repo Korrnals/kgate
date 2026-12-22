@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,6 +188,14 @@ type Daemon struct {
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
+	// dnsFO — DNS-FAILOVER монитор (dns_failover.go): смерть туннеля вешала
+	// LAN-резолв (detour-апстримы через мёртвый транспорт). nil = DNS не
+	// через туннель или секция не управляется — фейловер не заводится.
+	dnsFO *dnsFailoverMonitor
+	// dnsBL — состояние громких строк/счётчика DNS-BLOCKLIST
+	// (dns_blocklist.go); в памяти, без файла. nil = тик ещё не был —
+	// ленивая инициализация в dnsBlocklistTick.
+	dnsBL *dnsBLState
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -599,6 +608,13 @@ func (m *procManager) start(p *proc) error {
 	// (SysProcAttr.Rlimit is unavailable on arm64, and busybox ash chokes on the
 	// sh-wrap ulimit form.)
 	cmd := exec.Command(p.bin, p.args...)
+	// capacity (v1.18.8): GOMEMLIMIT движку — рендер limits.memory_mb в cmd.Env
+	// (sing-box — Go-процесс, своей конфиг-ручки memory-limit не имеет; env
+	// при спавне — продуктовый путь). off → nil → наследование env демона
+	// как прежде; on → явный ключ в хвосте os.Environ() (Go dedup: последний
+	// ключ выигрывает — лимит детерминирован независимо от того, как
+	// стартовал сам демон; internal/model/limits.go).
+	cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -1545,6 +1561,11 @@ type Status struct {
 	// нет). Режим re-деривится пробами (без файла). ТОЛЬКО в конце структуры
 	// (совместимость, как Failover выше).
 	RUMode string `json:"ru_mode"`
+	// MemoryLimit — capacity v1.18.8 (кнопка памяти): софт-лимит кучи НА
+	// ПРОЦЕСС из limits.memory_mb, «NMiB» или «off» (число или off —
+	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
+	// (совместимость, как RUMode выше).
+	MemoryLimit string `json:"memory_limit"`
 }
 
 func (d *Daemon) status() Status {
@@ -1596,33 +1617,52 @@ func (d *Daemon) status() Status {
 		killSwitch = "—" // секции нет в конфиге
 	}
 	return Status{
-		Version:    build.Version,
-		SingBox:    boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
-		Relay:      boolStr(d.relayAlive()),
-		FDLimit:    strings.TrimSpace(fd),
-		Proxy0:     d.proxyState(),
-		Stack:      map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
-		Pins:       strings.TrimSpace(pin),
-		DNSRules:   strings.TrimSpace(dns),
-		AAAA:       aaaaMode,
-		Mode:       d.clashState(),
-		Uptime:     strings.Fields(up)[0] + "s",
-		Debug:      "raw=" + strconv.Quote(debugRaw),
-		Tun:        tunState,
-		KillSwitch: killSwitch,
-		DNS:        d.dnsStatusField(),
-		Failover:   d.failoverStatusField(),
-		RUMode:     d.ruModeStatusField(),
+		Version:     build.Version,
+		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
+		Relay:       boolStr(d.relayAlive()),
+		FDLimit:     strings.TrimSpace(fd),
+		Proxy0:      d.proxyState(),
+		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
+		Pins:        strings.TrimSpace(pin),
+		DNSRules:    strings.TrimSpace(dns),
+		AAAA:        aaaaMode,
+		Mode:        d.clashState(),
+		Uptime:      strings.Fields(up)[0] + "s",
+		Debug:       "raw=" + strconv.Quote(debugRaw),
+		Tun:         tunState,
+		KillSwitch:  killSwitch,
+		DNS:         d.dnsStatusField(),
+		Failover:    d.failoverStatusField(),
+		RUMode:      d.ruModeStatusField(),
+		MemoryLimit: d.cfg.MemoryLimitField(),
 	}
 }
 
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
 // dns.upstreams пуста = unmanaged (легаси — честно, а не «healthy»).
 func (d *Daemon) dnsStatusField() string {
-	if d.dnsH == nil {
+	// Совмещённая форма (MERGE-NOTE v1.18.8 п.2): суффикс blocklist=N
+	// добавляется ПОСЛЕ выбора базовой строки — failover-строка его
+	// НЕ съедает (ранний return до append'а — дефект auto-merge).
+	var field string
+	// DNS-FAILOVER ON: показания dns-health относятся к декларации на
+	// мёртвом транспорте — «dead» вводил бы в заблуждение; честный
+	// индикатор — фейловер («dns: dead» уходит).
+	if d.dnsFOStatusActive() {
+		field = dnsFOStatusField
+	} else if d.dnsH == nil {
+		// nil-монитор = секция dns.upstreams пуста = unmanaged (легаси —
+		// честно, а не «healthy»); blocklist без upstream невозможен
+		// (fail-loud в Validate) — суффикс здесь не достижим по смыслу.
 		return "unmanaged"
+	} else {
+		field = d.dnsH.statusString()
 	}
-	return d.dnsH.statusString()
+	// DNS-BLOCKLIST счётчик: «blocklist=N» хвостом ПОСЛЕ базовой строки.
+	if n := d.dnsBlocklistCount(); n > 0 {
+		field += fmt.Sprintf(" blocklist=%d", n)
+	}
+	return field
 }
 
 // pinsISPRe — прежний grep -cE "/32 .*ISP" пробы pins: строки ISP-пинов в
@@ -1791,6 +1831,16 @@ func (d *Daemon) Run() error {
 		}
 	}
 
+	// capacity (v1.18.8): мягкий лимит кучи САМОГО демона — debug.SetMemoryLimit
+	// из limits.memory_mb. Это точка «демон стартует себя»: работает при любом
+	// старте `kgate serve` (S99, ручной запуск, Entware-обёртка без экспорта
+	// env), GOMEMLIMIT-переменная при этом не обязательна. 0 = off — вызова
+	// нет, поведение легаси (internal/model/limits.go).
+	if b := d.cfg.MemoryLimitBytes(); b > 0 {
+		debug.SetMemoryLimit(b)
+		logger(fmt.Sprintf("memory limit: %dMiB (debug.SetMemoryLimit; движку — GOMEMLIMIT в cmd.Env, limits.memory_mb)", d.cfg.Limits.MemoryMB))
+	}
+
 	// once at startup: clear foreign processes and take ownership of the stack
 	d.mgr.killAll()
 	// сироты sh-деревьев прошлого процесса (рестарт посреди wedged вызова):
@@ -1909,6 +1959,10 @@ func (d *Daemon) Run() error {
 	// флип-ререндер всегда сериализуется tickMu против живого reconciler-цикла
 	// (легаси tun-секции нет = не стартует, поведение байт-в-байт).
 	d.ruFailoverStart(logger)
+
+	// DNS-FAILOVER (dns_failover.go): та же дисциплина — старт после
+	// dnsHealthStart и движка; детур-DNS не заведён = не стартует.
+	d.dnsFailoverStart(logger)
 
 	interval := model.Dur(d.cfg.Daemon.Interval, 15*time.Second)
 	tick := time.NewTicker(interval)
@@ -2113,6 +2167,7 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	// нужен, RU-ось рендерится из живого стейта при следующем старте).
 	if d.ruFO != nil {
 		d.ruFO.stop()
+		d.dnsFO.stop() // nil-safe: DNS-FAILOVER не заведён — no-op
 	}
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()
