@@ -6,6 +6,27 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Кнопка памяти стека (capacity, v1.18.8)**: `limits.memory_mb` — мягкий
+  лимит Go-кучи НА ПРОЦЕСС (GOMEMLIMIT-семантика) для обеих кухонь стека —
+  демона kgate и sing-box. Корень: heaps kgate+sing-box растут без предела
+  на 1ГБ-коробке → kswapd-шторм → волны TCP-connect (рестарт лечил ~10
+  минут). Границы 128–512 MiB с громкой валидацией на старте
+  (internal/model/limits.go:35); 0 / секция отсутствует = байт-в-байт
+  легаси — лимит не применяется вовсе. Точки приложения (одно значение
+  `memory_mb`): демон применяет лимит себе при ЛЮБОМ старте `kgate serve`
+  (debug.SetMemoryLimit, internal/daemon/daemon.go:1814 — работает и без
+  S99), sing-box получает `GOMEMLIMIT` в env при спавне движка
+  (internal/daemon/daemon.go:609 — своей конфиг-ручки memory-limit у
+  sing-box 1.14 нет, env при спавне — продуктовый путь), S99kgate
+  дополнительно экспортирует `GOMEMLIMIT` перед стартом демона (разбор
+  `limits.memory_mb` из yaml тем же sed-стилем, что host/dns_filter_listen
+  в stop-пути). Статус-поверхность: `kgate status` показывает
+  `memory_limit` («256MiB» или «off»; новое поле в конце Status-JSON —
+  совместимость клиентов). Рекомендации для 1ГБ-коробки и follow-up
+  (GOGC-тюнинг, буферы sing-box) — раздел Capacity в docs/admin/operations.md.
+
 ## [1.18.6] - 2026-12-21
 
 ### Fixed
