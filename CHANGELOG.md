@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.8] - 2026-12-22
+
 ### Added
 
 - **DNS-FAILOVER — LAN-резолв переживает смерть туннеля**: kgate перехватывает DNS LAN на dns-in и вёл все декларированные DoT-апстримы через туннель — при смерти туннеля (auth) резолв умирал целиком, включая веб-панель роутера; RU-FAILOVER тут бессилен (умер транспорт). Теперь при подтверждённой смерти туннеля (clash delay route.final, гистерезис 3 неудач / 10 успехов, интервал 5s) dns-блок движка пересобирается из одного direct-апстрима (plain udp 1.1.1.1:53, минуя туннель — замена, не добавка: detour-апстримы мёртвого туннеля вешали запросы), при оживлении декларация возвращается; direct-апстримы декларации владельца сохраняются со всеми полями (кастомные 8.8.8.8, SPKI/SNI-пины не режутся — TL-решение), синтетический legacy-direct добавляется только если direct-апстримов нет (DNS не дублируется); громкие строки переключения; статус «dns: dead» при фейловере уходит, показывается «failover (direct 1.1.1.1:53)»; состояние без файла, рендер fail-closed под tickMu.
@@ -2636,7 +2638,9 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.8...HEAD
+[1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8
+[1.18.6]: https://github.com/Korrnals/kgate/compare/v1.18.5...v1.18.6
 [1.15.0]: https://github.com/Korrnals/kgate/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/Korrnals/kgate/compare/v1.13.1...v1.14.0
 [1.13.0]: https://github.com/Korrnals/kgate/compare/v1.12.0...v1.13.0
