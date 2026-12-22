@@ -71,6 +71,22 @@ const tagPrefix = "sub"         // node tag prefix
 // subscribe.RuntimeTagFallback (расхождение = ошибка компиляции).
 const RuntimeTagFallback = "reality-out"
 
+// RuntimeTagRUExit — тег ru-exit аутбаунда, который демон РЕНДЕРИТ сам из
+// декларации subscription.ru_exit (augmentRUExitOutbound — единственный
+// эмиттер, приоритет декларации) и перепинивает фронтом (pinRUExitFront —
+// поле server меняется на выбранный фронт при route ru on/node). Владение
+// тегом — kgate-рендер: деплой подписочного дома не должен ни ронять на
+// нём (fail-loud «расхождение версий» бил по собственному рендеру демона —
+// полевой самострел, тикет f1e759e8/деплой v1.18.6 22.12), ни молча
+// откатывать свежий рендер устаревшей apply-копией. Semantics —
+// managed-набор PassthroughManaged: коллизия «live vs копия» с
+// РАЗЛИЧАЮЩИМСЯ телом = тело из живого конфига + громкая строка Refreshed;
+// без декларации ru_exit тег НЕ managed — ручной операторский аутбаунд с
+// этим тегом охраняется прежним fail-loud. Единственный источник строки —
+// эта константа; демон-эмиттер пинится тестом против ruExitTag
+// (internal/daemon), расхождение = красная сюита.
+const RuntimeTagRUExit = "ru-exit"
+
 // serverHostFor — исходный server → ServerHost: hostname даёт непустой
 // ServerHost (цель bootstrap-резолва, resolve.go), IP-литерал — ""
 // (машинке резолвить нечего; omitempty держит JSON и фид-хэш IP-фидов
@@ -693,6 +709,16 @@ type PassthroughResult struct {
 	Members []string // теги аутбаундов, у которых почищен member-список selector/urltest
 	Skipped []string // kgate-owned теги живого конфига, НЕ перенесённые (заменялись свежим парсом/скелетом) — правки оператора по этим тегам теряются, поэтому отчёт
 
+	// Refreshed — теги kgate-рендера (managed-набор, см. PassthroughManaged),
+	// чьё тело в ЖИВОМ конфиге отличается от копии: деплой НЕ роняет и НЕ
+	// откатывает рендер демона устаревшей копией — тело берётся из живого
+	// конфига (приоритет декларации, augmentRUExitOutbound), громкая строка
+	// в отчёте каждого потребителя. Полевой самострел (тикет f1e759e8,
+	// деплой v1.18.6 22.12): демон перепинил фронт ru-exit → apply-копия
+	// отстала → прежний fail-loud «расхождение версий» бил по собственному
+	// рендеру. Пустой список = копия синхронна с рендером.
+	Refreshed []string
+
 	// SkippedUnchanged — подмножество Skipped с глубоко идентичным телом
 	// live-vs-merged (outboundsEqual): замена ШТАТНАЯ, правке оператора
 	// нечего терять. Потребители отчёта печатают для них одну агрегатную
@@ -735,7 +761,7 @@ func (r PassthroughResult) CopyOnlyNotice() string {
 	if len(r.CopyOnly) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("в merged-копии есть не-скелетные теги, отсутствующие в живом конфиге (%d): %q — деплой вернёт их в конфиг из копии (выведенный оператором аутбаунд переедет обратно; если выведен намеренно — обнови копию: kgate subscribe apply)", len(r.CopyOnly), r.CopyOnly)
+	return fmt.Sprintf("в merged-копии есть не-скелетные теги, отсутствующие в живом конфиге (%d): %q — деплой вернёт их в конфиг из копии (выведенный оператором аутбаунд переедет обратно; если выведен намеренно — обнови копию: kgate subscribe update)", len(r.CopyOnly), r.CopyOnly)
 }
 
 // ownedTags — множество kgate-владельческих тегов: скелетные константы
@@ -770,6 +796,11 @@ func ownedTags(prevNodes []string) map[string]bool {
 //     остаётся с телом merged (громкая строка «идемпотентно» — так выглядит
 //     повторный деплой того же ручного аутбаунда и живой конфиг поверх
 //     apply-копии, полевой инцидент 20.12);
+//   - тег из managed-набора (PassthroughManaged — kgate-рендер: ru-exit при
+//     задекларированном subscription.ru_exit) с РАЗЛИЧАЮЩИМСЯ телом — не
+//     fail-loud, а refresh: тело живого конфига (рендер демона — приоритет
+//     декларации) замещает устаревшее тело копии, тег в отчёте Refreshed
+//     (самострел f1e759e8: перепиненный фронт ронял деплой своим же гейтом);
 //   - контент РАЗЛИЧАЕТСЯ → fail-loud, ремеди по источнику тела merged:
 //     тело из apply-копии (deploy.Files — Passthrough напрямую) =
 //     «расхождение версий … ручная сверка» (ручная правка после apply не
@@ -796,15 +827,31 @@ func ownedTags(prevNodes []string) map[string]bool {
 // трогаются (узлы подписки = пул выходов, requirements.md). live пуст
 // (чистый роутер, subscribe до deploy) — merged без изменений.
 func Passthrough(live, merged []byte, prevNodes []string) ([]byte, PassthroughResult, error) {
-	return passthroughLive(live, merged, prevNodes, nil)
+	return passthroughLive(live, merged, prevNodes, nil, nil)
+}
+
+// PassthroughManaged — Passthrough с managed-набором: теги kgate-рендера
+// (RuntimeTagRUExit при задекларированном subscription.ru_exit), чья
+// коллизия «live vs копия» с различающимся телом — НЕ fail-loud, а
+// refresh: тело берётся из живого конфига (демон — источник рендера,
+// приоритет декларации; копия отстала), тег в отчёте Refreshed. Вызывает
+// deploy.Files: набор строится из декларации на ноутбуке — без декларации
+// демон ru-exit не рендерит, тег остаётся операторским с прежней защитой.
+// Унификация с apply-путём (тикет c8b3d94a): apply регенерирует merged
+// каждый раз и на теге рендера демона не фейлит никогда — enforce-путь
+// теперь переносит свежий рендер так же, не требуя ручной сверки.
+func PassthroughManaged(live, merged []byte, prevNodes []string, managed map[string]bool) ([]byte, PassthroughResult, error) {
+	return passthroughLive(live, merged, prevNodes, nil, managed)
 }
 
 // passthroughLive — тело Passthrough; freshTags — теги УЗЛОВ СВЕЖЕЙ подписки
 // (заполняет только MergeLive): colliding-тег свежей подписки при
 // расходящемся контенте получает ремеди requirements.md:54 («переименуйте
 // аутбаунд»), colliding-тег apply-копии (deploy.Files — Passthrough напрямую,
-// freshTags=nil) — «расхождение версий… ручная сверка».
-func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[string]bool) ([]byte, PassthroughResult, error) {
+// freshTags=nil) — «расхождение версий… ручная сверка». managed — теги
+// kgate-рендера (PassthroughManaged): их расходящееся тело заменяется телом
+// живого конфига (refresh, громкая строка) ДО проверок freshTags.
+func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[string]bool, managed map[string]bool) ([]byte, PassthroughResult, error) {
 	var res PassthroughResult
 	if len(live) == 0 {
 		return merged, res, nil
@@ -861,16 +908,31 @@ func passthroughLive(live, merged []byte, prevNodes []string, freshTags map[stri
 			// повторный деплой поверх apply-копии, не конфликт (полевой
 			// инцидент 20.12: прежний fail-loud «коллизии тега» ронял деплой
 			// подписочного дома на живом роутере). Различие → fail-loud с
-			// ремеди по источнику тела merged (см. passthroughLive).
+			// ремеди по источнику тела merged (см. passthroughLive); теги
+			// kgate-рендера (managed) — исключение: различие = refresh телом
+			// живого конфига (рендер демона новее копии — самострел
+			// f1e759e8), громкая строка, не fatal.
 			if outboundsEqual(om, mb) {
 				log.Printf("passthrough: идемпотентно: аутбаунд %q без изменений (совпадает с копией, apply-время) — no-op keep", tg)
 				res.Kept = append(res.Kept, tg)
 				continue
 			}
+			if managed[tg] {
+				log.Printf("passthrough: аутбаунд %q — kgate-рендер обновился на роутере (декларация/фронт), тело взято из живого конфига (копия отстала)", tg)
+				res.Refreshed = append(res.Refreshed, tg)
+				for i, o := range obs {
+					m, _ := o.(map[string]any)
+					if tgx, _ := m["tag"].(string); tgx == tg {
+						obs[i] = om
+						break
+					}
+				}
+				continue
+			}
 			if freshTags[tg] {
 				return nil, res, fmt.Errorf("коллизия тега: операторский аутбаунд %q живого конфига совпадает с тегом merged-конфига (узел свежей подписки или скелетный) — переименуйте аутбаунд и повторите (тихие перезаписи запрещены)", tg)
 			}
-			return nil, res, fmt.Errorf("расхождение версий аутбаунда %q: живой конфиг отличается от копии (ручная правка после apply?) — ручная сверка, замена отменена", tg)
+			return nil, res, fmt.Errorf("расхождение версий аутбаунда %q: живой конфиг отличается от копии (ручная правка после apply?) — ручная сверка, замена отменена; ремеди: обнови копию — kgate subscribe update, затем повтори deploy", tg)
 		}
 		extras = append(extras, om)
 	}
@@ -967,7 +1029,7 @@ func MergeLive(live, skeleton []byte, nodes []Node, prevNodes []string) ([]byte,
 	for _, n := range nodes {
 		fresh[n.Tag] = true
 	}
-	return passthroughLive(live, merged, prevNodes, fresh)
+	return passthroughLive(live, merged, prevNodes, fresh, nil)
 }
 
 // ---- состояние подписки (~/subscribe.json) ----

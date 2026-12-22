@@ -52,7 +52,19 @@ var gateProbePause = 5 * time.Second
 // (swap+рестарт PushConfig состоялись), при возможности откачен на
 // config.json.bak; состояние подписки НЕ записано. errors.As-различима от
 // отказа PushConfig (роутер не тронут) — CLI рендерит разные тексты.
-type GateFailure struct{ Err error }
+//
+// ConfigKept — новый конфиг ОСТАЛСЯ на роутере (откат невозможен:
+// config.json.bak отсутствовал; или возврат бэкапа не подтверждён): live на
+// роутере = применённый merged. CLI обязан знать это ДО записи apply-копии
+// (тикет f1e759e8, самострел порядка снятия копии): копия, отражающая живое,
+// позволяет следующему deploy пройти гейт копии без ручной сверки; тихо
+// устаревшая копия гарантированно роняла следующий deploy на «расхождении
+// версий». Чистый откат и unconfirmed-restart (на диске прежний конфиг) —
+// ConfigKept=false: копия обязана остаться прежней (= живому).
+type GateFailure struct {
+	Err        error
+	ConfigKept bool
+}
 
 func (e *GateFailure) Error() string { return e.Err.Error() }
 func (e *GateFailure) Unwrap() error { return e.Err }
@@ -162,7 +174,8 @@ func (r *Runner) PostSwapHealthGate(waitUp, probe func() bool) error {
 	if !raised {
 		why = "туннель не поднялся (демон не подтвердил) и " + why
 	}
-	return &GateFailure{r.rollbackAfterSwap(why)}
+	kept, rerr := r.rollbackAfterSwap(why)
+	return &GateFailure{Err: rerr, ConfigKept: kept}
 }
 
 // rollbackAfterSwap — автоматический откат применённого фида: возврат
@@ -170,19 +183,26 @@ func (r *Runner) PostSwapHealthGate(waitUp, probe func() bool) error {
 // Бэкапа нет (первый конфиг на чистом роутере — до apply конфига не было) или
 // возврат не подтверждён — fail-loud БЕЗ рестарта: слепой рестарт под видом
 // отката оставил бы битый конфиг «успешно откаченным». Ошибка всегда
-// ненулевая: гейт провален — CLI не пишет состояние подписки.
-func (r *Runner) rollbackAfterSwap(why string) error {
+// ненулевая: гейт провален — CLI не пишет состояние подписки. Второе
+// значение — kept: новый конфиг ОСТАЛСЯ на роутере (см. GateFailure.ConfigKept,
+// тикет f1e759e8 — порядок снятия apply-копии).
+func (r *Runner) rollbackAfterSwap(why string) (bool, error) {
 	fmt.Printf("  %s health-gate провален: %s — откатываю на прежний конфиг\n", r.warnMark(), why)
 	out := r.step("откат: возврат config.json.bak", configBackupRestoreScript)
 	switch {
 	case strings.Contains(out, "NO-BACKUP"):
-		return fmt.Errorf("ОТКАТ НЕВОЗМОЖЕН: config.json.bak отсутствует — это был ПЕРВЫЙ конфиг на роутере (до apply конфига не было), прежнего состояния вернуть нечем; новый конфиг ОСТАВЛЕН, туннель, вероятно, мёртв (%s); диагностика: kgate verify, kgate logs; возврат в статический дом: kgate subscribe remove + deploy; %s", why, gateRemedy)
+		// kept=true: конфиг на роутере — применённый merged, CLI обязан
+		// обновить apply-копию под живое
+		return true, fmt.Errorf("ОТКАТ НЕВОЗМОЖЕН: config.json.bak отсутствует — это был ПЕРВЫЙ конфиг на роутере (до apply конфига не было), прежнего состояния вернуть нечем; новый конфиг ОСТАВЛЕН, туннель, вероятно, мёртв (%s); диагностика: kgate verify, kgate logs; возврат в статический дом: kgate subscribe remove + deploy; %s", why, gateRemedy)
 	case !strings.Contains(out, "restored"):
-		return fmt.Errorf("ОТКАТ НЕ УДАЛСЯ: возврат config.json.bak не подтверждён (пустой/мусорный вывод — транспорт или cp) — конфиг остался НОВЫМ, разберись руками: kgate verify, kgate logs (%s); %s", why, gateRemedy)
+		// kept=true: возврат не подтверждён — на роутере остался новый
+		return true, fmt.Errorf("ОТКАТ НЕ УДАЛСЯ: возврат config.json.bak не подтверждён (пустой/мусорный вывод — транспорт или cp) — конфиг остался НОВЫМ, разберись руками: kgate verify, kgate logs (%s); %s", why, gateRemedy)
 	}
 	if err := r.stepErr("рестарт на прежнем конфиге (S99kgate)", s99RestartChain); err != nil {
-		return fmt.Errorf("прежний конфиг возвращён НА ДИСК, но рестарт НЕ подтверждён — супервизор демона поднимет движок на нём сам; проверь kgate status (%s); %s", why, gateRemedy)
+		// kept=false: прежний конфиг на диске (live = прежний) — копия
+		// остаётся прежней, синхронизация не нужна
+		return false, fmt.Errorf("прежний конфиг возвращён НА ДИСК, но рестарт НЕ подтверждён — супервизор демона поднимет движок на нём сам; проверь kgate status (%s); %s", why, gateRemedy)
 	}
 	fmt.Println("  ✓ откат выполнен: прежний конфиг возвращён, движок перезапущен")
-	return fmt.Errorf("туннель не подтверждён (%s) — прежний конфиг восстановлен и движок перезапущен; состояние подписки НЕ записано; диагностика: kgate verify, kgate logs; %s", why, gateRemedy)
+	return false, fmt.Errorf("туннель не подтверждён (%s) — прежний конфиг восстановлен и движок перезапущен; состояние подписки НЕ записано; диагностика: kgate verify, kgate logs; %s", why, gateRemedy)
 }

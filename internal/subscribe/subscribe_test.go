@@ -704,6 +704,231 @@ func TestPassthrough_DeployHouse_RuntimeFallbackDiverges(t *testing.T) {
 	if !strings.Contains(err.Error(), "ручная сверка") {
 		t.Fatalf("ошибка без remedy «ручная сверка»: %v", err)
 	}
+	// UX-хвост f1e759e8: гейт обязан нести рабочее ремеди — продуктовый путь
+	// «обнови копию subscribe update, затем повтори deploy» (в поле
+	// деплой-репетиции v1.18.6 22.12 оператор уперся в гейт без подсказки;
+	// прежний текст отсылал только к «ручной сверке», а CopyOnlyNotice —
+	// к несуществующей команде «kgate subscribe apply»)
+	if !strings.Contains(err.Error(), "kgate subscribe update") || !strings.Contains(err.Error(), "повтори deploy") {
+		t.Fatalf("ошибка без ремеди-подсказки «kgate subscribe update → повтори deploy»: %v", err)
+	}
+}
+
+// TestPassthrough_DeployHouse_ManagedRUExitRefreshes — managed-классификация
+// kgate-рендера в passthrough деплоя (унификация с apply-путём, тикет
+// c8b3d94a; самострел f1e759e8 — деплой v1.18.6 22.12). Демон рендерит
+// ru-exit из декларации subscription.ru_exit и перепинивает фронт
+// (pinRUExitFront) — apply-копия, снятая до перепина, отличается от живого
+// тела. Различающееся тело managed-тега — НЕ fail-loud «расхождение версий»,
+// а refresh телом живого конфига (приоритет декларации; копия отстала),
+// тег в отчёте Refreshed. Фенсы семантики:
+//
+//	(а) без managed-набора (декларации ru_exit нет — ручной аутбаунд с этим
+//	    тегом) та же пара остаётся fail-loud — операторская защита в силе;
+//	(б) реальность operator-тега (reality-out) managed-набор не щадит —
+//	    расхождение по-прежнему fatal (requirements.md:54);
+//	(в) идентичное тело managed-тега — прежний идемпотент-Kept.
+func TestPassthrough_DeployHouse_ManagedRUExitRefreshes(t *testing.T) {
+	// apply-копия: скелет + узел + селектор + операторский reality-out +
+	// ru-exit с фронтом A (снят до перепина фронта демоном)
+	copyStale := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"},
+    {"type": "vless", "tag": "ru-exit", "server": "198.51.100.30", "server_port": 443, "uuid": "ru-uuid"}
+  ],
+  "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
+  "inbounds": []
+}`)
+	// живой конфиг: демон перепинил фронт ru-exit (A → B), остальное идентично
+	liveRepinned := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"},
+    {"type": "vless", "tag": "ru-exit", "server": "198.51.100.31", "server_port": 443, "uuid": "ru-uuid"}
+  ],
+  "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
+  "inbounds": []
+}`)
+	managed := map[string]bool{RuntimeTagRUExit: true}
+	out, res, err := PassthroughManaged(liveRepinned, copyStale, []string{"sub-Exit-1"}, managed)
+	if err != nil {
+		t.Fatalf("managed-тег с перепиненным фронтом уронил деплой (самострел f1e759e8): %v", err)
+	}
+	tags := ptOutboundTags(t, out)
+	if tags[RuntimeTagRUExit] == nil || tags[RuntimeTagRUExit]["server"] != "198.51.100.31" {
+		t.Fatalf("тело managed-тега не взято из живого конфига (фронт B): %v", tags[RuntimeTagRUExit])
+	}
+	if len(res.Refreshed) != 1 || res.Refreshed[0] != RuntimeTagRUExit {
+		t.Fatalf("отчёт passthrough: Refreshed = %v, хочу [%s]", res.Refreshed, RuntimeTagRUExit)
+	}
+	if containsTag(res.Kept, RuntimeTagRUExit) {
+		t.Fatal("refresh попал в Kept — смешение семантики: Kept = тело копии, Refreshed = тело живого")
+	}
+	if !containsTag(res.Kept, RuntimeTagFallback) {
+		t.Fatalf("идентичный операторский reality-out потерял идемпотент-Kept: Kept = %v", res.Kept)
+	}
+
+	// (а) без managed-набора (декларации нет — ручной аутбаунд) та же пара
+	// остаётся fail-loud: операторская защита не ослабляется
+	if _, _, err := Passthrough(liveRepinned, copyStale, []string{"sub-Exit-1"}); err == nil {
+		t.Fatal("расхождение ru-exit без декларации прошло тихо — операторская защита сломана")
+	}
+
+	// (б) reality-out (operator) managed-набор не щадит: расхождение = fatal
+	liveEditedFO := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "sub-Exit-1", "server": "198.51.100.21", "server_port": 443, "uuid": "u1"},
+    {"type": "selector", "tag": "sub-proxy", "outbounds": ["sub-Exit-1"], "default": "sub-Exit-1"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "hand-edited-uuid"},
+    {"type": "vless", "tag": "ru-exit", "server": "198.51.100.31", "server_port": 443, "uuid": "ru-uuid"}
+  ],
+  "route": {"final": "sub-proxy", "rules": [{"outbound": "sub-proxy"}]},
+  "inbounds": []
+}`)
+	_, _, err = PassthroughManaged(liveEditedFO, copyStale, []string{"sub-Exit-1"}, managed)
+	if err == nil {
+		t.Fatal("расхождение операторского reality-out прошло через managed-набор тихо")
+	}
+	if !strings.Contains(err.Error(), RuntimeTagFallback) {
+		t.Fatalf("fatal не называет операторский тег: %v", err)
+	}
+
+	// (в) идентичное тело managed-тега — прежний идемпотент-Kept, не Refreshed
+	_, res, err = PassthroughManaged(copyStale, copyStale, []string{"sub-Exit-1"}, managed)
+	if err != nil {
+		t.Fatalf("идемпотентный деплой с managed-набором уронил: %v", err)
+	}
+	if len(res.Refreshed) != 0 {
+		t.Fatalf("идентичное тело попало в Refreshed: %v", res.Refreshed)
+	}
+	if !containsTag(res.Kept, RuntimeTagRUExit) {
+		t.Fatalf("идентичный managed-тег потерял идемпотент-Kept: Kept = %v", res.Kept)
+	}
+}
+
+// TestPassthrough_RotationUpdateDeployNoManualStep — гейт-кейс тикета
+// f1e759e8: ротация (daemon refresh + перепин фронта) → subscribe update →
+// deploy проходит БЕЗ ручного шага; и деплой со стейл-копией (то, что поле
+// делало 22.12) больше не роняется managed-гейтом на собственном рендере.
+// Моделируется продуктовой последовательностью (MergeLive/PassthroughManaged —
+// те же потребители, что deploy.Files / CLI apply / daemon refresh):
+//
+//  1. apply (ru_exit задекларирован, reality-out установлен): копия несёт
+//     ru-exit с фронтом A;
+//  2. ротация фида (Exit-1 → Exit-2) + перепин фронта демоном (A → B):
+//     живой конфиг уехал вперёд, копия и локальный state отстали;
+//  3. деплой со стейл-копией (поле, 22.12): managed-refresh телом живого —
+//     не fatal;
+//  4. subscribe update (CLI-merge со стейл-prevNodes): не fatal, копия
+//     обновляется;
+//  5. deploy после update: идемпотентный проход без ручной сверки.
+func TestPassthrough_RotationUpdateDeployNoManualStep(t *testing.T) {
+	// 1. apply: живой конфиг до apply несёт операторский reality-out и
+	// daemon-рендер ru-exit с фронтом A
+	live0 := []byte(`{
+  "outbounds": [
+    {"type": "hysteria2", "tag": "hy2-out", "server": "198.51.100.10", "server_port": 443},
+    {"type": "direct", "tag": "direct"},
+    {"type": "vless", "tag": "reality-out", "server": "198.51.100.20", "server_port": 443, "uuid": "apply-uuid"},
+    {"type": "vless", "tag": "ru-exit", "server": "198.51.100.30", "server_port": 443, "uuid": "ru-uuid"}
+  ],
+  "route": {"final": "hy2-out", "rules": [{"outbound": "hy2-out"}]},
+  "inbounds": []
+}`)
+	nodes1, err := Parse([]byte("vless://u1@n1.example:443#Exit-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyApplied, _, err := MergeLive(live0, ptSkeleton, nodes1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// пуш = mergedApply; копия = mergedApply (порядок снятия копии apply-пути)
+	// 2. ротация: свежий фид Exit-2, daemon refresh (live-as-skeleton),
+	// затем перепин фронта A → B
+	nodes2, err := Parse([]byte("vless://u2@n2.example:443#Exit-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedRefresh, _, err := MergeLive(copyApplied, copyApplied, nodes2, []string{"sub-Exit-1"})
+	if err != nil {
+		t.Fatalf("daemon refresh на ротации уронил: %v", err)
+	}
+	liveRotated, err := replaceOutboundServer(mergedRefresh, RuntimeTagRUExit, "198.51.100.31")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managed := map[string]bool{RuntimeTagRUExit: true}
+
+	// 3. деплой со стейл-копией (полевой кейс 22.12): не fatal, тело
+	// ru-exit — живой фронт B, свежий узел переживает как extra
+	outStale, resStale, err := PassthroughManaged(liveRotated, copyApplied, []string{"sub-Exit-1"}, managed)
+	if err != nil {
+		t.Fatalf("деплой со стейл-копией уронил managed-гейтом (самострел f1e759e8): %v", err)
+	}
+	staleTags := ptOutboundTags(t, outStale)
+	if staleTags[RuntimeTagRUExit]["server"] != "198.51.100.31" {
+		t.Fatalf("стейл-деплой откатил фронт демона телом копии: %v", staleTags[RuntimeTagRUExit])
+	}
+	if _, ok := staleTags["sub-Exit-2"]; !ok {
+		t.Fatalf("свежий узел ротации потерян деплоем со стейл-копией: %v", staleTags)
+	}
+	if !containsTag(resStale.Refreshed, RuntimeTagRUExit) {
+		t.Fatalf("перепиненный фронт не в Refreshed: %+v", resStale)
+	}
+
+	// 4. subscribe update: CLI-merge со стейл-prevNodes — обязан пройти
+	mergedUpdate, _, err := MergeLive(liveRotated, ptSkeleton, nodes2, []string{"sub-Exit-1"})
+	if err != nil {
+		t.Fatalf("subscribe update уронил на ротации: %v", err)
+	}
+
+	// 5. deploy после update: идемпотентный проход, ноль ручных шагов
+	outDeploy, resDeploy, err := PassthroughManaged(liveRotated, mergedUpdate, []string{"sub-Exit-2"}, managed)
+	if err != nil {
+		t.Fatalf("deploy после update уронил (нужен ручной шаг?): %v", err)
+	}
+	deployTags := ptOutboundTags(t, outDeploy)
+	if _, ok := deployTags["sub-Exit-2"]; !ok {
+		t.Fatalf("свежий узел потерян после update+deploy: %v", deployTags)
+	}
+	if deployTags[RuntimeTagRUExit]["server"] != "198.51.100.31" {
+		t.Fatalf("фронт демона откачен копией: %v", deployTags[RuntimeTagRUExit])
+	}
+	if len(resDeploy.Refreshed) != 0 {
+		t.Fatalf("деплой после update дал ложный refresh: %v", resDeploy.Refreshed)
+	}
+	if !containsTag(resDeploy.Kept, RuntimeTagRUExit) || !containsTag(resDeploy.Kept, RuntimeTagFallback) {
+		t.Fatalf("идемпотент-Kept потерян после update: Kept = %v", resDeploy.Kept)
+	}
+}
+
+// replaceOutboundServer — тестовый перепин фронта: меняет server у
+// outbound-тега в конфиге (форма augmentRUExitOutbound: приоритет декларации).
+func replaceOutboundServer(cfg []byte, tag, server string) ([]byte, error) {
+	var m map[string]any
+	if err := json.Unmarshal(cfg, &m); err != nil {
+		return nil, err
+	}
+	obs, _ := m["outbounds"].([]any)
+	for _, o := range obs {
+		om, _ := o.(map[string]any)
+		if tg, _ := om["tag"].(string); tg == tag {
+			om["server"] = server
+			break
+		}
+	}
+	m["outbounds"] = obs
+	return json.MarshalIndent(m, "", "  ")
 }
 
 // TestMergeLive_NilLive_BehavesLikeMerge — subscribe до deploy (чистый

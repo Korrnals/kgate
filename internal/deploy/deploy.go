@@ -331,7 +331,20 @@ func (r *Runner) Files() {
 					if serr != nil {
 						r.fatal(fmt.Sprintf("деплой подписочного дома: %v — владельческие теги узлов не восстановить, замена конфига отменена (fail-loud)", serr))
 					}
-					nb, res, perr := subscribe.Passthrough(live, b, prevNodes)
+					// managed-набор (унификация с apply-путём, тикет c8b3d94a):
+					// теги kgate-рендера демона. Единственный рендер сегодня —
+					// ru-exit из декларации subscription.ru_exit (augmentRUExitOutbound,
+					// приоритет декларации + pinRUExitFront перепинивает server):
+					// коллизия с отставшей копией = refresh телом живого конфига,
+					// не fail-loud (самострел f1e759e8: перепиненный фронт ронял
+					// деплой своим же гейтом, деплой v1.18.6 22.12). Без декларации
+					// демон ru-exit не рендерит — тег остаётся операторским,
+					// прежняя защита «расхождение версий» в силе.
+					managed := map[string]bool{}
+					if r.c.Subscription.RUExit.URI != "" {
+						managed[subscribe.RuntimeTagRUExit] = true
+					}
+					nb, res, perr := subscribe.PassthroughManaged(live, b, prevNodes, managed)
 					if perr != nil {
 						r.fatal(fmt.Sprintf("деплой подписочного дома: passthrough не удался: %v — замена конфига отменена, роутер не тронут", perr))
 					}
@@ -339,6 +352,9 @@ func (r *Runner) Files() {
 					if len(res.Kept) > 0 {
 						// %q (не %s-join) — log-spoofing-гигиена, мр-10 W12b
 						fmt.Printf("      passthrough: %d операторских аутбаундов из живого конфига (%q)\n", len(res.Kept), res.Kept)
+					}
+					for _, tg := range res.Refreshed {
+						fmt.Printf("      passthrough: аутбаунд %q — kgate-рендер обновился на роутере, тело взято из живого конфига (копия отстала)\n", tg)
 					}
 					if notice := res.CopyOnlyNotice(); notice != "" {
 						// не-скелетные теги копии, которых нет в живом конфиге:
