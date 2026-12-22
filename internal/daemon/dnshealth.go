@@ -269,7 +269,10 @@ func poisonFreeUpstreams(ups []model.DNSUpstream, source string, logger func(str
 func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func(string)) *dnsHealthMonitor {
 	interval, timeout, degradedMs := cfg.DNS.Health.Params()
 	m := &dnsHealthMonitor{
-		ups:           poisonFreeUpstreams(cfg.DNS.Upstreams, cfg.SourcePath, logger),
+		// эффективное множество: декларация + ноги dns.fallback (P1 266d48e7)
+		// — пробы/remediation/генератор видят одно множество;
+		// poison-гвард проходит по нему целиком
+		ups:           poisonFreeUpstreams(cfg.DNS.EffectiveUpstreams(), cfg.SourcePath, logger),
 		probeInterval: interval,
 		probeTimeout:  timeout,
 		degradedMs:    degradedMs,

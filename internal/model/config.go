@@ -895,6 +895,33 @@ type DNS struct {
 	// rcode 3 движка sing-box 1.14). Глобально (per-device — следующая
 	// итерация). См. DNSBlocklist.
 	Blocklist DNSBlocklist `yaml:"blocklist,omitempty"`
+	// Fallback — декларативные ноги отказоустойчивости DNS (v1.18.9, P1
+	// 266d48e7): синтетические апстримы, добавляемые к декларации
+	// (DNS.EffectiveUpstreams). См. DNSFallback.
+	Fallback DNSFallback `yaml:"fallback,omitempty"`
+}
+
+// DNSFallback — ноги отказоустойчивости DNS (P1 266d48e7: LAN-DNS был
+// одноточечным — единственный апстрим DoT через туннель, смерть/рестарт
+// туннеля = «can't resolve» на всей LAN). Полевой профиль провайдера
+// (проба 23.12, тикет 0a756639): прямой UDP:53 деградирован
+// (рандом-дропы: nslookup с роутера FAIL, ответ с dev-бокса через 502мс),
+// прямой DoT 1.1.1.1:853 ЖИВ (round-trip с полем 148–195мс; ndnproxy-стат
+// ndm-бриджа 40500 — 19/19 @172мс median). Отсюда две ноги:
+//
+//	dot_direct — DoT 1.1.1.1:853 НАПРЯМУЮ (мимо туннеля): переживает смерть
+//	            туннеля; в гонке движка ранг ниже декларации — отвечает,
+//	            только когда detour-плечо молчит (auto-failover без флипов);
+//	doh_tunnel — DoH https://1.1.1.1/dns-query ЧЕРЕЗ туннель: alternate
+//	            resolver-path при деградации DoT-endpoint на живом туннеле.
+//
+// Ноги НЕ меняют режим рендера (детур-режим определяется декларацией —
+// Validate) и не попадают в ndm-плоскость вербами: синтетические ноги без
+// SPKI-пина — probe-only (гейт remediation), гонка/serve-stale живут в
+// dns-блоке движка. Дедуп по ID: задекларированный эквивалент глушит флаг.
+type DNSFallback struct {
+	DotDirect bool `yaml:"dot_direct,omitempty"` // DoT 1.1.1.1:853 direct (secondary, переживает смерть туннеля)
+	DohTunnel bool `yaml:"doh_tunnel,omitempty"` // DoH через туннель (alternate resolver-path)
 }
 
 // DNSBlocklist — декларация блок-листа: Domains +/или File (include: по
@@ -1103,6 +1130,73 @@ func (u DNSUpstream) RemoveVerb() string {
 	}
 }
 
+// Канонические формы ног dns.fallback (P1 266d48e7; полевой профиль —
+// шапка DNSFallback): сервер/SNI DoT-плеча и URL DoH-плеча. Единый источник
+// формы: DNSFallback.Legs (рендер ног) и DNSFallbackDotDirectLeg (синтетика
+// DNS-FAILOVER демона) — расползания форм нет.
+const (
+	dnsFallbackDotServer = "1.1.1.1"
+	dnsFallbackDotSNI    = "cloudflare-dns.com"
+	dnsFallbackDohURL    = "https://1.1.1.1/dns-query"
+)
+
+// DNSFallbackDotDirectLeg — каноническая форма ноги dot_direct: DoT 1.1.1.1:853
+// direct, SNI cloudflare-dns.com (форма живого ndm-верба поля; проба 23.12 —
+// round-trip с полем и с SNI=IP, берём документированную). Порт не задаётся:
+// EffPort() даёт RFC 7858 дефолт 853.
+func DNSFallbackDotDirectLeg() DNSUpstream {
+	return DNSUpstream{Server: dnsFallbackDotServer, Proto: DNSProtoDOT, SNI: dnsFallbackDotSNI}
+}
+
+// dnsFallbackDohTunnelLeg — каноническая форма ноги doh_tunnel: DoH по
+// IP-литералу (bootstrap-рекурсии нет: URL без hostname — резолвить нечего),
+// detour=tunnel — запросы идут через туннельный outbound движка.
+func dnsFallbackDohTunnelLeg() DNSUpstream {
+	return DNSUpstream{Server: dnsFallbackDohURL, Proto: DNSProtoDOH, Detour: DNSDetourTunnel}
+}
+
+// Legs — синтетические апстримы флагов ноги (порядок: dot_direct, doh_tunnel).
+// Приоритет 0 = ранг ниже декларации (OrderedUpstreams стабилен: равные
+// приоритеты сохраняют порядок списка, ноги добавляются ПОСЛЕ декларации) —
+// ноги вторичны по построению, гонка отвечает с них только когда
+// задекларированные плечи молчат.
+func (f DNSFallback) Legs() []DNSUpstream {
+	var out []DNSUpstream
+	if f.DotDirect {
+		out = append(out, DNSFallbackDotDirectLeg())
+	}
+	if f.DohTunnel {
+		out = append(out, dnsFallbackDohTunnelLeg())
+	}
+	return out
+}
+
+// EffectiveUpstreams — эффективное множество апстримов: декларация + ноги
+// dns.fallback. Дедуп ноги — по ID И ПУТИ (класс detour: tunnel/direct):
+// задекларированный эквивалент того же пути глушит флаг (форма владельца
+// со всеми полями первична), а декларация ТОГО ЖЕ сервера через туннель
+// ногу direct НЕ глушит (полевой случай P1: dot 1.1.1.1:853 detour=tunnel +
+// dot_direct = два разных пути к одному серверу — оба рендерятся). Единый
+// источник для health-монитора (пробы/remediation), генератора sing-box и
+// failover — обе плоскости видят одно множество.
+func (d *DNS) EffectiveUpstreams() []DNSUpstream {
+	out := append([]DNSUpstream(nil), d.Upstreams...)
+	for _, leg := range d.Fallback.Legs() {
+		legTunneled := leg.Detour == DNSDetourTunnel
+		dup := false
+		for _, u := range d.Upstreams {
+			if u.ID() == leg.ID() && (u.Detour == DNSDetourTunnel) == legTunneled {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, leg)
+		}
+	}
+	return out
+}
+
 // DNSHealth — параметры пробника health-монитора (kgate-015). Пустые поля =
 // дефолты (Params): 60s / 750ms / 1500ms.
 type DNSHealth struct {
@@ -1218,6 +1312,19 @@ func (d *DNS) Validate() error {
 	for _, dm := range d.Blocklist.Domains {
 		if !dnsBlocklistTokenOK(dm) {
 			return fmt.Errorf("dns.blocklist[%q]: не похоже на домен (разрешены буквы/цифры, точки, дефисы; опциональный префикс \"+.\" для поддоменов)", dm)
+		}
+	}
+	// dns.fallback (P1 266d48e7): структурные барьеры декларации — fail-loud
+	// на старте, не тихий no-op. Ноги добавляются к декларации апстримов
+	// (владелец задаёт режим и формы), а не заменяют её; doh_tunnel ходит
+	// через туннель sing-box — детур-режим определяется ДЕКЛАРАЦИЕЙ
+	// (хоть один апстрим detour: tunnel), флаги ног его не включают.
+	if d.Fallback.DotDirect || d.Fallback.DohTunnel {
+		if !d.Managed() {
+			return fmt.Errorf("dns.fallback: требует dns.upstreams — ноги отказоустойчивости добавляются к декларации апстримов, а не заменяют её (задекларируй хотя бы один апстрим)")
+		}
+		if d.Fallback.DohTunnel && !DetourModeOf(d.Upstreams) {
+			return fmt.Errorf("dns.fallback.doh_tunnel: требует декларированный апстрим с detour: tunnel — нога ходит через туннель sing-box, детур-режим определяется декларацией (флаги ноги её не меняют)")
 		}
 	}
 	for fqdn, ip := range d.Hosts {
