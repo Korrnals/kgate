@@ -209,6 +209,14 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #     #       port: 443
 #     #       cdn_hy2: down
 #     #       note: прямой адрес жив, через cdn hy2 нет
+#     #   # exit_devices (v1.18.8, per-device): opt-in список ИМЁН устройств
+#     #   # (show ip hotspot), чей RU-трафик идёт через ru-exit (cloud.ru).
+#     #   # Пусто/нет поля = ru-exit-правил нет вовсе: ВСЕ устройства — RU
+#     #   # напрямую (провайдер); ru off перекрывает список. Нерезолвленное
+#     #   # имя/не-VPN политика = громкая строка в kgate.log, не молчаливый
+#     #   # пропуск. Рендерится только в tun-режиме.
+#     #   #   exit_devices:
+#     #   #     - abyss
 #     auto_refresh:
 #       enabled: true
 #       interval: 30m
