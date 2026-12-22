@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # build-feed.sh — собирает opkg-фид (Packages-индекс + .ipk) из dist/.
 # Формат индекса совместим с opkg (Entware): стanze Package/Version/Architecture/
-# Filename/SHA256sum/Size/Description, файлы Packages и Packages.gz рядом с .ipk.
+# Depends/Filename/SHA256sum/Size/Description, файлы Packages и Packages.gz
+# рядом с .ipk.
 # Публикация: содержимое out-dir на любой HTTP-хостинг (gh-pages, web-server),
 # на роутере: src/gz kgate https://<host>/<путь>/ && opkg update && opkg install kgate
 set -euo pipefail
 SRC=${1:-dist}
 OUT=${2:-feed}
 ARCH_FILTER=${ARCH_FILTER:-aarch64-3.10}
+# Depends индекса — ЗЕРКАЛО control пакета (инцидент 22.12: хардкод
+# «iptables, openssh-server, ca-bundle» обещал зависимость, которой в ipk нет —
+# 22 записи индекса чинили вручную). Переменная — только дефолт для control
+# БЕЗ Depends-строки (значение control v1.18.8); зависимости поверх зеркала
+# не изобретаются.
+FEED_DEPENDS_DEFAULT=${FEED_DEPENDS_DEFAULT:-iptables, openssh-server}
 
 command -v tar >/dev/null || { echo "нужен tar"; exit 1; }
 mkdir -p "$OUT"
@@ -33,6 +40,10 @@ for ipk in "$SRC"/kgate_*_${ARCH_FILTER}.ipk; do
   ver=$(grep -E '^Version:'    "$tmp/control" | cut -d' ' -f2-)
   arch=$(grep -E '^Architecture:' "$tmp/control" | cut -d' ' -f2-)
   desc=$(grep -E '^Description:' "$tmp/control" | cut -d' ' -f2-)
+  # Depends в control МОЖЕТ отсутствовать (легитимно) — grep под pipefail
+  # вернёт 1 на пустом результате, поэтому || true; дефолт ниже
+  depends=$(grep -E '^Depends:' "$tmp/control" | cut -d' ' -f2- || true)
+  depends=${depends:-$FEED_DEPENDS_DEFAULT}
   size=$(stat -c%s "$ipk")
   sha=$(sha256sum "$ipk" | awk '{print $1}')
   fn="./$(basename "$ipk")"
@@ -42,7 +53,7 @@ Package: $pkg
 Version: $ver
 Architecture: $arch
 Maintainer: Korrnals
-Depends: iptables, openssh-server, ca-bundle
+Depends: $depends
 Filename: $fn
 SHA256sum: $sha
 Size: $size

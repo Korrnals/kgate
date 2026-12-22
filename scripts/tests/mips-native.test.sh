@@ -201,6 +201,42 @@ bash scripts/build-feed.sh "$T/src-ok" "$T/feed-ok" >"$T/feed-ok.log" 2>&1 \
 grep -q '^Package: kgate' "$T/feed-ok/Packages" || fail "build-feed.sh: Packages без Package: kgate"
 ok "build-feed.sh: только валидные → rc=0, индекс собирается"
 
+# Depends индекса = ЗЕРКАЛО control (инцидент 22.12: хардкод «…, ca-bundle»
+# обещал зависимость, которой в ipk нет — 22 записи чинили вручную).
+# Контракт: Depends из control — ДОСЛОВНО (зеркальность проверяем ОТЛИЧНЫМ
+# от дефолта значением); нет Depends в control — дефолт «iptables,
+# openssh-server»; «ca-bundle» в индексе не изобретается.
+grep -qE '^Depends:.*ca-bundle' scripts/build-feed.sh \
+  && fail "build-feed.sh: хардкод ca-bundle в Depends вернулся (инцидент 22.12 — Depends зеркалит control)"
+dep_of() { awk '/^Depends:/{sub(/^Depends: /,""); print; exit}' "$1"; }
+mk_ipk_dep() { # $1 = путь результата, $2 = Depends-строка ('' = без Depends)
+	local W
+	W=$(mktemp -d); mkdir -p "$W/c"
+	{ printf 'Package: kgate\nVersion: 0.0.0-test-1\nArchitecture: aarch64-3.10\n'
+	  [ -n "$2" ] && printf 'Depends: %s\n' "$2"
+	  printf 'Description: test\n'; } > "$W/c/control"
+	tar -czf "$W/control.tar.gz" -C "$W/c" control
+	printf '2.0\n' > "$W/debian-binary"
+	tar -czf "$1" -C "$W" ./debian-binary ./control.tar.gz
+	rm -rf "$W"
+}
+mkdir -p "$T/src-dep" "$T/feed-mirror" "$T/feed-nodep"
+mk_ipk_dep "$T/src-dep/kgate_0.0.0-test-1_aarch64-3.10.ipk" 'iptables'
+bash scripts/build-feed.sh "$T/src-dep" "$T/feed-mirror" >/dev/null 2>&1 \
+  || fail "build-feed.sh (зеркало): rc!=0"
+got=$(dep_of "$T/feed-mirror/Packages")
+[ "$got" = "iptables" ] \
+  || fail "build-feed.sh: Depends не зеркалит control (got: '$got', хочу 'iptables')"
+mk_ipk_dep "$T/src-dep/kgate_0.0.0-test-1_aarch64-3.10.ipk" ''
+bash scripts/build-feed.sh "$T/src-dep" "$T/feed-nodep" >/dev/null 2>&1 \
+  || fail "build-feed.sh (дефолт): rc!=0"
+got=$(dep_of "$T/feed-nodep/Packages")
+[ "$got" = "iptables, openssh-server" ] \
+  || fail "build-feed.sh: control без Depends — дефолт не применён (got: '$got')"
+! grep -q 'ca-bundle' "$T/feed-mirror/Packages" "$T/feed-nodep/Packages" \
+  || fail "build-feed.sh: ca-bundle изобретается в индексе"
+ok "build-feed.sh: Depends = зеркало control (дословно), дефолт при пустом control, ca-bundle не изобретается"
+
 # build-ipk.sh: VER/ARCH regex-валидация (каскад-2 P3) — метасимволы fail-loud
 if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh '1.0; rm -rf /' "$T/kgate-bin" "$T/sb-bin" >"$T/ver.log" 2>&1; then
 	fail "build-ipk.sh: VER с shell-метасимволом принят"
