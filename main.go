@@ -962,6 +962,49 @@ Read-only диагностика: показывает, что реально в
 	ruOn.Flags().StringVar(&ruFrom, "from", "", "локальный файл учётки (URI или base64); содержимое не печатается")
 	ruOff.Flags().StringVar(&ruNode, "node", "", "запомнить узел, не включая выход")
 	ruCmd.AddCommand(ruOn, ruOff, ruNodeCmd)
+	// devices (v1.18.9, тик 1c5b33c5): переключатель владельца «устройство
+	// через RU-узел ↔ RU напрямую» — opt-in список exit_devices. Устройство
+	// из списка получает RU-класс через российский узел (требует kgate ru on
+	// и VPN-политику устройства), остальные — RU напрямую по матрице.
+	ruDevices := &cobra.Command{
+		Use:   "devices",
+		Short: "список устройств российского выхода (переключатель RU-узел ↔ direct)",
+		Long: `Opt-in список exit_devices: перечисленные устройства получают RU-класс
+через российский узел (ru-exit), остальные — RU напрямую.
+
+  kgate ru devices list            текущий список
+  kgate ru devices add abyss       abyss — через RU-узел
+  kgate ru devices remove abyss    abyss — обратно RU напрямую
+
+Правила существуют при включённом режиме (kgate ru on) и для устройств,
+резолвящихся в VPN-политику; нерезолвленное имя шумит громкой строкой в логе
+демона, список и стек не роняет. Повторный add/remove — честный no-op.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "list", "")
+			return nil
+		},
+	}
+	ruDevicesAdd := &cobra.Command{
+		Use:   "add <имя>",
+		Short: "добавить устройство в список ru-exit",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "add", args[0])
+			return nil
+		},
+	}
+	ruDevicesRemove := &cobra.Command{
+		Use:   "remove <имя>",
+		Short: "убрать устройство из списка (RU напрямую)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "remove", args[0])
+			return nil
+		},
+	}
+	ruDevicesList := &cobra.Command{Use: "list", Short: "показать список", RunE: ruDevices.RunE}
+	ruDevices.AddCommand(ruDevicesAdd, ruDevicesRemove, ruDevicesList)
+	ruCmd.AddCommand(ruDevices)
 	root.AddCommand(ruCmd)
 	tunnelCmd := &cobra.Command{
 		Use:   "tunnel",
