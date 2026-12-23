@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
 	"sort"
@@ -78,6 +79,11 @@ type LintInput struct {
 	BlocklistDomains  []string
 	BlocklistDeclared bool
 	BridgeHost        string // Config.DNSBridgeHost() — как отдаёт демон
+	// PrivateThrows — декларация tun.private_throws (route-loop leg):
+	// покрытие проверяется по рендеру; iface пина берётся НЕ от проб
+	// (офлайн), а из самого скелета — round-trip живых bind_interface
+	// артефактов, см. lintPipeline.
+	PrivateThrows []string
 }
 
 // lintOwnedPaths — зоны собственности рендера (пересобираются by design):
@@ -131,7 +137,14 @@ func lintPipeline(in LintInput) (map[string]any, map[string]any, string, error) 
 		RU:        model.RUTunnel,
 	}}
 	cur := augmentDNSBlocklistBytes(in.Skeleton, in.BlocklistDomains, in.BlocklistDeclared, nil)
-	gen, err := buildTunSingBoxConfigFull(cur, segs, in.Upstreams, in.MTU, in.BridgeHost)
+	// anti-loop guard (route-loop leg): офлайн-проб нет — iface берётся из
+	// самого скелета (живой bind_interface предыдущего рендера = round-trip
+	// тождество; чистый скелет → "" → uplink-нога инертна, throw-нога
+	// работает по декларации).
+	gen, err := buildTunSingBoxConfigGuarded(cur, segs, in.Upstreams, in.MTU, in.BridgeHost, tunGuardInput{
+		PrivateThrows: in.PrivateThrows,
+		UplinkIface:   firstBoundIface(skel),
+	})
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -140,6 +153,25 @@ func lintPipeline(in LintInput) (map[string]any, map[string]any, string, error) 
 		return nil, nil, "", fmt.Errorf("рендер lint: выход не разбирается: %w", err)
 	}
 	return skel, out, note, nil
+}
+
+// firstBoundIface — подсказка iface из скелета: первый non-nil
+// bind_interface на outbound'е (живой артефакт direct-ru/uplink-pins
+// предыдущего рендера). lint офлайн пробы не делает — round-trip
+// тождество по скелету честнее выдуманного дефолта; пусто = uplink-нога
+// инертна.
+func firstBoundIface(skel map[string]any) string {
+	obs, _ := skel["outbounds"].([]any)
+	for _, o := range obs {
+		m, _ := o.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if ifc, _ := m["bind_interface"].(string); ifc != "" {
+			return ifc
+		}
+	}
+	return ""
 }
 
 // lintDiff — две проверки рендера против входа: декларационное покрытие
@@ -151,6 +183,7 @@ func lintDiff(in LintInput, skel, out map[string]any) *LintReport {
 	covered := lintCoverMTU(in.MTU, out, rep)
 	covered += lintCoverUpstreams(in.Upstreams, skel, out, rep)
 	covered += lintCoverBlocklist(in.BlocklistDomains, out, rep)
+	covered += lintCoverPrivateThrows(in.PrivateThrows, skel, out, rep)
 	lintNoDirectDetour(out, rep) // жёсткий инвариант, не декларация — в Checked не входит
 	rep.Checked = covered
 	rep.Leaves = lintWalkSkeleton(skel, out, rep)
@@ -414,6 +447,63 @@ func lintCoverBlocklist(domains []string, out map[string]any, rep *LintReport) i
 	rep.Findings = append(rep.Findings, LintFinding{"lost", "dns.rules[predefined]",
 		fmt.Sprintf("домены блок-листа (%d шт) не доехали: NXDOMAIN-правило в dns.rules отсутствует", len(domains))})
 	return 1
+}
+
+// lintCoverPrivateThrows — декларация tun.private_throws (route-loop leg):
+// каждый пул обязан оказаться в throw-правле рендера (action:reject) и
+// СТОЯТЬ РАНЬШЕ catch-all ip_is_private — иначе правило мертво по
+// first-match-wins, а декларация применена молча (тот самый класс потерь,
+// ради которого lint существует). Нет catch-all в скелете — находка с
+// причиной, не ноль.
+func lintCoverPrivateThrows(pools []string, skel, out map[string]any, rep *LintReport) int {
+	if len(pools) == 0 {
+		return 0
+	}
+	rules, _ := lookupPath(out, "route.rules").([]any)
+	catchIdx := -1
+	for i, r := range rules {
+		m, _ := r.(map[string]any)
+		if p, _ := m["ip_is_private"].(bool); p {
+			catchIdx = i
+			break
+		}
+	}
+	for ui, p := range pools {
+		decl := fmt.Sprintf("tun.private_throws[%d]", ui)
+		_, netp, err := net.ParseCIDR(strings.TrimSpace(p))
+		if err != nil {
+			rep.Findings = append(rep.Findings, LintFinding{"lost", decl,
+				"кривой CIDR — до рендера не дошло (model.Validate обязан отклонять такую декларацию)"})
+			continue
+		}
+		key := netp.String()
+		found := -1
+		for i, r := range rules {
+			m, _ := r.(map[string]any)
+			if a, _ := m["action"].(string); a != "reject" {
+				continue
+			}
+			dst, _ := m["dest_ip"].([]any)
+			for _, d := range dst {
+				if s, _ := d.(string); s == key {
+					found = i
+					break
+				}
+			}
+		}
+		switch {
+		case found < 0:
+			detail := "throw-правила для пула " + key + " в рендере нет"
+			if catchIdx < 0 {
+				detail += " (в скелете нет catch-all ip_is_private — перекрывать нечего, декларация неприменима)"
+			}
+			rep.Findings = append(rep.Findings, LintFinding{"lost", decl, detail})
+		case catchIdx >= 0 && found > catchIdx:
+			rep.Findings = append(rep.Findings, LintFinding{"changed", decl,
+				fmt.Sprintf("throw-правило стоит ПОСЛЕ catch-all (rules[%d] > rules[%d]) — first-match его не увидит", found, catchIdx)})
+		}
+	}
+	return len(pools)
 }
 
 // lintWalkSkeleton — обход листьев скелета вне зон собственности рендера:

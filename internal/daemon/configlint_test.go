@@ -115,6 +115,62 @@ func TestConfigLint_HappyPath_DeclarationsReachRender(t *testing.T) {
 	}
 }
 
+// route-loop leg: tun.private_throws — покрытие декларации и честная
+// находка, когда перекрывать нечего (скелет без catch-all ip_is_private).
+func TestConfigLint_PrivateThrowsCoverage(t *testing.T) {
+	in := lintTestInput(t)
+	in.PrivateThrows = []string{"192.168.4.0/24", "10.1.10.0/24"}
+	rep, err := LintRender(in)
+	if err != nil {
+		t.Fatalf("LintRender: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("throw-декларация доехала, а lint шумит: %+v", rep.Findings)
+	}
+	if rep.Checked < len(in.Upstreams)+1+1+len(in.PrivateThrows) {
+		t.Fatalf("покрытие не посчитало throw-пулы: Checked=%d", rep.Checked)
+	}
+	out := lintRenderFor(t, in)
+	rules, _ := lookupPath(out, "route.rules").([]any)
+	catch, throw := -1, -1
+	for i, r := range rules {
+		m, _ := r.(map[string]any)
+		if p, _ := m["ip_is_private"].(bool); p && catch < 0 {
+			catch = i
+		}
+		if a, _ := m["action"].(string); a == "reject" {
+			dst, _ := m["dest_ip"].([]any)
+			for _, d := range dst {
+				if s, _ := d.(string); s == "192.168.4.0/24" && throw < 0 {
+					throw = i
+				}
+			}
+		}
+	}
+	if throw < 0 || catch < 0 || throw > catch {
+		t.Fatalf("throw-правило не встало раньше catch-all: throw=%d catch=%d", throw, catch)
+	}
+
+	// скелет без catch-all — декларация неприменима, находка с причиной
+	in2 := lintTestInput(t)
+	in2.PrivateThrows = []string{"192.168.4.0/24"}
+	in2.Skeleton = skelWithoutCatchAll(t, in2.Skeleton)
+	skel2 := lintSkelMap(t, in2)
+	out2 := lintRenderFor(t, in2)
+	lost := func() *LintFinding {
+		fs := lintFindings(t, in2, skel2, out2)
+		for i := range fs {
+			if strings.HasPrefix(fs[i].Path, "tun.private_throws") {
+				return &fs[i]
+			}
+		}
+		return nil
+	}()
+	if lost == nil || lost.Kind != "lost" || !strings.Contains(lost.Detail, "catch-all") {
+		t.Fatalf("хочу lost-находку с причиной про отсутствие catch-all, получил %+v", lost)
+	}
+}
+
 // Отрицательный №1 (класс mtu): rebuild-степ потерял mtu tun-инбаунда —
 // lint обязан дать находку lost.
 func TestConfigLint_LostMTU_IsReported(t *testing.T) {

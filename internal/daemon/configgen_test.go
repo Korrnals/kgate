@@ -64,6 +64,7 @@ func stubRuleSetDiskFixture(t *testing.T) {
 // tunRule — урезанная view route-правила для структурных ассертов.
 type tunRule struct {
 	SourceIPCIDR []string `json:"source_ip_cidr"`
+	DestIP       []string `json:"dest_ip"`
 	Network      []string `json:"network"`
 	RuleSet      []string `json:"rule_set"`
 	Outbound     string   `json:"outbound"`
@@ -74,9 +75,10 @@ type tunRule struct {
 
 type tunConfigView struct {
 	Outbounds []struct {
-		Type   string `json:"type"`
-		Tag    string `json:"tag"`
-		Server string `json:"server"`
+		Type          string `json:"type"`
+		Tag           string `json:"tag"`
+		Server        string `json:"server"`
+		BindInterface string `json:"bind_interface"`
 	} `json:"outbounds"`
 	Inbounds []struct {
 		Type          string   `json:"type"`
