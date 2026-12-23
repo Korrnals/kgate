@@ -311,6 +311,9 @@ func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 //
 // DNS-TUN (дизайн B, тикет 0a756639): апстрим с detour=tunnel рендерится с
 // detour=tunnelTag (запросы идут через туннельный outbound — Dial Fields);
+// нетуннельный апстрим (легаси и ноги dns.fallback) — БЕЗ ключа detour
+// (plain dialer движка = прямой dial; литерал detour:"direct" = FATAL старта
+// sing-box 1.14 — см. dnsDetourOf);
 // при хоть одном detour-апстриме включается LAN-мост: direct-inbound dns-in
 // (127.0.0.1:DNSInboundPort) + route-правило hijack-dns (правило ОБЯЗАТЕЛЬНО
 // и СТРОГО ПЕРВЫМ: dns-in источником имеет ndnproxy 127.0.0.1, а catch-all
@@ -327,12 +330,29 @@ func dnsTLSBlock(up model.DNSUpstream, host string) map[string]any {
 func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag string, bridgeHost string) error {
 	rank := map[string]int{model.DNSProtoDOT: 0, model.DNSProtoDOH: 1, model.DNSProtoUDP: 2}
 	ordered := model.OrderedUpstreams(ups)
-	sort.SliceStable(ordered, func(i, j int) bool { return rank[ordered[i].Proto] < rank[ordered[j].Proto] })
+	// ДЕКЛАРАЦИЯ ПЕРВИЧНА (v1.18.10, полевой дефект 23.12): синтетические ноги
+	// dns.fallback (IsFallbackLeg) всегда ПОСЛЕ декларированных апстримов —
+	// dns.final и старшие теги kgate-up-N остаются на декларации, нога не
+	// переопределяет первичный путь владельца (прежний чистый proto-rank
+	// выводил dot-ногу ПЕРЕД doh-декларацией). Внутри группы — прежний
+	// порядок: proto-rank (dot/doh > udp), priority desc, порядок декларации.
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if li, lj := ordered[i].IsFallbackLeg(), ordered[j].IsFallbackLeg(); li != lj {
+			return !li
+		}
+		return rank[ordered[i].Proto] < rank[ordered[j].Proto]
+	})
 	servers := make([]any, 0, len(ordered))
 	var final string
 	for i, up := range ordered {
 		tag := fmt.Sprintf("kgate-up-%d", i)
-		entry := map[string]any{"type": singboxDNSType(up.Proto), "tag": tag, "detour": dnsDetourOf(up, tunnelTag)}
+		entry := map[string]any{"type": singboxDNSType(up.Proto), "tag": tag}
+		// detour пишем ТОЛЬКО на туннельную ногу: пустая строка dnsDetourOf =
+		// direct-путь без ключа detour (plain dialer движка); литерал
+		// detour:"direct" = FATAL старта sing-box 1.14 (см. dnsDetourOf).
+		if det := dnsDetourOf(up, tunnelTag); det != "" {
+			entry["detour"] = det
+		}
 		switch up.Proto {
 		case model.DNSProtoDOT:
 			entry["server"] = up.Server
@@ -396,12 +416,29 @@ func rebuildDNSBlock(cfg map[string]any, ups []model.DNSUpstream, tunnelTag stri
 }
 
 // dnsDetourOf — detour dns-сервера: tunnel → туннельный outbound скелета
-// (route.final: hy2-out / sub-proxy), иначе direct (легаси-поведение).
+// (route.final: hy2-out / sub-proxy); НЕ tunnel → пустая строка = ключ detour
+// в entry НЕ пишется (единственная валидная direct-форма sing-box 1.14:
+// сервер без detour получает plain dialer — прямой dial по OS-маршрутизации,
+// мимо туннеля; при смерти туннеля дефолт роутера падает на WAN — нога
+// dot_direct выживает).
+//
+// ИСТОРИЯ (полевой дефект 23.12, фикс v1.18.10): прежняя форма возвращала
+// здесь directOutbound, и entry уезжал в движок с "detour": "direct" —
+// синтетическая нога dns.fallback.dot_direct стала первым нетуннельным
+// апстримом в детур-декларации поля и вскрыла мину (лежала с kgate-015,
+// тот же класс у старого подписочного шаблона — docs/admin/requirements.md):
+// sing-box 1.14 инициализирует detour-диалер в transport Start и отвергает
+// detour на встроенный пустой direct-outbound — FATAL «detour to an empty
+// direct outbound makes no sense» (common/dialer/detour.go). `sing-box check`
+// класс НЕ ловит (конструирует box без Start — детур-инициализации нет):
+// check→swap→restart проходил гейт и убивал движок на старте, LAN-DNS падал.
+// Fail-loud слой против повторного дрейфа — configlint (stray-detour находка
+// на нетуннельном сервере).
 func dnsDetourOf(up model.DNSUpstream, tunnelTag string) string {
 	if up.Detour == model.DNSDetourTunnel {
 		return tunnelTag
 	}
-	return directOutbound
+	return ""
 }
 
 // addDNSInbound — LAN-мост: direct-inbound dns-in на адресе роутера (host —

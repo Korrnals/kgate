@@ -49,44 +49,18 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.9 (состав 7 ног; каждый пин проверен на диске
-	// release/v1.18.9 @ композиции; переводы: v1.18.8-девятка -> historical,
-	// configgen 777 -> 781 при src-fix routes_exit, см. historical) ----
-	"main.go": {
-		423: `Use: "devices"`, // kgate ru devices (владелец-свитч, нога C)
-		293: `Use:   "lint"`,  // kgate config lint (нога е3)
-	},
-	"dnsfilter.go": {
-		76: `const dnsUpstreamPort = "5398"`, // пин порта анти-петли (нога е1)
-	},
-	"subscribe.go": {
-		88: `const RuntimeTagRUExit`, // managed-тег ru-exit (нога D)
-	},
-	"healthgate.go": {
-		43: "gateGreenStreak = 2", // зелёных проб для вердикта «жив» (нога D)
+	// ---- цикл v1.18.10 (первая нога: dot_direct рендер-фикс; каждый пин
+	// проверен на диске wt/dot-direct-fix-v11810 @ композиции; переводы:
+	// v1.18.9-четырнадцатка -> historical, строки config.go/configgen.go/
+	// configlint.go/main.go сдвинул сам фикс — см. historical) ----
+	"configgen.go": {
+		437: "func dnsDetourOf(", // direct-форма без detour-ключа (FATAL-фикс)
 	},
 	"config.go": {
-		923:  "DotDirect bool",          // dns.fallback.dot_direct (нога A)
-		1143: "DNSFallbackDotDirectLeg", // синтетика-нога (нога A)
-	},
-	"ridethrough.go": {
-		51:  "func (r *Runner) RideThroughOpen()",  // окно ride-through (нога B)
-		118: "func (r *Runner) RideThroughClose()", // закрытие окна (нога B)
-	},
-	"routes_exit.go": {
-		76: "func resolveExitDeviceHosts(", // kernel exit-rules (нога C)
-	},
-	"configgen.go": {
-		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (нога C, пре-пас)
+		1087: "func (u DNSUpstream) IsFallbackLeg()", // маркер ноги: порядок «декларация первична»
 	},
 	"configlint.go": {
-		101: "func LintRender(", // roundtrip-гарантия (нога е3)
-	},
-	"deploy_ndm_test.go": {
-		30: "sync.Mutex", // mu-арбитраж журнала (нога е1)
-	},
-	"ru_bind_test.go": {
-		189: "var callsMu sync.Mutex", // callsMu (нога е1)
+		315: "func lintNoDirectDetour(", // fail-loud инвариант FATAL-класса
 	},
 }
 
@@ -146,6 +120,25 @@ var changelogHistoricalCites = map[string]string{
 	"configgen.go:669": "цитата цикла v1.18.8 (frozen в [1.18.8]; гео-ветка списочного)",
 	"tun_apply.go:100": "цитата цикла v1.18.8 (frozen в [1.18.8]; applyRUDirect в on-ветке)",
 	"configgen.go:777": "цитата цикла v1.18.8 (frozen в [1.18.8]; ruExitOn, строку сместил src-fix ноги C -> 781)",
+	// ---- цикл v1.18.9: заморожены в [1.18.9], значения пересверены с диском
+	// в wt/dot-direct-fix-v11810 при переводе в historical (переход цикла
+	// v1.18.10: [Unreleased] получил цитаты dot_direct-фикса; строки
+	// config.go 923->933 и 1143->1161, configgen.go 781->818, configlint.go
+	// 101->104, main.go 423->428 сдвинул фикс — токены живы на диске) ----
+	"ridethrough.go:51":     "цитата цикла v1.18.9 (frozen в [1.18.9]; окно ride-through, нога B)",
+	"ridethrough.go:118":    "цитата цикла v1.18.9 (frozen в [1.18.9]; закрытие окна, нога B)",
+	"routes_exit.go:76":     "цитата цикла v1.18.9 (frozen в [1.18.9]; kernel exit-rules, нога C)",
+	"configgen.go:781":      "цитата цикла v1.18.9 (frozen в [1.18.9]; ruExitOn резолв списка, нога C; строку сдвинул dot_direct-фикс -> 818)",
+	"main.go:423":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate ru devices, нога C; строку сдвинул dot_direct-фикс -> 428)",
+	"main.go:293":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate config lint, нога е3)",
+	"configlint.go:101":     "цитата цикла v1.18.9 (frozen в [1.18.9]; LintRender roundtrip-гарантия, нога е3; строку сдвинул dot_direct-фикс -> 104)",
+	"config.go:923":         "цитата цикла v1.18.9 (frozen в [1.18.9]; DotDirect декларация, нога A; строку сдвинул dot_direct-фикс -> 933)",
+	"config.go:1143":        "цитата цикла v1.18.9 (frozen в [1.18.9]; DNSFallbackDotDirectLeg синтетика, нога A; строку сдвинул dot_direct-фикс -> 1161)",
+	"deploy_ndm_test.go:30": "цитата цикла v1.18.9 (frozen в [1.18.9]; mu-арбитраж журнала, нога е1)",
+	"ru_bind_test.go:189":   "цитата цикла v1.18.9 (frozen в [1.18.9]; callsMu, нога е1)",
+	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли, нога е1)",
+	"subscribe.go:88":       "цитата цикла v1.18.9 (frozen в [1.18.9]; managed-тег ru-exit, нога D)",
+	"healthgate.go:43":      "цитата цикла v1.18.9 (frozen в [1.18.9]; gateGreenStreak, нога D)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {

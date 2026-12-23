@@ -180,8 +180,8 @@ func TestConfigGen_DNSTun_MixedDetour(t *testing.T) {
 		t.Fatalf("servers = %d (want 3)", len(v.DNS.Servers))
 	}
 	udp := v.DNS.Servers[2]
-	if udp.Detour != "direct" {
-		t.Fatalf("легаси-запись detour = %q (want direct)", udp.Detour)
+	if udp.Detour != "" {
+		t.Fatalf("легаси-запись detour = %q (want: ключ отсутствует — plain dialer; детур-ключ только на туннельных)", udp.Detour)
 	}
 	// смешанный список = детур-режим: мост и кэш-ключи на месте
 	if v.DNS.CacheCapacity != 4096 || v.DNS.Strategy != "ipv4_only" {

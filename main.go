@@ -328,8 +328,13 @@ dns.upstreams[] (server/port/sni/spki/detour), dns.blocklist.domains;
 				bridgeHost = "" // fail-closed рендера скажет сам, если детур-режим требует мост
 			}
 			rep, err := daemon.LintRender(daemon.LintInput{
-				Skeleton:          skel,
-				Upstreams:         c.DNS.Upstreams,
+				Skeleton: skel,
+				// ЭФФЕКТИВНОЕ множество (декларация + ноги dns.fallback):
+				// демон рендерит dns-блок из него (healthyDNSUpstreams), и
+				// lint обязан предсказывать рендер демона ЦЕЛИКОМ — дефект
+				// 23.12 (dot_direct → detour:"direct" → FATAL старта движка)
+				// жил именно в ноге, которой lint декларации не видел.
+				Upstreams:         c.DNS.EffectiveUpstreams(),
 				MTU:               c.Tun.MTU,
 				BlocklistDomains:  c.DNS.Blocklist.Domains,
 				BlocklistDeclared: c.DNS.Blocklist.Declared(),

@@ -47,7 +47,9 @@ func genDNSView(t *testing.T, out []byte) (servers []dnsServerView, final, ddr s
 }
 
 // Приоритет proto dot/doh > udp (отдельной TCP-оси нет), теги детерминированы,
-// detour direct, default_domain_resolver перекинут на итоговый final.
+// нетуннельные записи — БЕЗ ключа detour (plain dialer движка; литерал
+// detour:"direct" = FATAL старта sing-box 1.14, класс поля 23.12),
+// default_domain_resolver перекинут на итоговый final.
 func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
 	skel := testSkeleton(t)
 	ups := []model.DNSUpstream{
@@ -72,8 +74,8 @@ func TestConfigGen_DNSBlock_ProtoPriority(t *testing.T) {
 		if servers[i].Type != w.typ || servers[i].Server != w.server || servers[i].Tag != w.tag {
 			t.Fatalf("servers[%d] = %+v, want %v", i, servers[i], w)
 		}
-		if servers[i].Detour != directOutbound {
-			t.Fatalf("servers[%d]: detour %q (dns-обмен обязан идти direct)", i, servers[i].Detour)
+		if servers[i].Detour != "" {
+			t.Fatalf("servers[%d]: detour %q — нетуннельный апстрим рендерится БЕЗ detour-ключа (dns-обмен идёт plain dialer'ом движка)", i, servers[i].Detour)
 		}
 	}
 	if final != "kgate-up-0" {

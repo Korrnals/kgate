@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Fixed
+
+- **DOT_DIRECT рендер-фикс — нога `dns.fallback.dot_direct` больше не валит
+  движок** (direct-форма без detour-ключа dnsDetourOf internal/daemon/configgen.go:437,
+  порядок «декларация первична» IsFallbackLeg internal/model/config.go:1087,
+  fail-loud инвариант lintNoDirectDetour internal/daemon/configlint.go:315)
+  (полевой дефект 23.12 на v1.18.9, откат выполнен продуктивно): включение
+  `dns.fallback.dot_direct: true` рендерило запись движка с `"detour":
+  "direct"` — sing-box 1.14 отвергает detour на встроенный пустой
+  direct-outbound НА СТАРТЕ (FATAL «detour to an empty direct outbound makes
+  no sense», инициализация детур-диалера в transport Start): движок умирал,
+  LAN оставался без DNS на cache-miss. `sing-box check` класс не ловит (box
+  конструируется без Start) — гейт check→swap→restart проходил, мина
+  взрывалась уже на поднятии движка. Форма жила в рендерере с kgate-015 (тот
+  же класс, что у старого подписочного шаблона); dot_direct стал первым
+  нетуннельным апстримом в детур-декларации поля и вскрыл её. Фикс:
+  нетуннельные апстримы (легаси и ноги) рендерятся БЕЗ ключа detour —
+  единственная валидная direct-форма 1.14 (plain dialer: прямой dial по
+  OS-маршрутизации мимо туннеля; при смерти туннеля дефолт роутера падает на
+  WAN — нога выживает); detour декларированных туннельных ног не изменяется
+  (полевой repro-тест: route.final=sub-proxy, декларация держит kgate-up-0 и
+  dns.final). Порядок рендера: синтетические ноги (маркер fallbackLeg) всегда
+  ПОСЛЕ декларации — нога не отнимает kgate-up-0/dns.final даже при
+  doh-only-декларации (прежний чистый proto-rank выводил dot-ногу вперёд).
+  `kgate config lint` усилен против класса: CLI кормит lint ЭФФЕКТИВНЫМ
+  множеством (ноги в зоне покрытия — lint поймал бы дефект пре-деплой),
+  сверка stray-detour на нетуннельных записях + жёсткий инвариант «ни одна
+  dns.servers не несёт detour на пустой direct».
+
 ## [1.18.9] - 2026-12-23
 
 ### Added
