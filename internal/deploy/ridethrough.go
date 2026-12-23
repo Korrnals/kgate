@@ -1,21 +1,40 @@
 package deploy
 
-// RIDE-THROUGH CLI-окно деплоя (v1.18.9, нога B — б1, snx 3560b9ca): полный
-// деплой останавливает ВЕСЬ стек (S99kgate stop — демон и движок), поэтому
-// daemon-side окно протянуть не может — его открывает/закрывает CLI по ssh.
-// Открытие — ДО остановки стека (перед Services), закрытие — после финального
-// автогейта (PostDeployGate), ЛЮБОГО его исхода: деплой не имеет права
-// молча менять policy-стейт (инвариант declarative-стадий).
+// RIDE-THROUGH CLI-окно деплоя (v1.18.9 нога B — б1, snx 3560b9ca;
+// v1.18.10 — живые биндинги): полный деплой останавливает ВЕСЬ стек
+// (S99kgate stop — демон и движок), поэтому daemon-side окно протянуть не
+// может — его открывает/закрывает CLI по ssh. Открытие — ДО остановки стека
+// (перед Services), закрытие — после финального автогейта (PostDeployGate),
+// ЛЮБОГО его исхода: деплой не имеет права молча менять policy-стейт
+// (инвариант декларативных стадий).
+//
+// УРОК ПОЛЯ 23.12 (фикс v1.18.10 — «живые биндинги»): захват v1 читал
+// только `host <MAC> policy VPN` из running-config — живой iPhone (VPN
+// через наследование сегмента `policy Home VPN`, вне деклараций) окну был
+// невидим и умирал в окнах деплоя; unbind явного биндинга под VPN-сегментом
+// молча ронял устройство обратно в наследование (окно-пустышка). Теперь
+// захват = ЖИВАЯ эффективная VPN-принадлежность (policy.CaptureRideThrough:
+// running-config host-биндинги ∪ рендер `show ip hotspot`), временный верб
+// окна — явный `host <MAC> policy NO-VPN` (перекрывает наследование
+// сегмента), возврат — по классу из стейта ("VPN" → rebind VPN; "none" →
+// снятие временной привязки, наследование возвращается само). Чтение
+// living-состояния — ОДНА ssh-инвокация (running-config + show ip hotspot
+// под разделителем); клин-текст ndmc в секции hotspot сужает захват до
+// host-биндингов (fallback = поведение v1.18.9, громкий WARN), в секции
+// running-config — окно не открывается (fail-closed).
 //
 // Стейт-файл — ТОТ ЖЕ формат, что у демона (policy.RideThroughStateFile,
 // /opt/etc/kgate/): крах CLI посреди окна оставляет файл, и демон после
 // рестарта (S99 start в Services) закрывает окно тиком (rideThroughTick)
 // при Proxy0 up. Двойное закрытие (CLI + тик) безопасно: отсутствующий файл
-// = идемпотентный no-op; паразитные повторные bind-вербы ndm исполняет без
-// записи (set to the ALREADY-BOUND policy).
+// = идемпотентный no-op; легаси-стейты v1.18.9 (только "VPN") новый
+// исполнитель закрывает честно (guard в daemon/ridethrough.go), паразитные
+// повторные bind-вербы ndm исполняет без записи (set to the ALREADY-BOUND
+// policy).
 //
-// Граница v1: захват только host-биндингов VPN (см. шапку
-// internal/policy/ridethrough.go — сегментные окна follow-up).
+// Границы: сами сегментные биндинги окно не переворачивает; offline-
+// устройство под VPN-сегментом без host-биндинга неперечислимо (шапка
+// internal/policy/ridethrough.go).
 
 import (
 	"fmt"
@@ -32,22 +51,31 @@ const rtStatePath = "/opt/etc/kgate/" + policy.RideThroughStateFile
 // FetchLiveSingBoxConfig: вывод без маркера = сбой транспорта).
 const rtStateMarker = "KGATE_RT_STATE="
 
-// rideThroughReadScript читает маркер присутствия файла окна и running-config
-// одной ssh-инвокацией (open: «уже открыто?» + захват; close: текущие
-// привязки для guard'а оператора).
+// rtLiveSeparator — разделитель секций living-чтения (running-config |
+// show ip hotspot): образец без разделителя = сбой транспорта (fail-closed,
+// паттерн splitPolicyState).
+const rtLiveSeparator = "=== kgate-rt-hotspot-split ==="
+
+// rideThroughReadScript читает маркер присутствия файла окна, running-config
+// и рендер hotspot одной ssh-инвокацией (open: «уже открыто?» + захват из
+// ЖИВЫХ биндингов; close: текущие привязки для guard'а оператора).
 const rideThroughReadScript = `if [ -f ` + rtStatePath + ` ]; then echo "` + rtStateMarker + `present"; else echo "` + rtStateMarker + `absent"; fi
-ndmc -c "show running-config"`
+ndmc -c "show running-config"
+printf '%s\n' "` + rtLiveSeparator + `"
+ndmc -c "show ip hotspot"`
 
 // rideThroughFetchStateScript читает стейт окна для закрытия.
 const rideThroughFetchStateScript = `if [ -f ` + rtStatePath + ` ]; then echo "` + rtStateMarker + `present"; cat ` + rtStatePath + `; else echo "` + rtStateMarker + `absent"; fi`
 
-// RideThroughOpen открывает окно ride-through: захват VPN-привязок из
-// running-config → стейт-файл на роутер → unbind-вербы → save. Идемпотентно
-// (файл уже есть = окно уже открыто демоном/предыдущим прогоном — не
-// переоткрывать: второй capture записал бы direct как исходное состояние).
-// Провалы громкие, но НЕ фатальны для деплоя (failures растёт — итоговая
-// строка «С ОШИБКАМИ» честна), устройства при провале остаются в VPN как
-// прежде (без окна, легаси-поведение).
+// RideThroughOpen открывает окно ride-through: захват ЖИВОЙ эффективной
+// VPN-принадлежности (host-биндинги running-config ∪ рендер hotspot —
+// сегментно-наследованные устройства включены, урок 23.12) → стейт-файл на
+// роутер → временные NO-VPN-вербы (direct) → save. Идемпотентно (файл уже
+// есть = окно уже открыто демоном/предыдущим прогоном — не переоткрывать:
+// второй capture записал бы временные NO-VPN-привязки как исходное
+// состояние). Провалы громкие, но НЕ фатальны для деплоя (failures растёт —
+// итоговая строка «С ОШИБКАМИ» честна), устройства при провале остаются в
+// VPN как прежде (без окна, легаси-поведение).
 func (r *Runner) RideThroughOpen() {
 	if r.dry {
 		fmt.Printf("  %s ride-through: окно рестарта (dry-run: захват/перепривязка пропущены)\n", r.mark(true))
@@ -56,10 +84,10 @@ func (r *Runner) RideThroughOpen() {
 	out, ok := r.readState(rideThroughReadScript)
 	if !ok {
 		r.failures++
-		fmt.Printf("  %s ride-through: running-config не прочитан (%q) — окно НЕ открыто, VPN-устройства переживают рестарт как прежде (без пути)\n", r.mark(false), strings.TrimSpace(firstLine(out)))
+		fmt.Printf("  %s ride-through: живое состояние не прочитано (%q) — окно НЕ открыто, VPN-устройства переживают рестарт как прежде (без пути)\n", r.mark(false), strings.TrimSpace(firstLine(out)))
 		return
 	}
-	state, body, err := splitRTRead(out)
+	state, runCfg, hotspot, err := splitRTLive(out)
 	if err != nil {
 		r.failures++
 		fmt.Printf("  %s ride-through: %v — окно НЕ открыто\n", r.mark(false), err)
@@ -69,9 +97,24 @@ func (r *Runner) RideThroughOpen() {
 		fmt.Printf("  %s ride-through: окно уже открыто (файл %s есть) — не переоткрываю (идемпотентность)\n", r.warnMark(), rtStatePath)
 		return
 	}
-	captured := vpnBindings(body)
+	if rtSectionWedge(runCfg) {
+		r.failures++
+		fmt.Printf("  %s ride-through: running-config — текст ошибки ndmc (клин/деградация) — окно НЕ открыто (fail-closed: захват по битому образцу слеп)\n", r.mark(false))
+		return
+	}
+	hosts := []policy.Host(nil)
+	if rtSectionWedge(hotspot) {
+		// FALLBACK (бриф v1.18.10): рендер hotspot деградировал — захват
+		// сужается до host-биндингов running-config (поведение v1.18.9).
+		// Честно громко: сегментно-наследованные устройства в этом окне
+		// не видны.
+		fmt.Printf("  %s ride-through: рендер hotspot — текст ошибки ndmc — захват сужен до host-биндингов running-config (сегментно-наследованные VPN-устройства невидимы)\n", r.warnMark())
+	} else {
+		hosts = policy.ParseHotspot(hotspot).Hosts
+	}
+	captured := policy.CaptureRideThrough(hosts, policy.ParseHotspotBindings(runCfg), policy.ParseSegmentBindings(runCfg))
 	if len(captured) == 0 {
-		fmt.Printf("  %s ride-through: VPN-привязок нет — окно рестарта не нужно\n", r.mark(true))
+		fmt.Printf("  %s ride-through: VPN-устройств нет (ни явных, ни сегментно-наследованных) — окно рестарта не нужно\n", r.mark(true))
 		return
 	}
 	st := policy.RideThroughState{Captured: captured, OpenedAt: policy.NowUTC()}
@@ -95,7 +138,7 @@ func (r *Runner) RideThroughOpen() {
 			sb.WriteString(fmt.Sprintf("echo \"UNSAFE-SKIP ride-through: %q вне ndm-барьера MAC\"\n", mac))
 			continue
 		}
-		cmd, err := policy.BindDeviceCmd(mac, "")
+		cmd, err := policy.RideThroughOpenCmd(mac)
 		if err != nil {
 			sb.WriteString(fmt.Sprintf("echo \"UNSAFE-SKIP ride-through: %v\"\n", err))
 			continue
@@ -103,18 +146,24 @@ func (r *Runner) RideThroughOpen() {
 		fmt.Fprintf(&sb, "ndmc -c '%s'\n", cmd)
 	}
 	sb.WriteString("ndmc -c 'system configuration save'\necho rt-open-ok\n")
-	if err := r.stepErr(fmt.Sprintf("ride-through: %d VPN-устройств → direct (окно рестарта)", len(macs)), sb.String()); err != nil {
-		fmt.Printf("  %s ride-through: перепривязка не подтвердлена (%v) — VPN-устройства переживают рестарт как прежде (без пути)\n", r.warnMark(), err)
+	if err := r.stepErr(fmt.Sprintf("ride-through: %d VPN-устройств → direct (NO-VPN, окно рестарта)", len(macs)), sb.String()); err != nil {
+		fmt.Printf("  %s ride-through: перепривязка не подтверждена (%v) — VPN-устройства переживают рестарт как прежде (без пути)\n", r.warnMark(), err)
 		return
 	}
-	fmt.Printf("  %s ride-through: окно открыто — %d устройств на direct, возврат после автогейта (или тиком демона)\n", r.mark(true), len(macs))
+	fmt.Printf("  %s ride-through: окно открыто — %d устройств на direct (NO-VPN), в т.ч. сегментно-наследованных %d, возврат после автогейта (или тиком демона)\n",
+		r.mark(true), len(macs), countCapturedClass(captured, policy.PolicyNone))
 }
 
-// RideThroughClose закрывает окно: возврат захваченных привязок (только
-// устройств, которые сейчас unbound — правки оператора в окне сильнее),
-// save, удаление файла. Отсутствующий файл — честный no-op (окно не
-// открывалось или уже закрыто тиком демона). Возврат выполняется при ЛЮБОМ
-// исходе гейта: деплой не меняет policy-стейт молча.
+// RideThroughClose закрывает окно: возврат захваченных привязок ПО КЛАССАМ
+// (стейт v1.18.10: "VPN" → rebind VPN; "none" → снятие временной привязки —
+// наследование сегмента возвращается само). Guard оператора (класс-
+// осведомлённый, зеркало daemon/ridethrough.go): временная NO-VPN-привязка —
+// отпечаток окна; любая ДРУГАЯ текущая привязка = правка оператора В окне,
+// она сильнее окна. Легаси-окна v1.18.9 (стейт "VPN", биндинг в окне отсутствует
+// — старый верб был unbind) закрываются тем же rebind VPN. Отсутствующий
+// файл — честный no-op (окно не открывалось или уже закрыто тиком демона).
+// Возврат выполняется при ЛЮБОМ исходе гейта: деплой не меняет policy-стейт
+// молча.
 func (r *Runner) RideThroughClose() {
 	if r.dry {
 		fmt.Printf("  %s ride-through: закрытие окна (dry-run: возврат пропущен)\n", r.mark(true))
@@ -142,29 +191,48 @@ func (r *Runner) RideThroughClose() {
 		fmt.Printf("  %s ride-through: %v — файл окна НЕ удалён (молча потерять захват недопустимо)\n", r.mark(false), err)
 		return
 	}
-	// текущие привязки — guard оператора: ВСЕ host-биндинги running-config
-	// (не только VPN — перевязка на NO-VPN в окне выглядит пустотой, если
-	// фильтровать; daemon-версия видит полную таблицу — здесь паритет)
-	curOut, ok := r.readState(rideThroughReadScript)
+	// текущие привязки — guard оператора: host-биндинги running-config
+	// (класс-осведомлённый guard различает отпечаток окна NO-VPN, легаси-
+	// unbind и волю оператора — см. шапку). Чтение деградировало — guard
+	// слепой по текущим привязкам, но громкий: возврат всё равно идемпотентен
+	// (ndm set-to-bound не пишет), а провал вербов оставит файл тикам.
 	current := map[string]string{}
+	curOut, ok := r.readState(rideThroughReadScript)
 	if ok {
-		if _, cfgBody, cerr := splitRTRead(curOut); cerr == nil {
+		if _, cfgBody, _, cerr := splitRTLive(curOut); cerr == nil && !rtSectionWedge(cfgBody) {
 			current = policy.ParseHotspotBindings(cfgBody)
+		} else {
+			fmt.Printf("  %s ride-through: текущие привязки не прочитаны (%v) — guard оператора слепой, возврат по стейту окна\n", r.warnMark(), cerr)
 		}
+	} else {
+		fmt.Printf("  %s ride-through: чтение текущих привязок не удалось — guard оператора слепой, возврат по стейту окна\n", r.warnMark())
 	}
 	var sb strings.Builder
-	restored := 0
+	restored, home, skipped := 0, 0, 0
 	for _, mac := range sortedMACs(st.Captured) {
-		pol := st.Captured[mac]
-		if !policy.ValidMAC(mac) || !policy.ValidPolicyName(pol) {
-			sb.WriteString(fmt.Sprintf("echo \"UNSAFE-SKIP ride-through: %q/%q вне ndm-барьера\"\n", mac, pol))
+		want := st.Captured[mac]
+		if !policy.ValidMAC(mac) || !policy.ValidPolicyName(want) {
+			sb.WriteString(fmt.Sprintf("echo \"UNSAFE-SKIP ride-through: %q/%q вне ndm-барьера\"\n", mac, want))
 			continue
 		}
-		if current[mac] != "" {
-			fmt.Printf("      ride-through: %s перевязан в окне на %s — возврат на %s не делаю (воля оператора)\n", mac, current[mac], pol)
+		cur := current[mac]
+		switch {
+		case cur == policy.PolicyNoVPN:
+			// отпечаток временной привязки окна — возвращаем класс
+		case cur == "" && want == policy.PolicyVPN:
+			// легаси-окно v1.18.9 (временный верб был unbind) — возврат rebind
+		case cur == want:
+			home++ // уже дома (идемпотентный повтор закрытия) — верба не нужно
+			continue
+		case cur == "" && want == policy.PolicyNone:
+			home++ // временную привязку сняли — наследование сегмента уже вернулось
+			continue
+		default:
+			skipped++
+			fmt.Printf("      ride-through: %s перевязан в окне на %s — возврат на %s не делаю (воля оператора)\n", mac, cur, want)
 			continue
 		}
-		cmd, err := policy.BindDeviceCmd(mac, pol)
+		cmd, err := policy.RideThroughRestoreCmd(mac, want)
 		if err != nil {
 			sb.WriteString(fmt.Sprintf("echo \"UNSAFE-SKIP ride-through: %v\"\n", err))
 			continue
@@ -174,14 +242,14 @@ func (r *Runner) RideThroughClose() {
 	}
 	sb.WriteString("ndmc -c 'system configuration save'\nrm -f " + rtStatePath + "\necho rt-close-ok\n")
 	if err := r.stepErr(fmt.Sprintf("ride-through: возврат %d устройств в VPN, снятие окна", restored), sb.String()); err != nil {
-		fmt.Printf("  %s ride-through: возврат не подтвердлён (%v) — файл окна оставлен, тик демона повторит (идемпотентно)\n", r.warnMark(), err)
+		fmt.Printf("  %s ride-through: возврат не подтверждён (%v) — файл окна оставлен, тик демона повторит (идемпотентно)\n", r.warnMark(), err)
 		return
 	}
-	fmt.Printf("  %s ride-through: окно закрыто — возвращено %d устройств\n", r.mark(true), restored)
+	fmt.Printf("  %s ride-through: окно закрыто — возвращено %d устройств (уже дома %d, воля оператора %d)\n", r.mark(true), restored, home, skipped)
 }
 
-// splitRTRead разделяет вывод rideThroughRead-скриптов: маркер-строка +
-// тело (стейт-JSON или running-config). Чтение без маркера = сбой транспорта.
+// splitRTRead разделяет вывод rideThroughFetchStateScript: маркер-строка +
+// тело (стейт-JSON). Чтение без маркера = сбой транспорта.
 func splitRTRead(out string) (state, body string, err error) {
 	out = policy.StripANSI(out)
 	lines := strings.Split(out, "\n")
@@ -195,17 +263,47 @@ func splitRTRead(out string) (state, body string, err error) {
 	return state, strings.Join(lines[1:], "\n"), nil
 }
 
-// vpnBindings — host-биндинги VPN из running-config (mac → имя политики).
-// Это map-форма VPNBoundHosts (Table-форма демона): CLI парсит сырой
-// running-config без полной таблицы hotspot.
-func vpnBindings(runCfg string) map[string]string {
-	out := map[string]string{}
-	for mac, pol := range policy.ParseHotspotBindings(runCfg) {
-		if pol == policy.PolicyVPN {
-			out[mac] = pol
+// splitRTLive разделяет вывод rideThroughReadScript на три части: маркер
+// состояния файла + running-config + рендер hotspot. Отсутствие маркера ИЛИ
+// разделителя = сбой транспорта (fail-closed, паттерн splitPolicyState):
+// захват по обрезанному образцу слеп к сегментно-наследованным устройствам.
+func splitRTLive(out string) (state, runCfg, hotspot string, err error) {
+	out = policy.StripANSI(out)
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), rtStateMarker) {
+		return "", "", "", fmt.Errorf("вывод без маркера %q — сбой транспорта", rtStateMarker)
+	}
+	state = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[0]), rtStateMarker))
+	if state != "present" && state != "absent" {
+		return "", "", "", fmt.Errorf("неизвестное состояние окна %q", state)
+	}
+	body := strings.Join(lines[1:], "\n")
+	i := strings.Index(body, rtLiveSeparator)
+	if i < 0 {
+		return "", "", "", fmt.Errorf("вывод без разделителя %q — сбой транспорта", rtLiveSeparator)
+	}
+	return state, body[:i], strings.TrimSpace(body[i+len(rtLiveSeparator):]), nil
+}
+
+// rtSectionWedge — секция living-чтения несёт текст ошибки ndmc (клин
+// ndm-core 20.12, registry ndmcGuardErrorSig) или вербальный отказ — такой
+// образец не парсится, а распознаётся как деградация (секция hotspot →
+// fallback-захват; секция running-config → fail-closed).
+func rtSectionWedge(section string) bool {
+	o := strings.ToLower(section)
+	return ndmcGuardErrorHit(o) || strings.Contains(o, "system failed") || strings.Contains(o, "error[")
+}
+
+// countCapturedClass — число строк захвата данного класса (диагностика в
+// строке открытия: сколько устройств защищены от сегментного наследования).
+func countCapturedClass(captured map[string]string, class string) int {
+	n := 0
+	for _, v := range captured {
+		if v == class {
+			n++
 		}
 	}
-	return out
+	return n
 }
 
 // sortedMACs — детерминированный порядок вербов (инвариант diff-гигиены
