@@ -1,21 +1,28 @@
 package deploy
 
-// Тесты финального автогейта деплоя (v1.18.9 б2, wishlist №2 68a885ef):
-// PASS / retry-ветка / FAIL-ветка / громкий skip staged — мок-ssh fakeTransport,
-// egress — сеам-функции. Host-независимость (шов-правило 433ae78c): никакой
-// реальной сети/ssh; нулевая пауза проб (gateProbePause — сеам).
+// Тесты финального автогейта деплоя (v1.18.9 б2, wishlist №2 68a885ef;
+// окно бута демона — v1.18.10 L4): PASS / retry-ветка / FAIL-ветка / громкий
+// skip staged / skip-отменённый-живым-API — мок-ssh fakeTransport,
+// daemonUp/waitUp/probe — сеам-функции. Host-независимость (шов-правило
+// 433ae78c): никакой реальной сети/ssh; нулевые паузы (gateProbePause и
+// окно бута gateBootPause/gateBootDeadline — сеамы).
 
 import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func gateTestRunner(t *testing.T, respond func(script string) (string, error)) *Runner {
 	t.Helper()
 	old := gateProbePause
 	gateProbePause = 0
-	t.Cleanup(func() { gateProbePause = old })
+	oldPause, oldDeadline := gateBootPause, gateBootDeadline
+	gateBootPause, gateBootDeadline = 0, 10*time.Millisecond
+	t.Cleanup(func() {
+		gateProbePause, gateBootPause, gateBootDeadline = old, oldPause, oldDeadline
+	})
 	tr := &fakeTransport{respond: respond}
 	r := ndmTestRunner(t, tr)
 	return r
@@ -60,10 +67,16 @@ func toggleCount(r *Runner) int {
 	return n
 }
 
+// сеам-константы проб (все три аргумента PostDeployGate — func() bool).
+var (
+	seamUp   = func() bool { return true }
+	seamDown = func() bool { return false }
+)
+
 func TestPostDeployGate_Pass(t *testing.T) {
 	proxyCalls := 0
 	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: up", "state: up")))
-	err := r.PostDeployGate(func() bool { return true }, func() bool { return true })
+	err := r.PostDeployGate(seamUp, seamUp, seamUp)
 	if err != nil {
 		t.Fatalf("гейт обязан пройти: %v", err)
 	}
@@ -79,7 +92,7 @@ func TestPostDeployGate_RetryBranch_OneToggle(t *testing.T) {
 	proxyCalls := 0
 	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: down", "state: up")))
 	probeCalls := 0
-	err := r.PostDeployGate(func() bool { return true }, func() bool { probeCalls++; return true })
+	err := r.PostDeployGate(seamUp, seamUp, func() bool { probeCalls++; return true })
 	if err != nil {
 		t.Fatalf("retry-ветка обязана пройти: %v", err)
 	}
@@ -97,7 +110,7 @@ func TestPostDeployGate_RetryBranch_OneToggle(t *testing.T) {
 func TestPostDeployGate_FailBranch_Loud(t *testing.T) {
 	proxyCalls := 0
 	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: down", "state: down")))
-	err := r.PostDeployGate(func() bool { return true }, func() bool { return false })
+	err := r.PostDeployGate(seamUp, seamUp, seamDown)
 	var gf *DeployGateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("FAIL-ветка обязана вернуть *DeployGateFailure: %v", err)
@@ -115,10 +128,14 @@ func TestPostDeployGate_FailBranch_Loud(t *testing.T) {
 	}
 }
 
+// skip легитимен ТОЛЬКО когда staged/partial ДОКАЗАН: движок не несёт туннель
+// И API демона не ожил за всё окно бута (v1.18.10 — прежний skip по первой же
+// connection refused в окне рестарта глушил гейт целиком, поле deploy 3 23.12).
 func TestPostDeployGate_SkipStaged_Loud(t *testing.T) {
 	proxyCalls := 0
 	r := gateTestRunner(t, respondStack(false, respondProxy0(&proxyCalls, "state: up", "state: up")))
-	if err := r.PostDeployGate(func() bool { return true }, func() bool { return true }); err != nil {
+	daemonProbes := 0
+	if err := r.PostDeployGate(func() bool { daemonProbes++; return false }, seamUp, seamUp); err != nil {
 		t.Fatalf("staged-установка не получает вердикт: %v", err)
 	}
 	if proxyCalls != 0 {
@@ -127,18 +144,42 @@ func TestPostDeployGate_SkipStaged_Loud(t *testing.T) {
 	if toggleCount(r) != 0 {
 		t.Fatal("skip-ветка делает toggle")
 	}
+	if daemonProbes < 2 {
+		t.Fatalf("окно бута отпробовано %d раз, want ≥2 (retry до дедлайна, не один отказ)", daemonProbes)
+	}
+}
+
+// фикс поля 23.12: connection refused в окне подъёма демона ≠ staged. Стек ещё
+// не несёт туннель, но API ожил во время окна — гейт обязан вердиктить штатно,
+// а не скипать (иначе Proxy0 снова ляжет down без единой пробы).
+func TestPostDeployGate_BootWindow_RefusesSkipWhenAPIAlive(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(false, respondProxy0(&proxyCalls, "state: up", "state: up")))
+	calls := 0
+	// первый отказ (бут не начал отдавать соединения), далее API жив
+	alive := func() bool { calls++; return calls >= 2 }
+	if err := r.PostDeployGate(alive, seamUp, seamUp); err != nil {
+		t.Fatalf("оживший в окне API отменяет skip — гейт штатный: %v", err)
+	}
+	if proxyCalls != 1 {
+		t.Fatalf("proxy0 пробован %d раз, want 1 (skip отменён, вердикт штатный)", proxyCalls)
+	}
 }
 
 func TestPostDeployGate_NilSeams_RefusesBeforeActions(t *testing.T) {
 	r := gateTestRunner(t, respondStack(true, nil))
-	if err := r.PostDeployGate(nil, func() bool { return true }); err == nil {
+	if err := r.PostDeployGate(nil, seamUp, seamUp); err == nil {
+		t.Fatal("nil daemonUp обязан отказать ДО действий")
+	}
+	if err := r.PostDeployGate(seamUp, nil, seamUp); err == nil {
 		t.Fatal("nil waitUp обязан отказать ДО действий")
 	}
-	if err := r.PostDeployGate(func() bool { return true }, nil); err == nil {
+	if err := r.PostDeployGate(seamUp, seamUp, nil); err == nil {
 		t.Fatal("nil probe обязан отказать ДО действий")
 	}
 	for _, s := range r.ssh.(*fakeTransport).scripts {
-		if strings.Contains(s, "interface Proxy0 up") || strings.Contains(s, "show interface Proxy0") {
+		if strings.Contains(s, "interface Proxy0 up") || strings.Contains(s, "show interface Proxy0") ||
+			strings.Contains(s, "KGATE_STACK") {
 			t.Fatalf("отказ по сеамам выпустил ssh-скрипт: %q", s)
 		}
 	}

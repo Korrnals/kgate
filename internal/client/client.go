@@ -109,6 +109,27 @@ func warnVersionMismatch(c *model.Config) {
 	}
 }
 
+// PingDaemon — ОДНОРАЗОВАЯ проба доступности daemon mTLS API (сеам daemonUp
+// автогейта деплоя, v1.18.10): ЛЮБОЙ HTTP-ответ (включая 4xx/5xx) = демон
+// жив/поднимается; транспортная ошибка (connection refused в окне бута) =
+// недоступен. Без fatal() в отличие от api(): проба обязана быть мягкой —
+// она различает «демон ещё бутится» и «демона нет (staged-установка)».
+func PingDaemon(c *model.Config) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("https://%s:%d/api/v1/status", c.Host, c.API.Port), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := httpc(c).Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
+}
+
 // WaitProxyUp polls the daemon until Proxy0 is up (deploy uses it to wait out
 // the autoup delay instead of failing the battery at +5s). Soft-fails on
 // transient connection errors and keeps polling.
