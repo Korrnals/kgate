@@ -49,38 +49,27 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
-	// + C status-coherence, база c754dad=v1.18.10; переход цикла: v1.18.10-набор
-	// -> historical ниже, дедуп; пины пересверены на диске финального
-	// merge-дерева; drift-ноты historical: config.go:1090 -> 1115 (A +25),
-	// daemon.go:1567 -> 1569 (B +2)) ----
-	"config.go": {
-		216: "func (c *Config) MergeRUExitFrom(", // credential-preserve при частичной декларации (A)
+	// ---- цикл v1.19.0-батча (leg-1 п.3: deployInFlight 270с + clear-on-done
+	// + коалесинг reconfig-рестартов; переход цикла: v1.18.11-набор ->
+	// historical ниже — механика первой ноги нового цикла, как ноги v1.18.11
+	// переводили v1.18.10; каждый пин пересверен на диске дерева
+	// feat/recycle-coalesce-v1190) ----
+	"daemon.go": {
+		1406: "deployInFlightWindow = 270",    // 3a: окно покрывает худший полевой гейт ~255с
+		2193: "d.reconfigRecycleTick(logger)", // 3c: флуш в тике супервизора, перед tunTick
 	},
-	"deploy.go": {
-		528: `if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {`, // merge и при частичной декларации (A)
-		582: "func (r *Runner) managedRenderTags()",                          // effective-декларация managed-набора Files() (A)
-	},
-	"ru_bind.go": {
-		560: "if err := d.persistRU(st); err != nil {", // персистентность ДО памяти (handleRU) (A)
-	},
-	"ru_failover.go": {
-		584: "func (d *Daemon) augmentRUExitOutbound(", // no-op при пустом uri — следствие затирания (A)
+	"tun_apply.go": {
+		414: "func (d *Daemon) requestReconfigRecycle(", // 3c: pending-цель, «последняя декларация побеждает»
+		439: "func (d *Daemon) reconfigRecycleTick(",    // 3c: один recycle по тишине, не через deploy.epoch
 	},
 	"healthgate.go": {
-		65:  "subGateProbeAttempts = 12",                                                                                  // boot-tolerant окно subscribe-гейта
-		139: "func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error", // baseline + сеам daemonUp
-		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
+		162: "defer r.ClearDeployEpoch()", // 3b: FINALLY-снятие по любому вердикту subscribe apply
 	},
-	"daemon.go": {
-		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками (B)
-		1714: `proxyRender := d.ndm("show interface Proxy0")`,    // один рендер Proxy0/Stack/Debug (C)
+	"deploy.go": {
+		734: "func (r *Runner) ClearDeployEpoch()", // 3b: снятие deploy-пути (провал — WARN, не вердикт)
 	},
-	"relay.go": {
-		142: "func (d *Daemon) relayAlive() bool {", // tracked-liveness под relayMu (C)
-	},
-	"subscribe.go": {
-		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
+	"main.go": {
+		676: "r.ClearDeployEpoch()", // 3b: deploy-команда снимает сразу после PostDeployGate
 	},
 }
 
@@ -90,6 +79,28 @@ var changelogCitePin = map[string]map[int]string{
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
+	// + C status-coherence): заморожены в [1.18.11], переведены в historical
+	// ногой v1.19.0-leg-1 (переход цикла; гармонизацию/дедуп нот делает
+	// финализатор поезда). Drift-ноты с дерева leg-1: deploy.go 528->535 и
+	// 582->589 (+7, поле deployEpochStamped), healthgate.go 65->68 (+3,
+	// арифметика п.3a), 139->142 (+3), 192->202 (+10, defer п.3b),
+	// daemon.go 1569->1599 и 1714->1744 (+30: deployInFlightWindow +
+	// reconfigRecycle-поля/wiring); config.go:216, ru_bind.go:560,
+	// ru_failover.go:584, relay.go:142, subscribe.go:1284 — без дрейфа.
+	// Токены живы на диске; historical с диска не резолвится ----
+	"config.go:216":      "цитата цикла v1.18.11 (frozen в [1.18.11]; MergeRUExitFrom credential-preserve, нога A)",
+	"deploy.go:528":      "цитата цикла v1.18.11 (frozen в [1.18.11]; merge при частичной декларации, нога A; строку сдвинул leg-1 +7 -> 535)",
+	"deploy.go:582":      "цитата цикла v1.18.11 (frozen в [1.18.11]; managedRenderTags, нога A; строку сдвинул leg-1 +7 -> 589)",
+	"ru_bind.go:560":     "цитата цикла v1.18.11 (frozen в [1.18.11]; персистентность ДО памяти, нога A)",
+	"ru_failover.go:584": "цитата цикла v1.18.11 (frozen в [1.18.11]; augmentRUExitOutbound no-op-следствие, нога A)",
+	"healthgate.go:65":   "цитата цикла v1.18.11 (frozen в [1.18.11]; subGateProbeAttempts=12, нога B; строку сдвинула арифметика п.3a -> 68)",
+	"healthgate.go:139":  "цитата цикла v1.18.11 (frozen в [1.18.11]; ApplyConfigWithGate baseline+сеамы, нога B; строку сдвинул clear-on-done -> 142)",
+	"healthgate.go:192":  "цитата цикла v1.18.11 (frozen в [1.18.11]; PostSwapHealthGate окно бута, нога B; строку сдвинул defer п.3b -> 202)",
+	"daemon.go:1569":     "цитата цикла v1.18.11 (frozen в [1.18.11]; bootAutoup intent re-check, нога B; строку сдвинул leg-1 +30 -> 1599)",
+	"daemon.go:1714":     "цитата цикла v1.18.11 (frozen в [1.18.11]; один рендер Proxy0/Stack/Debug, нога C; строку сдвинул leg-1 +30 -> 1744)",
+	"relay.go:142":       "цитата цикла v1.18.11 (frozen в [1.18.11]; relayAlive tracked-liveness, нога C)",
+	"subscribe.go:1284":  "цитата цикла v1.18.11 (frozen в [1.18.11]; cache-busting no-cache, нога B)",
 	// ---- цикл v1.18.6: заморожены в [1.18.6], значения пересверены с диском
 	// main @ 8065de6 при переводе в historical (переход цикла: [Unreleased]
 	// получил цитаты capacity-слайса — скан switched на [Unreleased]) ----
