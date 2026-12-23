@@ -49,18 +49,47 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.10 (первая нога: dot_direct рендер-фикс; каждый пин
-	// проверен на диске wt/dot-direct-fix-v11810 @ композиции; переводы:
-	// v1.18.9-четырнадцатка -> historical, строки config.go/configgen.go/
-	// configlint.go/main.go сдвинул сам фикс — см. historical) ----
+	// ---- цикл v1.18.10 (ноги L1 dot_direct-фикс, L3 ride-through live,
+	// L2 no-masq-utkg, L4 autogate-wait; каждый пин пересверен на диске
+	// финальной merge-ветки v11810 в порядке L1->L3->L2->L4; переход цикла:
+	// v1.18.9-набор -> historical ниже, дедуп: drift-нота с финальными
+	// номерами строк) ----
 	"configgen.go": {
 		437: "func dnsDetourOf(", // direct-форма без detour-ключа (FATAL-фикс)
 	},
 	"config.go": {
-		1087: "func (u DNSUpstream) IsFallbackLeg()", // маркер ноги: порядок «декларация первична»
+		146:  `BootAutoup`,                           // default-up ключ *bool (L4 грань 2)
+		1090: "func (u DNSUpstream) IsFallbackLeg()", // маркер ноги: порядок «декларация первична» (L1; строку сдвинула daemon-секция L4 -> 1090)
 	},
 	"configlint.go": {
 		315: "func lintNoDirectDetour(", // fail-loud инвариант FATAL-класса
+	},
+	"ridethrough.go": {
+		148: "func CaptureRideThrough(",           // живой захват окна, чистая модель (internal/policy)
+		102: "func (d *Daemon) rideThroughOpen(",  // daemon-исполнитель окна (internal/daemon)
+		79:  "func (r *Runner) RideThroughOpen()", // deploy CLI-исполнитель окна (internal/deploy)
+	},
+	"exit_nat.go": {
+		157: "func (d *Daemon) applyExitNat(", // no-masq KGEXITNAT (нога L2)
+	},
+	"routes_exit.go": {
+		86: "func resolveExitDeviceHosts(", // единый резолв (нога L2, был :76 в v1.18.9)
+	},
+	"tun_apply.go": {
+		228: "d.applyExitNat(logger, d.exitNatIPs(", // вайринг в тике (нога L2)
+	},
+	"autogate.go": {
+		123: "waitDaemonBoot(daemonUp func() bool) bool", // окно бута API (L4 грань 1)
+		151: "PostDeployGate(daemonUp, waitUp, probe",    // сеам daemonUp (L4 грань 1)
+	},
+	"client.go": {
+		117: "func PingDaemon(c *model.Config) bool", // мягкая проба API (L4 грань 1)
+	},
+	"daemon.go": {
+		1567: "func (d *Daemon) bootAutoup(logger func(string))", // intent-драйв (L4 грань 2; строку сдвинул L2 struct-поле +10 -> 1567)
+	},
+	"ru_failover.go": {
+		452: "func (d *Daemon) ruModeStatusField() string", // effective-словарь (L4 грань 3)
 	},
 }
 
@@ -123,17 +152,17 @@ var changelogHistoricalCites = map[string]string{
 	// ---- цикл v1.18.9: заморожены в [1.18.9], значения пересверены с диском
 	// в wt/dot-direct-fix-v11810 при переводе в historical (переход цикла
 	// v1.18.10: [Unreleased] получил цитаты dot_direct-фикса; строки
-	// config.go 923->933 и 1143->1161, configgen.go 781->818, configlint.go
+	// config.go 923->936 и 1143->1179 (dot_direct-фикс L1 + daemon-секция L4), configgen.go 781->818, configlint.go
 	// 101->104, main.go 423->428 сдвинул фикс — токены живы на диске) ----
-	"ridethrough.go:51":     "цитата цикла v1.18.9 (frozen в [1.18.9]; окно ride-through, нога B)",
-	"ridethrough.go:118":    "цитата цикла v1.18.9 (frozen в [1.18.9]; закрытие окна, нога B)",
-	"routes_exit.go:76":     "цитата цикла v1.18.9 (frozen в [1.18.9]; kernel exit-rules, нога C)",
+	"routes_exit.go:76":     "цитата цикла v1.18.9 (frozen в [1.18.9]; kernel exit-rules, нога C; строку сместил no-masq L2 header -> 86)",
+	"ridethrough.go:51":     "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughOpen, нога B; строку сдвинул ridethrough-live L3 -> 79)",
+	"ridethrough.go:118":    "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughClose, нога B; строку сдвинул ridethrough-live L3 -> 167)",
 	"configgen.go:781":      "цитата цикла v1.18.9 (frozen в [1.18.9]; ruExitOn резолв списка, нога C; строку сдвинул dot_direct-фикс -> 818)",
 	"main.go:423":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate ru devices, нога C; строку сдвинул dot_direct-фикс -> 428)",
 	"main.go:293":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate config lint, нога е3)",
 	"configlint.go:101":     "цитата цикла v1.18.9 (frozen в [1.18.9]; LintRender roundtrip-гарантия, нога е3; строку сдвинул dot_direct-фикс -> 104)",
-	"config.go:923":         "цитата цикла v1.18.9 (frozen в [1.18.9]; DotDirect декларация, нога A; строку сдвинул dot_direct-фикс -> 933)",
-	"config.go:1143":        "цитата цикла v1.18.9 (frozen в [1.18.9]; DNSFallbackDotDirectLeg синтетика, нога A; строку сдвинул dot_direct-фикс -> 1161)",
+	"config.go:923":         "цитата цикла v1.18.9 (frozen в [1.18.9]; DotDirect декларация, нога A; строки сдвинули dot_direct-фикс L1 и daemon-секция L4 -> 936)",
+	"config.go:1143":        "цитата цикла v1.18.9 (frozen в [1.18.9]; DNSFallbackDotDirectLeg синтетика, нога A; строки сдвинули dot_direct-фикс L1 и daemon-секция L4 -> 1179)",
 	"deploy_ndm_test.go:30": "цитата цикла v1.18.9 (frozen в [1.18.9]; mu-арбитраж журнала, нога е1)",
 	"ru_bind_test.go:189":   "цитата цикла v1.18.9 (frozen в [1.18.9]; callsMu, нога е1)",
 	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли, нога е1)",
