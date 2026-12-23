@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -119,6 +120,14 @@ type Daemon struct {
 	relayNextRebind time.Time
 	// logRotateKeep — тестовый шов размера хвоста ротации (0 = прод 10MB).
 	logRotateKeep int64
+	// memPress/memHeapMB — anti-thrash guard (v1.19.0 leg-4, memguard.go):
+	// факт heap-давления с последнего замера (status mem: ok|pressure|n/a) и
+	// HeapInuse MiB последнего замера (0 = кап выключен/замера не было).
+	// Писатель — memGuardTick (тик под tickMu + boot-вызов Run до старта
+	// горутин); читатели — status()/HTTP-горутины БЕЗ tickMu — atomic
+	// (класс гонок alive/poisonLogged, волна 4 P3).
+	memPress  atomic.Bool
+	memHeapMB atomic.Uint64
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
@@ -1682,6 +1691,16 @@ type Status struct {
 	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
 	// (совместимость, как RUMode выше).
 	MemoryLimit string `json:"memory_limit"`
+	// HeapMB — HeapInuse в MiB по последнему замеру anti-thrash guard'а
+	// (v1.19.0 leg-4, memguard.go, п.4a): 0 = кап выключен либо замер ещё
+	// не случился (первый тик не пришёл). ТОЛЬКО в конце структуры.
+	HeapMB int64 `json:"heap_mb"`
+	// Mem — словарь guard-статуса (п.4a, карточки acf5144d/5ead0d7f):
+	// ok (куча ниже границы давления) | pressure (HeapInuse > 90% лимита —
+	// GOMEMLIMIT ниже живой кучи, GC-thrash; WARN log-once в логе) |
+	// n/a (limits.memory_mb off — сравнивать не с чем; та же дисциплина
+	// «n/a», что модуль conntrack, п.2). ТОЛЬКО в конце структуры.
+	Mem string `json:"mem"`
 }
 
 func (d *Daemon) status() Status {
@@ -1764,6 +1783,8 @@ func (d *Daemon) status() Status {
 		Failover:    d.failoverStatusField(),
 		RUMode:      d.ruModeStatusField(),
 		MemoryLimit: d.cfg.MemoryLimitField(),
+		HeapMB:      int64(d.memHeapMB.Load()),
+		Mem:         d.memStatusField(),
 	}
 }
 
@@ -1969,6 +1990,9 @@ func (d *Daemon) Run() error {
 		debug.SetMemoryLimit(b)
 		logger(fmt.Sprintf("memory limit: %dMiB (debug.SetMemoryLimit; движку — GOMEMLIMIT в cmd.Env, limits.memory_mb)", d.cfg.Limits.MemoryMB))
 	}
+	// anti-thrash guard (v1.19.0 leg-4, memguard.go): boot-замер — status
+	// mem/heap_mb честен с первого опроса; дальше тик обновляет (п.4a).
+	d.memGuardTick(logger)
 
 	// once at startup: clear foreign processes and take ownership of the stack
 	d.mgr.killAll()
@@ -2157,7 +2181,8 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	}
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
 	d.relayHealthTick(logger) // живость relay-слушателя: смерть → переподнятие (тикет 358c19ff)
-	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
+	d.rotateLogTick(logger)   // гигиена лога: порог размера → цепь .1/.2 (v1.19.0 leg-4; поле 16.12)
+	d.memGuardTick(logger)    // anti-thrash guard: HeapInuse против лимита (п.4a, memguard.go)
 	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
 	d.subscribeRefreshTick(logger) // автообновление подписки (v1.17.0) — последним: apply видит конфиг после reconciler'ов
@@ -2168,68 +2193,134 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 // диагноза инцидента, не для архива).
 const logRotateKeepBytes int64 = 10 << 20
 
-// rotateLogTick — проверка порога размера собственного лога на ТИКАХ
-// супервизора (не отдельная горутина — тот же цикл, что и весь self-heal).
-// Файл держится демоном через O_APPEND-фд (logger) и построчные O_APPEND
-// открытия релея — truncate с сохранением inode безопасен: O_APPEND пишет от
-// текущего конца, offset writers пересчитывается сам.
+// logRotateCopies — глубина цепи поколений .1/.2 (v1.19.0 leg-4, п.4d;
+// значения в протоколе не было — фиксировано ногой, TL сверит): при
+// дефолтном пороге log_max_mb=50 потолок одного лога = 50 + 2×10 = 70МБ вместо
+// неограниченного роста (поле: singbox.log 751МБ). Два поколения перекрывают
+// два инцидентных окна подряд; нижняя граница knobs (12МБ) даёт 32МБ. Новый
+// knob не вводим — архком: обязательных новых knobs в батче нет (acf5144d,
+// п.4/semver-обоснование 1.18.12).
+const logRotateCopies = 2
+
+// rotateLogTick — bounded-ротация СОБСТВЕННЫХ логов продукта на ТИКАХ
+// супервизора (не отдельная горутина — тот же цикл, что и весь self-heal):
+// порог log_max_mb → сдвиг цепи поколений .1/.2 (logRotateCopies), текущий
+// файл усекается до нуля, его хвост (keep байт) уезжает в .1.
+//
+// Контур — ВСЕ продуктовые sinks (v1.19.0 leg-4, протокол п.4d): kgate.log
+// (писатели — O_APPEND-фд демона: logger и построчные открытия релея) И лог
+// движка singbox.log из procManager (писатель — sing-box, унаследовавший
+// O_APPEND-fd при spawn: поле 23.12 — singbox.log разросся до 751МБ именно
+// потому, что ротация знала только про kgate.log; карточка c1b97885).
+// rename текущего файла недопустим — оторвал бы держателей fd (паттерн
+// 16.12), поэтому copy(хвост)+truncate(0): inode текущего файла сохранён,
+// O_APPEND пишет от нового конца.
+//
+// Рестарт-совместимость: состояние цепи — имена файлов на диске (.1/.2),
+// НЕ память: ротация продолжает работать после рестарта демона. Легаси
+// singbox.log.old (ручная полевая гигиена) продуктом не трогается —
+// имена цепи с ним не пересекаются; удаление/сжатие .old — линия деплоя/SRE
+// (решение архкома acf5144d, п.4).
 func (d *Daemon) rotateLogTick(logger func(string)) {
 	if d.cfg.Daemon.LogMaxMB <= 0 {
 		return // log_max_mb < 0 — ротация сознательно выключена владельцем
-	}
-	path := d.cfg.Daemon.Log
-	st, err := os.Stat(path)
-	if err != nil {
-		return // лог ещё не создан — нечего ротировать
 	}
 	keep := d.logRotateKeep
 	if keep <= 0 {
 		keep = logRotateKeepBytes
 	}
 	threshold := int64(d.cfg.Daemon.LogMaxMB) << 20
-	// size <= keep: усекать нечего (весь файл — уже хвост). При заниженном
-	// пороге (< keep) файл ограничивается сверху keep'ом, а не порогом —
-	// honesty прежде точности маленьких порогов.
-	if st.Size() < threshold || st.Size() <= keep {
-		return
+	for _, path := range d.productLogPaths() {
+		st, err := os.Stat(path)
+		if err != nil {
+			continue // лог ещё не создан — нечего ротировать (тихо, как прежде)
+		}
+		// size <= keep: поколения создавать нечего (весь файл — уже хвост).
+		// При заниженном пороге (< keep) файл ограничивается сверху keep'ом,
+		// а не порогом — honesty прежде точности маленьких порогов.
+		if st.Size() < threshold || st.Size() <= keep {
+			continue
+		}
+		if err := rotateLogCopies(path, keep); err != nil {
+			logger("logrotate: ОШИБКА " + path + ": " + err.Error())
+			continue // следующий sink ротируем: ошибка одного лога не глушит гигиену остальных
+		}
+		logger(fmt.Sprintf("logrotate: %s %.0fMB → хвост %dMB в .1, цепь сдвинута (.1→.2, %d поколений; порог %dMB превышен, inode писателя сохранён)",
+			path, float64(st.Size())/(1<<20), keep>>20, logRotateCopies, d.cfg.Daemon.LogMaxMB))
 	}
-	if err := truncateLogTail(path, keep); err != nil {
-		logger("logrotate: ОШИБКА усечения " + path + ": " + err.Error())
-		return
-	}
-	logger(fmt.Sprintf("logrotate: %s %.0fMB → последние %dMB (порог %dMB превышен, inode сохранён)",
-		path, float64(st.Size())/(1<<20), keep>>20, d.cfg.Daemon.LogMaxMB))
 }
 
-// truncateLogTail усекает файл до последних keep байт С СОХРАНЕНИЕМ inode:
-// truncate(0) + перезапись хвоста тем же fd (rename/replace сломали бы fd
-// демона-держателя). Окно между Truncate(0) и WriteAt может съесть одну
-// чужую строку (O_APPEND-писатель успел влезть на offset 0) — приемлемая
-// цена против 466MB/мес; события ротации редки (раз на порог).
-func truncateLogTail(path string, keep int64) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0644) // файл существует — см. Stat в rotateLogTick
+// productLogPaths — sinks собственных логов продукта, подлежащие капу:
+// лог демона + логи управляемых процессов (singbox.log). nil-safe: тестовые
+// демоны без New() (mgr == nil) дают только лог демона; пустые пути
+// отфильтрованы (легаси-конфиг без секции daemon не плодит Stat по "").
+func (d *Daemon) productLogPaths() []string {
+	procs := 0
+	if d.mgr != nil {
+		procs = len(d.mgr.procs)
+	}
+	paths := make([]string, 0, 1+procs)
+	if d.cfg.Daemon.Log != "" {
+		paths = append(paths, d.cfg.Daemon.Log)
+	}
+	if d.mgr != nil {
+		for _, p := range d.mgr.procs {
+			if p.logfile != "" && p.logfile != d.cfg.Daemon.Log {
+				paths = append(paths, p.logfile)
+			}
+		}
+	}
+	return paths
+}
+
+// rotateLogCopies — один сдвиг цепи поколений path.1/path.2 (logRotateCopies
+// слотов): старое .2 сносится, .1 переезжает в .2, хвост текущего файла
+// (keep байт) пишется в .1, текущий усекается до нуля. Окно между копией
+// и truncate может съесть строку (O_APPEND-писатель влез в хвост копии) —
+// приемлемая цена против 751МБ/мес; события ротации редки (раз на порог).
+// Отказ чтения хвоста — truncate НЕ выполняется (полушагом историю не
+// теряем); отказ записи .1 — цепь уже сдвинута, текущий цел, следующий тик
+// повторит (logrotate: ОШИБКА громкая).
+func rotateLogCopies(path string, keep int64) error {
+	tail, err := readLogTail(path, keep)
 	if err != nil {
 		return err
+	}
+	if err := os.Remove(path + ".2"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(path+".1", path+".2"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.WriteFile(path+".1", tail, 0644); err != nil {
+		return err
+	}
+	return os.Truncate(path, 0)
+}
+
+// readLogTail — последние keep байт файла (весь файл, если короче keep).
+func readLogTail(path string, keep int64) ([]byte, error) {
+	f, err := os.Open(path) // файл существует — см. Stat в rotateLogTick
+	if err != nil {
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if st.Size() <= keep {
-		return nil
+	size := st.Size()
+	if size > keep {
+		if _, err := f.Seek(size-keep, io.SeekStart); err != nil {
+			return nil, err
+		}
+		size = keep
 	}
-	tail := make([]byte, keep)
-	if _, err := f.ReadAt(tail, st.Size()-keep); err != nil {
-		return err
+	b := make([]byte, size)
+	if _, err := io.ReadFull(f, b); err != nil {
+		return nil, err
 	}
-	if err := f.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := f.WriteAt(tail, 0); err != nil {
-		return err
-	}
-	return f.Sync()
+	return b, nil
 }
 
 // verifySupervisor — ensure() для /api/v1/verify. ensure мутирует proc-поля

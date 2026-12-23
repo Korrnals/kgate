@@ -183,8 +183,12 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 	if st := d.status(); st.MemoryLimit != "256MiB" {
 		t.Fatalf("limits.memory_mb=256: memory_limit = %q, want 256MiB", st.MemoryLimit)
 	}
-	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n)
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB"}`+"\n") {
-		t.Fatal("memory_limit обязан замыкать Status-JSON (новые поля — только в конец)")
+	// JSON-поверхность: поля в конце (совместимость клиента; Encoder добавляет
+	// \n). С v1.19.0 leg-4 замыкают guard-поля heap_mb/mem (mem=ok при
+	// включённом лимите до первого замера, heap_mb=0 — «не мерено»):
+	// memory_limit сдвинулся вглубь структуры, регресс-пин «новые поля —
+	// только в конец» жив на новом хвосте.
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","heap_mb":0,"mem":"ok"}`+"\n") {
+		t.Fatal("Status-JSON: guard-поля (heap_mb/mem) обязаны замыкать структуру после memory_limit — новые поля только в конец")
 	}
 }

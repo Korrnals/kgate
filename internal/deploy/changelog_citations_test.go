@@ -49,38 +49,20 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
-	// + C status-coherence, база c754dad=v1.18.10; переход цикла: v1.18.10-набор
-	// -> historical ниже, дедуп; пины пересверены на диске финального
-	// merge-дерева; drift-ноты historical: config.go:1090 -> 1115 (A +25),
-	// daemon.go:1567 -> 1569 (B +2)) ----
-	"config.go": {
-		216: "func (c *Config) MergeRUExitFrom(", // credential-preserve при частичной декларации (A)
-	},
-	"deploy.go": {
-		528: `if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {`, // merge и при частичной декларации (A)
-		582: "func (r *Runner) managedRenderTags()",                          // effective-декларация managed-набора Files() (A)
-	},
-	"ru_bind.go": {
-		560: "if err := d.persistRU(st); err != nil {", // персистентность ДО памяти (handleRU) (A)
-	},
-	"ru_failover.go": {
-		584: "func (d *Daemon) augmentRUExitOutbound(", // no-op при пустом uri — следствие затирания (A)
-	},
-	"healthgate.go": {
-		65:  "subGateProbeAttempts = 12",                                                                                  // boot-tolerant окно subscribe-гейта
-		139: "func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error", // baseline + сеам daemonUp
-		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
+	// ---- цикл v1.19.0-батча, leg-4 memory-hygiene (база cca6b89=v1.18.11;
+	// переход цикла: v1.18.11-набор -> historical ниже; drift-ноты historical:
+	// daemon.go:1569 -> 1578 (struct-поля memPress/memHeapMB +9),
+	// daemon.go:1714 -> 1733 (+10 status-поля heap_mb/mem поверх)) ----
+	"memguard.go": {
+		39: "var MemStatsFn",                 // seam fake-HeapInuse (4a)
+		58: "func (d *Daemon) memGuardTick(", // anti-thrash guard на тике (4a)
 	},
 	"daemon.go": {
-		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками (B)
-		1714: `proxyRender := d.ndm("show interface Proxy0")`,    // один рендер Proxy0/Stack/Debug (C)
+		2224: "func (d *Daemon) rotateLogTick(", // контур ротации всех sinks (4d)
+		2284: "func rotateLogCopies(",           // цепь .1/.2 с сохранением inode (4d)
 	},
-	"relay.go": {
-		142: "func (d *Daemon) relayAlive() bool {", // tracked-liveness под relayMu (C)
-	},
-	"subscribe.go": {
-		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
+	"config.go": {
+		998: "40500/40501 (ndm-side stubby-", // коррекция stubby ×6 полевая (4b)
 	},
 }
 
@@ -90,6 +72,24 @@ var changelogCitePin = map[string]map[int]string{
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.11: заморожены в [1.18.11], пересверены с диском при
+	// переходе цикла (память-hygiene leg-4 дал первые цитаты [Unreleased] —
+	// скан переключился); drift-ноты ноги memory-hygiene на финальном дереве
+	// ветки: daemon.go:1569 -> 1578 (+9 struct-поля guard'а), daemon.go:1714
+	// -> 1733 (+19 поверх status-полей heap_mb/mem); прочие файлы leg-4 не
+	// тронуты, строки совпадают с деревом cca6b89 ----
+	"config.go:216":      "цитата цикла v1.18.11 (frozen в [1.18.11]; MergeRUExitFrom credential-preserve, нога A)",
+	"deploy.go:528":      "цитата цикла v1.18.11 (frozen в [1.18.11]; merge при частичной декларации, нога A)",
+	"deploy.go:582":      "цитата цикла v1.18.11 (frozen в [1.18.11]; managedRenderTags, нога A)",
+	"ru_bind.go:560":     "цитата цикла v1.18.11 (frozen в [1.18.11]; persistRU ДО памяти, нога A)",
+	"ru_failover.go:584": "цитата цикла v1.18.11 (frozen в [1.18.11]; augmentRUExitOutbound no-op при пустом uri, нога A)",
+	"healthgate.go:65":   "цитата цикла v1.18.11 (frozen в [1.18.11]; subGateProbeAttempts=12, нога B)",
+	"healthgate.go:139":  "цитата цикла v1.18.11 (frozen в [1.18.11]; ApplyConfigWithGate сеам daemonUp, нога B)",
+	"healthgate.go:192":  "цитата цикла v1.18.11 (frozen в [1.18.11]; PostSwapHealthGate окно бута, нога B)",
+	"daemon.go:1569":     "цитата цикла v1.18.11 (frozen в [1.18.11]; bootAutoup intent re-check, нога B; строку сдвинул memory-hygiene -> 1578)",
+	"daemon.go:1714":     "цитата цикла v1.18.11 (frozen в [1.18.11]; один рендер proxy0, нога C; строку сдвинул memory-hygiene -> 1733)",
+	"relay.go:142":       "цитата цикла v1.18.11 (frozen в [1.18.11]; relayAlive tracked-liveness, нога C)",
+	"subscribe.go:1284":  "цитата цикла v1.18.11 (frozen в [1.18.11]; Cache-Control no-cache, нога fetch)",
 	// ---- цикл v1.18.6: заморожены в [1.18.6], значения пересверены с диском
 	// main @ 8065de6 при переводе в historical (переход цикла: [Unreleased]
 	// получил цитаты capacity-слайса — скан switched на [Unreleased]) ----

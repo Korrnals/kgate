@@ -2,8 +2,11 @@ package daemon
 
 // Поле 16.12: гигиена лога. /opt/var/log/kgate.log разросся до 466MB за месяц
 // (per-connection строки релея «cmd=N x:y -> upstream accepted», тысячи в час).
-// Две защиты: (1) ротация на тиках супервизора — порог log_max_mb → усечение
-// до последних 10MB с сохранением inode (файл держат O_APPEND-writers демона);
+// Две защиты: (1) bounded-ротация на тиках супервизора — порог log_max_mb →
+// хвост последних 10MB в цепь поколений .1/.2, текущий файл до нуля с
+// сохранением inode (файлы держат O_APPEND-writers: logger демона, а с
+// v1.19.0 leg-4 — и singbox.log движка: поле 23.12, 751MB из-за контура
+// только по kgate.log; протокол п.4d, карточка c1b97885);
 // (2) lifecycle-строки релея — сэмпл 1 из N, ошибки и «первый пакет сессии»
 // (диагностика kgate-004) — всегда.
 import (
@@ -53,45 +56,84 @@ func writeLogFile(t *testing.T, path string, total int64) (string, string) {
 	return path, content
 }
 
-// TestTruncateLogTail_KeepsTailAndInode — усечение до хвоста: последние keep
-// байт сохранены байт-в-байт, inode тот же (файл держит демон-писатель).
-func TestTruncateLogTail_KeepsTailAndInode(t *testing.T) {
-	path, content := writeLogFile(t, filepath.Join(t.TempDir(), "kgate.log"), 4096)
+// readFileOr — контент файла или «-» (файла нет: поколение ещё не создано).
+func readFileOr(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "-"
+		}
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
+}
+
+// TestRotateLogCopies_ChainShift — ядро схемы .1/.2: прежнее .1 переезжает в
+// .2 (старое .2 вытесняется), хвост текущего (keep байт) побайтно пишется в
+// .1, текущий усечён до нуля с сохранением inode (O_APPEND-писатель не
+// оторван); LEGACY singbox.log.old НЕ тронут (полевая гигиена — линия
+// деплоя/SRE, протокол acf5144d п.4); глубина цепи не расползается (.3 нет).
+func TestRotateLogCopies_ChainShift(t *testing.T) {
+	dir := t.TempDir()
+	path, content := writeLogFile(t, filepath.Join(dir, "kgate.log"), 4096)
 	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	const keep = 1024
-	if err := truncateLogTail(path, keep); err != nil {
-		t.Fatalf("truncateLogTail: %v", err)
+	const seed1 = "GEN1 previous generation\n"
+	const seed2 = "GEN2 oldest generation (evicted)\n"
+	const seedOld = "LEGACY .old — поле mv, продукт не трогает\n"
+	if err := os.WriteFile(path+".1", []byte(seed1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".2", []byte(seed2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".old", []byte(seedOld), 0644); err != nil {
+		t.Fatal(err)
 	}
 
+	const keep = 1024
+	if err := rotateLogCopies(path, keep); err != nil {
+		t.Fatalf("rotateLogCopies: %v", err)
+	}
+
+	if got := readFileOr(t, path+".2"); got != seed1 {
+		t.Fatalf(".2 ≠ прежнее .1 (%q) — сдвиг цепи сломан или старое .2 не вытеснено", got)
+	}
+	gen1 := readFileOr(t, path+".1")
+	if want := content[len(content)-int(keep):]; gen1 != want {
+		t.Fatal(".1 ≠ последние keep байты оригинала — хвост искажён при копировании")
+	}
+	if !strings.Contains(gen1, "TAIL-MARKER") || strings.Contains(gen1, "HEAD-MARKER") {
+		t.Fatal("в .1 уехал не хвост (TAIL-MARKER потерян или HEAD-MARKER внутри)")
+	}
 	after, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !os.SameFile(before, after) {
-		t.Fatal("inode сменился — fd демона-держателя оторван от файла")
+		t.Fatal("inode текущего лога сменился — fd O_APPEND-держателя оторван от файла")
 	}
-	if after.Size() != keep {
-		t.Fatalf("размер после усечения = %d, want %d", after.Size(), keep)
+	if after.Size() != 0 {
+		t.Fatalf("текущий файл после ротации = %d, want 0", after.Size())
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	if got := readFileOr(t, path+".old"); got != seedOld {
+		t.Fatalf("легаси .old изменён продуктом (%q) — удаление/сжатие чужих файлов вне мандата (линия SRE)", got)
 	}
-	if string(b) != content[len(content)-int(keep):] {
-		t.Fatal("хвост искажён: сохранённые байты ≠ последним keep байтам оригинала")
-	}
-	if strings.Contains(string(b), "HEAD-MARKER") {
-		t.Fatal("голова файла не усечена")
+	if _, err := os.Stat(path + ".3"); !os.IsNotExist(err) {
+		t.Fatalf(".3 появился — глубина цепи не ограничена logRotateCopies=%d", logRotateCopies)
 	}
 }
 
-// TestRotateLogTick_OverThreshold_TruncatesToTail — порог достигнут →
-// усечение до хвоста ровно один раз (повторный тик ниже порога — no-op).
-func TestRotateLogTick_OverThreshold_TruncatesToTail(t *testing.T) {
+// TestRotateLogTick_OverThreshold_ChainAndDepth — порог превышен → событие
+// «logrotate:» ровно одно; повторный тик ниже порога — no-op. Затем лог
+// снова перерастает порог (O_APPEND-допись в ТОТ же fd-файл — имитация
+// живого писателя после ротации) и вторая ротация сдвигает первое поколение
+// в .2: история переживает рестарты, потому что состояние цепи — имена
+// файлов на диске, не память.
+func TestRotateLogTick_OverThreshold_ChainAndDepth(t *testing.T) {
 	path, _ := writeLogFile(t, filepath.Join(t.TempDir(), "kgate.log"), 2<<20) // 2MB
 	before, err := os.Stat(path)
 	if err != nil {
@@ -113,18 +155,15 @@ func TestRotateLogTick_OverThreshold_TruncatesToTail(t *testing.T) {
 	if !os.SameFile(before, after) {
 		t.Fatal("inode сменился после ротации")
 	}
-	if after.Size() != 64<<10 {
-		t.Fatalf("размер после ротации = %d, want %d (последние 64KB)", after.Size(), 64<<10)
+	if after.Size() != 0 {
+		t.Fatalf("текущий после ротации = %d, want 0 (хвост переехал в .1)", after.Size())
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	gen1 := readFileOr(t, path+".1")
+	if len(gen1) != 64<<10 {
+		t.Fatalf("размер .1 = %d, want %d", len(gen1), 64<<10)
 	}
-	if !strings.Contains(string(b), "TAIL-MARKER") {
+	if !strings.Contains(gen1, "TAIL-MARKER") {
 		t.Fatal("хвост лога потерян при ротации")
-	}
-	if strings.Contains(string(b), "HEAD-MARKER") {
-		t.Fatal("голова лога не усечена")
 	}
 	if logs.count("logrotate:") != 1 {
 		t.Fatalf("событие ротации не залогировано ровно один раз: %v", logs)
@@ -135,12 +174,88 @@ func TestRotateLogTick_OverThreshold_TruncatesToTail(t *testing.T) {
 	if logs.count("logrotate:") != 1 {
 		t.Fatalf("повторная ротация на файле ниже порога: %v", logs)
 	}
-	if after2, _ := os.Stat(path); after2.Size() != 64<<10 {
-		t.Fatalf("повторный тик изменил файл: %d", after2.Size())
+
+	// писатель продолжает в тот же inode (O_APPEND), файл снова перерастает
+	// порог — вторая ротация: прежнее .1 → .2, новый хвост → .1
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Repeat("y", 63) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	for int64(mustSize(t, path)) < 2<<20 {
+		if _, err := f.WriteString(strings.Repeat("y", 63) + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Close()
+	d.rotateLogTick(logs.log)
+	if logs.count("logrotate:") != 2 {
+		t.Fatalf("вторая ротация не залогирована: %v", logs)
+	}
+	if !strings.Contains(readFileOr(t, path+".2"), "TAIL-MARKER") {
+		t.Fatal("первое поколение не сдвинулось в .2 — история ротаций теряется")
+	}
+	if !strings.Contains(readFileOr(t, path+".1"), "yyyy") {
+		t.Fatal("второе поколение (допись) не попало в .1")
+	}
+	if _, err := os.Stat(path + ".3"); !os.IsNotExist(err) {
+		t.Fatal("цепь глубже logRotateCopies — рост числа файлов не ограничен")
 	}
 }
 
-// TestRotateLogTick_BelowThreshold_Untouched — ниже порога лог не тронут.
+// mustSize — размер файла (строптивый helper дописывающего цикла).
+func mustSize(t *testing.T, path string) int64 {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Size()
+}
+
+// TestRotateLogTick_EngineLog — КОРЕНЬ поля 23.12 (карточка c1b97885):
+// singbox.log вырос до 751МБ, потому что контур ротации знал только про
+// kgate.log. Теперь cap доезжает до логов procManager (sing-box пишет через
+// унаследованный O_APPEND-fd — inode обязан пережить ротацию).
+func TestRotateLogTick_EngineLog(t *testing.T) {
+	dir := t.TempDir()
+	enginePath, _ := writeLogFile(t, filepath.Join(dir, "singbox.log"), 2<<20)
+	before, err := os.Stat(enginePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &model.Config{}
+	cfg.Daemon.Log = filepath.Join(dir, "kgate.log") // не создан — тихий no-op
+	cfg.Daemon.SingBoxLog = enginePath
+	cfg.Daemon.LogMaxMB = 1
+	d := &Daemon{cfg: cfg, mgr: &procManager{cfg: cfg, procs: []*proc{{name: "sing-box", logfile: enginePath}}}}
+	d.logRotateKeep = 64 << 10
+
+	var logs fakeLogger
+	d.rotateLogTick(logs.log)
+
+	if logs.count("logrotate:") != 1 {
+		t.Fatalf("движковый лог не ротирован (события: %v)", logs)
+	}
+	if !strings.Contains(logs[0], "singbox.log") {
+		t.Fatalf("событие не указывает на движковый sink: %v", logs)
+	}
+	st, err := os.Stat(enginePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, st) || st.Size() != 0 {
+		t.Fatalf("singbox.log: inode/размер после ротации (%d) — писатель оторван или не усечён", st.Size())
+	}
+	if !strings.Contains(readFileOr(t, enginePath+".1"), "TAIL-MARKER") {
+		t.Fatal("хвост движкового лога не уехал в .1")
+	}
+}
+
+// TestRotateLogTick_BelowThreshold_Untouched — ниже порога лог не тронут,
+// поколения не плосятся (цепь создаётся только по факту превышения).
 func TestRotateLogTick_BelowThreshold_Untouched(t *testing.T) {
 	path, content := writeLogFile(t, filepath.Join(t.TempDir(), "kgate.log"), 4096)
 	cfg := &model.Config{}
@@ -160,6 +275,9 @@ func TestRotateLogTick_BelowThreshold_Untouched(t *testing.T) {
 	}
 	if len(logs) != 0 {
 		t.Fatalf("тихий тик написал в лог: %v", logs)
+	}
+	if readFileOr(t, path+".1") != "-" {
+		t.Fatal("поколение .1 создано без превышения порога")
 	}
 }
 
@@ -185,10 +303,10 @@ func TestRotateLogTick_DisabledByNegativeConfig(t *testing.T) {
 	}
 }
 
-// TestRotateLogTick_MissingLog_NoopAndTruncateError — лог ещё не создан: тихий
+// TestRotateLogTick_MissingLog_NoopAndCopyError — лог ещё не создан: тихий
 // no-op тика (не шумим каждый тик о несуществующем файле); прямой вызов
-// truncateLogTail по отсутствующему пути возвращает ошибку (не глотаем).
-func TestRotateLogTick_MissingLog_NoopAndTruncateError(t *testing.T) {
+// rotateLogCopies по отсутствующему пути возвращает ошибку (не глотаем).
+func TestRotateLogTick_MissingLog_NoopAndCopyError(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Daemon.Log = filepath.Join(t.TempDir(), "absent.log")
 	cfg.Daemon.LogMaxMB = 1
@@ -199,8 +317,8 @@ func TestRotateLogTick_MissingLog_NoopAndTruncateError(t *testing.T) {
 	if len(logs) != 0 {
 		t.Fatalf("тик по отсутствующему логу написал: %v", logs)
 	}
-	if err := truncateLogTail(cfg.Daemon.Log, 1024); err == nil {
-		t.Fatal("truncateLogTail по отсутствующему файлу обязан вернуть ошибку")
+	if err := rotateLogCopies(cfg.Daemon.Log, 1024); err == nil {
+		t.Fatal("rotateLogCopies по отсутствующему файлу обязан вернуть ошибку")
 	}
 }
 

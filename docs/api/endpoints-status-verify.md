@@ -51,13 +51,18 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "tun": "absent",
   "kill_switch": "strict",
   "dns": "healthy",
-  "failover": "off"
+  "failover": "off",
+  "ru_mode": "direct",
+  "memory_limit": "256MiB",
+  "heap_mb": 42,
+  "mem": "ok"
 }
 ```
 
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
-(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`) добавлены В КОНЕЦ — клиенты,
-читающие JSON как есть, остаются совместимы.
+(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`, `ru_mode`, `memory_limit`,
+`heap_mb`, `mem`) добавлены В КОНЕЦ — клиенты, читающие JSON как есть,
+остаются совместимы.
 
 | Поле | Значение |
 |---|---|
@@ -76,6 +81,10 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
 | `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
 | `failover` | состояние фейловера hy2-входа (`tun.entry_failover`, тикет 4697e8f6): `off` — список `tun.entry_failover` пуст, фича выключена \| `hy2-out` — канонический тег на месте, проблем нет \| `remap: <тег>` — канонический outbound переименован merge-ом подписки, фейловер громко работает по фактическому тегу \| `blocked: <причина>` — фейловер громко остановлен (ноль или несколько кандидатов с `server`, живой конфиг нечитаем) \| `off: single` — в декларации `tun.entry_failover` единственный вход, переключаться не на что — честное off с причиной |
+| `ru_mode` | эффективная RU-ось (v1.18.10, ru_failover.go): `direct` \| `ru-node` \| `failover-tunnel` \| `—` (RU-поверхности нет) |
+| `memory_limit` | софт-лимит Go-кучи на процесс из `limits.memory_mb` (capacity v1.18.8): `NMiB` \| `off` |
+| `heap_mb` | HeapInuse кучи демона kgate в MiB последнего тика anti-thrash guard'а (v1.19.0, п.4a): `0` — лимит выключен либо замер ещё не случился. Куча sing-box не видна (у демона нет её MemStats) |
+| `mem` | словарь guard'а (v1.19.0, п.4a, батч-протокол acf5144d/5ead0d7f): `ok` — HeapInuse ниже границы давления \| `pressure` — HeapInuse строго больше 90 % лимита (GOMEMLIMIT ниже живой кучи, режим GC-thrash; в `kgate.log` — WARN log-once на эпизод, сброс latch ниже 70 %) \| `n/a` — `limits.memory_mb` выключен, сравнивать не с чем |
 
 ### 🚫 Ошибки
 
