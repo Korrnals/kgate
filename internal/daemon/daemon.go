@@ -139,10 +139,22 @@ type Daemon struct {
 	relayCloseIdle  atomic.Int64
 	relayCloseEOF   atomic.Int64
 	relayCloseReset atomic.Int64
+	// relayUDPSessions — gauge живых UDP-ассоциаций; relayUDPCloseIdle/Timeout/EOF
+	// — счётчики причин их закрытия (заполнение наблюдаемости board 81a8ce16:
+	// reap UDP жив, но TCP-only gauge закрывающиеся ассоциации не видел).
+	// Словарь udpClose* в relay.go; атомарные, как TCP-пара выше.
+	relayUDPSessions     atomic.Int64
+	relayUDPCloseIdle    atomic.Int64
+	relayUDPCloseTimeout atomic.Int64
+	relayUDPCloseEOF     atomic.Int64
 	// relayGrace/relayKA — тестовые швы таймингов pipe (0 = прод-дефолты
-	// relayTCPFinGrace/relayKeepAlivePeriod). Пишутся до поднятия листенера.
+	// relayTCPFinGrace/relayKeepAlivePeriod). udpIdle/udpGrace — швы таймеров
+	// UDP-ассоциации (0 = прод udpIdleTimeout/udpPeerGraceTimeout). Пишутся до
+	// поднятия листенера.
 	relayGrace time.Duration
 	relayKA    time.Duration
+	udpIdle    time.Duration
+	udpGrace   time.Duration
 	// Трекинг живости relay-слушателя (тикет 358c19ff): accept-горутина при
 	// выходе закрывает relayDead (канал передан ей локально — урок 6afc8f69:
 	// никакого close по полю), relayHealthTick на тике ловит смерть и
@@ -2009,8 +2021,10 @@ type Status struct {
 	Mem string `json:"mem"`
 	// RelayStats — блок instrument-first по архкому 23.12 п.1 (батч v1.19.0
 	// relay-ka): gauge живых TCP-pipe сессий + счётчик причин закрытия за
-	// жизнь демона (close_idle = ka-dead, close_eof, close_reset). Без него
-	// приёмка half-open reap не наблюдаета в поле (требование AL M1.4).
+	// жизнь демона (close_idle = ka-dead, close_eof, close_reset); с leg
+	// obs-cli-v119x — та же пара метрик для UDP-ассоциаций (udp_active,
+	// close_udp_{idle,timeout,eof}; board 81a8ce16). Без него приёмка
+	// half-open reap не наблюдаета в поле (требование AL M1.4).
 	// ТОЛЬКО в конце структуры (совместимость, как MemoryLimit выше).
 	RelayStats RelayStatus `json:"relay_stats"`
 }
@@ -2023,6 +2037,12 @@ type RelayStatus struct {
 	CloseIdle  int64 `json:"close_idle"`  // закрыто по смерти транспортного keepalive
 	CloseEOF   int64 `json:"close_eof"`   // закрыто после чистого FIN/EOF
 	CloseReset int64 `json:"close_reset"` // закрыто по ошибке (RST/EPIPE/прочее)
+	// UDP-ассоциации (board 81a8ce16: закрыть UDP-слепоту relay_stats; новые
+	// поля — только в конце блока, byte-compat-пины статуса обновлены):
+	UDPActive       int64 `json:"udp_active"`        // UDP-ассоциаций сейчас
+	CloseUDPIdle    int64 `json:"close_udp_idle"`    // reap: тишина udpIdleTimeout при живой control-ноге
+	CloseUDPTimeout int64 `json:"close_udp_timeout"` // grace после ошибки control-ноги / принудительное закрытие сокета
+	CloseUDPEOF     int64 `json:"close_udp_eof"`     // grace после чистого EOF control-ноги (штатное сворачивание)
 }
 
 func (d *Daemon) status() Status {
@@ -2116,10 +2136,14 @@ func (d *Daemon) status() Status {
 		HeapMB:      int64(d.memHeapMB.Load()),
 		Mem:         d.memStatusField(),
 		RelayStats: RelayStatus{
-			Active:     d.relaySessions.Load(),
-			CloseIdle:  d.relayCloseIdle.Load(),
-			CloseEOF:   d.relayCloseEOF.Load(),
-			CloseReset: d.relayCloseReset.Load(),
+			Active:          d.relaySessions.Load(),
+			CloseIdle:       d.relayCloseIdle.Load(),
+			CloseEOF:        d.relayCloseEOF.Load(),
+			CloseReset:      d.relayCloseReset.Load(),
+			UDPActive:       d.relayUDPSessions.Load(),
+			CloseUDPIdle:    d.relayUDPCloseIdle.Load(),
+			CloseUDPTimeout: d.relayUDPCloseTimeout.Load(),
+			CloseUDPEOF:     d.relayUDPCloseEOF.Load(),
 		},
 	}
 }

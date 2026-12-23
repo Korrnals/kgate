@@ -71,7 +71,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "conntrack": "count=525/max=32768 (1%) recyc=2",
   "heap_mb": 42,
   "mem": "ok",
-  "relay_stats": {"active": 0, "close_idle": 0, "close_eof": 12, "close_reset": 1}
+  "relay_stats": {"active": 0, "close_idle": 0, "close_eof": 12, "close_reset": 1, "udp_active": 3, "close_udp_idle": 0, "close_udp_timeout": 2, "close_udp_eof": 41}
 }
 ```
 
@@ -107,7 +107,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `conntrack` | observability ядерной таблицы conntrack (1.19.0, п.2 протокола архкома; только чтение /proc — кап/флаш продукта запрещены инвариантом ADR-0002.8 M1-manual): `count=<n>/max=<m> (<p>%) recyc=<k>` — снапшот последнего тика + счётчик подтверждённых recycle-окон; суффикс `TRIG>10000≥30m` — count выше 10000 держится ≥30 мин (профиль осадка мёртвых relay-сессий, loud CRITICAL в логе); `n/a` — модуль выключен (файлов нет) или тик ещё не делал снапшота |
 | `heap_mb` | HeapInuse кучи демона kgate в MiB последнего тика anti-thrash guard'а (v1.19.0, п.4a): `0` — лимит выключен либо замер ещё не случился. Куча sing-box не видна (у демона нет её MemStats) |
 | `mem` | словарь guard'а (v1.19.0, п.4a, батч-протокол acf5144d/5ead0d7f): `ok` — HeapInuse ниже границы давления \| `pressure` — HeapInuse строго больше 90 % лимита (GOMEMLIMIT ниже живой кучи, режим GC-thrash; в `kgate.log` — WARN log-once на эпизод, сброс latch ниже 70 %) \| `n/a` — `limits.memory_mb` выключен, сравнивать не с чем |
-| `relay_stats` | блок relay-TCP (v1.19.0, архком 23.12 п.1): `active` — живые pipe-сессии релея сейчас; `close_idle` — закрыто по смерти транспортного keepalive (half-open без FIN, ka-dead); `close_eof` — закрыто после чистого FIN/EOF (норма); `close_reset` — закрыто ошибкой (RST/EPIPE/прочее). Счётчики — за жизнь демона (сброс на рестарте); панельный payload поля не несёт |
+| `relay_stats` | блок relay-TCP (v1.19.0, архком 23.12 п.1): `active` — живые pipe-сессии релея сейчас; `close_idle` — закрыто по смерти транспортного keepalive (half-open без FIN, ka-dead); `close_eof` — закрыто после чистого FIN/EOF (норма); `close_reset` — закрыто ошибкой (RST/EPIPE/прочее). Счётчики — за жизнь демона (сброс на рестарте); панельный payload поля не несёт. UDP-ассоциации (v1.19.x, board 81a8ce16 — поле v1.19.0: reap жив, «close_idle=0 всегда» был слепотой TCP-only gauge): `udp_active` — живые ассоциации сейчас; `close_udp_idle` — reap `udpIdleTimeout` при живой control-ноге; `close_udp_eof` — чистый EOF control-ноги + истёкший grace (штатное сворачивание); `close_udp_timeout` — обрыв/ошибка control-ноги либо принудительное закрытие сокета (рассинхрон ndm-потока, отказ моста) |
 
 ### 🚫 Ошибки
 

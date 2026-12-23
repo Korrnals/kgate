@@ -588,6 +588,11 @@ func TestRelayPipe_CountersInStatus(t *testing.T) {
 		conn := connectSession(t, relayAddr)
 		_ = awaitKA(t, m.sess, "upstream session") // pipe пошёл
 		if i == 0 {
+			// Синхронизация: m.sess приходит, как только upstream записал
+			// ответ, а gauge растёт на строку позже (после чтения ответа
+			// обработчиком) — мгновенная проверка ловила гонку планировщика
+			// (детерминированно красна на загрузке; v1.19.0 лег).
+			awaitCount(t, "in-flight active=1", func() bool { return d.relaySessions.Load() == 1 })
 			if st := d.status(); st.RelayStats.Active != 1 {
 				t.Fatalf("in-flight active = %d, want 1", st.RelayStats.Active)
 			}
@@ -602,12 +607,12 @@ func TestRelayPipe_CountersInStatus(t *testing.T) {
 	awaitCount(t, "active→0", func() bool { return d.relaySessions.Load() == 0 })
 
 	jsonStr := statusJSON(t, d)
-	for _, want := range []string{`"relay_stats"`, `"active":0`, `"close_idle":0`, `"close_eof":2`, `"close_reset":0`} {
+	for _, want := range []string{`"relay_stats"`, `"active":0`, `"close_idle":0`, `"close_eof":2`, `"close_reset":0`, `"udp_active":0`, `"close_udp_idle":0`, `"close_udp_timeout":0`, `"close_udp_eof":0`} {
 		if !strings.Contains(jsonStr, want) {
 			t.Fatalf("status JSON потерял relay_stats-поле %s: %s", want, jsonStr)
 		}
 	}
-	if !strings.HasSuffix(jsonStr, `,"relay_stats":{"active":0,"close_idle":0,"close_eof":2,"close_reset":0}}`+"\n") {
+	if !strings.HasSuffix(jsonStr, `,"relay_stats":{"active":0,"close_idle":0,"close_eof":2,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0}}`+"\n") {
 		t.Fatal("relay_stats обязан замыкать Status-JSON (новые поля — только в конец)")
 	}
 }

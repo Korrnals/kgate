@@ -254,4 +254,70 @@ func TestAccountFps(t *testing.T) {
 			t.Fatalf("fp по декодированному userinfo: %s %s", bare, auth)
 		}
 	})
+	// Матрица форматов двоеточия в userinfo (board 25aba655 п.2 / 81a8ce16):
+	// %3A-кодированный разделитель — ФОРМАТ, который сам kgate пишет в
+	// ru-exit.uri/yaml; до pre-decode-фикса Go резал userinfo по литеральному
+	// «:» до unescape, hasPass=false схлопывал пару (bare==auth) и позитивный
+	// --expect-fp отвергал валидный материал провайдера.
+	t.Run("%3A-двоеточие — та же пара fp, что литеральная", func(t *testing.T) {
+		litBare, litAuth, err := AccountFps("hysteria2://abyss_ru:s3cr3t-rot@203.0.113.5:443/#ru")
+		if err != nil {
+			t.Fatal(err)
+		}
+		encBare, encAuth, err := AccountFps("hysteria2://abyss_ru%3As3cr3t-rot@203.0.113.5:443/#ru")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if encBare != fp("s3cr3t-rot") || encAuth != fp("abyss_ru:s3cr3t-rot") {
+			t.Fatalf("bare=sha256(pw), auth=sha256(user:pw) по декодированному userinfo: %s %s", encBare, encAuth)
+		}
+		if encBare == encAuth {
+			t.Fatal("пара не должна схлопываться на %3A-формате (дефект 25aba655)")
+		}
+		if encBare != litBare || encAuth != litAuth {
+			t.Fatalf("формат кодирования не влияет на fp: enc=(%s,%s) lit=(%s,%s)", encBare, encAuth, litBare, litAuth)
+		}
+	})
+	t.Run("base64 + %3A-форма", func(t *testing.T) {
+		raw := "hysteria2://abyss_ru%3As3cr3t-rot@203.0.113.5:443/#ru"
+		bare, auth, err := AccountFps(base64.StdEncoding.EncodeToString([]byte(raw)))
+		if err != nil {
+			t.Fatalf("base64 %%3A-формы обязан разбираться: %v", err)
+		}
+		if bare != fp("s3cr3t-rot") || auth != fp("abyss_ru:s3cr3t-rot") {
+			t.Fatalf("base64 %%3A fp: %s %s", bare, auth)
+		}
+	})
+	t.Run("смешанная форма: литеральный «:» приоритетнее %3A", func(t *testing.T) {
+		// «u%3Av:pw2» — Go режет по первому ЛИТЕРАЛЬНОМУ «:» (username
+		// «u%3Av»→«u:v», пароль «pw2»); совпадает с парсингом sing-box,
+		// pre-decode-ветка эту форму не трогает (hasPass=true).
+		bare, auth, err := AccountFps("hysteria2://u%3Av:pw2@203.0.113.5:443/#ru")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bare != fp("pw2") || auth != fp("u:v:pw2") {
+			t.Fatalf("литеральный разделитель обязан побеждать: %s %s", bare, auth)
+		}
+	})
+	t.Run("%3A внутри пароля при литеральном разделителе", func(t *testing.T) {
+		bare, auth, err := AccountFps("hysteria2://abyss_ru:p%3Assw@203.0.113.5:443/#ru")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bare != fp("p:ssw") || auth != fp("abyss_ru:p:ssw") {
+			t.Fatalf("%%3A в пароле декодируется, не разрезает: %s %s", bare, auth)
+		}
+	})
+	t.Run("двойное кодирование — один decode, честная деградация", func(t *testing.T) {
+		// «%253A» → после одного unescape «%3A» — литерального «:» нет;
+		// однотокенная пара (bare==auth) по декодированному один раз значению.
+		bare, auth, err := AccountFps("hysteria2://abyss_ru%253Apw@203.0.113.5:443/#ru")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bare != fp("abyss_ru%3Apw") || auth != bare {
+			t.Fatalf("один decode — канон; двойное кодирование не разворачивается: %s %s", bare, auth)
+		}
+	})
 }

@@ -49,16 +49,16 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- (v1.19.0-batch пины переведены в historical ногой pty-robust-v119x)
-	// ---- цикл v1.19.0-batch (финальная гармонизация поезда: union пинов всех
-	// семи кодовых ног; absolute line numbers пересверены с финального дерева
-	// accept/v1190-train; переход цикла: v1.18.11-набор -> changelogHistoricalCites,
-	// дедуп независимых переводов — прецедент quad de17032) ----
+	// ---- цикл v1.19.x-train (pty-robust + obs-cli + route-loop): union-набор
+	// пинов всех ног; absolute line numbers — за финализатором поезда
+	// (пересверка с финального дерева). Переход цикла: v1.19.0-batch-набор ->
+	// changelogHistoricalCites, дедуп независимых переводов — прецедент
+	// quad de17032 ----
 	"daemon.go": {
 		1667: "func (d *Daemon) proxyState", // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
+		2030: "RelayStats RelayStatus",      // udp-поля аддитивно в конец relay_stats (board 81a8ce16) [obs-cli-v119x]
 		2105: "d.debugStatusField(debugRaw", // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
 	},
-	// ---- цикл pty-robust-v119x (task:pty-robust-v119x, нога M2/П2) ----
 	"ndmread.go": {
 		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
 		143: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
@@ -73,6 +73,14 @@ var changelogCitePin = map[string]map[int]string{
 	},
 	"pty_test.go": {
 		209: "func TestPtyRunFdMonotonic", // fd-монотонность PTY-веток по /proc/self/fd [pty-robust-v119x]
+	},
+	"converge.go": {
+		172: `if i := strings.Index(user, ":"); i >= 0 {`, // pre-decode %3A userinfo перед split (board 25aba655 п.2) [obs-cli-v119x]
+	},
+	"relay.go": {
+		73:  `udpCloseIdle    = "idle"`,                                          // словарь причин закрытия UDP-ассоциаций [obs-cli-v119x]
+		203: "func udpCloseReason(err error, peerClosed, ctrlEOF bool) string {", // классификатор: дедлайн × ctrlEOF-матрица [obs-cli-v119x]
+		806: "d.relayUDPSessions.Add(1)",                                         // gauge UDP-ассоциаций от BND-ответа [obs-cli-v119x]
 	},
 }
 
@@ -203,53 +211,49 @@ var changelogHistoricalCites = map[string]string{
 	// daemon.go:1714 -> 1727 (+13, ctObs + Conntrack + строка status());
 	// прочие 10 пинов не сдвинуты — нога их файлы не трогает сверх
 	// supervisorTick-хука ниже :2175) ----
-
-	// ---- цикл v1.19.0-batch: заморожены в [1.19.0], переведены в historical
-	// ногой pty-robust-v119x (переход цикла v1.19.x — прецедент gate-boot-
-	// subscribe 1567→1569; гармонизацию/дедup делает финализатор поезда).
-	// Drift-ноты от ноги pty-robust (секция [1.19.0] заморожена со старыми
-	// номерами, резолва с диска нет по определению): daemon.go 1862->1861,
-	// 1884->1883, 2000->1999, 2016->2015, 2094->2092, 2114->2112,
-	// 2524->2522, 2527->2525, 2566->2564, 2626->2624 (правки proxyState/
-	// status-блока/структуры Status); прочие файлы нога не трогала. ----
-	"config.go:998":            "цитата цикла v1.19.0-batch (frozen в [1.19.0]; коррекция stubby ×6 полевая (4b) [mem-hygiene-v1190])",
-	"conntrack_obs.go:155":     "цитата цикла v1.19.0-batch (frozen в [1.19.0]; loud-триггер count>10000 ≥30 мин [conntrack-obs-v1190])",
-	"conntrack_obs.go:185":     "цитата цикла v1.19.0-batch (frozen в [1.19.0]; «строка на recycle» + счётчик [conntrack-obs-v1190])",
-	"conntrack_obs.go:60":      "цитата цикла v1.19.0-batch (frozen в [1.19.0]; пороги верба 50/70/90 (log-once, гистерезис −5 п.п.) [conntrack-obs-v1190])",
-	"converge.go:62":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; generation-fp = sha256(raw body)+len (L7 п.7) [feed-convergence-v1190])",
-	"converge.go:97":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; протокол пары проб (L7 п.7) [feed-convergence-v1190])",
-	"daemon.go:1425":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; п.6 adoption never-up: down ≠ оператор [autoup-adoption-v1190])",
-	"daemon.go:1488":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3a: окно покрывает худший полевой гейт ~255с [recycle-coalesce-v1190])",
-	"daemon.go:1527":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; up-переход: маркер снят, статус ok [autoup-adoption-v1190])",
-	"daemon.go:1862":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; M6.1: маркер при исчерпании attempts=3 [autoup-adoption-v1190])",
-	"daemon.go:1884":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; лестница 1/2/5/10/20м (≤38), потолок — тишина [autoup-adoption-v1190])",
-	"daemon.go:2000":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; статус-поле в хвосте структуры (совместимость) [conntrack-obs-v1190])",
-	"daemon.go:2016":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; статус-блок причин (п.1) [relay-ka-v1190])",
-	"daemon.go:2094":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; chain-view в Status(): только кэш (leg-5) [dns-dwell-v1190])",
-	"daemon.go:2114":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; п.6-г: поле autoup аддитивно в конец Status [autoup-adoption-v1190])",
-	"daemon.go:2524":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; read-only нога supervisorTick [conntrack-obs-v1190])",
-	"daemon.go:2527":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: флуш в тике супервизора, перед tunTick [recycle-coalesce-v1190])",
-	"daemon.go:2566":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; контур ротации всех sinks (4d) [mem-hygiene-v1190])",
-	"daemon.go:2626":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; цепь .1/.2 с сохранением inode (4d) [mem-hygiene-v1190])",
-	"deploy.go:734":            "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: снятие deploy-пути (провал — WARN, не вердикт) [recycle-coalesce-v1190])",
-	"dns_failover.go:116":      "цитата цикла v1.19.0-batch (frozen в [1.19.0]; since-метка флипа для chain-view pending (leg-5) [dns-dwell-v1190])",
-	"dnschain.go:242":          "цитата цикла v1.19.0-batch (frozen в [1.19.0]; первичная строка dns_state из снимка (leg-5) [dns-dwell-v1190])",
-	"dnshealth.go:181":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; dwell-гейт выхода degraded→healthy (leg-5) [dns-dwell-v1190])",
-	"healthgate.go:191":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: FINALLY-снятие по любому вердикту subscribe apply [recycle-coalesce-v1190])",
-	"healthgate.go:314":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; commit-confirm-revert окно 15с (L7, инвариант 2 8d94ea2a) [feed-convergence-v1190])",
-	"main.go:106":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; --expect-fp reject-до-записи (L7, урок 97c7481b) [feed-convergence-v1190])",
-	"main.go:721":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: deploy-команда снимает сразу после PostDeployGate [recycle-coalesce-v1190])",
-	"memguard.go:39":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; seam fake-HeapInuse (4a) [mem-hygiene-v1190])",
-	"memguard.go:58":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; anti-thrash guard на тике (4a) [mem-hygiene-v1190])",
-	"relay.go:116":             "цитата цикла v1.19.0-batch (frozen в [1.19.0]; Dialer{Timeout,KeepAlive} (п.1) [relay-ka-v1190])",
-	"relay.go:567":             "цитата цикла v1.19.0-batch (frozen в [1.19.0]; pipe: причина по первому copy (п.1) [relay-ka-v1190])",
-	"relay.go:73":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; явный период KA (п.1) [relay-ka-v1190])",
-	"relay.go:81":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; grace после FIN/EOF (п.1) [relay-ka-v1190])",
-	"relay.go:98":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; тестируемый шов KA (п.1) [relay-ka-v1190])",
-	"subscribe.go:1319":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; fail-loud переполнения капа (L7, Security п.7) [feed-convergence-v1190])",
-	"subscribe_refresh.go:861": "цитата цикла v1.19.0-batch (frozen в [1.19.0]; divergent: не применяем, backoff пар, старое поколение активно (L7) [feed-convergence-v1190])",
-	"tun_apply.go:414":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: pending-цель, «последняя декларация побеждает» [recycle-coalesce-v1190])",
-	"tun_apply.go:439":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: один recycle по тишине, не через deploy.epoch [recycle-coalesce-v1190])",
+	// ---- цикл v1.19.0-batch (union семи кодовых ног, final-гармонизация
+	// поезда 18dd47a): заморожены в [1.19.0], переведены в historical ногой
+	// v1.19.x-obs-cli (переход цикла: [Unreleased] получил цитаты этой ноги).
+	// Токены живы на диске в дереве этой ноги; absolute-дрейф — в комментарии
+	// над changelogCitePin; historical с диска не резолвится ----
+	"config.go:998":            "цитата цикла v1.19.0 (frozen в [1.19.0]; коррекция stubby ×6 полевая, нога mem-hygiene)",
+	"conntrack_obs.go:60":      "цитата цикла v1.19.0 (frozen в [1.19.0]; пороги верба 50/70/90, нога conntrack-obs)",
+	"conntrack_obs.go:155":     "цитата цикла v1.19.0 (frozen в [1.19.0]; loud-триггер count>10000 ≥30м, нога conntrack-obs)",
+	"conntrack_obs.go:185":     "цитата цикла v1.19.0 (frozen в [1.19.0]; recycle-снапшот, нога conntrack-obs)",
+	"converge.go:62":           "цитата цикла v1.19.0 (frozen в [1.19.0]; GenerationFp sha256+len, нога feed-convergence п.7)",
+	"converge.go:97":           "цитата цикла v1.19.0 (frozen в [1.19.0]; ConvergeWith пара проб, нога feed-convergence п.7)",
+	"daemon.go:1425":           "цитата цикла v1.19.0 (frozen в [1.19.0]; adoption never-up down≠оператор, нога autoup; строку сдвинул obs-cli +12 -> 1437)",
+	"daemon.go:1488":           "цитата цикла v1.19.0 (frozen в [1.19.0]; deployInFlightWindow 270с, нога recycle-coalesce; строку сдвинул obs-cli +12 -> 1500)",
+	"daemon.go:1527":           "цитата цикла v1.19.0 (frozen в [1.19.0]; markProxyUp снятие маркера, нога autoup; строку сдвинул obs-cli +12 -> 1539)",
+	"daemon.go:1862":           "цитата цикла v1.19.0 (frozen в [1.19.0]; M6.1 маркер при исчерпании, нога autoup; строку сдвинул obs-cli +12 -> 1874)",
+	"daemon.go:1884":           "цитата цикла v1.19.0 (frozen в [1.19.0]; autoupLadder 1/2/5/10/20м, нога autoup; строку сдвинул obs-cli +12 -> 1896)",
+	"daemon.go:2000":           "цитата цикла v1.19.0 (frozen в [1.19.0]; conntrack в хвосте Status, нога conntrack-obs; строку сдвинул obs-cli +12 -> 2012)",
+	"daemon.go:2016":           "цитата цикла v1.19.0 (frozen в [1.19.0]; RelayStats статус-блок п.1, нога relay-ka; строку сдвинул obs-cli -> 2030, перецитирована этой ногой)",
+	"daemon.go:2094":           "цитата цикла v1.19.0 (frozen в [1.19.0]; chain-view из кэша в status(), нога dns-dwell; строку сдвинул obs-cli +20 -> 2114)",
+	"daemon.go:2114":           "цитата цикла v1.19.0 (frozen в [1.19.0]; autoup-поле в конец Status, нога autoup; строку сдвинул obs-cli +20 -> 2134)",
+	"daemon.go:2524":           "цитата цикла v1.19.0 (frozen в [1.19.0]; conntrackTick в тике, нога conntrack-obs; строку сдвинул obs-cli +24 -> 2548)",
+	"daemon.go:2527":           "цитата цикла v1.19.0 (frozen в [1.19.0]; reconfigRecycleTick перед tunTick, нога recycle-coalesce; строку сдвинул obs-cli +24 -> 2551)",
+	"daemon.go:2566":           "цитата цикла v1.19.0 (frozen в [1.19.0]; rotateLogTick контур, нога mem-hygiene; строку сдвинул obs-cli +24 -> 2590)",
+	"daemon.go:2626":           "цитата цикла v1.19.0 (frozen в [1.19.0]; rotateLogCopies .1/.2 inode, нога mem-hygiene; строку сдвинул obs-cli +24 -> 2650)",
+	"deploy.go:734":            "цитата цикла v1.19.0 (frozen в [1.19.0]; ClearDeployEpoch 3b, нога recycle-coalesce)",
+	"dns_failover.go:116":      "цитата цикла v1.19.0 (frozen в [1.19.0]; since-метка флипа, нога dns-dwell)",
+	"dnschain.go:242":          "цитата цикла v1.19.0 (frozen в [1.19.0]; первичная строка machine(), нога dns-dwell)",
+	"dnshealth.go:181":         "цитата цикла v1.19.0 (frozen в [1.19.0]; dwell-гейт recoverStreak, нога dns-dwell)",
+	"healthgate.go:191":        "цитата цикла v1.19.0 (frozen в [1.19.0]; defer ClearDeployEpoch 3b, нога recycle-coalesce)",
+	"healthgate.go:314":        "цитата цикла v1.19.0 (frozen в [1.19.0]; commitConfirm окно 15с, нога feed-convergence)",
+	"main.go:106":              "цитата цикла v1.19.0 (frozen в [1.19.0]; checkRUExpectFp reject-до-записи, нога feed-convergence)",
+	"main.go:721":              "цитата цикла v1.19.0 (frozen в [1.19.0]; ClearDeployEpoch в deploy, нога recycle-coalesce)",
+	"memguard.go:39":           "цитата цикла v1.19.0 (frozen в [1.19.0]; MemStatsFn шов, нога mem-hygiene)",
+	"memguard.go:58":           "цитата цикла v1.19.0 (frozen в [1.19.0]; memGuardTick anti-thrash, нога mem-hygiene)",
+	"relay.go:73":              "цитата цикла v1.19.0 (frozen в [1.19.0]; relayKeepAlivePeriod 60с п.1, нога relay-ka; строку сдвинул obs-cli +16 -> 89)",
+	"relay.go:81":              "цитата цикла v1.19.0 (frozen в [1.19.0]; relayTCPFinGrace 15с п.1, нога relay-ka; строку сдвинул obs-cli +16 -> 97)",
+	"relay.go:98":              "цитата цикла v1.19.0 (frozen в [1.19.0]; tcpKeeper шов п.1, нога relay-ka; строку сдвинул obs-cli +16 -> 114)",
+	"relay.go:116":             "цитата цикла v1.19.0 (frozen в [1.19.0]; relayDial Dialer{KA} п.1, нога relay-ka; строку сдвинул obs-cli +16 -> 132)",
+	"relay.go:567":             "цитата цикла v1.19.0 (frozen в [1.19.0]; pipe причина по первому copy п.1, нога relay-ka; строку сдвинул obs-cli -> 634)",
+	"subscribe.go:1319":        "цитата цикла v1.19.0 (frozen в [1.19.0]; fail-loud кап+1 fetch, нога feed-convergence)",
+	"subscribe_refresh.go:861": "цитата цикла v1.19.0 (frozen в [1.19.0]; subscribeDivergedCycle, нога feed-convergence)",
+	"tun_apply.go:414":         "цитата цикла v1.19.0 (frozen в [1.19.0]; requestReconfigRecycle pending, нога recycle-coalesce)",
+	"tun_apply.go:439":         "цитата цикла v1.19.0 (frozen в [1.19.0]; reconfigRecycleTick один по тишине, нога recycle-coalesce)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
