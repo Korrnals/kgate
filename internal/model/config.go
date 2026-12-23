@@ -140,13 +140,16 @@ type Config struct {
 		DNSFilterListen string `yaml:"dns_filter_listen"` // dns.aaaa: deny (1.11.0): адрес фильтра AAAA, по умолчанию ":5399"
 		RlimitNofile    uint64 `yaml:"rlimit_nofile"`
 		Interval        string `yaml:"supervisor_interval"` // supervisor tick
-		BootAutoup      bool   `yaml:"boot_autoup"`         // raise Proxy0 after startup
-		AutoupDelay     string `yaml:"autoup_delay"`
-		APIListen       string `yaml:"api_listen"` // ":9443"
-		WebRoot         string `yaml:"web_root"`   // server CA/certs on the router
-		Log             string `yaml:"log"`
-		LogMaxMB        int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
-		LogTZ           string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
+		// *bool (v1.18.10 autoup-гэп): недекларированный ключ = fillDefaults
+		// true; явный false = легитимный opt-out. Plain-bool zero-value молча
+		// глушил стартовый подъём Proxy0 (поле 2026-11-11, 23.12 ×2).
+		BootAutoup  *bool  `yaml:"boot_autoup"`
+		AutoupDelay string `yaml:"autoup_delay"`
+		APIListen   string `yaml:"api_listen"` // ":9443"
+		WebRoot     string `yaml:"web_root"`   // server CA/certs on the router
+		Log         string `yaml:"log"`
+		LogMaxMB    int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
+		LogTZ       string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
 
 	// Limits — ресурсы стека (кнопка памяти v1.18.8): семантика и точки
@@ -1545,6 +1548,13 @@ func (c *Config) fillDefaults() {
 	if d.LogMaxMB > 0 && d.LogMaxMB < 12 {
 		d.LogMaxMB = 12
 	}
+	// autoup-гэп (v1.18.10): подъём туннеля после старта/рестарта демона —
+	// ПОВЕДЕНИЕ ПО УМОЛЧАНИЮ продукта (intent-файл остаётся операторским
+	// off-switch'ем). Явный `boot_autoup: false` уважается (громкий skip).
+	if d.BootAutoup == nil {
+		on := true
+		d.BootAutoup = &on
+	}
 	// ADR-0002 п. 1/6: глобальный v6-mode block = сегодняшнее поведение
 	// байт-в-байт; kill_switch strict = ратифицированный fail-closed; ось
 	// ipv6 сегментов нормализуется в inherit. Оси protocols/split/ru
@@ -1626,12 +1636,6 @@ func applyEnv(c *Config) {
 			}
 		}
 	}
-	envBool := func(key string, dst *bool) {
-		if v := os.Getenv(key); v != "" {
-			*dst = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
-		}
-	}
-
 	envStr("KGATE_HOST", &c.Host)
 	envStr("KGATE_SUBSCRIBE_URL", &c.Subscription.URL)
 	envStr("KGATE_SERVER_IP", &c.ServerIP)
@@ -1663,7 +1667,10 @@ func applyEnv(c *Config) {
 			c.Daemon.RlimitNofile = n
 		}
 	}
-	envBool("KGATE_DAEMON_BOOT_AUTOUP", &c.Daemon.BootAutoup)
+	if v := os.Getenv("KGATE_DAEMON_BOOT_AUTOUP"); v != "" {
+		on := v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		c.Daemon.BootAutoup = &on
+	}
 }
 
 func Dur(s string, def time.Duration) time.Duration {

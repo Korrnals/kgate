@@ -639,6 +639,44 @@ func TestFillDefaults_LogRotation(t *testing.T) {
 	}
 }
 
+// autoup-гэп (v1.18.10): недекларированный boot_autoup больше НЕ глушит
+// стартовый подъём Proxy0 (поле 2026-11-11 холодный деплой; 23.12 деплой 3) —
+// ключ стал *bool с дефолтом true. Явный false уважается (documented opt-out),
+// env перекрывает yaml.
+func TestFillDefaultsBootAutoup(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.BootAutoup == nil || !*c.Daemon.BootAutoup {
+		t.Fatalf("недекларированный boot_autoup: %v, want *true (default up)", c.Daemon.BootAutoup)
+	}
+	dir := t.TempDir()
+	offPath := filepath.Join(dir, "off.yaml")
+	if err := os.WriteFile(offPath, []byte("daemon:\n  boot_autoup: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(offPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Daemon.BootAutoup == nil || *c2.Daemon.BootAutoup {
+		t.Fatalf("явный boot_autoup: false затёрт дефолтом: %v", c2.Daemon.BootAutoup)
+	}
+	onPath := filepath.Join(dir, "on.yaml")
+	if err := os.WriteFile(onPath, []byte("daemon:\n  boot_autoup: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KGATE_DAEMON_BOOT_AUTOUP", "false")
+	c3, err := Load(onPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3.Daemon.BootAutoup == nil || *c3.Daemon.BootAutoup {
+		t.Fatalf("env KGATE_DAEMON_BOOT_AUTOUP=false не перекрыл yaml: %v", c3.Daemon.BootAutoup)
+	}
+}
+
 // (7) Дефолты fillDefaults (ADR-0002 п. 1/6/14): mode=block, ipv6=inherit
 // на сегментах, kill_switch=strict; явные значения сохраняются; оси
 // protocols/split/ru остаются сырыми (дефолты — в Effective*).
