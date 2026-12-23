@@ -1276,6 +1276,13 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	// the sing-box JSON for UA "sing-box/..." and 404s a generic UA.
 	req.Header.Set("User-Agent", "sing-box/1.14.10 (kgate)")
 	req.Header.Set("Accept", "*/*")
+	// cache-busting (полуротация 23.12, протокол 8d94ea2a): CDN-edge может
+	// отдать закэшированный СТАРЫЙ конверт («лотерея фронтов» — разные edges
+	// отдают разные поколения кред). no-cache требует ревалидации у origin
+	// перед выдачей; конвергенция выдачи ДО отзыва старых кред — серверный
+	// гейт ротации (hysteria-сторона), клиент лишь не усугубляет её кэшем.
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	resp, err := client.Do(req)
 	if err != nil {
 		// P1-1: *url.Error (транспортные ошибки И отказы redirect-политики)

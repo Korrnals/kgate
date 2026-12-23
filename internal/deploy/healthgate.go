@@ -8,18 +8,25 @@ package deploy
 // вмешательства. Daemon-refresh путь имеет health-gate (2 зелёных / откат,
 // internal/daemon/subscribe_refresh.go) — CLI apply не имел.
 //
-// Гейт (по образцу демона): (а) подтверждение подъёма через daemon mTLS API
-// (client.WaitProxyUp, ≤90s — прецедент deploy-команды «ждём демона и подъём
-// туннеля (до 90с)»); НЕДОСТУПНОСТЬ API вердиктом не является — решает
-// egress-проба (ложный откат работающего конфига недопустим); (б) egress-
-// проба через роутерный socks5 (client.FetchExitIP — «127.0.0.1 на роутере»
-// с ноутбука недостижим, роутерный socks слушает LAN-адрес): 2 зелёных
-// ПОДРЯД (зеркало subAdoptGreenStreak демона — гейт от единичного флапа),
-// окно 4 попыток с паузой 5s. МЕРТВО → АВТОМАТИЧЕСКИЙ откат: config.json.bak
-// (оставляет PushConfig) → атомарный возврат → верифицированный рестарт S99 →
-// *GateFailure наружу; состояние подписки НЕ пишется (push-first доктрина
-// wave-1 MAJOR-4: состояние отражает только подтверждённый факт). ЖИВО →
-// состояние пишется (ApplyConfigWithGate).
+// Гейт (по образцу демона): (0) окно бута демона (waitDaemonBoot, L4-паттерн
+// autogate.go, board 7219a991 — гонка 23.12: пробы стреляли в поднимающийся
+// data-plane, EOF×4 → ложный FAIL → откат РАБОЧЕГО поколения); (а) подтверждение
+// подъёма через daemon mTLS API (client.WaitProxyUp, ≤90s — прецедент
+// deploy-команды «ждём демона и подъём туннеля (до 90с)»); НЕДОСТУПНОСТЬ API
+// вердиктом не является — решает egress-проба (ложный откат работающего
+// конфига недопустим); (б) egress-проба через роутерный socks5
+// (client.FetchExitIP — «127.0.0.1 на роутере» с ноутбука недостижим, роутерный
+// socks слушает LAN-адрес): 2 зелёных ПОДРЯД (зеркало subAdoptGreenStreak
+// демона — гейт от единичного флапа), boot-tolerant окно subGateProbeAttempts
+// с паузой 5s (покрывает бут data-plane до ~60с). МЕРТВО → матрица было/стало
+// (зеркало subscribeObserveTick демона, протокол 8d94ea2a): зелёная база
+// (pre-swap baseline-проба) → АВТОМАТИЧЕСКИЙ откат: config.json.bak (оставляет
+// PushConfig) → атомарный возврат → верифицированный рестарт S99 → *GateFailure
+// наружу; красная база (кейс ротации: старый конфиг и есть причина) → новый
+// конфиг ОСТАВЛЕН громко, откат вернул бы причину. Состояние подписки НЕ
+// пишется в обоих случаях (push-first доктрина wave-1 MAJOR-4: состояние
+// отражает только подтверждённый факт). ЖИВО → состояние пишется
+// (ApplyConfigWithGate).
 //
 // Зависимости: waitUp/probe — ОБЯЗАТЕЛЬНЫЕ сеамы, прод-замыкания подаёт
 // main.go (client.WaitProxyUp / client.FetchExitIP): client импортирует
@@ -41,8 +48,21 @@ const (
 	// gateGreenStreak — зелёных egress-проб ПОДРЯД для вердикта «жив»
 	// (зеркало subAdoptGreenStreak демона: гейт от единичного флапа пробы).
 	gateGreenStreak = 2
-	// gateProbeAttempts — окно проб (streak + запас на флап/прогрев движка).
+	// gateProbeAttempts — окно проб deploy-автогейта (streak + запас на
+	// флап/прогрев движка); subscribe-путь живёт на subGateProbeAttempts.
 	gateProbeAttempts = 4
+	// subGateProbeAttempts — boot-tolerant окно проб subscribe-гейта (гонка
+	// 23.12, board 7219a991): подъём data-plane после swap+рестарта занимает
+	// до ~60с (AutoupDelay 25s + tick-отложенный спавн движка до 15s + бут
+	// sing-box), а консультативный waitUp может вернуть true РАНЬШЕ готовности
+	// (ndm admin «state: up» переживает рестарт, если down-верб S99 stop не
+	// доехал до wedged core; «up» ≠ egress жив). Прежнее окно 4×5s ≈ 15-35с
+	// истекало ДО подъёма → EOF×4 → ложный FAIL → откат РАБОЧЕГО поколения.
+	// 12 попыток × 5s паузы ≈ 55-60с при быстрых отказах (EOF/refused) покрывают
+	// штатный бут с запасом; 2 зелёных подряд по-прежнему обязательны. Худший
+	// случай (каждая проба висит до 5s таймаута) ≈ 115с — деплой-окно
+	// deployInFlight 3 мин покрывает и его; на зелёном пути окно не выбирается.
+	subGateProbeAttempts = 12
 )
 
 // gateProbePause — пауза между пробами; var — сеам тестов (нулевая пауза).
@@ -99,25 +119,45 @@ const deployEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/
 // если intent всё же принят ранее — оператор поднимает туннель toggle'ом.
 const gateRemedy = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
 
-// ApplyConfigWithGate — apply подписки ЦЕЛИКОМ: PushConfig (check → backup →
-// swap → рестарт) → post-swap health-gate → состояние подписки НА РОУТЕР
-// (push-first: только после подтверждённого здоровья гейтом). МЕРТВО → откат
-// уже выполнен, состояние НЕ пишется, *GateFailure наружу (CLI отличает от
-// отказа PushConfig «роутер не тронут»). dry-run: ничего не применялось —
-// гейт пропускается (90s ожидания и пробы на живом роутере впустую), передача
-// состояния печатается как прежде. waitUp/probe — обязательные сеамы
-// (прод-замыкания main.go / моки тестов); nil = отказ ДО любых действий:
-// тихий пропуск гейта недопустим по построению.
-func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, waitUp, probe func() bool) error {
-	if waitUp == nil || probe == nil {
-		return fmt.Errorf("health-gate: сеамы waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+// ApplyConfigWithGate — apply подписки ЦЕЛИКОМ: pre-swap baseline-проба →
+// PushConfig (check → backup → swap → рестарт) → post-swap health-gate →
+// состояние подписки НА РОУТЕР (push-first: только после подтверждённого
+// здоровья гейтом). МЕРТВО → откат уже выполнен, состояние НЕ пишется,
+// *GateFailure наружу (CLI отличает от отказа PushConfig «роутер не тронут»).
+// dry-run: ничего не применялось — гейт пропускается (90s ожидания и пробы на
+// живом роутере впустую), передача состояния печатается как прежде.
+// daemonUp/waitUp/probe — обязательные сеамы (прод-замыкания main.go / моки
+// тестов); nil = отказ ДО любых действий: тихий пропуск гейта недопустим по
+// построению.
+//
+// baseline (preAlive) — одна egress-проба ДО свопа через ТЕКУЩИЙ туннель:
+// база матрицы было/стало (зеркало ратифицированной матрицы демона
+// subscribe_refresh.go subscribeObserveTick, протокол 8d94ea2a). Красная база
+// + красный post-swap = регрессии НЕТ (кейс ротации: старый конфиг и есть
+// причина) — новый конверт ОСТАВЛЯЕТСЯ, откат вернул бы причину. Зелёная база
+// + красный post-swap = регрессия применённого фида → откат.
+func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error {
+	if daemonUp == nil || waitUp == nil || probe == nil {
+		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
 	}
+	preAlive := false
 	if !r.dry {
 		// deploy-маркер ДО рестарта движка (P1 ре-ревью d28ee5d2): окно
-		// deployInFlight ≤3 мин покрывает гейт (~110-130s); провал записи —
-		// отмена apply ДО свопа: без маркера демон может вмешаться в окно.
+		// deployInFlight ≤3 мин покрывает гейт (штатно ~60-100с: boot-wait
+		// ≤45s + waitUp ≤90s + boot-tolerant пробы; на зелёном пути boot-wait
+		// и waitUp возвращаются быстро). Провал записи — отмена apply ДО
+		// свопа: без маркера демон может вмешаться в окно.
 		if err := r.stepErr("deploy-маркер: супервизор/автообновление молчат 3 мин (deploy.epoch)", deployEpochScript); err != nil {
 			return fmt.Errorf("deploy-маркер deploy.epoch не записан — apply отменён ДО свопа (без маркера демон может вмешаться в окно CLI-apply/гейта): %w", err)
+		}
+		// baseline-проба ДО свопа (read-only egress через текущий туннель):
+		// база матрицы было/стало для confirm-or-revert (8d94ea2a). Одна проба,
+		// не стрик: база лишь различает регрессию и ротационный red→red.
+		preAlive = probe()
+		if preAlive {
+			fmt.Println("  baseline: egress ДО свопа жив — регрессия применённого фида будет откатана")
+		} else {
+			fmt.Printf("  %s baseline: egress ДО свопа не отвечает — красный post-swap НЕ будет считаться регрессией (кейс ротации: откат вернул бы причину)\n", r.warnMark())
 		}
 	}
 	if err := r.PushConfig(merged); err != nil {
@@ -125,7 +165,7 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, waitUp, probe fu
 	}
 	if r.dry {
 		fmt.Println("  (dry-run) health-gate пропущен — ничего не применялось")
-	} else if err := r.PostSwapHealthGate(waitUp, probe); err != nil {
+	} else if err := r.PostSwapHealthGate(daemonUp, waitUp, probe, preAlive); err != nil {
 		return err // *GateFailure: откат выполнен (или задокументирован), состояние НЕ пишем
 	}
 	// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки + hostname-пины
@@ -139,23 +179,38 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, waitUp, probe fu
 	return nil
 }
 
-// PostSwapHealthGate — гейт ПОСЛЕ свопа+рестарта: (а) подтверждение подъёма
-// через daemon mTLS API (консультация, не вердикт), (б) egress-проба через
-// роутерный socks5 — единственный решающий вердикт. Мертво → автоматический
-// откат (rollbackAfterSwap) и *GateFailure. waitUp/probe — обязательные
-// сеамы (см. ApplyConfigWithGate).
-func (r *Runner) PostSwapHealthGate(waitUp, probe func() bool) error {
-	if waitUp == nil || probe == nil {
-		return fmt.Errorf("health-gate: сеамы waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+// PostSwapHealthGate — гейт ПОСЛЕ свопа+рестарта: (0) окно бута демона
+// (waitDaemonBoot, L4-паттерн autogate.go — API обязан ожить после рестарта,
+// прежде чем консультация waitUp что-то значит; НЕдоступность API вердиктом
+// не является — решают пробы), (а) подтверждение подъёма через daemon mTLS
+// API (консультация, не вердикт), (б) boot-tolerant egress-окно через роутерный
+// socks5 — единственный решающий вердикт. Мертво → матрица было/стало:
+// preAlive (зелёная база) → автоматический откат (rollbackAfterSwap);
+// !preAlive (красная база, кейс ротации) → новый конфиг ОСТАВЛЕН громко
+// (откат вернул бы причину). *GateFailure наружу в обоих случаях.
+// daemonUp/waitUp/probe — обязательные сеамы (см. ApplyConfigWithGate).
+func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error {
+	if daemonUp == nil || waitUp == nil || probe == nil {
+		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+	}
+	// Окно бута (гонка 23.12, board 7219a991): после swap+рестарта S99 API
+	// демона недоступен десятки секунд; прежний гейт начинал консультации и
+	// пробы сразу — waitUp ловил stale ndm «state: up» и пробы стреляли в
+	// поднимающийся data-plane (EOF×4 → ложный FAIL → откат рабочего конфига).
+	// waitDaemonBoot ждёт API нового демона с бэкоффом (GateBootWait). На
+	// зелёном пути API уже жив — первая проба успешна, нулевая задержка.
+	fmt.Printf("→ health-gate: окно бута демона (API, до %v)…\n", gateBootDeadline)
+	if !r.waitDaemonBoot(daemonUp) {
+		fmt.Printf("  %s API демона не ожил за %v — вердиктом НЕ является, решают egress-пробы\n", r.warnMark(), gateBootDeadline)
 	}
 	fmt.Printf("→ health-gate: жду подтверждение подъёма (daemon mTLS API, до %v)…\n", GateWaitUpTimeout)
 	raised := waitUp()
 	if !raised {
 		fmt.Printf("  %s демон не подтвердил подъём за 90s (API недоступен или движок не поднялся) — решает egress-проба\n", r.warnMark())
 	}
-	fmt.Printf("→ health-gate: egress-проба через роутерный socks (%d зелёных подряд, окно %d попыток)…\n", gateGreenStreak, gateProbeAttempts)
+	fmt.Printf("→ health-gate: egress-проба через роутерный socks (%d зелёных подряд, boot-tolerant окно %d попыток)…\n", gateGreenStreak, subGateProbeAttempts)
 	greens := 0
-	for attempt := 1; attempt <= gateProbeAttempts; attempt++ {
+	for attempt := 1; attempt <= subGateProbeAttempts; attempt++ {
 		if attempt > 1 {
 			time.Sleep(gateProbePause)
 		}
@@ -168,11 +223,21 @@ func (r *Runner) PostSwapHealthGate(waitUp, probe func() bool) error {
 			continue
 		}
 		greens = 0 // стрик сбрасывается красной (зеркало гейта демона)
-		fmt.Printf("  ✗ проба %d/%d: egress не отвечает — повтор через %v\n", attempt, gateProbeAttempts, gateProbePause)
+		fmt.Printf("  ✗ проба %d/%d: egress не отвечает — повтор через %v\n", attempt, subGateProbeAttempts, gateProbePause)
 	}
-	why := fmt.Sprintf("egress-проба не дала %d зелёных подряд за %d попыток", gateGreenStreak, gateProbeAttempts)
+	why := fmt.Sprintf("egress-проба не дала %d зелёных подряд за %d попыток", gateGreenStreak, subGateProbeAttempts)
 	if !raised {
 		why = "туннель не поднялся (демон не подтвердил) и " + why
+	}
+	if !preAlive {
+		// red→red (зеркало subscribeObserveTick демона, протокол 8d94ea2a):
+		// прежний конфиг и сам был мёртв/неверифицируем — регрессии НЕТ, откат
+		// вернул бы причину (кейс ротации: старый конверт auth-dead). Новый
+		// конфиг ОСТАВЛЕН (check прошёл, recycle подтверждён), громко.
+		return &GateFailure{
+			Err:        fmt.Errorf("туннель не подтверждён (%s), но проба ДО свопа тоже красная — регрессии нет: прежний конфиг и сам мёртв (кейс ротации: откат вернул бы причину). Новый конфиг ОСТАВЛЕН на роутере; состояние подписки НЕ записано; диагностика: kgate verify, kgate logs; %s", why, gateRemedy),
+			ConfigKept: true,
+		}
 	}
 	kept, rerr := r.rollbackAfterSwap(why)
 	return &GateFailure{Err: rerr, ConfigKept: kept}

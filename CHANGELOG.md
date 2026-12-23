@@ -27,6 +27,36 @@
   несёт режим/opt-in. Тесты: field-repro deploy-merge через model.Load
   (roundtrip, класс ef28ffc7), preserve-контракты merge, managed-набор из
   роутерной декларации, отказ персистентности не меняет память.
+- **Гонка health-гейта `subscribe update` — ложный FAIL больше не откатывает
+  рабочее поколение** (board 7219a991, инцидент 23.12): post-swap гейт
+  (internal/deploy/healthgate.go:192) начинал egress-пробы сразу после
+  консультативного waitUp, без окна бута демона: после swap+рестарта S99
+  data-plane поднимается до ~60с (AutoupDelay 25s + tick-отложенный спавн
+  движка), а waitUp ловил stale ndm «state: up» (down-верб S99 stop
+  best-effort, на wedged ndm-core не доезжает) → окно 4×5s истекало ДО
+  подъёма → EOF×4 → ложный FAIL → авто-откат на РАБОЧИЙ конфиг. Фикс
+  (L4-паттерн waitDaemonBoot, уже живший в deploy-автогейте): (0) окно бута
+  API демона перед консультацией (недоступность API вердиктом не является —
+  решают пробы); (б) boot-tolerant окно проб subGateProbeAttempts=12
+  (internal/deploy/healthgate.go:65) ≈ 55-60с покрывает штатный бут, 2
+  зелёных подряд по-прежнему обязательны; (в) pre-swap baseline-проба
+  (internal/deploy/healthgate.go:139) = матрица было/стало протокола
+  8d94ea2a (зеркало subscribeObserveTick демона): green→red = регрессия →
+  откат, red→red (кейс ротации: старый конверт и есть причина) → новый
+  конфиг ОСТАВЛЕН громко, откат вернул бы причину. Сеам daemonUp
+  (client.PingDaemon) подан в CLI-замыкании main.go.
+- **autoup: off-клик владельца в окне ожидания/ретрая больше не затирается**
+  (P2 follow-up приёмки L4, чекпойнт 42f51a52): bootAutoup
+  (internal/daemon/daemon.go:1569) перепроверяет intent=down ПОСЛЕ waitPort
+  (до 60с) и МЕЖДУ попытками bounded-retry — подъём отменяется/прерывается
+  громко, intent владельца уважается (прежде writeIntent(up) затирал
+  off-клик, принятый в окне).
+- **fetch подписки: cache-busting против «лотереи фронтов»** (полуротация
+  23.12, протокол 8d94ea2a): фетч шлёт Cache-Control/Pragma: no-cache
+  (internal/subscribe/subscribe.go:1284) — CDN-edge обязан ревалидировать
+  конверт у origin, а не отдавать закэшированное старое поколение кред.
+  Конвергенция выдачи ДО отзыва старых кред — серверный гейт ротации
+  (hysteria-сторона); клиент не усугубляет полуротацию своим кэшем.
 
 ## [1.18.10] - 2026-12-23
 

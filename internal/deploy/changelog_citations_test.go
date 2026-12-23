@@ -49,22 +49,34 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл ru-cred-sync (RU-кред переживает deploy: merge-preserve
-	// учёта, effective managed-набор, персистентность до памяти; переход
-	// цикла: v1.18.10-набор -> historical ниже, каждый пин пересверен на
-	// диске ветки feat/ru-cred-sync; drift-нота config.go:1090 -> 1115) ----
+	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
+	// + C status-coherence, база c754dad=v1.18.10; переход цикла: v1.18.10-набор
+	// -> historical ниже, дедуп; пины пересверены на диске финального
+	// merge-дерева; drift-ноты historical: config.go:1090 -> 1115 (A +25),
+	// daemon.go:1567 -> 1569 (B +2)) ----
 	"config.go": {
-		216: "func (c *Config) MergeRUExitFrom(", // credential-preserve при частичной декларации
+		216: "func (c *Config) MergeRUExitFrom(", // credential-preserve при частичной декларации (A)
 	},
 	"deploy.go": {
-		528: `if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {`, // merge и при частичной декларации
-		582: "func (r *Runner) managedRenderTags()",                          // effective-декларация managed-набора Files()
+		528: `if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {`, // merge и при частичной декларации (A)
+		582: "func (r *Runner) managedRenderTags()",                          // effective-декларация managed-набора Files() (A)
 	},
 	"ru_bind.go": {
-		560: "if err := d.persistRU(st); err != nil {", // персистентность ДО памяти (handleRU)
+		560: "if err := d.persistRU(st); err != nil {", // персистентность ДО памяти (handleRU) (A)
 	},
 	"ru_failover.go": {
-		584: "func (d *Daemon) augmentRUExitOutbound(", // no-op при пустом uri — следствие затирания
+		584: "func (d *Daemon) augmentRUExitOutbound(", // no-op при пустом uri — следствие затирания (A)
+	},
+	"healthgate.go": {
+		65:  "subGateProbeAttempts = 12",                                                                                  // boot-tolerant окно subscribe-гейта
+		139: "func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error", // baseline + сеам daemonUp
+		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
+	},
+	"daemon.go": {
+		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками
+	},
+	"subscribe.go": {
+		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
 	},
 }
 
@@ -143,26 +155,29 @@ var changelogHistoricalCites = map[string]string{
 	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли, нога е1)",
 	"subscribe.go:88":       "цитата цикла v1.18.9 (frozen в [1.18.9]; managed-тег ru-exit, нога D)",
 	"healthgate.go:43":      "цитата цикла v1.18.9 (frozen в [1.18.9]; gateGreenStreak, нога D)",
-	// ---- цикл v1.18.10: заморожены в [1.18.10], значения пересверены с
-	// диском ветки feat/ru-cred-sync при переводе в historical (переход
-	// цикла: [Unreleased] получил цитаты ru-cred-sync — скан switched на
-	// [Unreleased]; все несут свои токены и на текущем дереве, кроме
-	// config.go:1090 — drift-нота) ----
-	"configgen.go:437":   "цитата цикла v1.18.10 (frozen в [1.18.10]; dnsDetourOf direct-форма, нога L1)",
-	"config.go:146":      "цитата цикла v1.18.10 (frozen в [1.18.10]; BootAutoup *bool, нога L4 грань 2)",
-	"config.go:1090":     "цитата цикла v1.18.10 (frozen в [1.18.10]; IsFallbackLeg маркер ноги, нога L1; строку сдвинул ru-cred-sync MergeRUExitFrom +25 -> 1115)",
-	"configlint.go:315":  "цитата цикла v1.18.10 (frozen в [1.18.10]; lintNoDirectDetour инвариант, нога L1)",
-	"ridethrough.go:148": "цитата цикла v1.18.10 (frozen в [1.18.10]; CaptureRideThrough живой захват, нога L3, internal/policy)",
+	// ---- цикл v1.18.10: заморожены в [1.18.10], дедуп при гармонизации поезда
+	// v1.18.11 (наборы A и B идентичны по ключам; drift-ноты объединены:
+	// config.go:1090 сдвинул ru-cred-sync MergeRUExitFrom +25 -> 1115;
+	// daemon.go:1567 сдвинул intent re-check gate-boot-subscribe +2 -> 1569;
+	// status-coherence вставляет только ПОСЛЕ daemon.go:1691 — пины цикла
+	// не задевает; более старые historical-строки daemon.go (напр. :1840)
+	// поезд сдвигает: B +15 до :1691, C +13 после — токены живы, номера
+	// информационные, historical не резолвится с диска) ----
+	"configgen.go:437":   "цитата цикла v1.18.10 (frozen в [1.18.10]; dnsDetourOf direct-форма без detour, нога L1)",
+	"config.go:146":      "цитата цикла v1.18.10 (frozen в [1.18.10]; BootAutoup default-up *bool, нога L4)",
+	"config.go:1090":     "цитата цикла v1.18.10 (frozen в [1.18.10]; IsFallbackLeg декларация первична, нога L1; строку сдвинул ru-cred-sync MergeRUExitFrom +25 -> 1115)",
+	"configlint.go:315":  "цитата цикла v1.18.10 (frozen в [1.18.10]; lintNoDirectDetour fail-loud, нога L1)",
+	"ridethrough.go:148": "цитата цикла v1.18.10 (frozen в [1.18.10]; CaptureRideThrough чистая модель, нога L3)",
 	"ridethrough.go:102": "цитата цикла v1.18.10 (frozen в [1.18.10]; rideThroughOpen daemon-исполнитель, нога L3)",
-	"ridethrough.go:79":  "цитата цикла v1.18.10 (frozen в [1.18.10]; RideThroughOpen deploy-исполнитель, нога L3)",
-	"exit_nat.go:157":    "цитата цикла v1.18.10 (frozen в [1.18.10]; applyExitNat no-masq, нога L2)",
+	"ridethrough.go:79":  "цитата цикла v1.18.10 (frozen в [1.18.10]; RideThroughOpen deploy CLI-исполнитель, нога L3)",
+	"exit_nat.go:157":    "цитата цикла v1.18.10 (frozen в [1.18.10]; applyExitNat no-masq KGEXITNAT, нога L2)",
 	"routes_exit.go:86":  "цитата цикла v1.18.10 (frozen в [1.18.10]; resolveExitDeviceHosts единый резолв, нога L2)",
 	"tun_apply.go:228":   "цитата цикла v1.18.10 (frozen в [1.18.10]; applyExitNat вайринг в тике, нога L2)",
-	"autogate.go:123":    "цитата цикла v1.18.10 (frozen в [1.18.10]; waitDaemonBoot окно бута, нога L4 грань 1)",
-	"autogate.go:151":    "цитата цикла v1.18.10 (frozen в [1.18.10]; PostDeployGate сеам, нога L4 грань 1)",
-	"client.go:117":      "цитата цикла v1.18.10 (frozen в [1.18.10]; PingDaemon мягкая проба, нога L4 грань 1)",
-	"daemon.go:1567":     "цитата цикла v1.18.10 (frozen в [1.18.10]; bootAutoup intent-драйв, нога L4 грань 2)",
-	"ru_failover.go:452": "цитата цикла v1.18.10 (frozen в [1.18.10]; ruModeStatusField effective-словарь, нога L4 грань 3)",
+	"autogate.go:123":    "цитата цикла v1.18.10 (frozen в [1.18.10]; waitDaemonBoot окно бута API, нога L4)",
+	"autogate.go:151":    "цитата цикла v1.18.10 (frozen в [1.18.10]; PostDeployGate сеам daemonUp, нога L4)",
+	"client.go:117":      "цитата цикла v1.18.10 (frozen в [1.18.10]; PingDaemon мягкая проба API, нога L4)",
+	"daemon.go:1567":     "цитата цикла v1.18.10 (frozen в [1.18.10]; bootAutoup intent-драйв, нога L4; строку сдвинул intent re-check gate-boot-subscribe -> 1569)",
+	"ru_failover.go:452": "цитата цикла v1.18.10 (frozen в [1.18.10]; ruModeStatusField effective-словарь, нога L4)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
