@@ -60,6 +60,9 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
+	// waitPortFn — seam для тестов: ожидание порта движка (nil = прод-диал;
+	// рестарт-цикл bootAutoup тестируется без реального :1080).
+	waitPortFn func(addr string, timeout time.Duration) bool
 	// ndmBr — budget/circuit-breaker на ndm-вызовы (ndm_budget.go): budget
 	// на окно тика + backoff при недоступности core (поле 20.12: клин
 	// превращался в stall тика ~2.7 мин, wedged sh-спавны копили pipe-fd).
@@ -1515,6 +1518,9 @@ func (d *Daemon) fallbackApply(logger func(string)) {
 
 // waitPort blocks until the sing-box port accepts connections (avoids the boot race)
 func (d *Daemon) waitPort(addr string, timeout time.Duration) bool {
+	if d.waitPortFn != nil {
+		return d.waitPortFn(addr, timeout)
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		c, err := net.DialTimeout("tcp", addr, time.Second)
@@ -1525,6 +1531,90 @@ func (d *Daemon) waitPort(addr string, timeout time.Duration) bool {
 		time.Sleep(time.Second)
 	}
 	return false
+}
+
+// bootAutoupAttempts — потолок попыток верба подъёма в стартовом reconcile
+// (рестарт-цикл: отказ ndm-core в окне бута — транзиент, не приговор; шторм
+// недопустим — bounded, как один автотоггл автогейта).
+const bootAutoupAttempts = 3
+
+// bootAutoupRetryPause — пауза между попытками верба; var — сеам тестов.
+var bootAutoupRetryPause = 10 * time.Second
+
+// bootAutoup — стартовый reconcile туннеля (v1.18.10, AUTOUP-ГЭП):
+// INTENT-драйвен, а не flag-драйвен. Поле: boot_autoup не сработал дважды
+// за историю (2026-11-11 холодный деплой; 23.12 деплой 3 — гейт пропустил
+// skip-ом, Proxy0 остался down до ручного toggle): undeclared-флаг
+// (zero-value в полевом yaml) молча глушил подъём, хотя intent-файл —
+// ЕДИНСТВЕННЫЙ off-switch продукта (kgate-1.4.6). Контракт с этого релиза:
+//   - intent=down → Proxy0 не трогаем (владелец выключил явно);
+//   - intent=up / файла нет (default up = deploy intent) → ждём движок
+//     (:1080, окно 60с) и поднимаем Proxy0 дисциплиной toggleHandler
+//     (нога B): intent=up ДО верба (wave-2 F4: незаписанный intent гонит
+//     adoption), markSelfToggle ПОСЛЕ, ndmc-отказ громкий, bounded-retry
+//     рестарт-цикла (bootAutoupAttempts);
+//   - Proxy0 уже up → верба нет (лишняя ndm-запись/моментум ни к чему);
+//   - daemon.boot_autoup — СМЕНА ДЕФОЛТА (model *bool, fillDefaults: недекларированный
+//     = true): поле ×2 молчало именно потому, что zero-value false глушил подъём.
+//     Явный `boot_autoup: false` (yaml/env) остаётся легитимным OFF-knob'ом —
+//     но ГРОМКИМ (строка пропуска), не тихим; штатный off-switch продукта при
+//     этом по-прежнему `kgate toggle off` (intent=down).
+//
+// БЕЗ admin-проверки (revert vol.3): running-config ЗЕРКАЛИТ operational
+// state — в окне прогрева движка там закономерно `down`, и чек принимал
+// прогрев за операторский OFF, глуша подъём навсегда (field 2026-11-11).
+// OFF-клик в deploy-окне (~60-90с) — известная потеря, документирована.
+func (d *Daemon) bootAutoup(logger func(string)) {
+	// Явный opt-out из задекларированного конфига (nil после fillDefaults не
+	// бывает; nil-проверка — прямые сборки в тестах).
+	if d.cfg != nil && d.cfg.Daemon.BootAutoup != nil && !*d.cfg.Daemon.BootAutoup {
+		logger("autoup: пропущен — boot_autoup=false в конфиге (opt-out), Proxy0 не трогаю; подъём вручную: kgate toggle on")
+		return
+	}
+	delay := model.Dur(d.cfg.Daemon.AutoupDelay, 25*time.Second)
+	time.Sleep(delay)
+	if d.cfgWarn {
+		logger("autoup: пропущен — конфиг не настроен (шаблон с плейсхолдерами), Proxy0 не трогаю")
+		return
+	}
+	if d.intentDown() {
+		logger("autoup: пропущен — intent=down (туннель явно выключен владельцем)")
+		return
+	}
+	if !d.waitPort("127.0.0.1:1080", 60*time.Second) {
+		logger("autoup: sing-box не поднялся за 60с — Proxy0 не трогаю")
+		return
+	}
+	if d.stopping.Load() {
+		return // сигнал получен, пока ждали движок — мутаций нет (Code-F3)
+	}
+	if strings.Contains(d.proxyState(), "state: up") {
+		logger("autoup: Proxy0 уже up — стартовый верб не нужен")
+		return
+	}
+	// toggleHandler-дисциплина (нога B): intent=up ДО верба — adoption
+	// супервизора читает файл, «intent записан, верб в полёте» не гонится.
+	if err := d.writeIntent("up"); err != nil {
+		logger("autoup: intent=up НЕ записан (" + err.Error() + ") — подъём отменён (off-switch контракт, wave-2 F4)")
+		return
+	}
+	for attempt := 1; attempt <= bootAutoupAttempts; attempt++ {
+		out := d.toggle("up")
+		d.markSelfToggle()
+		if !ndmcFailed(out) {
+			logger("autoup: Proxy0 up (tunnel engine готов)")
+			return
+		}
+		logger(fmt.Sprintf("autoup: ndmc отклонил подъём Proxy0 (попытка %d/%d): %s", attempt, bootAutoupAttempts, strings.TrimSpace(out)))
+		if attempt < bootAutoupAttempts {
+			time.Sleep(bootAutoupRetryPause)
+			if d.stopping.Load() {
+				return
+			}
+		}
+	}
+	logger("autoup: подъём Proxy0 отклонён ndm " + strconv.Itoa(bootAutoupAttempts) +
+		" раза подряд — вероятная причина: ndm-компонент «Клиент прокси» не установлен (см. kgate status → stack); remedy: kgate toggle on")
 }
 
 // ---- status / verification ----
@@ -1566,10 +1656,11 @@ type Status struct {
 	// клиентом словаря как off-класс. ТОЛЬКО в конце структуры
 	// (совместимость, как DNS выше).
 	Failover string `json:"failover"`
-	// RUMode — RU-FAILOVER v1.18.4 (bookkeeping, ru_failover.go): direct |
-	// failover-tunnel | «—» (легаси/нет tun-секции — RU-поверхности рендера
-	// нет). Режим re-деривится пробами (без файла). ТОЛЬКО в конце структуры
-	// (совместимость, как Failover выше).
+	// RUMode — bookkeeping RU-оси (ru_failover.go, словарь ruModeStatusField):
+	// direct | ru-node | failover-tunnel | «—» — отражает РЕАЛЬНУЮ
+	// effective-конфигурацию (declaration + живой монитор), v1.18.10 семья
+	// b83f0d40. Эпизод re-деривится пробами (без файла). ТОЛЬКО в конце
+	// структуры (совместимость, как Failover выше).
 	RUMode string `json:"ru_mode"`
 	// MemoryLimit — capacity v1.18.8 (кнопка памяти): софт-лимит кучи НА
 	// ПРОЦЕСС из limits.memory_mb, «NMiB» или «off» (число или off —
@@ -1928,38 +2019,11 @@ func (d *Daemon) Run() error {
 		}()
 	}
 
-	go func() { // tunnel auto-raise: wait for :1080, then up (no Entware race)
-		if !d.cfg.Daemon.BootAutoup {
-			return
-		}
-		delay := model.Dur(d.cfg.Daemon.AutoupDelay, 25*time.Second)
-		time.Sleep(delay)
-		if d.cfgWarn {
-			logger("autoup: пропущен — конфиг не настроен (шаблон с плейсхолдерами), Proxy0 не трогаю")
-			return
-		}
-		if d.intentDown() {
-			logger("autoup: пропущен — intent=down (туннель явно выключен владельцем)")
-			return
-		}
-		if d.waitPort("127.0.0.1:1080", 60*time.Second) {
-			// БЕЗ admin-проверки (revert vol.3): running-config ЗЕРКАЛИТ
-			// operational state — в окне прогрева движка там закономерно `down`,
-			// и чек принимал прогрев за операторский OFF, глуша подъём навсегда
-			// (field 2026-11-11: туннель застревал вниз после холодного деплоя).
-			// OFF-клик в deploy-окне (~60-90с) — известная потеря, документирована.
-			out := d.toggle("up")
-			d.markSelfToggle()
-			if ndmcFailed(out) {
-				logger("autoup: ndmc отклонил подъём Proxy0: " + strings.TrimSpace(out) +
-					" — вероятная причина: ndm-компонент «Клиент прокси» не установлен (см. kgate status → stack)")
-				return
-			}
-			logger("autoup: Proxy0 up (tunnel engine готов)")
-		} else {
-			logger("autoup: sing-box не поднялся за 60с — Proxy0 не трогаю")
-		}
-	}()
+	// AUTOUP-ГЭП (v1.18.10): стартовый подъём Proxy0 — intent-драйвен, а не
+	// flag-драйвен (вынесено из Run() в метод: рестарт-цикл тестируем,
+	// boot_autoup_test.go). Поле 23.12 ×2 за историю: после рестарта демона
+	// Proxy0 не поднимался сам — undeclared boot_autoup молча гасил горутин.
+	go d.bootAutoup(logger)
 
 	// автообновление подписки (v1.17.0): стартирует ДО тикера — первый
 	// плановый цикл на первом тике; выключено декларацией = одна строка лога

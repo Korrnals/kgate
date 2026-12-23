@@ -129,6 +129,11 @@ const (
 	ruModeDirect = "direct"          // RU-ось рендерится как прежде (direct)
 	ruModeTunnel = "failover-tunnel" // RU-FAILOVER=ON с валидной целью: RU-класс на failover-цели
 	ruModeAbsent = "—"               // легаси/нет tun-секции — поверхности RU-оси нет
+	// ruModeRuNode — v1.18.10 (семья b83f0d40): `kgate ru` включен + непустой
+	// exit_devices — перечисленные устройства реально едут RU через ru-exit.
+	// Значение добавлено в словарь: пре-1.18.10 клиент его не печатал, но
+	// ru_mode в статусе только bookkeeping (panel-карточки поле не рендерят).
+	ruModeRuNode = "ru-node"
 )
 
 // ruFailoverMonitor — пробник + счётчики гистерезиса + цель флипа + триггер
@@ -429,16 +434,31 @@ func (d *Daemon) ruRerender(logger func(string)) {
 	d.tunTick(logger)
 }
 
-// ruModeStatusField — словарь Status.RUMode (bookkeeping v1.18.4): nil-монитор
-// = «—» (tun-секции нет — RU-поверхности рендера нет); failover-tunnel —
-// эпизод ON с валидной целью (рендер реально перевернут); direct — OFF или
-// эпизод без цели (рендер как прежде; причина — громкие строки в логе).
+// ruModeStatusField — словарь Status.RUMode: отражает РЕАЛЬНУЮ effective-
+// конфигурацию RU-оси, а не только эпизод монитора (fix v1.18.10, семья
+// b83f0d40 — поле 23.12: `kgate status` ru_mode: direct при «kgate ru
+// включен»). Источник истины — живой d.cfg.Subscription.RUExit (handler
+// /api/v1/ru синхронизирует Enabled/ExitDevices в памяти и в yaml на
+// каждый apply; статуса-кэша на CLI-side нет, kgate ru и status читают
+// один демон). Словарь:
+//   - «—»                — nil-монитор: tun-секции нет, поверхности RU-оси нет;
+//   - «failover-tunnel»  — эпизод монитора ON с валидной целью (рендер
+//     перевернут живыми пробами — сильнее декларации, приоритет);
+//   - «ru-node»          — ru on + непустой exit_devices: декларированный
+//     per-device RU-EXIT v1.18.8 реально несёт устройства через ru-exit;
+//   - «direct»           — ru off (детерминированный direct) ИЛИ ru on с
+//     пустым exit_devices (v1.18.8: on ≡ off по поверхности правил —
+//     честно «direct», узел при этом виден в kgate ru).
 func (d *Daemon) ruModeStatusField() string {
 	if d.ruFO == nil {
 		return ruModeAbsent
 	}
 	if d.ruFO.onState() && d.ruFO.targetLocked() != "" {
 		return ruModeTunnel
+	}
+	if d.cfg != nil && d.cfg.Subscription.RUExit.Enabled &&
+		len(d.cfg.Subscription.RUExit.ExitDevices) > 0 {
+		return ruModeRuNode
 	}
 	return ruModeDirect
 }

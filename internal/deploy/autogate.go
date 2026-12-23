@@ -9,9 +9,16 @@ package deploy
 // всё равно мёртво — ГРОМКИЙ FAIL (ненулевой rc у CLI).
 //
 // Семантика проб (зеркало post-swap health-gate, healthgate.go):
+//   - daemonUp — ОДНОРАЗОВАЯ проба доступности daemon mTLS API
+//     (client.PingDaemon из main.go; deploy не импортирует client — цикл
+//     импортов). Сеам окна бута демона (v1.18.10): живой API = демон
+//     поднимается, стадия services ИДЁТ — skip-вердикт «staged/partial»
+//     в этом окне недопустим (полевой deploy 3 23.12: connection refused
+//     в окне подъёма демона прочитан как staged — гейт пропущен, Proxy0
+//     остался down до ручного toggle);
 //   - waitUp — консультация через daemon mTLS API (client.WaitProxyUp из
-//     main.go; deploy не импортирует client — цикл импортов). НЕДОСТУПНОСТЬ
-//     API вердиктом не является — решают ssh-пробы ниже;
+//     main.go). НЕДОСТУПНОСТЬ API вердиктом не является — решают ssh-пробы
+//     ниже;
 //   - proxy0 — ssh `show interface Proxy0`, РЕШАЮЩИЙ: up = маршрут устройств
 //     в туннель жив; down = гейт красный немедленно (socks-проба при этом
 //     была бы ложной зелёной: LAN-socks :1080 не зависит от Proxy0);
@@ -90,22 +97,72 @@ func (r *Runner) stackRunnable() bool {
 	return strings.Contains(policy.StripANSI(out), "KGATE_STACK=up")
 }
 
-// PostDeployGate — финальный автогейт деплоя. waitUp/probe — обязательные
-// сеамы (прод-замыкания в main.go, моки в тестах; nil = отказ ДО действий —
-// тихий пропуск гейта недопустим по построению). Skip без вердикта: стек не
-// несёт туннель (staged-установка до первого services / движок мёртв ДО
-// деплоя) — гейт пропускается ГРОМКО, не «зелёный».
-func (r *Runner) PostDeployGate(waitUp, probe func() bool) error {
+const (
+	// GateBootWait — граница окна ожидания API демона ПЕРЕД skip-вердиктом
+	// (v1.18.10, autogate-wait): подъём демона занимает десятки секунд, окно
+	// ~30-60с покрывает штатный бут с запасом. Экспортная: прод-замыкание
+	// daemonUp живёт в main.go, тесты сужают окно сеамами ниже.
+	GateBootWait = 45 * time.Second
+	// gateBootPollCap — потолок бэкоффа проб API (1s → 2s → 4s → cap).
+	gateBootPollCap = 8 * time.Second
+)
+
+// Сеамы окна бута (паттерн gateProbePause): тесты ставят нулевую паузу и
+// мгновенный дедлайн, прод — значения по умолчанию.
+var (
+	gateBootPause    = 1 * time.Second
+	gateBootDeadline = GateBootWait
+)
+
+// waitDaemonBoot — окно ожидания API демона с бэкоффом (фикс поля 23.12:
+// деплой 3 — connection refused к API в окне подъёма демона прочитан как
+// staged/partial, гейт ГРОМКО пропущен, Proxy0 остался down до ручного
+// toggle). true = API ожил (демон поднимается — skip-вердикт отменяется,
+// гейт продолжает вердикт штатно); false = окно gateBootDeadline истекло,
+// API так и не ожил (демона нет — staged/partial ДОКАЗАН).
+func (r *Runner) waitDaemonBoot(daemonUp func() bool) bool {
+	deadline := time.Now().Add(gateBootDeadline)
+	pause := gateBootPause
+	for attempt := 1; ; attempt++ {
+		if daemonUp() {
+			fmt.Printf("      daemon API: ожил (проба %d) — окно бута, а не staged\n", attempt)
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		fmt.Printf("      daemon API: недоступен (проба %d) — повтор через %v\n", attempt, pause)
+		time.Sleep(pause)
+		pause *= 2
+		if pause > gateBootPollCap {
+			pause = gateBootPollCap
+		}
+	}
+}
+
+// PostDeployGate — финальный автогейт деплоя. daemonUp/waitUp/probe —
+// обязательные сеамы (прод-замыкания в main.go, моки в тестах; nil = отказ
+// ДО действий — тихий пропуск гейта недопустим по построению). Skip без
+// вердикта: стек не несёт туннель И API демона не ожил за окно бута
+// (gateBootDeadline) — staged/partial ДОКАЗАН (движок мёртв ДО деплоя /
+// установка до первого services), гейт пропускается ГРОМКО, не «зелёный».
+// Стек не несёт туннель, но демон поднимается (API ожил в окне) — НЕ skip:
+// гейт вердиктит штатно (waitUp даёт движку подняться, пробы решают).
+func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	if r.dry {
 		fmt.Printf("  %s автогейт деплоя (dry-run: пробы пропущены)\n", r.mark(true))
 		return nil
 	}
-	if waitUp == nil || probe == nil {
-		return fmt.Errorf("автогейт: сеамы waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+	if daemonUp == nil || waitUp == nil || probe == nil {
+		return fmt.Errorf("автогейт: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
 	}
 	if !r.stackRunnable() {
-		fmt.Printf("  %s автогейт: движок не несёт туннель (нет живого конфига или sing-box не запущен — staged/partial-установка) — гейт пропущен ГРОМКО\n", r.warnMark())
-		return nil
+		fmt.Println("→ автогейт: движок не несёт туннель — проверяю окно бута демона (API, retry с бэкоффом)")
+		if !r.waitDaemonBoot(daemonUp) {
+			fmt.Printf("  %s автогейт: движок не несёт туннель и API демона не ожил за %v (нет живого конфига или sing-box не запущен — staged/partial-установка ДОКАЗАНА) — гейт пропущен ГРОМКО\n", r.warnMark(), gateBootDeadline)
+			return nil
+		}
+		fmt.Println("  демон поднимается (API ожил в окне бута) — гейт вердиктит штатно, а не скипает")
 	}
 	fmt.Println("→ автогейт деплоя: жду демона и подъём туннеля (proxy0 up + egress жив)")
 	raised := waitUp()
