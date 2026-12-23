@@ -89,6 +89,12 @@ type Daemon struct {
 	dnsF atomic.Pointer[dnsFilter]
 	// dnsFWarned — log-once: ошибка bind фильтра молчит после первой.
 	dnsFWarned bool
+	// ctObs — conntrack-observability (батч v1.19.0 п.2, conntrack_obs.go):
+	// read-only снапшот счётчиков ядерной таблицы conntrack на тик +
+	// пороги/триггер.
+	// Мутаций ядра нет по инварианту ADR-0002.8 (M1-manual). Писатель —
+	// тело тика, читатель — status() без tickMu → свой mutex внутри.
+	ctObs conntrackObs
 	// stopping — SIGTERM/SIGINT получен (каскад P2, Code-F3): тик после флага
 	// НЕ мутирует iptables; gracefulRestore дожидается текущего тика под
 	// tickMu и возвращает direct-форму.
@@ -1682,6 +1688,13 @@ type Status struct {
 	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
 	// (совместимость, как RUMode выше).
 	MemoryLimit string `json:"memory_limit"`
+	// Conntrack — observability-строка таблицы conntrack (батч v1.19.0 п.2,
+	// conntrack_obs.go): «count=525/max=32768 (1%) recyc=3» [+ суффикс
+	// «TRIG>10000≥30m» при активном триггере], «n/a» — модуль выключен или
+	// тик ещё не был. Только счётчики, дамп таблицы (PII потоков) запрещён
+	// позицией Security. ТОЛЬКО в конце структуры (совместимость, как
+	// MemoryLimit выше).
+	Conntrack string `json:"conntrack"`
 }
 
 func (d *Daemon) status() Status {
@@ -1764,6 +1777,7 @@ func (d *Daemon) status() Status {
 		Failover:    d.failoverStatusField(),
 		RUMode:      d.ruModeStatusField(),
 		MemoryLimit: d.cfg.MemoryLimitField(),
+		Conntrack:   d.conntrackStatus(),
 	}
 }
 
@@ -2158,6 +2172,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
 	d.relayHealthTick(logger) // живость relay-слушателя: смерть → переподнятие (тикет 358c19ff)
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
+	d.conntrackTick(logger)   // conntrack-observability: read-only count/max + пороги (v1.19.0 п.2, conntrack_obs.go)
 	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
 	d.subscribeRefreshTick(logger) // автообновление подписки (v1.17.0) — последним: apply видит конфиг после reconciler'ов

@@ -611,6 +611,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	}
 	logger(fmt.Sprintf("subscribe: конфиг подписки обновлён (%d узлов, URL %s) — движок перезапущен (recycle подтверждён), наблюдаю пробу egress %s",
 		len(nodes), maskedSubURL(st.URL), preTag))
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
 // subscribeObserveTick — проба egress применённого конфига, матрица

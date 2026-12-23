@@ -183,8 +183,10 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 	if st := d.status(); st.MemoryLimit != "256MiB" {
 		t.Fatalf("limits.memory_mb=256: memory_limit = %q, want 256MiB", st.MemoryLimit)
 	}
-	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n)
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB"}`+"\n") {
-		t.Fatal("memory_limit обязан замыкать Status-JSON (новые поля — только в конец)")
+	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n).
+	// conntrack — хвост v1.19.0 п.2 («n/a»: тик не делал снапшота); память
+	// обязана идти НЕМЕДЛЕННО перед ним — новые поля только в конец.
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","conntrack":"n/a"}`+"\n") {
+		t.Fatal("memory_limit обязан идти в хвосте Status-JSON перед conntrack (новые поля — только в конец)")
 	}
 }

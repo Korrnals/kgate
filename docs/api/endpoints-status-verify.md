@@ -51,7 +51,8 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "tun": "absent",
   "kill_switch": "strict",
   "dns": "healthy",
-  "failover": "off"
+  "failover": "off",
+  "conntrack": "count=525/max=32768 (1%) recyc=2"
 }
 ```
 
@@ -76,6 +77,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
 | `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
 | `failover` | состояние фейловера hy2-входа (`tun.entry_failover`, тикет 4697e8f6): `off` — список `tun.entry_failover` пуст, фича выключена \| `hy2-out` — канонический тег на месте, проблем нет \| `remap: <тег>` — канонический outbound переименован merge-ом подписки, фейловер громко работает по фактическому тегу \| `blocked: <причина>` — фейловер громко остановлен (ноль или несколько кандидатов с `server`, живой конфиг нечитаем) \| `off: single` — в декларации `tun.entry_failover` единственный вход, переключаться не на что — честное off с причиной |
+| `conntrack` | observability ядерной таблицы conntrack (1.19.0, п.2 протокола архкома; только чтение /proc — кап/флаш продукта запрещены инвариантом ADR-0002.8 M1-manual): `count=<n>/max=<m> (<p>%) recyc=<k>` — снапшот последнего тика + счётчик подтверждённых recycle-окон; суффикс `TRIG>10000≥30m` — count выше 10000 держится ≥30 мин (профиль осадка мёртвых relay-сессий, loud CRITICAL в логе); `n/a` — модуль выключен (файлов нет) или тик ещё не делал снапшота |
 
 ### 🚫 Ошибки
 

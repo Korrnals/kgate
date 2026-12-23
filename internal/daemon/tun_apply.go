@@ -396,6 +396,7 @@ func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 		return
 	}
 	logger("tun: конфиг sing-box пересобран (инбаунды/route-матрица) — движок перезапущен (recycle подтверждён)")
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
 // recycleStability — окно наблюдения за новым движком после спавна (BUG-S99):
