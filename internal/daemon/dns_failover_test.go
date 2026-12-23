@@ -225,12 +225,15 @@ func TestDNSFailover_CustomDirectKeepsFields(t *testing.T) {
 	if !strings.Contains(payload, `"server": "1.1.1.1"`) {
 		t.Fatalf("DoT-direct 1.1.1.1:853 владельца потерян:\n%s", payload)
 	}
-	// синтетика не добавлена: direct-апстримы есть — udp 1.1.1.1:53 в секции
-	// нет (dot 1.1.1.1:853 — это декларация владельца, не он)
-	for _, s := range dnsServers(t, cfgFile) {
-		if s == dnsFOFallbackServer {
-			t.Fatalf("синтетический udp %s добавлен при живых direct-апстримах: %v", dnsFOFallbackServer, s)
-		}
+	// синтетика не добавлена: direct-апстримы есть — в секции ровно ДВА
+	// владельческих (8.8.8.8 udp + 1.1.1.1 dot c SPKI); третья запись была бы
+	// синтетикой фейловера. Дискриминатор — счёт + пин: синтетик со времён
+	// 266d48e7 тоже DoT 1.1.1.1:853 и по server от декларации владельца
+	// неотличим (прежняя проверка `s == "1.1.1.1"` ловила старую udp-форму и
+	// ослепла вместе с detour-суффиксом helper'а — v1.18.10: direct-ноги
+	// рендерятся БЕЗ detour-ключа).
+	if servers := dnsServers(t, cfgFile); len(servers) != 2 {
+		t.Fatalf("dns.servers при ON: %v, хочу ровно два direct-апстрима владельца (синтетик не добавляется при живых direct)", servers)
 	}
 }
 

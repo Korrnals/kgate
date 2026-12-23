@@ -222,3 +222,54 @@ func TestConfigLint_Legacy_NoUpstreams_ZeroDnsFindings(t *testing.T) {
 		t.Fatalf("легаси: проверено деклараций %d, ожидалась 1 (mtu)", rep.Checked)
 	}
 }
+
+// Отрицательный №5 (класс полевого дефекта 23.12, фикс v1.18.10):
+// нетуннельная запись dns.servers с detour:"direct" — sing-box 1.14
+// отвергает detour на встроенный пустой direct-outbound НА СТАРТЕ, а
+// `sing-box check` класс не ловит (box конструируется без Start):
+// check→swap→restart проходил гейт и убивал движок. Обязаны подняться ОБА
+// барьера lint: stray-detour декларационной сверки и жёсткий инвариант
+// lintNoDirectDetour (он ловит класс и на записях без пары в декларации —
+// синтетических ногах dns.fallback).
+func TestConfigLint_DirectDetourOnNonTunnel_IsReported(t *testing.T) {
+	in := lintTestInput(t) // upstreams[1] = udp 8.8.8.8 без detour
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	servers, _ := lookupPath(out, "dns.servers").([]any)
+	m, _ := servers[1].(map[string]any)
+	if s, _ := m["server"].(string); s != "8.8.8.8" {
+		t.Fatalf("фиксация дрейфнула: servers[1] = %v", m)
+	}
+	m["detour"] = directOutbound // модель регрессии: рендер снова пишет detour:"direct" на direct-запись
+	stray, invariant := 0, 0
+	for _, x := range lintFindings(t, in, skel, out) {
+		if !strings.Contains(x.Path, "detour") || x.Kind != "changed" {
+			continue
+		}
+		if strings.Contains(x.Detail, "empty direct outbound") {
+			invariant++
+		} else {
+			stray++
+		}
+	}
+	if stray == 0 || invariant == 0 {
+		t.Fatalf("класс direct-detour: stray=%d invariant=%d — обязаны подняться оба барьера", stray, invariant)
+	}
+}
+
+// Положительная нога (v1.18.10): эффективное множество С ногами dns.fallback
+// рендерится чисто — фикс-рендер проходит собственный lint (CLI кормит
+// LintInput.EffectiveUpstreams: ноги в зоне покрытия, дефект 23.12 lint
+// поймал бы пре-деплой). Нога того же сервера, что декларация (1.1.1.1
+// direct против 1.1.1.1 tunnel), матчится по классу пути и не даёт ложного
+// stray-detour.
+func TestConfigLint_FallbackLegs_CleanRender(t *testing.T) {
+	in := lintTestInput(t)
+	in.Upstreams = append(append([]model.DNSUpstream{}, lintTestUpstreams()...),
+		model.DNSFallback{DotDirect: true, DohTunnel: true}.Legs()...)
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	for _, x := range lintFindings(t, in, skel, out) {
+		if strings.Contains(x.Path, "detour") {
+			t.Fatalf("нога дала detour-находку: %+v", x)
+		}
+	}
+}

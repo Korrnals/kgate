@@ -910,15 +910,25 @@ type DNS struct {
 // ndm-бриджа 40500 — 19/19 @172мс median). Отсюда две ноги:
 //
 //	dot_direct — DoT 1.1.1.1:853 НАПРЯМУЮ (мимо туннеля): переживает смерть
-//	            туннеля; в гонке движка ранг ниже декларации — отвечает,
-//	            только когда detour-плечо молчит (auto-failover без флипов);
+//	            туннеля;
 //	doh_tunnel — DoH https://1.1.1.1/dns-query ЧЕРЕЗ туннель: alternate
 //	            resolver-path при деградации DoT-endpoint на живом туннеле.
 //
 // Ноги НЕ меняют режим рендера (детур-режим определяется декларацией —
 // Validate) и не попадают в ndm-плоскость вербами: синтетические ноги без
-// SPKI-пина — probe-only (гейт remediation), гонка/serve-stale живут в
-// dns-блоке движка. Дедуп по ID: задекларированный эквивалент глушит флаг.
+// SPKI-пина — probe-only (гейт remediation), serve-stale живёт в dns-блоке
+// движка (optimistic-кэш).
+//
+// ДЕКЛАРАЦИЯ ПЕРВИЧНА (v1.18.10, класс полевого дефекта 23.12): нога —
+// ДОПОЛНИТЕЛЬНЫЙ апстрим со своей семантикой пути. В dns-блоке движка ноги
+// рендерятся ПОСЛЕ декларации (маркер IsFallbackLeg, порядок
+// daemon.rebuildDNSBlock): dns.final и старшие теги kgate-up-N остаются на
+// апстримах владельца, detour декларированных ног не изменяется. Гонки между
+// серверами у sing-box 1.14 без race-правила нет: в штатном режиме запросы
+// движка обслуживает final декларации, рабочий момент ноги — флип
+// DNS-FAILOVER (смерть туннеля: dns-блок пересобирается на direct-множестве,
+// daemon/dns_failover.go). Дедуп по ID+пути: задекларированный эквивалент
+// глушит флаг.
 type DNSFallback struct {
 	DotDirect bool `yaml:"dot_direct,omitempty"` // DoT 1.1.1.1:853 direct (secondary, переживает смерть туннеля)
 	DohTunnel bool `yaml:"doh_tunnel,omitempty"` // DoH через туннель (alternate resolver-path)
@@ -1057,8 +1067,24 @@ type DNSUpstream struct {
 	SPKI     string `yaml:"spki,omitempty"`     // dot/doh: пин SPKI (base64 SHA-256)
 	On       string `yaml:"on,omitempty"`       // probe-hint: в верб НЕ рендерится (ndm 5.01.C отвергает on у глобального tls/https upstream — поле 16.12)
 	Format   string `yaml:"format,omitempty"`   // doh: dnsm | json
-	Detour   string `yaml:"detour,omitempty"`   // "" = direct (легаси); "tunnel" = через туннельный outbound sing-box (DNS-TUN, тикет 0a756639); при tunnel server обязан быть IP-литералом
+	Detour   string `yaml:"detour,omitempty"`   // "" = direct (движок: БЕЗ ключа detour — plain dialer; литерал detour:"direct" = FATAL старта sing-box 1.14, см. daemon.dnsDetourOf); "tunnel" = через туннельный outbound sing-box (DNS-TUN, тикет 0a756639); при tunnel server обязан быть IP-литералом
+
+	// fallbackLeg — маркер синтетической ноги dns.fallback (DNSFallback.Legs).
+	// Неэкспортирован: yaml/json-поверхность его не видит (roundtrip декларации
+	// байт-в-байт), копии структуры по конвейеру (health-монитор → failover →
+	// рендер) маркер сохраняют. Гарантия «декларация владельца первична»
+	// (v1.18.10): rebuildDNSBlock держит ноги ПОСЛЕ декларированных апстримов —
+	// dns.final и старшие теги kgate-up-N остаются на декларации, нога не
+	// может переопределить первичный путь (класс полевого дефекта 23.12:
+	// dns.fallback.dot_direct убила движок — нога обязана быть ДОПОЛНИТЕЛЬНЫМ
+	// апстримом, никогда не переопределением).
+	fallbackLeg bool
 }
+
+// IsFallbackLeg — апстрим является синтетической ногой dns.fallback (маркер
+// fallbackLeg; декларация владельца — всегда false). Потребитель: порядок
+// рендера dns-блока движка (ноги после декларации — декларация первична).
+func (u DNSUpstream) IsFallbackLeg() bool { return u.fallbackLeg }
 
 // EffPort — фактический порт DoT (дефолт 853 при незаданном).
 func (u DNSUpstream) EffPort() int {
@@ -1143,23 +1169,27 @@ const (
 // DNSFallbackDotDirectLeg — каноническая форма ноги dot_direct: DoT 1.1.1.1:853
 // direct, SNI cloudflare-dns.com (форма живого ndm-верба поля; проба 23.12 —
 // round-trip с полем и с SNI=IP, берём документированную). Порт не задаётся:
-// EffPort() даёт RFC 7858 дефолт 853.
+// EffPort() даёт RFC 7858 дефолт 853. Direct-семантика пути: Detour пуст —
+// движок рендерит ногу БЕЗ ключа detour (plain dialer sing-box 1.14: прямой
+// dial по OS-маршрутизации, мимо туннельного detour). Литерал detour:"direct"
+// недопустим — FATAL старта движка (см. daemon.dnsDetourOf; поле 23.12).
 func DNSFallbackDotDirectLeg() DNSUpstream {
-	return DNSUpstream{Server: dnsFallbackDotServer, Proto: DNSProtoDOT, SNI: dnsFallbackDotSNI}
+	return DNSUpstream{Server: dnsFallbackDotServer, Proto: DNSProtoDOT, SNI: dnsFallbackDotSNI, fallbackLeg: true}
 }
 
 // dnsFallbackDohTunnelLeg — каноническая форма ноги doh_tunnel: DoH по
 // IP-литералу (bootstrap-рекурсии нет: URL без hostname — резолвить нечего),
 // detour=tunnel — запросы идут через туннельный outbound движка.
 func dnsFallbackDohTunnelLeg() DNSUpstream {
-	return DNSUpstream{Server: dnsFallbackDohURL, Proto: DNSProtoDOH, Detour: DNSDetourTunnel}
+	return DNSUpstream{Server: dnsFallbackDohURL, Proto: DNSProtoDOH, Detour: DNSDetourTunnel, fallbackLeg: true}
 }
 
 // Legs — синтетические апстримы флагов ноги (порядок: dot_direct, doh_tunnel).
-// Приоритет 0 = ранг ниже декларации (OrderedUpstreams стабилен: равные
-// приоритеты сохраняют порядок списка, ноги добавляются ПОСЛЕ декларации) —
-// ноги вторичны по построению, гонка отвечает с них только когда
-// задекларированные плечи молчат.
+// Ноги несут маркер fallbackLeg (IsFallbackLeg) и добавляются ПОСЛЕ декларации
+// (EffectiveUpstreams): вторичность гарантируется и порядком списка, и
+// маркером — рендер dns-блока держит ноги последними независимо от
+// proto-ранга (декларация только из doh не отдаёт ноге dot ни тег kgate-up-0,
+// ни dns.final — декларация первична).
 func (f DNSFallback) Legs() []DNSUpstream {
 	var out []DNSUpstream
 	if f.DotDirect {
