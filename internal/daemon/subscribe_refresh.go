@@ -159,7 +159,9 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 		return
 	}
 	// деплой-окно: рестарты движка легитимны — пробы и apply лгут
-	// (зеркало гейта entry-failover; epoch живёт ≤3 мин — наблюдение
+	// (зеркало гейта entry-failover; epoch живёт ≤4.5 мин как TTL-потолок,
+	// но CLI снимает его по любому вердикту — clear-on-done v1.19.0 leg-1
+	// п.3b: refresh проснётся сразу по окончании деплоя; наблюдение
 	// пост-свопа просто продолжится после)
 	if d.deployInFlight() {
 		return
