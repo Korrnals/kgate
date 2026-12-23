@@ -309,6 +309,31 @@ func TestPinRUExitServer_PreservesPortHopping(t *testing.T) {
 		t.Fatalf("hop-список потерян при пине: %s", pinned)
 	}
 	if !bytes.Contains(pinned, []byte(`"server_port": 443`)) {
-		t.Fatalf("server_port потерян: %s", pinned)
+		t.Fatalf("server_port потерян при пине: %s", pinned)
+	}
+}
+
+// ru-cred-sync (поле 23.12): персистентность ДО памяти. Отказ записи yaml не
+// должен оставлять новое поколение в памяти демона — иначе следующий тик
+// отрендерит в живой конфиг кред, которого нет на диске (рестарт потеряет).
+// SourcePath-каталог: ReadFile падает EISDIR → persistRU отказывает до записи.
+func TestHandleRU_PersistFailureKeepsMemory(t *testing.T) {
+	d := &Daemon{cfg: &model.Config{}}
+	d.cfg.SourcePath = t.TempDir() // каталог, не файл: запись yaml невозможна
+	d.cfg.Tun.Segments = []string{"Home"}
+	d.ruFrontProbe = func(f ruexit.Front) bool { return f.Name == ruexit.NodeCloud }
+	body := `{"op":"on","node":"auto","uri":"hysteria2://acct:not-a-secret@cdn.example:443/"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/ru", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	d.handleRU(rec, req, func(string) {})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code %d, want 500 (yaml не записан); body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "не записал локальный yaml") {
+		t.Fatalf("body %s", rec.Body.String())
+	}
+	rx := d.cfg.Subscription.RUExit
+	if rx.URI != "" || rx.Enabled || d.ruNodeSticky != "" {
+		t.Fatalf("память изменилась при отказе персистентности: enabled=%v uri=%q sticky=%q", rx.Enabled, rx.URI, d.ruNodeSticky)
 	}
 }

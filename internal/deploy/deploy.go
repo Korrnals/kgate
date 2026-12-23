@@ -339,11 +339,10 @@ func (r *Runner) Files() {
 					// не fail-loud (самострел f1e759e8: перепиненный фронт ронял
 					// деплой своим же гейтом, деплой v1.18.6 22.12). Без декларации
 					// демон ru-exit не рендерит — тег остаётся операторским,
-					// прежняя защита «расхождение версий» в силе.
-					managed := map[string]bool{}
-					if r.c.Subscription.RUExit.URI != "" {
-						managed[subscribe.RuntimeTagRUExit] = true
-					}
+					// прежняя защита «расхождение версий» в силе. Декларация
+					// ЭФФЕКТИВНАЯ (локальная или роутерная, managedRenderTags):
+					// laptop без uri не делает ru-exit операторским (23.12).
+					managed := r.managedRenderTags()
 					nb, res, perr := subscribe.PassthroughManaged(live, b, prevNodes, managed)
 					if perr != nil {
 						r.fatal(fmt.Sprintf("деплой подписочного дома: passthrough не удался: %v — замена конфига отменена, роутер не тронут", perr))
@@ -520,13 +519,21 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	// ru_exit живёт на роутере (v1.18.5, контракт roundtrip-рендера — класс
 	// «deploy теряет поля», вишлист №3): локальный конфиг БЕЗ блока ru_exit
 	// не гасит включение — блок мерджится из текущего роутерного yaml
-	// (enabled+uri+node+fronts). Локальный блок побеждает осознанно:
-	// владелец явно перенёс выбор с ноутбука.
-	if !rc.RUExitDeclared() {
+	// (enabled+uri+node+fronts). Локальный блок побеждает осознанно ДЛЯ РЕЖИМА,
+	// но учётка (uri/account_ref) сохраняется из роутерного yaml, когда
+	// локальный блок её не несёт (ru-cred-sync, поле 23.12 27fe5bdd: laptop
+	// enabled+exit_devices без uri перетирал роутерный кред пустым).
+	// Чтение роутерного yaml нужно только когда merge может что-то дать:
+	// блока нет вовсе ИЛИ в нём нет учёта.
+	if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {
 		if cur, err := r.routerConfig(); err == nil {
-			if cur.RUExitDeclared() {
-				rc.MergeRUExitFrom(cur)
+			hadBlock := rc.RUExitDeclared()
+			rc.MergeRUExitFrom(cur)
+			switch {
+			case !hadBlock && rc.RUExitDeclared():
 				fmt.Printf("  %s deploy: ru_exit сохранён из роутерного yaml (в локальном блоке нет) — включение переживает deploy\n", r.mark(true))
+			case hadBlock && rc.Subscription.RUExit.URI != "":
+				fmt.Printf("  %s deploy: учётка ru_exit сохранена из роутерного yaml (локальный блок без uri) — кред переживает deploy\n", r.mark(true))
 			}
 		} else {
 			fmt.Printf("  %s deploy: роутерный yaml не прочитан (%v) — merge ru_exit пропущен (новая установка?)\n", r.warnMark(), err)
@@ -561,6 +568,29 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 		r.upload(b, `cat > `+pair[1], "загрузка "+pair[1])
 	}
 	r.step("chmod 600 ключей (server+client)", `chmod 600 /opt/etc/kgate/server.key /opt/etc/kgate/client.key`)
+}
+
+// managedRenderTags — managed-набор passthrough стадии Files(): ru-exit
+// считается kgate-рендером при ЭФФЕКТИВНОЙ декларации ru_exit.uri — локальной
+// ИЛИ роутерной (deploy merge сохраняет роутерную учётку, ConfigAndCerts).
+// Стадия Files() идёт ДО config-merge, поэтому сырой локальный yaml без uri
+// (полевой laptop 23.12) не должен делать ru-exit «операторским»: после
+// ротации кредов тело живого конфига разошлось бы с копией и fail-loud
+// «расхождение версий» ронял бы деплой (класс самострела f1e759e8).
+// Роутерный yaml не прочитан/пуст → managed пуст: без декларации демон
+// ru-exit не рендерит, тег остаётся операторским, прежняя защита в силе.
+func (r *Runner) managedRenderTags() map[string]bool {
+	managed := map[string]bool{}
+	uri := r.c.Subscription.RUExit.URI
+	if uri == "" {
+		if cur, err := r.routerConfig(); err == nil {
+			uri = cur.Subscription.RUExit.URI
+		}
+	}
+	if uri != "" {
+		managed[subscribe.RuntimeTagRUExit] = true
+	}
+	return managed
 }
 
 // routerConfig — текущий yaml роутера (deploy merge ru_exit). Пусто/ошибка
