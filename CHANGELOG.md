@@ -1,5 +1,152 @@
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+
+- **Anti-loop guard рендера: разрыв петли t2s0 × ip_is_private→direct и
+  рекурсии ядра туннеля через собственный uplink** (батч v1.19.x, нога
+  route-loop; полевая петля 866b7a56 + усилитель 81a8ce16: при поднятом
+  ndm-мосте Proxy0 main default = dev t2s0 (hev-socks5-tunnel → relay
+  :1090 → sing-box), и catch-all скелета `ip_is_private→direct` резолвится
+  обратно в движок — ре-инъекция с оборотом ~20с, хроника с 22.12:
+  conntrack 73 %, fd-пик 14887 с EMFILE, DNS dead-эпизоды; CONNECT
+  sing-box на собственный RFC1918-uplink 192.168.67.178:8443 (294/окно) =
+  рекурсия ядра туннеля). Слой — РЕНДЕР, не скелет: скелет
+  (deploy-шаблон/подписочный merge) — собственность провайдера и
+  пересобирается при каждом refresh; матрица route.rules в tun-режиме уже
+  принадлежит генератору (ADR-0002 п. 14), guard живёт там же —
+  internal/daemon/configgen.go:203 (`buildTunSingBoxConfigGuarded`;
+  нулевой guard инертен, легаси golden байт-в-байт). (1) **Throw-нога**:
+  декларация `tun.private_throws` (internal/model/config.go:341 — CIDR
+  только private-пространства, без дублей; форма ловится Validate'ом
+  internal/model/config.go:729, коллизия с подсетью сегмента — fail-closed
+  отказ генерации до записи) встаёт ОДНИМ правилом `action: reject`
+  СТРОГО перед catch-all (internal/daemon/configgen.go:1080 — в скелете
+  catch-all стоит раньше матрицы, first-match-wins: позиция после него
+  означала бы мёртвое правило), собственные utkg-ноги движка
+  (10.54.1.0/30, fd5a:1f:5401::/126 — direct-dial в них тот же hairpin)
+  входят в набор всегда, когда guard активен; артефакты помечены
+  source_ip_cidr — идемпотентность держится той же ногой чистки, что и
+  матрица. (2) **Uplink-нога (авто)**: множество uplink'ов =
+  ЛИТЕРАЛЬНЫЕ private-IP в `server` outbounds фида
+  (internal/daemon/configgen.go:911; ВСЕ ноды, не только активная —
+  entry-failover/ru-sticky переписывают server, цель флипа обязана иметь
+  путь без петли с первого пакета; hostname-серверы пропускаются,
+  bootstrap-пин subscribe приводит их к литералу и следующий рендер
+  увидит); каждый получает `bind_interface` на живой не-VPN интерфейс
+  (тот же выбор ноги, что у direct-ru: набор проб ya.ru+lenta.ru TLS с
+  привязкой, sticky — ruexit.SelectInterface; прецедент механики
+  augmentRUDirectBind) + правило `dest_ip→uplink-direct`
+  (internal/daemon/configgen.go:879 — синтетический direct-outbound с тем
+  же bind) раньше catch-all: outer-dial ядра проходит насквозь iface,
+  минуя main default, ре-инжект приземляется на прямую ногу — туннель не
+  проксирует сам себя. Нет живого интерфейса — пин СНИМАЕТСЯ целиком
+  (устаревший bind к мёртвому iface хуже отсутствия пина), отсутствие
+  catch-all — правила не заводятся (перекрывать нечего), bind ноды
+  ставляется. (3) **Loud-счётчик**: `kgate status` поле `route_guard`
+  (internal/daemon/daemon.go:2042; разбор отрендеренного конфига
+  internal/daemon/configgen.go:1123) — «throw=N pin=M iface=X» |
+  «… iface=none pending=K» (K — private-uplink'и без пина: деградация не
+  молчит) | «off»; верба log-once по смене состояния
+  (internal/daemon/tun_apply.go:170 — wiring тика,
+  internal/daemon/tun_apply.go:185 — счётчик); sing-box пишет
+  каждый reject в свой лог. Конфиг-пин-тесты: легаси-публичный uplink —
+  рендер не меняется вовсе; uplink=RFC1918 → пин сгенерирован; mesh/tun
+  пулы → reject раньше catch-all (не-реинжект); пересборка по собственному
+  выходу байт-в-байт; потеря iface снимает артефакты; коллизия с сегментом
+  — отказ. Поле НЕ трогалось (деплой — стадия координатора после приёмки);
+  приёмка в поле — спад conntrack/fd против базы 866b7a56 и ноль
+  CONNECT-на-свой-uplink в relay-профиле.
+
+- **relay_stats: gauge UDP-ассоциаций + словарь причин закрытия
+  {idle|timeout|eof}** (заполнение наблюдаемости по полю v1.19.0-соака,
+  board 81a8ce16): reap UDP ЖИВЁТ (accept 713 ≤ closed 743, чистый сток), а
+  «close_idle=0 всегда» при active 1.3–2.2k был дефектом наблюдаемости —
+  v1.19.0-блок считал только TCP-pipe (relay-ka decision п.4: UDP-ассоциации
+  намеренно не учитывались), закрывавшиеся ассоциации оставались слепы. В
+  тот же блок `relay_stats` аддитивно (новые поля — только в конец,
+  byte-compat-пины статуса обновлены, internal/daemon/daemon.go:2034):
+  `udp_active` — живые ассоциации сейчас (gauge с BND-ответа до выхода
+  read-лупа, internal/daemon/relay.go:806); `close_udp_idle` — срабатывание
+  udpIdleTimeout при живой control-ноге (тот самый reap — после этой ноги
+  его работа наблюдаема в поле); `close_udp_eof` — чистый EOF control-ноги +
+  истёкший grace (штатное сворачивание клиента — массы QUIC/UDP-churn
+  уходят именно сюда); `close_udp_timeout` — ошибка/обрыв control-ноги перед
+  grace либо принудительное закрытие сокета (рассинхрон ndm-кадрирования,
+  отказ моста в sing-box). Словарь `udpClose*` —
+  internal/daemon/relay.go:73, классификация по ошибке выхода лупа + флагу
+  смерти control-ноги (`ctrlEOF`) — internal/daemon/relay.go:203; таймеры
+  получают тестовые швы d.udpIdle/d.udpGrace (прецедент
+  relayGrace/relayKA),prod-значения не изменены. Тесты: матрица
+  классификатора + три живых пути на mockSingbox (eof-roundtrip, idle-reap,
+  oversized-кадр→timeout) + сквозняк в status-JSON с пином хвоста.
+
+### Changed
+
+- **Счётчики PTY-сессий в debug-статусе + panic-safe закрытие мастера** —
+  open/total/peak gauge (internal/daemon/pty.go:31) в Status.Debug
+  (`pty_open=/pty_total=/pty_peak=`); аудит веток ptyRun подтвердил
+  отсутствие утечки (штатный выход, таймаут-SIGHUP, SIGKILL-реквизиция,
+  exec-отказ до регистрации сессии — все закрывают мастер; добавлен
+  panic-safe defer). Полевой вывод зафиксирован: pipe-составляющая fd-штормов
+  20.12/23.12 — exec-пайпы sh()/CombinedOutput-ноги (шапка ndm_budget.go),
+  НЕ PTY-сессии. Тесты: фейк-PTY режимы garbage/empty, ретраи без утечки,
+  fd-монотонность по /proc/self/fd — internal/daemon/pty_test.go:209.
+
+### Fixed
+
+- **Чтение ndm-состояния различает реальный вывод / пустоту / garbage-обрывок;
+  bounded-ретрай свежей PTY-сессией** (task:pty-robust-v119x; деплой-гейт
+  v1.19.0 23.12: при живом туннеле `show interface Proxy0` вернулся
+  повреждённым PTY-рендером — строка из нулевых байт + обрывок «priority:
+  1200»; читалка вернула его как обычный вывод, гейт записал «неубедительно»
+  в корзину down и получил ГРОМКИЙ FAIL, автотоггл-ретрай — пустой ответ).
+  Демонская нога: классификатор strict (полная структура state:/presence-
+  маркер; control-байты = garbage, ноль значимых байт = empty) —
+  internal/daemon/ndmread.go:88, ретрающий читатель (до 2 свежих PTY-сессий,
+  каждая через дверь breaker'а — бюджет не обходится; ERR-поверхность не
+  ретраится — её ведёт лестница; read-only вербы, мутации сюда не ходят) —
+  internal/daemon/ndmread.go:143; proxyState переведён на строгое чтение —
+  internal/daemon/daemon.go:1684; в Status.Debug — честный класс последнего
+  чтения + pty-счётчики — internal/daemon/daemon.go:2138.
+
+- **Deploy-автогейт: «неубедительное чтение» ≠ «Proxy0 down»** — качество
+  чтения отделено от состояния (internal/deploy/autogate.go:95), proxy0-проба
+  идёт через ssh PTY-сессию с bounded-ретраем на empty/garbage
+  (internal/deploy/autogate.go:120); при неубедительном чтении вердикт
+  решает финальная сверка с egress-стриком (fail-closed сохранён — двух
+  зелёных подряд никто не отменял), а текст FAIL атрибутирует причину:
+  реальный down и «не прочитали достоверно» — разные утверждения
+  (internal/deploy/autogate.go:259). Автотоггл больше не тратится на
+  транспортный артефакт, а ложный FAIL живого туннеля — на битое чтение.
+
+- **AccountFps: %3A-кодированное двоеточие userinfo декодируется до split —
+  --expect-fp чинится на формате, который kgate сам пишет в ru-exit**
+  (хвост деплоя v1.19.0, board 25aba655 п.2 / 81a8ce16): Go режет userinfo
+  по первому ЛИТЕРАЛЬНОМУ «:» до unescape — в форме
+  «abyss_ru%3Apw@…» (её генерирует сам kgate в ru-exit.uri/yaml)
+  разделитель не находился, hasPass=false схлопывал пару в bare==auth, и
+  позитивный `kgate ru on --expect-fp` отвергал каноническую пару
+  провайдера (bare≠auth) как «чужую учётку»; в поле fp сверялись вручную.
+  Внутренний split по декодированному userinfo —
+  internal/subscribe/converge.go:172: ветка трогает только hasPass=false
+  (литеральный «:» сохраняет приоритет — смешанная форма «u%3Av:pw2»
+  разбирается как sing-box), однотокенный userinfo и двойное кодирование
+  остаются честной деградацией (один decode). «user%3Apw» и «user:pw» дают
+  ОДНУ пару fp. Тесты: матрица форматов (%3A≡литеральная пара, base64+%3A,
+  смешанная, %3A внутри пароля, %253A) + позитивный путь --expect-fp на
+  %3A-формате (в поле приёмка 6 была только негативная — позитив записал бы
+  dummy-учётку).
+
+- **TestRelayPipe_CountersInStatus: синхронизация in-flight проверки**
+  (тест-гонка v1.19.0 ноги relay-ka, воспроизводится на чистом main детерминированно
+  под загрузкой): m.sess доставляется сразу после записи upstream-ответа,
+  тогда как relaySessions.Add(1) исполняется обработчиком позже — после
+  чтения этого ответа; мгновенная проверка `active == 1` ловила гонку
+  планировщика. Заменена на awaitCount (ожидание по событию, прежний
+  мгновенный assert оставлен как контроль после схождения). Прод-код не
+  затронут.
 ## [1.19.0] - 2026-12-23
 
 ### Fixed

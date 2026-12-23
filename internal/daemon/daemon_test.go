@@ -877,15 +877,23 @@ func statusJSON(t *testing.T, d *Daemon) string {
 // клиента: порядок ключей = порядок полей структуры).
 func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	d := statusTestDaemon(t)
+	// task:pty-robust-v119x: Debug несёт pty-счётчики — package-global
+	// gauge'и; для байт-пина обнуляем ПЕРЕД снимком (здесь ptyRun не
+	// зовётся — ndmcFn фейк, значит open/total/peak=0 честные).
+	ptySessionsOpen.Store(0)
+	ptySessionsTotal.Store(0)
+	ptySessionsPeak.Store(0)
 	got := statusJSON(t, d)
 
 	// реконструкция ДО-slice вывода: те же легаси-поля и замыкающая "}"
 	// (debug теперь из ndm-seam — тот же рендер show interface Proxy0, что у
-	// proxy0; pins — grep счётчиком по ndm-рендеру show ip route)
+	// proxy0; pins — grep счётчиком по ndm-рендеру show ip route; с этого
+	// slice debug-хвост расширен диагностикой чтения read=/attempts=/pty_*;
+	// легаси-префикс raw="…" байт-в-байт сохранён)
 	legacy := `{"version":"` + build.Version + `","singbox":"DEAD","relay":"DEAD",` +
 		`"fd_limit":"open files            8192","proxy0":"state: up","stack":"proxy0",` +
 		`"pins":"pins: 2","dns_rules":"dns rules: 3","aaaa":"deny (filter DEAD)","mode":"rule",` +
-		`"uptime":"1337.42s","debug":"raw=\"state: up\""}`
+		`"uptime":"1337.42s","debug":"raw=\"state: up\" read=ok attempts=1 pty_open=0 pty_total=0 pty_peak=0"}`
 	if !strings.HasSuffix(legacy, "}") {
 		t.Fatal("broken fixture")
 	}
@@ -899,9 +907,11 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	// memory_limit «off» (capacity v1.18.8: секции limits нет — лимит выключен),
 	// dns_state «unmanaged» (dns v1.19.0 п.5: nil-монитор; dns_chain omit),
 	// conntrack «n/a» (v1.19.0 п.2), heap_mb 0 / mem «n/a» (guard leg-4: лимит
-	// off — memstats не читается), relay_stats нули (v1.19.0 п.1) — порядок
-	// хвоста по canonical-гармонизации поезда
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0}}`
+	// off — memstats не читается), relay_stats нули (v1.19.0 п.1) + udp-поля
+	// ноги obs-cli-v119x, route_guard «off» (route-loop v1.19.x: до первого
+	// рендера guard не заявлял ног) — порядок хвоста по canonical-гармонизации
+	// поезда
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off"}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

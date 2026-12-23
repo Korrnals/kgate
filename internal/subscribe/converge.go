@@ -129,7 +129,10 @@ func FetchConverged(urlStr string, client *http.Client) ([]byte, error) {
 //
 // Формат [:12] — как у провайдера в ready-вербе. Однотокенный userinfo
 // (без «:») даёт одинаковые fp — честная деградация канона, не ошибка.
-// base64-файл учётки декодируется (тот же путь, что Parse для списков).
+// «user:pw» и «user%3Apw» дают ОДНУ И ТУ ЖЕ пару fp (pre-decode до split —
+// board 25aba655 п.2): ready-верб сверяется с материалонезависимым
+// форматом URI, который kgate сам пишет в ru-exit. base64-файл учётки
+// декодируется (тот же путь, что Parse для списков).
 // Возвращает ПУСТЫЕ fp и ошибку на неразбираемом входе — сверка обязана
 // быть честной, нулевой хэш «совпал бы» с пустым ожиданием.
 func AccountFps(raw string) (bare, auth string, err error) {
@@ -153,6 +156,24 @@ func AccountFps(raw string) (bare, auth string, err error) {
 	// считает канон по реальному паролю — то, что sing-box шлёт на auth.
 	user := u.User.Username()
 	pass, hasPass := u.User.Password()
+	if !hasPass {
+		// %3A-кодированное двоеточие: Go делит userinfo по ЛИТЕРАЛЬНОМУ «:»
+		// ДО unescape — в формате, который сам kgate пишет в ru-exit
+		// («abyss_ru%3Apw@…»), двоеточие внутри закодированного токена
+		// разделителем не становится: hasPass=false, и прежний путь давал
+		// bare==auth=sha256(decoded userinfo), отвергая каноническую пару
+		// провайдера на позитивном --expect-fp (board 25aba655 п.2 /
+		// 81a8ce16). Канон (21965ddc) определён по ДЕКОДИРОВАННОМУ userinfo —
+		// после decode доискиваемся первого «:» в Username() (он уже
+		// раз(unescaped)). Литеральный «:» сохраняет приоритет: ветка трогает
+		// только случай hasPass=false, смешанная форма «u%3Av:pw» остаётся
+		// разобранной по литеральному разделителю — как это делает и
+		// sing-box при auth.
+		if i := strings.Index(user, ":"); i >= 0 {
+			pass, hasPass = user[i+1:], true
+			user = user[:i]
+		}
+	}
 	fp12 := func(part string) string {
 		sum := sha256.Sum256([]byte(part))
 		return hex.EncodeToString(sum[:])[:12]

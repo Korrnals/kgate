@@ -139,10 +139,22 @@ type Daemon struct {
 	relayCloseIdle  atomic.Int64
 	relayCloseEOF   atomic.Int64
 	relayCloseReset atomic.Int64
+	// relayUDPSessions — gauge живых UDP-ассоциаций; relayUDPCloseIdle/Timeout/EOF
+	// — счётчики причин их закрытия (заполнение наблюдаемости board 81a8ce16:
+	// reap UDP жив, но TCP-only gauge закрывающиеся ассоциации не видел).
+	// Словарь udpClose* в relay.go; атомарные, как TCP-пара выше.
+	relayUDPSessions     atomic.Int64
+	relayUDPCloseIdle    atomic.Int64
+	relayUDPCloseTimeout atomic.Int64
+	relayUDPCloseEOF     atomic.Int64
 	// relayGrace/relayKA — тестовые швы таймингов pipe (0 = прод-дефолты
-	// relayTCPFinGrace/relayKeepAlivePeriod). Пишутся до поднятия листенера.
+	// relayTCPFinGrace/relayKeepAlivePeriod). udpIdle/udpGrace — швы таймеров
+	// UDP-ассоциации (0 = прод udpIdleTimeout/udpPeerGraceTimeout). Пишутся до
+	// поднятия листенера.
 	relayGrace time.Duration
 	relayKA    time.Duration
+	udpIdle    time.Duration
+	udpGrace   time.Duration
 	// Трекинг живости relay-слушателя (тикет 358c19ff): accept-горутина при
 	// выходе закрывает relayDead (канал передан ей локально — урок 6afc8f69:
 	// никакого close по полю), relayHealthTick на тике ловит смерть и
@@ -239,6 +251,11 @@ type Daemon struct {
 	ruFrontProbe  func(ruexit.Front) bool
 	ruNodeSticky  string
 	ruPrevEnabled bool
+	// routeGuard — loud-счётчик anti-loop guard'а последнего рендера
+	// (нога route-loop v1.19.x, summarizeTunGuard): «throw=N pin=M iface=X»
+	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
+	// новой блокировки (паттерн memHeapMB).
+	routeGuard atomic.Value // string
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
@@ -1659,14 +1676,13 @@ func (d *Daemon) writeIntent(state string) error {
 	return os.WriteFile(d.intentFile(), []byte(state+"\n"), 0644)
 }
 
+// proxyState — состояние Proxy0 по строгому чтению (ndmread.go): garbage/
+// пустота рендера получают bounded-ретрай свежей PTY-сессией, а не первую
+// попавшуюся строку «state:» из повреждённого вывода (поле 23.12: обрывок
+// чужого рендера матчился «state:» и уводил супервизора в ложные ветки).
+// Контракт строк прежний: "state: up" | "state: down" | "state: unknown".
 func (d *Daemon) proxyState() string {
-	out := d.ndm("show interface Proxy0")
-	for _, l := range strings.Split(out, "\n") {
-		if strings.Contains(l, "state:") {
-			return strings.TrimSpace(l)
-		}
-	}
-	return "state: unknown"
+	return d.ndmInterfaceRead("Proxy0").proxyLine()
 }
 
 // proxyUnavailable сообщает, что usable Proxy0 в ndm нет: интерфейс не создан,
@@ -2010,10 +2026,20 @@ type Status struct {
 	Mem string `json:"mem"`
 	// RelayStats — блок instrument-first по архкому 23.12 п.1 (батч v1.19.0
 	// relay-ka): gauge живых TCP-pipe сессий + счётчик причин закрытия за
-	// жизнь демона (close_idle = ka-dead, close_eof, close_reset). Без него
-	// приёмка half-open reap не наблюдаета в поле (требование AL M1.4).
+	// жизнь демона (close_idle = ka-dead, close_eof, close_reset); с leg
+	// obs-cli-v119x — та же пара метрик для UDP-ассоциаций (udp_active,
+	// close_udp_{idle,timeout,eof}; board 81a8ce16). Без него приёмка
+	// half-open reap не наблюдаета в поле (требование AL M1.4).
 	// ТОЛЬКО в конце структуры (совместимость, как MemoryLimit выше).
 	RelayStats RelayStatus `json:"relay_stats"`
+	// RouteGuard — loud-счётчик anti-loop guard'а последнего рендера (нога
+	// route-loop v1.19.x, петли 866b7a56/81a8ce16): «throw=<N пулов>
+	// pin=<M uplink-нод> iface=<живой не-VPN интерфейс>» (iface=none —
+	// живой интерфейс не разрешён, пин не едет) | «off» — guard спит или
+	// первый тик не был. Приёмка поля: спад conntrack/fd против базы
+	// 866b7a56 + reject-строки sing-box. ТОЛЬКО в конце структуры (как
+	// RelayStats выше; панель поле не рендерит — /api/v1/status JSON).
+	RouteGuard string `json:"route_guard"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2024,6 +2050,12 @@ type RelayStatus struct {
 	CloseIdle  int64 `json:"close_idle"`  // закрыто по смерти транспортного keepalive
 	CloseEOF   int64 `json:"close_eof"`   // закрыто после чистого FIN/EOF
 	CloseReset int64 `json:"close_reset"` // закрыто по ошибке (RST/EPIPE/прочее)
+	// UDP-ассоциации (board 81a8ce16: закрыть UDP-слепоту relay_stats; новые
+	// поля — только в конце блока, byte-compat-пины статуса обновлены):
+	UDPActive       int64 `json:"udp_active"`        // UDP-ассоциаций сейчас
+	CloseUDPIdle    int64 `json:"close_udp_idle"`    // reap: тишина udpIdleTimeout при живой control-ноге
+	CloseUDPTimeout int64 `json:"close_udp_timeout"` // grace после ошибки control-ноги / принудительное закрытие сокета
+	CloseUDPEOF     int64 `json:"close_udp_eof"`     // grace после чистого EOF control-ноги (штатное сворачивание)
 }
 
 func (d *Daemon) status() Status {
@@ -2053,14 +2085,13 @@ func (d *Daemon) status() Status {
 	// жгли общий per-tick бюджет ndm_budget.go и могли разойтись ВНУТРИ одного
 	// ответа — breaker_cutoff посреди status давал Proxy0=up при Stack=fallback.
 	// Один рендер = когерентная тройка + 1 вызов вместо 3).
-	proxyRender := d.ndm("show interface Proxy0")
-	proxyStateStr := "state: unknown"
-	for _, l := range strings.Split(proxyRender, "\n") {
-		if strings.Contains(l, "state:") {
-			proxyStateStr = strings.TrimSpace(l)
-			break
-		}
-	}
+	// task:pty-robust-v119x: строгое чтение с классом качества — garbage/
+	// пусто получают bounded-ретрай свежей PTY, а честный «не прочитали»
+	// виден в read=/pty_* полях Debug, не маскируется первым «state:»-
+	// подстрочником битого рендера.
+	proxyRead := d.ndmInterfaceRead("Proxy0")
+	proxyRender := proxyRead.Render
+	proxyStateStr := proxyRead.proxyLine()
 	debugRaw := truncateRender(strings.TrimSpace(proxyRender), 200)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
@@ -2104,7 +2135,7 @@ func (d *Daemon) status() Status {
 		AAAA:        aaaaMode,
 		Mode:        d.clashState(),
 		Uptime:      strings.Fields(up)[0] + "s",
-		Debug:       "raw=" + strconv.Quote(debugRaw),
+		Debug:       d.debugStatusField(debugRaw, proxyRead),
 		Tun:         tunState,
 		KillSwitch:  killSwitch,
 		DNS:         d.dnsStatusField(),
@@ -2118,12 +2149,27 @@ func (d *Daemon) status() Status {
 		HeapMB:      int64(d.memHeapMB.Load()),
 		Mem:         d.memStatusField(),
 		RelayStats: RelayStatus{
-			Active:     d.relaySessions.Load(),
-			CloseIdle:  d.relayCloseIdle.Load(),
-			CloseEOF:   d.relayCloseEOF.Load(),
-			CloseReset: d.relayCloseReset.Load(),
+			Active:          d.relaySessions.Load(),
+			CloseIdle:       d.relayCloseIdle.Load(),
+			CloseEOF:        d.relayCloseEOF.Load(),
+			CloseReset:      d.relayCloseReset.Load(),
+			UDPActive:       d.relayUDPSessions.Load(),
+			CloseUDPIdle:    d.relayUDPCloseIdle.Load(),
+			CloseUDPTimeout: d.relayUDPCloseTimeout.Load(),
+			CloseUDPEOF:     d.relayUDPCloseEOF.Load(),
 		},
+		RouteGuard: d.routeGuardStatus(),
 	}
+}
+
+// routeGuardStatus — поле Status.RouteGuard: summary anti-loop guard'а
+// последнего рендера (route-loop leg); до первого тика — честный «off»
+// (guard не заявлял ни одной ноги), не пустая строка-загадка.
+func (d *Daemon) routeGuardStatus() string {
+	if v, ok := d.routeGuard.Load().(string); ok && v != "" {
+		return v
+	}
+	return "off"
 }
 
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция

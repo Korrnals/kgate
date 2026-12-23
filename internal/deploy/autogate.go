@@ -19,12 +19,15 @@ package deploy
 //   - waitUp — консультация через daemon mTLS API (client.WaitProxyUp из
 //     main.go). НЕДОСТУПНОСТЬ API вердиктом не является — решают ssh-пробы
 //     ниже;
-//   - proxy0 — ssh `show interface Proxy0`, РЕШАЮЩИЙ: up = маршрут устройств
-//     в туннель жив; down = гейт красный немедленно (socks-проба при этом
-//     была бы ложной зелёной: LAN-socks :1080 не зависит от Proxy0);
+//   - proxy0 — ssh PTY `show interface Proxy0` (show-чтение идёт через
+//     ptyRun — контракт ssh.go), РЕШАЮЩИЙ: up = маршрут устройств в туннель
+//     жив; down = гейт красный немедленно (socks-проба при этом была бы
+//     ложной зелёной: LAN-socks :1080 не зависит от Proxy0);
 //     missing = fallback-режим легитимен (компонент «Клиент прокси» не
-//     докачался) — вердикт по egress; unknown (мусор транспорта) —
-//     fail-closed, как verify NDM-стадии;
+//     докачался) — вердикт по egress; неубедительное ЧТЕНИЕ (empty/garbage,
+//     поле 23.12) с v1.19.x — НЕ down: bounded-ретрай свежими PTY-сессиями,
+//     затем финальная сверка по egress, вердикт ГРОМКИЙ и с атрибуцией
+//     причины (fail-closed сохранён: зелёный egress-стрик обязателен);
 //   - probe — egress через роутерный socks5 (main.go даёт client.FetchExitIP),
 //     РЕШАЮЩИЙ в fallback-режиме; 2 зелёных подряд, окно 4 попыток
 //     (гейты от единичного флапа — те же константы, что у health-gate).
@@ -61,10 +64,15 @@ echo gate-toggle-ok`
 // gateProxy0Script — решающая проба состояния Proxy0.
 const gateProxy0Script = `ndmc -c "show interface Proxy0"`
 
+// gateReadRetries — потолок ПОВТОРОВ proxy0-пробы на неубедительное чтение
+// (task:pty-robust-v119x). Каждая попытка — ssh.exec открывает НОВУЮ сессию
+// (fresh session), т.е. свежий PTY-рендер на роутере; мутаций нет — верб
+// только show. var — сеам тестов (0 отключает ретраи).
+var gateReadRetries = 2
+
 // parseProxy0GateState — вердикт по выводу show interface Proxy0:
-// up | down | missing (fallback-режим) | unknown (мусор транспорта —
-// fail-closed; «неубедительная проба» не считается ни up, ни missing —
-// дисциплина presence-гейта NDM-стадии).
+// up | down | missing (fallback-режим) | unknown (не распознано — см.
+// gateReadQuality: с v1.19.x это НЕ автотомждественно «down»).
 func parseProxy0GateState(out string) string {
 	o := strings.ToLower(policy.StripANSI(out))
 	switch {
@@ -77,6 +85,56 @@ func parseProxy0GateState(out string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// gateReadQuality — класс качества ЧТЕНИЯ (отдельно от СОСТОЯНИЯ — поле
+// 23.12: повреждённый PTY-рендер «\x00\x00…priority: 1200» укладывался в
+// один bucket с реальным down, гейт врал причиной). ok — парсируемый ответ
+// (up/down/missing); empty — ноль значимых байт; garbage — control-мусор
+// или обрывок без структуры; transport — сам ssh-вызов упал.
+func gateReadQuality(out string, err error) string {
+	if err != nil {
+		return "transport"
+	}
+	scrubbed := policy.StripANSI(out)
+	for i := 0; i < len(scrubbed); i++ {
+		if b := scrubbed[i]; (b < 0x20 && b != '\t' && b != '\n') || b == 0x7f {
+			return "garbage"
+		}
+	}
+	if strings.TrimSpace(scrubbed) == "" {
+		return "empty"
+	}
+	if parseProxy0GateState(out) != "unknown" {
+		return "ok"
+	}
+	return "garbage"
+}
+
+// gateProxy0Read — решающая проба с bounded-ретраем: empty/garbage →
+// свежая PTY-сессия (ssh.exec пересоздаёт session), до gateReadRetries
+// повторов. ok/transport возвращаются сразу. Возвращает (state, quality,
+// attempts). ВНИМАНИЕ: transport-ошибка не ретраится здесь — ssh.exec
+// уже переподключается ретраем внутри (stale connection), повтор сверху
+// добавил бы только шум в журнале скриптов.
+func (r *Runner) gateProxy0Read() (string, string, int) {
+	state, quality := "unknown", "empty"
+	for attempt := range 1 + gateReadRetries {
+		if attempt > 0 {
+			time.Sleep(gateProbePause)
+		}
+		out, err := r.ssh.ptyRun(gateProxy0Script)
+		quality = gateReadQuality(out, err)
+		switch quality {
+		case "ok":
+			return parseProxy0GateState(out), quality, attempt + 1
+		case "transport":
+			fmt.Printf("      proxy0: проба не прошла по транспорту (%v)\n", err)
+			return "unknown", quality, attempt + 1
+		}
+		state = "unknown"
+	}
+	return state, quality, 1 + gateReadRetries
 }
 
 // gateStackProbeScript — вердикт «стек в принципе несёт туннель»: живой
@@ -169,7 +227,11 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	if !raised {
 		fmt.Printf("  %s демон не подтвердил подъём за %v (API недоступен или движок не поднялся) — решают пробы автогейта\n", r.warnMark(), GateWaitUpTimeout)
 	}
-	if r.gateAttempt(probe) {
+	first := r.gateAttempt(probe)
+	if first.pass {
+		if first.state == "unknown" {
+			fmt.Printf("  %s автогейт ПРОЙДЕН по финальной сверке с egress: собственное чтение Proxy0 недостоверно (класс %s) — класс ndm-PTY-флака, зафиксирован в вердикте\n", r.warnMark(), first.quality)
+		}
 		fmt.Println("  ✓ автогейт пройден: proxy0 up, egress жив — туннель подтверждён")
 		return nil
 	}
@@ -179,34 +241,53 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	if err := r.gateToggleOn(); err != nil {
 		return &DeployGateFailure{fmt.Errorf("proxy0 не подтвердился, автотоггл не удался: %w; диагностика: kgate status, kgate verify, kgate logs; если супервизор не поднял — kgate toggle on вручную", err)}
 	}
-	if r.gateAttempt(probe) {
-		fmt.Println("  ✓ автогейт пройден после авто-toggle (ретрай 1/1): proxy0 up, egress жив")
+	second := r.gateAttempt(probe)
+	if second.pass {
+		if second.state == "unknown" {
+			fmt.Printf("  %s автогейт пройден после авто-toggle по сверке с egress: чтение Proxy0 по-прежнему недостоверно (класс %s)\n", r.warnMark(), second.quality)
+		} else {
+			fmt.Println("  ✓ автогейт пройден после авто-toggle (ретрай 1/1): proxy0 up, egress жив")
+		}
 		return nil
 	}
-	return &DeployGateFailure{fmt.Errorf("туннель НЕ подтверждён и после автотоггла (proxy0 down/неубедителен или egress мёртв) — деплой завершён с ГРОМКИМ FAIL; intent=up записан, супервизор уважает его; диагностика: kgate status, kgate verify, kgate logs; при необходимости kgate toggle on вручную")}
+	// ГРОМКИЙ FAIL с честной атрибуцией причины (task:pty-robust-v119x):
+	// «неубедительное чтение» больше не подписывается как «proxy0 down» —
+	// оператор видит, чем именно не подтверждён туннель.
+	if first.state == "down" || second.state == "down" {
+		return &DeployGateFailure{fmt.Errorf("туннель НЕ подтверждён и после автотоггла: proxy0 прочитан down (класс чтения ok), egress мёртв — деплой завершён с ГРОМКИМ FAIL; intent=up записан, супервизор уважает его; диагностика: kgate status, kgate verify, kgate logs; при необходимости kgate toggle on вручную")}
+	}
+	return &DeployGateFailure{fmt.Errorf("туннель НЕ подтверждён и после автотоггла: состояние Proxy0 не прочитано достоверно (класс %s после %d свежих PTY-сессий) И egress мёртв — ЭТО НЕ «proxy0 down»: неубедительное чтение, вероятен флаг ndm-PTY (сверь pty_open/pty_total в kgate status); деплой завершён с ГРОМКИМ FAIL; intent=up записан, супервизор уважает его; диагностика: kgate status, kgate verify, kgate logs; при необходимости kgate toggle on вручную",
+		second.quality, second.attempts)}
 }
 
-// gateAttempt — одна попытка вердикта: Proxy0 (ssh, решающий) + egress
-// (socks-окно, решающее в fallback / подтверждающее в штатном).
-func (r *Runner) gateAttempt(probe func() bool) bool {
-	out, err := r.ssh.run(gateProxy0Script)
-	if err != nil {
-		fmt.Printf("      proxy0: проба не прошла по транспорту (%v)\n", err)
-		return false
-	}
-	switch parseProxy0GateState(out) {
+// gateOutcome — результат раунда гейта: вердикт + разделённые СОСТОЯНИЕ и
+// класс ЧТЕНИЯ (field 23.12: корзина «unknown=down» лгала причиной).
+type gateOutcome struct {
+	pass     bool
+	state    string // up | down | missing | unknown
+	quality  string // ok | empty | garbage | transport
+	attempts int
+}
+
+// gateAttempt — одна попытка вердикта: Proxy0 (ssh PTY, решающий при
+// достоверном чтении) + egress (socks-окно, решающий в fallback /
+// подтверждающий в штатном). down = красный немедленно; неубедительное
+// чтение = финальная сверка по egress (loud-но-accurate, fail-closed по
+// egress-стрику).
+func (r *Runner) gateAttempt(probe func() bool) gateOutcome {
+	state, quality, attempts := r.gateProxy0Read()
+	switch state {
 	case "up":
 		fmt.Println("      proxy0: state: up")
 	case "missing":
 		fmt.Printf("      proxy0: %s интерфейс отсутствует (fallback-режим легитимен) — вердикт по egress-пробе\n", r.warnMark())
 	case "down":
 		fmt.Println("      proxy0: state: down")
-		return false
+		return gateOutcome{state: state, quality: quality, attempts: attempts}
 	default:
-		fmt.Printf("      proxy0: неубедительный ответ ndm (%q) — fail-closed\n", strings.TrimSpace(firstLine(out)))
-		return false
+		fmt.Printf("      proxy0: %s надёжное чтение не получено (класс %s после %d свежих PTY-сессий) — не считаю down, вердикт по финальной сверке с egress\n", r.warnMark(), quality, attempts)
 	}
-	return r.gateEgress(probe)
+	return gateOutcome{pass: r.gateEgress(probe), state: state, quality: quality, attempts: attempts}
 }
 
 // gateEgress — окно egress-проб (зеркало PostSwapHealthGate: 2 зелёных
