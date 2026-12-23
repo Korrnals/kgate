@@ -345,6 +345,30 @@ func TestFetch_HTTPSOnlyInitialURL(t *testing.T) {
 	}
 }
 
+// cache-busting (полуротация 23.12, протокол 8d94ea2a): фетч обязан требовать
+// ревалидации у origin (no-cache), иначе CDN-edge отдаёт закэшированный СТАРЫЙ
+// конверт — «лотерея фронтов» во время ротации кред.
+func TestFetch_CacheBustingHeaders(t *testing.T) {
+	var gotCC, gotPragma string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCC = r.Header.Get("Cache-Control")
+		gotPragma = r.Header.Get("Pragma")
+		w.Write([]byte("payload-ok"))
+	}))
+	defer srv.Close()
+	client := fetchClient()
+	client.Transport = srv.Client().Transport
+	if _, err := fetch(srv.URL+"/feed", client); err != nil {
+		t.Fatalf("фетч должен пройти: %v", err)
+	}
+	if gotCC != "no-cache" {
+		t.Fatalf("Cache-Control = %q, хочу no-cache (ревалидация у origin против stale-edge конверта)", gotCC)
+	}
+	if gotPragma != "no-cache" {
+		t.Fatalf("Pragma = %q, хочу no-cache (HTTP/1.0-совместимый cache-bust)", gotPragma)
+	}
+}
+
 // ---- passthrough операторских аутбаундов (design-P2 17.12, backlog V1161) ----
 
 // ptSkeleton — скелет deploy-шаблона (форма family: hy2-out + direct + RU-split).

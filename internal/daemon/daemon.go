@@ -1552,7 +1552,9 @@ var bootAutoupRetryPause = 10 * time.Second
 //     (:1080, окно 60с) и поднимаем Proxy0 дисциплиной toggleHandler
 //     (нога B): intent=up ДО верба (wave-2 F4: незаписанный intent гонит
 //     adoption), markSelfToggle ПОСЛЕ, ndmc-отказ громкий, bounded-retry
-//     рестарт-цикла (bootAutoupAttempts);
+//     рестарт-цикла (bootAutoupAttempts); intent re-check ПОСЛЕ waitPort и
+//     МЕЖДУ попытками (P2 follow-up 42f51a52: off-клик владельца в окне
+//     ожидания/ретрая не затирается вербом up);
 //   - Proxy0 уже up → верба нет (лишняя ndm-запись/моментум ни к чему);
 //   - daemon.boot_autoup — СМЕНА ДЕФОЛТА (model *bool, fillDefaults: недекларированный
 //     = true): поле ×2 молчало именно потому, что zero-value false глушил подъём.
@@ -1588,6 +1590,13 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	if d.stopping.Load() {
 		return // сигнал получен, пока ждали движок — мутаций нет (Code-F3)
 	}
+	// Re-check intent ПОСЛЕ окна ожидания движка (P2 follow-up приёмки L4,
+	// чекпойнт 42f51a52): off-клик владельца в 60с окне waitPort иначе
+	// затирался бы writeIntent("up") ниже — тумблер обязан уважаться.
+	if d.intentDown() {
+		logger("autoup: пропущен — intent=down принят в окне ожидания движка (off-клик владельца уважается)")
+		return
+	}
 	if strings.Contains(d.proxyState(), "state: up") {
 		logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 		return
@@ -1609,6 +1618,12 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		if attempt < bootAutoupAttempts {
 			time.Sleep(bootAutoupRetryPause)
 			if d.stopping.Load() {
+				return
+			}
+			// Re-check intent между попытками (P2 follow-up 42f51a52):
+			// off-клик в retry-окне не затирается следующим вербом up.
+			if d.intentDown() {
+				logger("autoup: подъём прерван — intent=down принят между попытками (off-клик владельца уважается)")
 				return
 			}
 		}
@@ -1691,7 +1706,20 @@ func (d *Daemon) status() Status {
 	dns := d.shp(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -c "dpt:53")"`)
 	fd := d.shp(`grep "open files" /proc/$(pidof sing-box)/limits`)
 	up := d.shp(`cat /proc/uptime`)
-	debugRaw := truncateRender(strings.TrimSpace(d.ndm("show interface Proxy0")), 200)
+	// Proxy0/Stack/Debug — из ОДНОГО рендера show interface Proxy0 (семья
+	// b83f0d40: прежние 3 независимых ndm-вызова «show interface Proxy0»
+	// жгли общий per-tick бюджет ndm_budget.go и могли разойтись ВНУТРИ одного
+	// ответа — breaker_cutoff посреди status давал Proxy0=up при Stack=fallback.
+	// Один рендер = когерентная тройка + 1 вызов вместо 3).
+	proxyRender := d.ndm("show interface Proxy0")
+	proxyStateStr := "state: unknown"
+	for _, l := range strings.Split(proxyRender, "\n") {
+		if strings.Contains(l, "state:") {
+			proxyStateStr = strings.TrimSpace(l)
+			break
+		}
+	}
+	debugRaw := truncateRender(strings.TrimSpace(proxyRender), 200)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
 		aaaaMode = "deny (filter " + boolStr(d.dnsFilterLoad().alive()) + ")"
@@ -1722,8 +1750,8 @@ func (d *Daemon) status() Status {
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
 		Relay:       boolStr(d.relayAlive()),
 		FDLimit:     strings.TrimSpace(fd),
-		Proxy0:      d.proxyState(),
-		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
+		Proxy0:      proxyStateStr,
+		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[proxyStateStr == "state: unknown"],
 		Pins:        strings.TrimSpace(pin),
 		DNSRules:    strings.TrimSpace(dns),
 		AAAA:        aaaaMode,

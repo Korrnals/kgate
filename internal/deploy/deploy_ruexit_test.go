@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"kgate/internal/model"
+	"kgate/internal/subscribe"
 )
 
 const routerYamlWithRUExit = `host: 192.0.2.1
@@ -129,4 +130,102 @@ subscription:
 func trTempCA(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "ca.crt")
+}
+
+// Field-repro 23.12 (27fe5bdd): ноутбучный yaml несёт enabled+exit_devices
+// БЕЗ uri — deploy обязан сохранить роутерную учётку (uri/account_ref),
+// режим и opt-in список остаются локальными. Roundtrip через model.Load.
+func TestConfigAndCerts_PartialDeclarationPreservesRouterURI(t *testing.T) {
+	laptop := `host: 192.0.2.1
+server_ip: 192.0.2.10
+api:
+  ca: ` + trTempCA(t) + `
+subscription:
+  ru_exit:
+    enabled: true
+    exit_devices:
+      - abyss
+`
+	r, tr := deployRunner(t, laptop)
+	out := captureStdout(t, func() { r.ConfigAndCerts(r.c) })
+	if !strings.Contains(out, "учётка ru_exit сохранена") {
+		t.Fatalf("нет честной строки о сохранении учёта:\n%s", out)
+	}
+	if len(tr.uploads) == 0 {
+		t.Fatal("yaml не загружен на роутер")
+	}
+	rendered := filepath.Join(t.TempDir(), "rendered.yaml")
+	if err := os.WriteFile(rendered, tr.uploads[0], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := model.Load(rendered)
+	if err != nil {
+		t.Fatalf("model.Load отрендеренного yaml: %v", err)
+	}
+	rx := merged.Subscription.RUExit
+	if !strings.Contains(rx.URI, "443,20000-50000") {
+		t.Fatalf("роутерный uri затёрт частичной декларацией: %q", rx.URI)
+	}
+	if rx.AccountRef != "sub:60147712cdea" {
+		t.Fatalf("account_ref не сохранён: %q", rx.AccountRef)
+	}
+	if !rx.Enabled {
+		t.Fatal("локальный enabled потерян")
+	}
+	if len(rx.ExitDevices) != 1 || rx.ExitDevices[0] != "abyss" {
+		t.Fatalf("локальный exit_devices потерян: %v", rx.ExitDevices)
+	}
+}
+
+// Полная локальная декларация (со своим uri) не читает роутерный yaml:
+// merge не нужен, ssh-чтение не тратится.
+func TestConfigAndCerts_DeclaredWithURI_NoRouterRead(t *testing.T) {
+	laptop := `host: 192.0.2.1
+server_ip: 192.0.2.10
+api:
+  ca: ` + trTempCA(t) + `
+subscription:
+  ru_exit:
+    enabled: true
+    uri: hysteria2://local:not-a-secret@laptop.example:443/
+`
+	r, tr := deployRunner(t, laptop)
+	captureStdout(t, func() { r.ConfigAndCerts(r.c) })
+	for _, s := range tr.scripts {
+		if strings.Contains(s, "cat /opt/etc/kgate/kgate.yaml") {
+			t.Fatal("роутерный yaml прочитан при полной локальной декларации — merge не нужен")
+		}
+	}
+}
+
+// managed-набор passthrough стадии Files(): ЭФФЕКТИВНАЯ декларация ru_exit —
+// локальная ИЛИ роутерная. Laptop без uri (поле 23.12) не делает ru-exit
+// операторским: после ротации кредов деплой не должен падать fail-loud
+// «расхождение версий» (класс самострела f1e759e8).
+func TestManagedRenderTags_EffectiveDeclaration(t *testing.T) {
+	// локального uri нет, роутерный yaml несёт учётку → managed
+	laptop := "host: 192.0.2.1\nserver_ip: 192.0.2.10\napi:\n  ca: PLACEHOLDER\n"
+	r, _ := deployRunner(t, strings.Replace(laptop, "PLACEHOLDER", trTempCA(t), 1))
+	if m := r.managedRenderTags(); !m[subscribe.RuntimeTagRUExit] {
+		t.Fatal("роутерная декларация не сделала ru-exit managed — ротация уронит деплой")
+	}
+
+	// локальный uri есть → managed без чтения роутерного yaml
+	laptopFull := laptop + "subscription:\n  ru_exit:\n    uri: hysteria2://local:not-a-secret@laptop.example:443/\n"
+	r2, tr2 := deployRunner(t, strings.Replace(laptopFull, "PLACEHOLDER", trTempCA(t), 1))
+	if m := r2.managedRenderTags(); !m[subscribe.RuntimeTagRUExit] {
+		t.Fatal("локальная декларация не сделала ru-exit managed")
+	}
+	for _, s := range tr2.scripts {
+		if strings.Contains(s, "cat /opt/etc/kgate/kgate.yaml") {
+			t.Fatal("роутерный yaml прочитан при локальном uri — не нужен")
+		}
+	}
+
+	// роутерный yaml не прочитан → managed пуст (тег операторский, защита в силе)
+	r3, tr3 := deployRunner(t, strings.Replace(laptop, "PLACEHOLDER", trTempCA(t), 1))
+	tr3.respond = func(string) (string, error) { return "", os.ErrNotExist }
+	if m := r3.managedRenderTags(); len(m) != 0 {
+		t.Fatalf("без декларации managed должен быть пуст: %v", m)
+	}
 }

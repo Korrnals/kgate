@@ -1,5 +1,78 @@
 ## [Unreleased]
 
+## [1.18.11] - 2026-12-23
+
+### Fixed
+
+- **RU-кред переживает deploy: merge сохраняет роутерную учётку при частичной
+  локальной декларации** (ru-cred-sync; поле 23.12, карточка 27fe5bdd —
+  «RU-обход то работает то нет»). Ноутбучный yaml с `subscription.ru_exit`
+  без `uri` (например только `enabled`+`exit_devices`) считался полной
+  декларацией и перетирал роутерный `uri` пустым: `augmentRUExitOutbound`
+  (ru_failover.go:584) становился no-op, RU-выход умирал после каждого
+  deploy до повторного `ru on --from`. Фикс — три точки:
+  (1) `MergeRUExitFrom` (config.go:216) сохраняет роутерные `uri`/`account_ref`,
+  когда локальный блок их не несёт (локальный `uri` — осознанная замена,
+  побеждает); wholesale-ветка дополнительно спасает локальный `exit_devices`,
+  который не учитывался в `RUExitDeclared`;
+  (2) deploy config-стадия (deploy.go:528) мерджит и при частичной
+  декларации, с честной строкой о сохранении учёта;
+  (3) managed-набор passthrough стадии Files() (`managedRenderTags`,
+  deploy.go:582) считает ru-exit kgate-рендером по ЭФФЕКТИВНОЙ декларации
+  (локальной или роутерной): laptop без uri больше не делает ru-exit
+  «операторским» — ротация кредов не роняет деплой fail-loud «расхождение
+  версий» (класс самострела f1e759e8). Плюс атомарность `ru on/off/node`:
+  персистентность yaml ДО обновления памяти демона (ru_bind.go:560) — отказ
+  записи не оставляет поколение в памяти/живом конфиге, которого нет на
+  диске. Контракт источника истины задокументирован в
+  examples/kgate.yaml.example: кред живёт только в роутерном yaml, ноутбук
+  несёт режим/opt-in. Тесты: field-repro deploy-merge через model.Load
+  (roundtrip, класс ef28ffc7), preserve-контракты merge, managed-набор из
+  роутерной декларации, отказ персистентности не меняет память.
+- **Гонка health-гейта `subscribe update` — ложный FAIL больше не откатывает
+  рабочее поколение** (board 7219a991, инцидент 23.12): post-swap гейт
+  (internal/deploy/healthgate.go:192) начинал egress-пробы сразу после
+  консультативного waitUp, без окна бута демона: после swap+рестарта S99
+  data-plane поднимается до ~60с (AutoupDelay 25s + tick-отложенный спавн
+  движка), а waitUp ловил stale ndm «state: up» (down-верб S99 stop
+  best-effort, на wedged ndm-core не доезжает) → окно 4×5s истекало ДО
+  подъёма → EOF×4 → ложный FAIL → авто-откат на РАБОЧИЙ конфиг. Фикс
+  (L4-паттерн waitDaemonBoot, уже живший в deploy-автогейте): (0) окно бута
+  API демона перед консультацией (недоступность API вердиктом не является —
+  решают пробы); (б) boot-tolerant окно проб subGateProbeAttempts=12
+  (internal/deploy/healthgate.go:65) ≈ 55-60с покрывает штатный бут, 2
+  зелёных подряд по-прежнему обязательны; (в) pre-swap baseline-проба
+  (internal/deploy/healthgate.go:139) = матрица было/стало протокола
+  8d94ea2a (зеркало subscribeObserveTick демона): green→red = регрессия →
+  откат, red→red (кейс ротации: старый конверт и есть причина) → новый
+  конфиг ОСТАВЛЕН громко, откат вернул бы причину. Сеам daemonUp
+  (client.PingDaemon) подан в CLI-замыкании main.go.
+- **autoup: off-клик владельца в окне ожидания/ретрая больше не затирается**
+  (P2 follow-up приёмки L4, чекпойнт 42f51a52): bootAutoup
+  (internal/daemon/daemon.go:1569) перепроверяет intent=down ПОСЛЕ waitPort
+  (до 60с) и МЕЖДУ попытками bounded-retry — подъём отменяется/прерывается
+  громко, intent владельца уважается (прежде writeIntent(up) затирал
+  off-клик, принятый в окне).
+- **fetch подписки: cache-busting против «лотереи фронтов»** (полуротация
+  23.12, протокол 8d94ea2a): фетч шлёт Cache-Control/Pragma: no-cache
+  (internal/subscribe/subscribe.go:1284) — CDN-edge обязан ревалидировать
+  конверт у origin, а не отдавать закэшированное старое поколение кред.
+  Конвергенция выдачи ДО отзыва старых кред — серверный гейт ротации
+  (hysteria-сторона); клиент не усугубляет полуротацию своим кэшем.
+
+- **Статус больше не врёт: relay-liveness по отслеживаемому состоянию,
+  Proxy0/Stack/Debug из одного рендера** (status-coherence; поле 23.12,
+  семья b83f0d40 — «relay: DEAD при живом листенере», разрыв тройки
+  Proxy0/Stack/Debug внутри одного ответа). `relayAlive` (relay.go:142)
+  читает отслеживаемый канал смерти слушателя под relayMu вместо свежего
+  TCP-dial: прежний dial под load/EMFILE падал к живому листенеру →
+  ложный DEAD, мигающий между вызовами; never-started = DEAD (байт-совместимо
+  с прежним dial к пустому порту). status() (daemon.go:1714) выводит
+  Proxy0/Stack/Debug из ОДНОГО рендера `show interface Proxy0` — когерентная
+  тройка + 1 ndm-вызов вместо 3 (прежние 3 могли разойтись внутри ответа
+  при breaker_cutoff посреди status). Тесты: TestRelayAlive_TrackedLiveness,
+  TestStatus_Proxy0SingleRender; daemon -race зелёный.
+
 ## [1.18.10] - 2026-12-23
 
 ### Fixed
@@ -2871,7 +2944,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.10...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.11...HEAD
+[1.18.11]: https://github.com/Korrnals/kgate/compare/v1.18.10...v1.18.11
 [1.18.10]: https://github.com/Korrnals/kgate/compare/v1.18.9...v1.18.10
 [1.18.9]: https://github.com/Korrnals/kgate/compare/v1.18.8...v1.18.9
 [1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8

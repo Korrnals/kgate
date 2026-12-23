@@ -552,11 +552,16 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 		http.Error(w, "RU-поверхности рендера нет (tun-секция пуста) — включение не подтверждено", http.StatusBadRequest)
 		return
 	}
-	d.storeRUState(st)
+	// Персистентность ДО памяти (ru-cred-sync, поле 23.12): при отказе записи
+	// yaml память не должна расходиться с диском — иначе следующий тик
+	// отрендерит в живой конфиг поколение, которого нет ни в одном
+	// персистентном хранилище (рестарт потеряет кред). Отказ записи = честный
+	// 500 без изменения состояния демона.
 	if err := d.persistRU(st); err != nil {
 		http.Error(w, "не записал локальный yaml", http.StatusInternalServerError)
 		return
 	}
+	d.storeRUState(st)
 	logger("RU-EXIT: режим " + res.Mode + " узел " + res.Node + " учётка " + res.Account)
 	if len(d.cfg.Tun.Segments) > 0 {
 		d.ruRerender(logger)
