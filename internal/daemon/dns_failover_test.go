@@ -28,7 +28,9 @@ func TestDNSFailover_HysteresisAndLoudLines(t *testing.T) {
 	if !m.onState() {
 		t.Fatal("3 подряд неудачи не подняли фейловер")
 	}
-	const wantOn = "DNS-FAILOVER: туннель мёртв (3 пробы) — LAN-резолв переведён на direct upstream (1.1.1.1:53, минуя туннель)"
+	// P1 266d48e7: синтетика фейловера — DoT direct:853 (прямой UDP:53 в поле
+	// деградирован рандом-дропами провайдера — прежняя форма была мёртвой ногой)
+	const wantOn = "DNS-FAILOVER: туннель мёртв (3 пробы) — LAN-резолв переведён на direct upstream (dot 1.1.1.1:853, минуя туннель)"
 	if logs.count(wantOn) != 1 {
 		t.Fatalf("громкая строка ON не найдена; логи: %v", logs.lines)
 	}

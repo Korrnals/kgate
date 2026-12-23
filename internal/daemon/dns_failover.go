@@ -14,9 +14,10 @@ package daemon
 // пины, SNI) сохраняются со всеми полями — контракт «не терять поля
 // владельца» выше literal 1.1.1.1 (TL-решение, волна GO-с-оговорками).
 // Detour-апстримы из блока убираются: запросы в мёртвый туннель вешают
-// LAN. Синтетический legacy-direct (plain udp 1.1.1.1:53) добавляется
-// ТОЛЬКО если direct-апстримов в декларации нет. При оживлении туннеля
-// dns-блок возвращается к декларации целиком («DNS не дублируется»).
+// LAN. Синтетическое direct-плечо (DoT 1.1.1.1:853, model.DNSFallbackDotDirectLeg)
+// добавляется ТОЛЬКО если direct-апстримов в эффективном множестве (декларация
+// + ноги dns.fallback) нет. При оживлении туннеля dns-блок возвращается к
+// декларации целиком («DNS не дублируется»).
 //
 // ПРОБА: clash delay живого route.final (туннельный outbound движка),
 // timeout 3s, интервал 5s, ноль ndmc. ГИСТЕРЕЗИС по образцу RU-FAILOVER:
@@ -30,10 +31,10 @@ package daemon
 //
 // ГРОМКИЕ СТРОКИ:
 //
-//	DNS-FAILOVER: туннель мёртв (3 пробы) — LAN-резолв переведён на direct upstream (1.1.1.1:53, минуя туннель)
+//	DNS-FAILOVER: туннель мёртв (3 пробы) — LAN-резолв переведён на direct upstream (dot 1.1.1.1:853, минуя туннель)
 //	DNS-FAILOVER: туннель восстановлен (10 проб) — возврат на декларированные upstreams
 //
-// STATUS: при ON поле dns статуса = «failover (direct 1.1.1.1:53)» —
+// STATUS: при ON поле dns статуса = «failover (direct dot 1.1.1.1:853)» —
 // «dns: dead» уходит (показания монитора dns-health относятся к декларации
 // на мёртвом транспорте и вводили бы в заблуждение).
 
@@ -51,15 +52,18 @@ import (
 
 // dnsFOFailThreshold / dnsFOOkThreshold — пороги гистерезиса (по образцу
 // RU-FAILOVER 3/10); dnsFOProbeInterval — период пробы; dnsFOProbeTimeout —
-// таймаут одной delay-пробы.
+// таймаут одной delay-пробы. Синтетическое плечо — DoT 1.1.1.1:853 direct
+// (P1 266d48e7, проба 23.12: прямой DoT:853 жив в поле, прямой UDP:53
+// провайдер деградирует рандом-дропами — прежняя синтетика udp 1.1.1.1:53
+// была мёртвой ногой ровно в том сценарии, ради которого фейловер exists).
 const (
 	dnsFOFailThreshold  = 3
 	dnsFOOkThreshold    = 10
 	dnsFOProbeInterval  = 5 * time.Second
 	dnsFOProbeTimeout   = 3 * time.Second
 	dnsFOFallbackServer = "1.1.1.1"
-	dnsFOFallbackPort   = 53
-	dnsFOStatusField    = "failover (direct 1.1.1.1:53)"
+	dnsFOFallbackPort   = 853
+	dnsFOStatusField    = "failover (direct dot 1.1.1.1:853)"
 )
 
 // dnsFailoverMonitor — пробник транспорта + счётчики гистерезиса + триггер
@@ -67,7 +71,7 @@ const (
 // без mu, запись под mu; читатели — onState). Паттерн ruFailoverMonitor.
 type dnsFailoverMonitor struct {
 	mu       sync.Mutex
-	on       bool // DNS-FAILOVER: false = декларация, true = direct 1.1.1.1:53
+	on       bool // DNS-FAILOVER: false = декларация, true = direct dot 1.1.1.1:853
 	fails    int  // подряд неудач (плечо OFF→ON)
 	oks      int  // подряд успехов (плечо ON→OFF)
 	stopCh   chan struct{}
@@ -130,7 +134,7 @@ func (m *dnsFailoverMonitor) probeRound() {
 	}
 	if m.logger != nil {
 		if m.onState() {
-			m.logger(fmt.Sprintf("DNS-FAILOVER: туннель мёртв (%d пробы) — LAN-резолв переведён на direct upstream (%s:%d, минуя туннель)", dnsFOFailThreshold, dnsFOFallbackServer, dnsFOFallbackPort))
+			m.logger(fmt.Sprintf("DNS-FAILOVER: туннель мёртв (%d пробы) — LAN-резолв переведён на direct upstream (dot %s:%d, минуя туннель)", dnsFOFailThreshold, dnsFOFallbackServer, dnsFOFallbackPort))
 		} else {
 			m.logger(fmt.Sprintf("DNS-FAILOVER: туннель восстановлен (%d проб) — возврат на декларированные upstreams", dnsFOOkThreshold))
 		}
@@ -180,7 +184,7 @@ func (d *Daemon) dnsFailoverStart(logger func(string)) {
 	m.rerender = func() { d.ruRerender(logger) } // тот же fail-closed reconciler под tickMu
 	d.dnsFO = m
 	go m.run()
-	logger(fmt.Sprintf("dns-failover: монитор стартовал (проба туннеля clash delay route.final, timeout %v, интервал %v; пороги: %d подряд неудач → failover на direct %s:%d, %d подряд успехов → возврат на декларацию; состояние re-деривится пробами — без файла)",
+	logger(fmt.Sprintf("dns-failover: монитор стартовал (проба туннеля clash delay route.final, timeout %v, интервал %v; пороги: %d подряд неудач → failover на direct dot %s:%d, %d подряд успехов → возврат на декларацию; состояние re-деривится пробами — без файла)",
 		dnsFOProbeTimeout, dnsFOProbeInterval, dnsFOFailThreshold, dnsFOFallbackServer, dnsFOFallbackPort, dnsFOOkThreshold))
 }
 
@@ -236,15 +240,23 @@ func (d *Daemon) prodDNSFailoverProbe() bool {
 }
 
 // dnsUpsForFailover — рендер dns-блока с учётом фейловера: ON → direct-
-// апстримы декларации владельца целиком (со всеми полями — SPKI/SNI/порт;
-// TL-решение: кастомные не режутся), синтетический legacy-direct только
-// если direct-апстримов нет; OFF → декларация как прежде.
+// апстримы ЭФФЕКТИВНОГО множества (декларация + ноги dns.fallback; ноги
+// dot_direct переживают смерть туннеля по построению, doh_tunnel уходит —
+// detour) целиком (со всеми полями — SPKI/SNI/порт; TL-решение: кастомные
+// не режутся), синтетическое dot-плечо только если direct-апстримов нет;
+// OFF → декларация как прежде.
 func (d *Daemon) dnsUpsForFailover() []model.DNSUpstream {
 	if !d.dnsFO.onState() {
 		return d.healthyDNSUpstreams()
 	}
+	ups := d.cfg.DNS.Upstreams
+	if d.dnsH != nil {
+		// эффективное множество монитора (декларация + ноги, poison-гвард):
+		// флаг dot_direct даёт живое direct-плечо и без записи в декларации
+		ups = d.dnsH.ups
+	}
 	var keep []model.DNSUpstream
-	for _, u := range d.cfg.DNS.Upstreams {
+	for _, u := range ups {
 		if u.Detour != model.DNSDetourTunnel {
 			keep = append(keep, u) // direct: туннель не участвует — переживает смерть
 		}
@@ -252,7 +264,7 @@ func (d *Daemon) dnsUpsForFailover() []model.DNSUpstream {
 	if len(keep) > 0 {
 		return keep
 	}
-	return []model.DNSUpstream{{Server: dnsFOFallbackServer, Proto: model.DNSProtoUDP, Port: dnsFOFallbackPort}}
+	return []model.DNSUpstream{model.DNSFallbackDotDirectLeg()}
 }
 
 // dnsFOStatusActive — фейловер активен (поле dns статуса).

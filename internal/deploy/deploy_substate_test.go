@@ -386,7 +386,10 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 	}
 	src := string(dh)
 	iMonitor := strings.Index(src, "func newDNSHealthMonitor(")
-	iCall := strings.Index(src, "poisonFreeUpstreams(cfg.DNS.Upstreams")
+	// P1 266d48e7 (v1.18.9): аргумент гварда сменил форму — гвард ходит по
+	// ЭФФЕКТИВНОМУ множеству (декларация + ноги dns.fallback), структурный
+	// инвариант пина прежний: единственный вызов внутри конструктора монитора
+	iCall := strings.Index(src, "poisonFreeUpstreams(cfg.DNS.EffectiveUpstreams")
 	// окно конструктора: от декларации до следующей top-level "\nfunc " —
 	// прежняя позиционная нога (iCall ниже декларации) пропускала вызов,
 	// переехавший в ЛЮБУЮ функцию ниже по файлу; пин теперь scoped телом
