@@ -26,6 +26,10 @@ daemon:                  # секция для `kgate serve` (на роутер�
   api_listen: ":9443"            # mTLS API (клиентские серты обязательны)
   web_root: /opt/etc/kgate       # ca.crt/server.crt/server.key демона
   log: /opt/var/log/kgate.log
+  # bounded-ротация собственных логов (v1.19.0): порог log_max_mb (дефолт 50,
+  # <0 = выкл) действует на log И singbox_log — хвост 10MB в цепь .1/.2,
+  # текущий файл до нуля (legacy *.old руками на поле продукт не трогает):
+  # log_max_mb: 50
   # таймзона логов демона (без неё Keenetic пишет UTC — /etc/localtime нет):
   # log_tz: MSK-3
 

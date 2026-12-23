@@ -15,8 +15,35 @@
 | **Entware (opkg) в `/opt`** (только Keenetic) | стек живёт в Entware: бинари, init-скрипт, зависимости (`iptables`, `openssh-server`); на OpenWrt стек живёт в `/usr/bin` + `/etc/kgate` | `[ -d /opt/etc/init.d ] && echo OK` |
 | **route-engine — без `/opt/sbin/ip`** (kgate-017, поле 16.12) | Entware busybox ip НЕ поддерживает table-семантику вовсе: `ip rule add … lookup 5401` → invalid argument '5401' to 'table ID'; `ip route add … table 5401` / ip6 / unreachable — то же; iproute2 в фиде нет (Unknown package). При этом rule `lookup main` применялся, и ndm-таблицы kernel-side живы (16387; 4096/4098/4100 с fwmark 0xffffaaa/0xffffaab/0xffffaac). Поэтому транспорт route-engine и rollback-очистка маршрутов — **github.com/vishvananda/netlink** напрямую (pure Go, CGO_ENABLED=0, таблицы числами — rt_tables не нужен; один нативный путь на arm64 и mipsle). Легаси sh-путь ip-вербов — только лаба: `KGATE_DAEMON_TRANSPORT=sh` + `KGATE_DAEMON_IP_BIN` | `kgate routes rollback` на роутере (netlink-очистка маршрутов без ip-бинаря); live-проба netlink-транспорта: `sudo KGATE_NETLINK_LIVE=1 go test ./internal/daemon/ -run Live -v` |
 | Свободное место **≥ 120 МБ** | распакованный стек ~50–85 МБ (`kgate` ~10 МБ + `sing-box` ~31 МБ + rulesets + CA-пул); рекомендуемый носитель — USB; на OpenWrt — место на overlay (`/usr`, `/etc`), extroot/USB опционально | `df -h /opt` (Keenetic) / `df -h /` (OpenWrt) |
+| RAM **1 ГБ-класс** (production: Netcraze Ultra; меньше — вне проверенного профиля) | kgate и sing-box — два Go-процесса на ndm-коробке; мягкий лимит кучи — `limits.memory_mb` (v1.18.8, дефолт 0 = выключено), сайзинг — формула ниже; собственные логи капаются ротацией `.1/.2` (v1.19.0, потолок ~70 МБ на sink при дефолте) | `free` / `kgate status` (`memory_limit`, `mem`, `heap_mb`) |
 
 Подготовка роутера пошагово — [preparation.md](preparation.md).
+
+### 💾 Память — сайзинг `limits.memory_mb` (батч v1.19.0, архком 23.12)
+
+Кнопка ставит мягкий лимит Go-кучи **на процесс** — демону kgate и sing-box
+одинаково, значит суммарный потолок куч стека ≈ 2×`memory_mb` плюс системный
+оверхед. Правило для 1ГБ-коробки:
+
+```
+memory_mb ≤ (MemAvailable_idle − stubby_RSS − headroom) / 2
+```
+
+- `MemAvailable_idle` — свобода со `free` при незагруженном стеке;
+- `stubby_RSS` — вычет резолверов ndm-side (`40500/40501`, **вне кода kgate**):
+  по замеру поля 23.12 на Ultra это **6 экземпляров суммарным RSS ≈ 36 МБ**,
+  а не «×2» по паре портов — количество считаю по `ps`, порты не источник;
+- `headroom` — резерв ядра/ndm/conntrack/zram (на 1ГБ-классе ≥ 100 МБ);
+- делитель 2 — лимит применяется каждой кухне отдельно.
+
+**Значение для Ultra — `memory_mb: 256`**, полевое (обе стороны стека живут
+на нём с v1.18.8; замеры 23.12: kgate RSS ~20 МБ, MemAvailable в работе
+~536 МБ, лимит-связанных GC-эпизодов нет). Дефолт `0` = выключено — не
+трогай без нужды (обратимость легаси-конфигов). Лимит **ниже живой кучи**
+защиты не даёт — он создаёт GC-thrash (zram-шторм), и продукт это сам
+замечает: HeapInuse больше 90 % лимита → `WARN` log-once в лог и
+`mem: pressure` в `kgate status` (anti-thrash guard v1.19.0). Подробности и
+границы — [operations.md](operations.md), раздел Capacity.
 
 ## 💻 Ноутбук оператора (CLI)
 
