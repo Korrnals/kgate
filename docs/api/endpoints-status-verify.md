@@ -51,13 +51,14 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "tun": "absent",
   "kill_switch": "strict",
   "dns": "healthy",
-  "failover": "off"
+  "failover": "off",
+  "relay_stats": {"active": 0, "close_idle": 0, "close_eof": 12, "close_reset": 1}
 }
 ```
 
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
-(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`) добавлены В КОНЕЦ — клиенты,
-читающие JSON как есть, остаются совместимы.
+(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`, …, `relay_stats`) добавлены
+В КОНЕЦ — клиенты, читающие JSON как есть, остаются совместимы.
 
 | Поле | Значение |
 |---|---|
@@ -76,6 +77,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
 | `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
 | `failover` | состояние фейловера hy2-входа (`tun.entry_failover`, тикет 4697e8f6): `off` — список `tun.entry_failover` пуст, фича выключена \| `hy2-out` — канонический тег на месте, проблем нет \| `remap: <тег>` — канонический outbound переименован merge-ом подписки, фейловер громко работает по фактическому тегу \| `blocked: <причина>` — фейловер громко остановлен (ноль или несколько кандидатов с `server`, живой конфиг нечитаем) \| `off: single` — в декларации `tun.entry_failover` единственный вход, переключаться не на что — честное off с причиной |
+| `relay_stats` | блок relay-TCP (v1.19.0, архком 23.12 п.1): `active` — живые pipe-сессии релея сейчас; `close_idle` — закрыто по смерти транспортного keepalive (half-open без FIN, ka-dead); `close_eof` — закрыто после чистого FIN/EOF (норма); `close_reset` — закрыто ошибкой (RST/EPIPE/прочее). Счётчики — за жизнь демона (сброс на рестарте); панельный payload поля не несёт |
 
 ### 🚫 Ошибки
 

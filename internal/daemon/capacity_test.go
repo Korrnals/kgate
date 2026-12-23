@@ -183,8 +183,10 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 	if st := d.status(); st.MemoryLimit != "256MiB" {
 		t.Fatalf("limits.memory_mb=256: memory_limit = %q, want 256MiB", st.MemoryLimit)
 	}
-	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n)
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB"}`+"\n") {
-		t.Fatal("memory_limit обязан замыкать Status-JSON (новые поля — только в конец)")
+	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n).
+	// Хвост сдвинулся в v1.19.0 (relay-ka п.1): за memory_limit аппендится
+	// relay_stats — правило «новые поля только в конец» сохранено байтово.
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0}}`+"\n") {
+		t.Fatal("хвост Status-JSON: memory_limit затем relay_stats (новые поля — только в конец)")
 	}
 }
