@@ -73,9 +73,6 @@ var changelogCitePin = map[string]map[int]string{
 		51:  "func (r *Runner) RideThroughOpen()",  // окно ride-through (нога B)
 		118: "func (r *Runner) RideThroughClose()", // закрытие окна (нога B)
 	},
-	"routes_exit.go": {
-		76: "func resolveExitDeviceHosts(", // kernel exit-rules (нога C)
-	},
 	"configgen.go": {
 		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (нога C, пре-пас)
 	},
@@ -146,6 +143,10 @@ var changelogHistoricalCites = map[string]string{
 	"configgen.go:669": "цитата цикла v1.18.8 (frozen в [1.18.8]; гео-ветка списочного)",
 	"tun_apply.go:100": "цитата цикла v1.18.8 (frozen в [1.18.8]; applyRUDirect в on-ветке)",
 	"configgen.go:777": "цитата цикла v1.18.8 (frozen в [1.18.8]; ruExitOn, строку сместил src-fix ноги C -> 781)",
+	// ---- цикл v1.18.9: заморожены в [1.18.9]; resolveExitDeviceHosts
+	// routes_exit.go:76 сместился на :86 (нога L2 v1.18.10 добавила абзац
+	// «третья поверхность единого резолва» в шапку routes_exit.go) ----
+	"routes_exit.go:76": "цитата цикла v1.18.9 (frozen в [1.18.9]; func resolveExitDeviceHosts, строку сместил no-masq L2 header -> 86)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {

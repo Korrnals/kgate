@@ -196,6 +196,16 @@ type Daemon struct {
 	// (dns_blocklist.go); в памяти, без файла. nil = тик ещё не был —
 	// ленивая инициализация в dnsBlocklistTick.
 	dnsBL *dnsBLState
+	// exitNatArmed — цепочка KGEXITNAT (no-masquerade исключение LAN-src
+	// exit-устройств на utkg, exit_nat.go, v1.18.10) вооружена тиком: при
+	// опустошении exit_devices/off её надо снять (даже если ndm затёр правила —
+	// снятие идемпотентно). exitNatGhostChecked — одноразовая проба призрака
+	// на жизнь процесса: цепочка переживает kill -9 в iptables, in-memory флаг
+	// — нет (симметрия downgradeKillChains); взводится после любого
+	// собственного верба (вооружение/верифицированное снятие), дальше пустой
+	// список = ноль вербов. Оба поля пишет ТОЛЬКО тиковая горутина (tickMu).
+	exitNatArmed        bool
+	exitNatGhostChecked bool
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
