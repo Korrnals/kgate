@@ -128,13 +128,29 @@ func (d *Daemon) relaySampled() bool {
 	return d.relayLogSeq.Add(1)%uint64(every) == 1
 }
 
+// relayAlive — liveness релея для status() по ОТСЛЕЖИВАЕМОМУ состоянию
+// слушателя, а не свежим TCP-dial'ом (семья b83f0d40, поле 23.12: «relay:
+// DEAD при живом листенере»). прежний dial в момент status под load/EMFILE
+// падал к ЖИВОМУ слушателю (fd-пол, accept-бэклог) → ложный DEAD, мигающий
+// между вызовами. Авторитетный сигнал смерти — relayDead-канал: accept-
+// горутина закрывает его ровно один раз при выходе (relayAcceptLoop),
+// relayHealthTick переподнимает слушатель и взводит новый канал. Чтение под
+// relayMu (писатель — relayStart/relayHealthTick); критическая секция коротка,
+// tickMu не берётся — status() остаётся не-мутирующим и без tickMu (волна 4
+// P3). relayDead==nil = слушатель не поднимался вовсе (конфиг без релея /
+// старт-бинд отклонён) — честно DEAD, как и прежний dial к пустому порту.
 func (d *Daemon) relayAlive() bool {
-	c, err := net.DialTimeout("tcp", d.cfg.Daemon.RelayListen, time.Second)
-	if err != nil {
+	d.relayMu.Lock()
+	defer d.relayMu.Unlock()
+	if d.relayDead == nil {
 		return false
 	}
-	c.Close()
-	return true
+	select {
+	case <-d.relayDead: // accept-горутина вышла — слушатель мёртв
+		return false
+	default:
+		return true
+	}
 }
 
 // relayLoopbackAddr валидирует listen-адрес релея: только loopback

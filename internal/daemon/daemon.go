@@ -1691,7 +1691,20 @@ func (d *Daemon) status() Status {
 	dns := d.shp(`echo "dns rules: $(/opt/sbin/iptables -t nat -L SBREDIRECT -n 2>/dev/null | grep -c "dpt:53")"`)
 	fd := d.shp(`grep "open files" /proc/$(pidof sing-box)/limits`)
 	up := d.shp(`cat /proc/uptime`)
-	debugRaw := truncateRender(strings.TrimSpace(d.ndm("show interface Proxy0")), 200)
+	// Proxy0/Stack/Debug — из ОДНОГО рендера show interface Proxy0 (семья
+	// b83f0d40: прежние 3 независимых ndm-вызова «show interface Proxy0»
+	// жгли общий per-tick бюджет ndm_budget.go и могли разойтись ВНУТРИ одного
+	// ответа — breaker_cutoff посреди status давал Proxy0=up при Stack=fallback.
+	// Один рендер = когерентная тройка + 1 вызов вместо 3).
+	proxyRender := d.ndm("show interface Proxy0")
+	proxyStateStr := "state: unknown"
+	for _, l := range strings.Split(proxyRender, "\n") {
+		if strings.Contains(l, "state:") {
+			proxyStateStr = strings.TrimSpace(l)
+			break
+		}
+	}
+	debugRaw := truncateRender(strings.TrimSpace(proxyRender), 200)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
 		aaaaMode = "deny (filter " + boolStr(d.dnsFilterLoad().alive()) + ")"
@@ -1722,8 +1735,8 @@ func (d *Daemon) status() Status {
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
 		Relay:       boolStr(d.relayAlive()),
 		FDLimit:     strings.TrimSpace(fd),
-		Proxy0:      d.proxyState(),
-		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[d.proxyUnavailable()],
+		Proxy0:      proxyStateStr,
+		Stack:       map[bool]string{true: "fallback", false: "proxy0"}[proxyStateStr == "state: unknown"],
 		Pins:        strings.TrimSpace(pin),
 		DNSRules:    strings.TrimSpace(dns),
 		AAAA:        aaaaMode,
