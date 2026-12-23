@@ -317,10 +317,7 @@ func TestRollbackScript_GenerationFailsOnUnreadableConfig(t *testing.T) {
 // draw+check+insert под одним pendMu hold; прежняя пара nextTID+insert могла
 // выдать один tid дважды с потерей канала).
 func TestRegisterTID_ConcurrentDistinct(t *testing.T) {
-	f, err := startDNSFilter("127.0.0.1:0", "127.0.0.1:1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", "127.0.0.1:1")
 	defer f.stop()
 	const n = 200
 	var mu sync.Mutex
@@ -360,10 +357,7 @@ func TestRegisterTID_ConcurrentDistinct(t *testing.T) {
 // (каждый клиент получил ответ СО СВОИМ id; потеря = таймаут чтения).
 func TestFilterUDP_Stress200NoLostExchange(t *testing.T) {
 	up := fakeUpstream(t)
-	f, err := startDNSFilter("127.0.0.1:0", up)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up)
 	defer f.stop()
 	const n = 200
 	var wg sync.WaitGroup
