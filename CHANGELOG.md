@@ -58,6 +58,19 @@
   Конвергенция выдачи ДО отзыва старых кред — серверный гейт ротации
   (hysteria-сторона); клиент не усугубляет полуротацию своим кэшем.
 
+- **Статус больше не врёт: relay-liveness по отслеживаемому состоянию,
+  Proxy0/Stack/Debug из одного рендера** (status-coherence; поле 23.12,
+  семья b83f0d40 — «relay: DEAD при живом листенере», разрыв тройки
+  Proxy0/Stack/Debug внутри одного ответа). `relayAlive` (relay.go:142)
+  читает отслеживаемый канал смерти слушателя под relayMu вместо свежего
+  TCP-dial: прежний dial под load/EMFILE падал к живому листенеру →
+  ложный DEAD, мигающий между вызовами; never-started = DEAD (байт-совместимо
+  с прежним dial к пустому порту). status() (daemon.go:1714) выводит
+  Proxy0/Stack/Debug из ОДНОГО рендера `show interface Proxy0` — когерентная
+  тройка + 1 ndm-вызов вместо 3 (прежние 3 могли разойтись внутри ответа
+  при breaker_cutoff посреди status). Тесты: TestRelayAlive_TrackedLiveness,
+  TestStatus_Proxy0SingleRender; daemon -race зелёный.
+
 ## [1.18.10] - 2026-12-23
 
 ### Fixed

@@ -73,7 +73,11 @@ var changelogCitePin = map[string]map[int]string{
 		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
 	},
 	"daemon.go": {
-		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками
+		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками (B)
+		1714: `proxyRender := d.ndm("show interface Proxy0")`,    // один рендер Proxy0/Stack/Debug (C)
+	},
+	"relay.go": {
+		142: "func (d *Daemon) relayAlive() bool {", // tracked-liveness под relayMu (C)
 	},
 	"subscribe.go": {
 		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
