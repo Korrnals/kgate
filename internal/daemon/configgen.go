@@ -774,55 +774,12 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 	// (решение владельца, инцидент 2e7193f4). Список не пуст, а режим off —
 	// резолв и warns идут как есть (гигиена декларации), маркер RUExit
 	// гранулы не получает: off = правил нет независимо от списка.
+	// v1.18.9 (src-fix, routes_exit.go): пре-пас вынесен в
+	// resolveExitDeviceHosts — ЕДИНЫЙ источник с kernel exit-правилами
+	// route-engine: условие армирования ip-rule = условие рендера
+	// /32-гранулы, путь и рендер согласованы по построению.
 	ruExitOn := d.cfg.Subscription.RUExit.Enabled
-	type exitDevice struct {
-		name string // имя из декларации — токен владельца для громких строк
-		host policy.Host
-	}
-	var exitResolved []exitDevice // порядок декларации (детерминизм warns)
-	exitMAC := map[string]bool{}  // MAC → в списке (первая запись решает)
-	for _, devName := range d.cfg.Subscription.RUExit.ExitDevices {
-		h := hostByName(tbl, devName)
-		if h == nil || h.IP == "" || net.ParseIP(h.IP) == nil {
-			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" не резолвится в host-таблицу/IP — ru-exit-гранула не рендерится (offline/аренда ушла/опечатка; громкая строка вместо молчаливого пропуска)")
-			continue
-		}
-		pol := exitDevicePolicy(d.cfg.Policies, h.MAC, h.Segment)
-		if pol != policy.PolicyVPN {
-			shown := pol
-			if shown == "" {
-				shown = "не задана"
-			}
-			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" — политика "+strconv.Quote(shown)+", ru-exit рендерится только для VPN-устройств (громкая строка вместо молчаливого пропуска)")
-			continue
-		}
-		inTun := false
-		for _, sn := range d.cfg.Tun.Segments {
-			if sn == h.Segment {
-				inTun = true
-				break
-			}
-		}
-		if !inTun {
-			// host живёт в сегменте вне tun.segments: гранулы не будет НИГДЕ
-			// (сегмент не маршрутизируется туннелем) — opt-in остался бы
-			// неприменённым молча
-			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" живёт в сегменте "+strconv.Quote(h.Segment)+" вне tun.segments — ru-exit-гранулы не будет")
-			continue
-		}
-		// effective-оси без гео-ветки (оверарайды владельца): opt-in
-		// неприменим по форме гранулы — громко, не молча
-		if sp := d.cfg.Policies.EffectiveSplit(h.MAC, h.Segment); sp == model.SplitOff {
-			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+": ось split=off — гео-ветки у /32-гранулы нет, ru-exit для устройства не рендерится")
-		} else if ru := d.cfg.Policies.EffectiveRU(h.MAC, h.Segment); ru == model.RUTunnel {
-			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+": ось ru=tunnel — RU-класс идёт в туннель по оверрайду владельца, ru-exit для устройства не рендерится")
-		}
-		if exitMAC[normMAC(h.MAC)] {
-			continue // два имени на один host (алиасы ndm) — первая запись решает
-		}
-		exitMAC[normMAC(h.MAC)] = true
-		exitResolved = append(exitResolved, exitDevice{name: devName, host: *h})
-	}
+	exitResolved, exitMAC, warns := resolveExitDeviceHosts(d.cfg, tbl)
 	for _, name := range d.cfg.Tun.Segments {
 		sp, ok := d.cfg.Policies.SegmentBindings[name]
 		if !ok {
@@ -899,24 +856,24 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 		// получает нигде (громкая строка по имени — в пре-пасе).
 		if ruExitOn {
 			for _, ed := range exitResolved {
-				if ed.host.Segment != name || addedMAC[normMAC(ed.host.MAC)] {
+				if ed.Segment != name || addedMAC[normMAC(ed.MAC)] {
 					continue // другой сегмент / гранула уже собрана в цикле devices
 				}
-				if seenIP[ed.host.IP] {
+				if seenIP[ed.IP] {
 					// два MAC на один IP (первое правило приоритетно) — но
 					// молчаливый пропуск opt-in запрещён: громкая строка с
 					// именем (P3-3 ревью слайса), как в пре-пасе
-					warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(ed.name)+": IP "+ed.host.IP+" занят другим MAC — ru-exit-гранула пропущена")
+					warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(ed.Name)+": IP "+ed.IP+" занят другим MAC — ru-exit-гранула пропущена")
 					continue
 				}
-				seenIP[ed.host.IP] = true
-				addedMAC[normMAC(ed.host.MAC)] = true
+				seenIP[ed.IP] = true
+				addedMAC[normMAC(ed.MAC)] = true
 				s.Devices = append(s.Devices, tunDeviceInput{
-					MAC:       ed.host.MAC,
-					IP:        ed.host.IP,
-					Protocols: d.cfg.Policies.EffectiveProtocols(ed.host.MAC, name),
-					Split:     d.cfg.Policies.EffectiveSplit(ed.host.MAC, name),
-					RU:        d.cfg.Policies.EffectiveRU(ed.host.MAC, name),
+					MAC:       ed.MAC,
+					IP:        ed.IP,
+					Protocols: d.cfg.Policies.EffectiveProtocols(ed.MAC, name),
+					Split:     d.cfg.Policies.EffectiveSplit(ed.MAC, name),
+					RU:        d.cfg.Policies.EffectiveRU(ed.MAC, name),
 					RUExit:    true,
 				})
 			}

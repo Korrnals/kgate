@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -523,13 +524,23 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 		return
 	}
 	var in struct {
-		Op   string `json:"op"`
-		Node string `json:"node"`
-		URI  string `json:"uri"`
+		Op     string `json:"op"`
+		Node   string `json:"node"`
+		URI    string `json:"uri"`
+		Device string `json:"device"`
 	}
 	decErr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in)
 	if decErr != nil && decErr.Error() != "EOF" {
 		http.Error(w, "тело запроса не разбирается", http.StatusBadRequest)
+		return
+	}
+	// devices-add/remove (v1.18.9, тик 1c5b33c5): переключатель владельца
+	// «устройство через RU-узел ↔ RU напрямую» — операции списка, не режима;
+	// обрабатываются ДО Apply (тот не знает список). list едет GET'ом
+	// (exit_devices в ruPublic).
+	switch in.Op {
+	case "devices-add", "devices-remove":
+		d.handleRUDevices(w, in.Op, strings.TrimSpace(in.Device), logger)
 		return
 	}
 	st, res, err := ruexit.Apply(d.ruState(), in.Op, in.Node, in.URI, d.frontProbe)
@@ -566,6 +577,90 @@ func sanitizeRUErr(err error) string {
 		return "учётка российского выхода не разбирается"
 	}
 	return msg
+}
+
+// handleRUDevices — devices-add/devices-remove (v1.18.9, тик 1c5b33c5):
+// переключатель владельца opt-in списка exit_devices. Запись идёт в
+// SourcePath демона (ruexit.SetExitDevices — единый барьер
+// model.ValidExitDeviceNames ДО записи, roundtrip-гарантия model.Load),
+// память демона обновляется синхронно (тики читают cfg), затем немедленный
+// ререндер гранул (ruRerender под tickMu) и неблокирующий Nudge route-engine
+// (kernel exit-правила без ожидания тика). Идемпотентность: повторный add
+// присутствующего / remove отсутствующего — честный no-op без перезаписи
+// yaml (side-effecting POST обязан переживать ретрай).
+func (d *Daemon) handleRUDevices(w http.ResponseWriter, op, name string, logger func(string)) {
+	if logger == nil {
+		logger = func(string) {}
+	}
+	if name == "" {
+		http.Error(w, "device не задан — ожидается имя устройства (hostname-токен)", http.StatusBadRequest)
+		return
+	}
+	if d.cfg == nil || d.cfg.SourcePath == "" {
+		http.Error(w, "локальный yaml не задан (SourcePath пуст) — список не пишу", http.StatusInternalServerError)
+		return
+	}
+	cur := append([]string(nil), d.cfg.Subscription.RUExit.ExitDevices...)
+	found := false
+	for _, n := range cur {
+		if n == name {
+			found = true
+			break
+		}
+	}
+	var names []string
+	var note string
+	switch op {
+	case "devices-add":
+		if found {
+			d.respondRUDevices(w, "устройство "+name+" уже в списке — список не изменился")
+			return
+		}
+		names = append(cur, name)
+		note = "устройство " + name + " в списке ru-exit"
+		if !d.cfg.Subscription.RUExit.Enabled {
+			note += "; режим ru off — ru-exit-правил нет, включите kgate ru on"
+		}
+	case "devices-remove":
+		if !found {
+			d.respondRUDevices(w, "устройства "+name+" в списке нет — список не изменился")
+			return
+		}
+		for _, n := range cur {
+			if n != name {
+				names = append(names, n)
+			}
+		}
+		note = "устройство " + name + " убрано из списка — RU напрямую (правила сняты на ближайшей пересборке)"
+	default:
+		http.Error(w, "op "+op+" не поддержан (devices-add|devices-remove)", http.StatusBadRequest)
+		return
+	}
+	if err := ruexit.SetExitDevices(d.cfg.SourcePath, names); err != nil {
+		http.Error(w, "список не записан: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	d.cfg.Subscription.RUExit.ExitDevices = names
+	logger("RU-EXIT: список exit_devices (" + strings.TrimPrefix(op, "devices-") + " " + name + "): " + strconv.Itoa(len(names)) + " устройств")
+	// немедленный доезд: гранулы (рендер) + kernel exit-правила (маршрут).
+	// Порядок не важен — обе стороны от одного резолва (resolveExitDeviceHosts).
+	if len(d.cfg.Tun.Segments) > 0 {
+		d.ruRerender(logger)
+	}
+	d.routeEng.Nudge()
+	d.respondRUDevices(w, note)
+}
+
+// respondRUDevices — ответ operations списка: публичное состояние ru (режим,
+// узел, сам список) + честная пометка операции. URI/пароли не возвращаются
+// (ruPublic их не кладёт, formatRU дополнительно стирает).
+func (d *Daemon) respondRUDevices(w http.ResponseWriter, note string) {
+	_, res, _ := ruexit.Apply(d.ruState(), "status", "", "", nil)
+	resp := d.ruPublic(res)
+	if note != "" {
+		resp["note"] = note
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 func resAccountRef(d *Daemon) string {
