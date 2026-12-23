@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+### Fixed
+
+- **ДЕПЛОЙ-АВТОГЕЙТ ждёт бут демона, а не скипает его** (окно API
+  internal/deploy/autogate.go:123, сеам internal/deploy/autogate.go:151,
+  проба internal/client/client.go:117; полевой deploy 3 23.12 — продолжение
+  wishlist №2 68a885ef): connection refused к daemon mTLS API в окне
+  рестарта демона читался как «staged/partial-установка» — гейт
+  ГРОМКО пропускался, Proxy0 оставался down до ручного `kgate toggle on`.
+  С этого релиза skip требует ДОКАЗАННОГО отсутствия стека: если движок не
+  несёт туннель, автогейт сначала выжидает окно готовности API (retry с
+  бэкоффом, граница `deploy.GateBootWait` ~45с) — ожил = идёт штатный
+  вердикт (waitUp/proxy0/egress), не ожил = прежний громкий skip. Окно
+  сужается тестами через сеамы (gateBootPause/gateBootDeadline), живого
+  роутера в тестах нет.
+- **AUTOUP-ГЭП: стартовый подъём туннеля intent-драйвен, opt-out явный**
+  (reconcile internal/daemon/daemon.go:1557, ключ
+  internal/model/config.go:146): недекларированный `daemon.boot_autoup`
+  (zero-value false в полевом yaml) молча глушил горутину подъёма — поле
+  2026-11-11 (холодный деплой) и 23.12 (после рестарта демона Proxy0
+  поднимали руками); наблюдение ee915dba («один зелёный прогон ≠ гарантия»).
+  Контракт: ключ становится *bool с дефолтом true — недекларированный =
+  поднимать; явный `boot_autoup: false` (yaml/env KGATE_DAEMON_BOOT_AUTOUP)
+  остаётся легитимным OFF-knob'ом, но ГРОМКИМ (строка пропуска в логе).
+  Сам подъём — дисциплиной toggleHandler: intent=down владельца уважается,
+  intent=up/нет файла → ждём движок (:1080), уже up → без верба, отказ
+  ndm-core в окне бута — bounded-ретрай ровно 3 верба (шторм недопустим),
+  финальная строка с remedy. Операторский off-switch — `kgate toggle off`.
+- **ru_mode в `kgate status` отражает effective-конфигурацию** (словарь
+  internal/daemon/ru_failover.go:452, семья b83f0d40): поле 23.12 —
+  `kgate status` печатал `ru_mode: direct`, пока `kgate ru` докладывал
+  «включен»: поле было словарём ЭПИЗОДА монитора (nil/off/ON-без-цели →
+  direct), а per-device RU-EXIT v1.18.8 (declaration
+  `subscription.ru_exit.enabled` + непустой `exit_devices`) в статусе не
+  виделся вовсе. Словарь расширен: `direct` (off ИЛИ on с пустым списком —
+  on ≡ off по поверхности правил), `ru-node` (on + exit_devices:
+  устройства реально идут через российский узел; узел/адрес — `kgate ru`),
+  `failover-tunnel` (живой эпизод монитора с целью — сильнее декларации),
+  `«—»` (нет tun-секции). Источник истины один — живой конфиг демона
+  (handler `/api/v1/ru` синхронизирует декларацию в память и yaml на
+  каждый apply; отдельного кэша статуса на CLI-side нет).
+
 ## [1.18.9] - 2026-12-23
 
 ### Added
