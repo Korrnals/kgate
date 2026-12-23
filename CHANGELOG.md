@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **build-feed.sh: Depends индекса — зеркало control пакета** (инцидент
+  22.12): индекс Packages хардкодил `Depends: iptables, openssh-server,
+  ca-bundle`, а в реальном control v1.18.8 — `iptables, openssh-server`;
+  фид обещал зависимость ca-bundle, которой в пакете нет (opkg на роутере
+  видел несуществующую зависимость; 22 записи gh-pages чинили вручную).
+  Теперь Depends читается из control каждого ipk дословно; при отсутствии
+  Depends-строки в control применяется дефолт `iptables, openssh-server`
+  (переопределяется env `FEED_DEPENDS_DEFAULT`); зависимости поверх
+  зеркала не изобретаются. Тест зеркальности (отличное от дефолта
+  значение + дефолт-кейс + гвард на ca-bundle) —
+  scripts/tests/mips-native.test.sh, прогон `make verify`.
+
 ## [1.18.8] - 2026-12-22
 
 ### Added
