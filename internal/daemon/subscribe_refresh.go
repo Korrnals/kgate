@@ -42,6 +42,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -80,6 +81,21 @@ const (
 	// subBackoffCap — потолок экспоненциального backoff планового цикла
 	// (interval × 2^min(fail_streak, 4), cap 24h).
 	subBackoffCap = 24 * time.Hour
+	// subMinCycleGap — floor refresh-цикла (churn-guard п.7, 23.12):
+	// double-fetch на цикл удваивает нагрузку выдачи — цикл не чаще, чем
+	// раз в 5 минут, как бы ни был настроен interval (0=off трактуется
+	// дефолтом 30m; floor защищает от мисконфига и от накопления пар).
+	subMinCycleGap = 5 * time.Minute
+	// subDivergedPairGap — backoff между ПАРАМИ проб при расхождении
+	// выдачи (не чаще 5 мин пару; протокол b587fe0d: «разошлись → не
+	// применять, backoff пар»).
+	subDivergedPairGap = 5 * time.Minute
+	// subDivergedMaxPairs — пар расхождения подряд до ГРОМКОГО статуса
+	// feed=divergent(since, attempts) с уходом в обычный fail-backoff:
+	// после третьего расхождения клиент перестаёт молча ждать — выдача
+	// подозревается публично, старое поколение активно (49da1872: не
+	// рефетчить вслепую, спросить выдачу «была ли ротация»).
+	subDivergedMaxPairs = 3
 )
 
 // subSwapPending — пост-свопное наблюдение (конфиг уже применён и движок
@@ -92,6 +108,7 @@ type subSwapPending struct {
 	preDetail  string
 	nodes      []string          // теги применённого фида (фиксация при adopt/keep)
 	feedHash   string            // хэш применённого фида
+	feedFp     string            // GenerationFp сырого converged-тела применённого фида (п.7)
 	resolved   map[string]string // НОВЫЕ bootstrap-пины hostname→IP (subscribe-bootstrap): фиксация при adopt/keep; nil = state.Resolved не трогаем (rollback тоже теряет их осознанно — применённый конфиг откатился)
 	greens     int               // зелёных проб подряд
 	ticks      int               // тиков в наблюдении (лимит subObserveDeadlineTicks)
@@ -101,20 +118,23 @@ type subSwapPending struct {
 // сериализованы tickMu, handoff-поля под mu).
 type subRefreshState struct {
 	// ---- handoff горутина-фетч → тик (только под mu) ----
-	mu        sync.Mutex
-	fetching  bool   // single-flight: горутина фетча в полёте
-	fetchDone bool   // результат готов (тело ИЛИ ошибка)
-	fetchBody []byte // payload (fetchErr == "")
-	fetchErr  string // "" = успех
+	mu            sync.Mutex
+	fetching      bool                         // single-flight: горутина фетча в полёте
+	fetchDone     bool                         // результат готов (тело ИЛИ ошибка)
+	fetchBody     []byte                       // payload (fetchErr == "")
+	fetchErr      string                       // "" = успех
+	fetchDiverged *subscribe.FeedDivergedError // вердикт «выдача не сошлась» (п.7) — под mu, различим из строки handoff
 
 	// ---- tick-only (tickMu сериализует с остальными reconciler'ами) ----
-	nextAttempt time.Time       // ноль = «пора» (первый цикл на первом тике)
-	lastAttempt time.Time       // момент старта ПОСЛЕДНЕГО фетча (min-gap fast-path)
-	failStreak  int             // зеркало state.FailStreak (инициализация на старте; бэкофф планового цикла)
-	pending     *subSwapPending // наблюдение post-swap (nil = нет)
-	probeEP     string          // кеш отвечающего clash-bind (паттерн fo.probeEP)
-	warned      map[string]bool // log-once per состояние (паттерн ksWarnOnce)
-	restarts    int             // тестовый счётчик (пины no-change/rollback)
+	nextAttempt   time.Time       // ноль = «пора» (первый цикл на первом тике)
+	lastAttempt   time.Time       // момент старта ПОСЛЕДНЕГО фетча (min-gap fast-path)
+	failStreak    int             // зеркало state.FailStreak (инициализация на старте; бэкофф планового цикла)
+	pending       *subSwapPending // наблюдение post-swap (nil = нет)
+	probeEP       string          // кеш отвечающего clash-bind (паттерн fo.probeEP)
+	warned        map[string]bool // log-once per состояние (паттерн ksWarnOnce)
+	restarts      int             // тестовый счётчик (пины no-change/rollback)
+	divergedSince time.Time       // первая расшедшаяся пара серии (вердикт divergent: since; зеркала state.DivergedSince)
+	divergedPairs int             // пар расхождения подряд (зеркало state.DivergedPairs; обнуляется совпавшей парой)
 }
 
 func (s *subRefreshState) warnOnce(logger func(string), key, msg string) {
@@ -142,9 +162,15 @@ func (d *Daemon) subscribeRefreshStart(logger func(string)) {
 	}
 	d.subRF = &subRefreshState{}
 	// fail_streak переживает рестарт демона (state — источник): бэкофф
-	// проваленного цикла не обнуляется перезапуском процесса
+	// проваленного цикла не обнуляется перезапуском процесса. Счётчик
+	// расхождений — там же (вердикт feed=divergent не стирается рестартом:
+	// «подозревай ротацию» живёт, пока выдача не сойдётся).
 	if st, err := subscribe.ReadRouterState(d.subStatePath()); err == nil && st != nil {
 		d.subRF.failStreak = st.FailStreak
+		d.subRF.divergedPairs = st.DivergedPairs
+		if ts, terr := time.Parse(time.RFC3339, st.DivergedSince); terr == nil && st.DivergedSince != "" {
+			d.subRF.divergedSince = ts
+		}
 	}
 	logger(fmt.Sprintf("subscribe: автообновление включено (интервал %v + jitter до %v; URL %s)",
 		d.cfg.AutoRefreshInterval(), d.cfg.AutoRefreshJitter(), maskedSubURL(d.subURL())))
@@ -159,7 +185,9 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 		return
 	}
 	// деплой-окно: рестарты движка легитимны — пробы и apply лгут
-	// (зеркало гейта entry-failover; epoch живёт ≤3 мин — наблюдение
+	// (зеркало гейта entry-failover; epoch живёт ≤4.5 мин как TTL-потолок,
+	// но CLI снимает его по любому вердикту — clear-on-done v1.19.0 leg-1
+	// п.3b: refresh проснётся сразу по окончании деплоя; наблюдение
 	// пост-свопа просто продолжится после)
 	if d.deployInFlight() {
 		return
@@ -176,17 +204,24 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 	// 2) consume результата фетча (handoff из горутины)
 	sr.mu.Lock()
 	done, body, ferr := sr.fetchDone, sr.fetchBody, sr.fetchErr
+	diverged := sr.fetchDiverged
 	if done {
 		sr.fetchDone = false
 		sr.fetchBody = nil
 		sr.fetchErr = ""
+		sr.fetchDiverged = nil
 	}
 	fetching := sr.fetching
 	sr.mu.Unlock()
 	if done {
-		if ferr != "" {
+		switch {
+		case diverged != nil:
+			// Вердикт п.7, НЕ ошибка транспорта: пары расходятся — НЕ
+			// применяем, старое поколение активно, статус divergent.
+			d.subscribeDivergedCycle(logger, now, diverged)
+		case ferr != "":
 			d.subscribeCycleFailed(logger, now, "fetch: "+ferr)
-		} else {
+		default:
 			d.subscribeApplyCycle(body, logger, now)
 		}
 	}
@@ -222,6 +257,11 @@ func (d *Daemon) subscribeRefreshTick(logger func(string)) {
 func (d *Daemon) subNextAttempt(now time.Time) time.Time {
 	interval := d.cfg.AutoRefreshInterval()
 	eff := interval
+	// churn-guard (п.7): cycle floor 5min — пара проб на цикл удваивает
+	// нагрузку выдачи, мисконфиг interval<5m не должен плодить её
+	if eff < subMinCycleGap {
+		eff = subMinCycleGap
+	}
 	if d.subRF.failStreak > 0 {
 		// экспоненциально: ×2^streak (стрик выше 4 не наращивает), cap 24h;
 		// cap никогда не укорачивает паузу НИЖЕ базового интервала
@@ -273,12 +313,19 @@ func (d *Daemon) subscribeFetchAsync(url string) {
 	sr.fetching = true
 	sr.mu.Unlock()
 	go func() {
-		body, err := d.subFetch(url)
+		body, err := d.subFetchConverged(url)
 		sr.mu.Lock()
 		sr.fetching = false
 		sr.fetchDone = true
 		if err != nil {
 			sr.fetchBody = nil
+			// вердикт расхождения различима структурой (не парсингом строки);
+			// тело в handoff не попадает — применённое поколение обязано
+			// быть СОВПАВШИМ
+			var de *subscribe.FeedDivergedError
+			if errors.As(err, &de) {
+				sr.fetchDiverged = de
+			}
 			// P1-1 фикс-волны 19.12: санитизация ДО handoff — *url.Error
 			// печатает исходный URL ЦЕЛИКОМ (stripPassword маскирует только
 			// userinfo-пароль, токен в пути /sub/<SUBID> проходит), а текст
@@ -290,6 +337,21 @@ func (d *Daemon) subscribeFetchAsync(url string) {
 		}
 		sr.mu.Unlock()
 	}()
+}
+
+// subFetchConverged — фетч поколения ДВУМЯ пробами (архком 23.12 п.7):
+// single-flight горутина уже вне tickMu, пауза 15–30с живёт в ней (окно
+// горутины растёт до ~60с при двух таймаутах — SIGTERM её не ждёт, цикл
+// просто не успеет примениться и честно отложится). Churn-guard: одна
+// пара = один refresh-цикл (планирование nextAttempt не дёргает вторую
+// пару раньше срока). Сеам subFetchConvergedFn — тестам; прод =
+// ConvergeWith поверх d.subFetch (сохраняет subFetchFn-мок и тестовый
+// ca-bundle/таймаут-путь).
+func (d *Daemon) subFetchConverged(url string) ([]byte, error) {
+	if d.subFetchConvergedFn != nil {
+		return d.subFetchConvergedFn(url, subFetchTimeout)
+	}
+	return subscribe.ConvergeWith(url, func() ([]byte, error) { return d.subFetch(url) })
 }
 
 func (d *Daemon) subFetch(url string) ([]byte, error) {
@@ -361,6 +423,18 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		return
 	}
 
+	// Совпавшая пара = выдача КОНВЕРГИРОВАЛА: серия расхождений закрыта
+	// (вердикт divergent снимается, даже если цикл затем провалится на
+	// parse/merge — расхождение выдачи и битый фид разные факты).
+	if sr.divergedPairs != 0 || !sr.divergedSince.IsZero() {
+		sr.divergedPairs = 0
+		sr.divergedSince = time.Time{}
+		st.DivergedPairs = 0
+		st.DivergedSince = ""
+		d.subWriteState(logger, st)
+	}
+	fp := subscribe.GenerationFp(body)
+
 	nodes, err := subscribe.Parse(body)
 	if err != nil {
 		d.subscribeCycleFailed(logger, now, "parse: "+err.Error())
@@ -385,9 +459,13 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	if hash == st.FeedHash {
 		// change detection: фид тот же — рестарт движка не оправдан
 		// (доктрина «рестарт только при изменении»; фетч при этом честно
-		// зафиксирован: last_attempt обновлён, fail_streak сброшен)
+		// зафиксирован: last_attempt обновлён, fail_streak сброшен).
+		// feed_fp обновляется: сырое тело совпало по ПОКОЛЕНИЮ (байты),
+		// FeedHash — по узлам; расхождение пары ловится раньше, сюда
+		// доходит только converged-тело.
 		st.FailStreak = 0
 		sr.failStreak = 0
+		st.FeedFp = fp
 		st.LastAttempt = rfc3339(now)
 		st.LastResult = "no-change"
 		d.subWriteState(logger, st)
@@ -607,10 +685,12 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		preDetail:  preWhy,
 		nodes:      nodeTags(nodes),
 		feedHash:   hash,
+		feedFp:     fp,
 		resolved:   resolvedNew,
 	}
 	logger(fmt.Sprintf("subscribe: конфиг подписки обновлён (%d узлов, URL %s) — движок перезапущен (recycle подтверждён), наблюдаю пробу egress %s",
 		len(nodes), maskedSubURL(st.URL), preTag))
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
 // subscribeObserveTick — проба egress применённого конфига, матрица
@@ -683,6 +763,7 @@ func (d *Daemon) subscribeRecordAdopt(logger func(string), now time.Time) {
 	}
 	st.Nodes = p.nodes
 	st.FeedHash = p.feedHash
+	st.FeedFp = p.feedFp // отпечаток применённого ПОКОЛЕНИЯ (п.7) — только у подтверждённого adopt
 	if p.resolved != nil {
 		st.Resolved = p.resolved // новые bootstrap-пины применённого фида (subscribe-bootstrap)
 	}
@@ -710,6 +791,7 @@ func (d *Daemon) subscribeRecordKept(logger func(string), now time.Time, result 
 	}
 	st.Nodes = p.nodes
 	st.FeedHash = p.feedHash
+	st.FeedFp = p.feedFp // фид ФАКТИЧЕСКИ применён (keep = владение на диске, не вердикт пробы)
 	if p.resolved != nil {
 		st.Resolved = p.resolved // новые bootstrap-пины применённого фида (subscribe-bootstrap)
 	}
@@ -765,6 +847,50 @@ func (d *Daemon) subscribeCycleFailed(logger func(string), now time.Time, why st
 		d.subWriteState(logger, st)
 	}
 	logger(fmt.Sprintf("subscribe: цикл отложен (%s) — следующая плановая попытка через %v", why, d.subRF.nextAttempt.Sub(now)))
+}
+
+// subscribeDivergedCycle — вердикт конвергенции «выдача не сошлась» (п.7,
+// b587fe0d): тело НЕ применялось (в tick до applyCycle не доходит), живой
+// конфиг и движок не тронуты — СТАРОЕ ПОКОЛЕНИЕ активно, FeedFp/FeedHash
+// state отражают именно его. Пары расхождения считаются ПОДРЯД: backoff
+// между парами subDivergedPairGap; после subDivergedMaxPairs громкий
+// статус feed=divergent(since, attempts) фиксируется в состоянии
+// (`kgate subscribe status` читает его с роутера) и цикл уходит в обычный
+// fail-backoff — retry-until-stable ЗАПРЕЩЁН (Security 5ead0d7f: расхождение
+// = вердикт «подозревай ротацию, спроси выдачу», а не повод долбить CDN).
+func (d *Daemon) subscribeDivergedCycle(logger func(string), now time.Time, de *subscribe.FeedDivergedError) {
+	sr := d.subRF
+	if sr.divergedSince.IsZero() {
+		sr.divergedSince = now
+	}
+	sr.divergedPairs++
+	hint := fmt.Sprintf(", следующая пара через %v", subDivergedPairGap)
+	if sr.divergedPairs >= subDivergedMaxPairs {
+		hint = fmt.Sprintf(", лимит пар %d исчерпан — feed=divergent с %s; уход в backoff, НЕТ retry-until-stable",
+			subDivergedMaxPairs, rfc3339(sr.divergedSince))
+	}
+	// ГРОМКО и в каждой паре (не warnOnce): окно ротации — именно то время,
+	// когда оператор смотрит в статус; fp — хэши, секретов не несут.
+	logger(fmt.Sprintf("subscribe: выдача не сошлась (пара #%d за %v: %s ≠ %s) — поколение НЕ применено, старое активно; подозревай ротацию у провайдера — вопрос выдаче: была ли ротация%s",
+		sr.divergedPairs, de.Gap, de.FPFirst, de.FPSecond, hint))
+	st, err := subscribe.ReadRouterState(d.subStatePath())
+	if err != nil || st == nil {
+		// без состояния фиксировать некуда (bootstrap-режим уже громчит на
+		// своём пути); вердикт всё равно не применяет
+		return
+	}
+	st.DivergedSince = rfc3339(sr.divergedSince)
+	st.DivergedPairs = sr.divergedPairs
+	st.LastAttempt = rfc3339(now)
+	st.LastResult = "divergent"
+	if sr.divergedPairs >= subDivergedMaxPairs {
+		sr.failStreak++
+		st.FailStreak = sr.failStreak
+		sr.nextAttempt = d.subNextAttempt(now)
+	} else {
+		sr.nextAttempt = now.Add(subDivergedPairGap)
+	}
+	d.subWriteState(logger, st)
 }
 
 // subRestartEngine — верифицированный recycle движка (mgr.restart: старый

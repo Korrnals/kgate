@@ -365,9 +365,10 @@ func (d *Daemon) ksClearWarnPrefix(prefix string) {
 	}
 }
 
-// applyGeneratedConfig — валидация и атомарная подмена конфига + рестарт
-// движка (паттерн deploy.PushConfig, адаптированный под демон: check по
-// .new до подмены, живой конфиг не обрезается in place). Мутации:
+// applyGeneratedConfig — валидация и атомарная подмена конфига + ЗАЯВКА на
+// recycle движка (паттерн deploy.PushConfig, адаптированный под демон: check
+// по .new до подмены, живой конфиг не обрезается in place; рестарт — через
+// окно коалесинга reconfigRecycleTick, v1.19.0 leg-1 п.3c). Мутации:
 //   - режим 0600 (каскад P3: конфиг содержит пароли аплинков/подписок —
 //     world-readable файл на многопользовательском Entware — утечка);
 //   - пути в sh-верб — sh-одинарные кавычки shQuote (каскад P3: strconv.Quote
@@ -389,13 +390,96 @@ func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 		logger("tun: подмена конфига не удалась: " + err.Error())
 		return
 	}
-	// BUG-S99: вердикт честный — recycle верифицирован внутри restart
-	// (старый pid → новый живой pid, 1 ретрай), а не «перезапущен» на веру.
-	if err := d.mgr.restart(d.mgr.procs[0]); err != nil {
-		logger("tun: конфиг sing-box пересобран, но ПЕРЕЗАПУСК НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — супервизор повторит на следующем тике")
+	// Коалесинг (v1.19.0 leg-1, архком п.3c): swap исполняется сразу, recycle
+	// откладывается в окно тишины. Полевая сигнатура: одна логическая правка
+	// давала 2 полных рестарта движка через 7-14с (31 recycle/сутки,
+	// c1b97885) — вторая (третья) декларация внутри окна переставляет
+	// pending-цель («последняя декларация побеждает»: конфиг на диске уже
+	// последний), reconfigRecycleTick заводит один верифицированный recycle.
+	// Crash-путь (mgr.ensure) не затронут: смерть движка переспавнит его на
+	// новый конфиг с диска даже быстрее.
+	d.requestReconfigRecycle(logger)
+}
+
+// reconfigRecycleWindow — window for coalescing target reconfig restarts
+// (archcom 23.12 п.3c, position SRE c1b97885: field pairs 7-14s, window 15s
+// covers them with margin; risk «an edit is applied with a delay of ≤15s»
+// is accepted by the committee). var — test seam.
+var reconfigRecycleWindow = 15 * time.Second
+
+// requestReconfigRecycle — declaration of a pending recycle: marks the target
+// as pending, restarts the quiescent window from this moment. The config is already on disk,
+// so the pending target is not stored — the last declaration has
+// won by the fact of the swap; here the window and the counter are folded.
+func (d *Daemon) requestReconfigRecycle(logger func(string)) {
+	rc := &d.reconfigRecycle
+	first := !rc.pending
+	rc.pending = true
+	rc.since = d.entryNow()
+	rc.count++
+	if first {
+		logger(fmt.Sprintf("tun: конфиг sing-box пересобран (инбаунды/route-матрица) — recycle отложен в окно коалесинга %v (последняя декларация побеждает)", reconfigRecycleWindow))
 		return
 	}
-	logger("tun: конфиг sing-box пересобран (инбаунды/route-матрица) — движок перезапущен (recycle подтверждён)")
+	logger(fmt.Sprintf("tun: ещё одна правка в окне коалесинга (%d слито) — pending-цель переставлена, recycle после %v тишины", rc.count, reconfigRecycleWindow))
+}
+
+// reconfigRecycleTick — флуш pending- recycle на тике супервизора (под tickMu,
+// до tunTick): triggers after the quiescent window of reconfigRecycleWindow
+// has elapsed since the last declaration. Rules:
+//   - через deploy.epoch не переносим: in the deploy window CLI/S99 restart
+//     the engine themselves — pending is canceled, the next tick will re-render
+//     and re-declare if content still differs (the 23.12 field race «tick restart during CLI gate»
+//     gives a false verdict);
+//   - if the engine has already spawned after the last swap (supervisor's ensure/crash path,
+//     boot) — it is running the new config from disk, recycle is not needed;
+//   - recycle failure — pending is kept with immediate retry on the next tick
+//     (the old behavior «re-confirm on the next tick» did not actually work:
+//     the config on disk already equals gen, no diff — no request).
+func (d *Daemon) reconfigRecycleTick(logger func(string)) {
+	rc := &d.reconfigRecycle
+	if !rc.pending {
+		return
+	}
+	if d.deployInFlight() {
+		rc.pending = false
+		rc.count = 0
+		logger("tun: отложенный recycle снят: идёт deploy (deploy.epoch) — деплой рестартует движок сам, тик перезаявит при надобности")
+		return
+	}
+	if d.entryNow().Sub(rc.since) < reconfigRecycleWindow {
+		return
+	}
+	if len(d.mgr.procs) == 0 {
+		// процесса движка в менеджере нет (легаси-сборка без sing-box) —
+		// рестартить нечего, pending закрыт
+		rc.pending = false
+		rc.count = 0
+		return
+	}
+	if d.mgr.procs[0].lastStart.After(rc.since) {
+		// the engine has spawned after the last declaration — it read the new config from disk
+		rc.pending = false
+		rc.count = 0
+		return
+	}
+	err := error(nil)
+	if d.reconfigRestartFn != nil {
+		err = d.reconfigRestartFn()
+	} else if len(d.mgr.procs) > 0 {
+		// BUG-S99: вердикт честный — recycle верифицирован внутри restart
+		// (старый pid → новый живой pid, 1 ретрай), а не «перезапущен» на веру.
+		err = d.mgr.restart(d.mgr.procs[0])
+	}
+	if err != nil {
+		logger("tun: recycle из окна коалесинга НЕ ПОДТВЕРЖДЁН: " + err.Error() + " — повтор на следующем тике")
+		return // pending live: retry until success or restart by the crash path
+	}
+	n := rc.count
+	rc.pending = false
+	rc.count = 0
+	logger(fmt.Sprintf("tun: окно коалесинга закрыто — движок перезапущен под последний конфиг (%d правка(ок) слито в один recycle, recycle подтверждён)", n))
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go; гармонизация поезда: хук перенесён с legacy-вербы на вербу коалесинга — L1 п.3c)
 }
 
 // recycleStability — окно наблюдения за новым движком после спавна (BUG-S99):

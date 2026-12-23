@@ -44,8 +44,11 @@ panel:
   набор ключей `singbox` / `relay` / `proxy0` / `version` / `mode` /
   `uptime` / `exit_ip` / `failover` (набор запинен тестом; `failover` —
   словарь `/api/v1/status`, значения — теги outbound, не IP; HTML-карточки
-  панели это поле не рендерят), словарь значений всех полей —
-  [endpoints-status-verify](../api/endpoints-status-verify.md).
+  панели это поле не рендерят) + `ru_mode` и, с v1.19.0 (archcom п.5,
+  вишлист №4), `dns_state` (первичная строка dns state-машины) и `dns_chain`
+  (chain-view из кэша тиков; ключ появляется только с данными; UI-карточку
+  dns-блока делает фронтенд-линия — прецедент failover/ru_mode). Словарь
+  значений всех полей — [endpoints-status-verify](../api/endpoints-status-verify.md).
 - **Политики**: сегменты — только просмотр; устройства — селект
   VPN / NO-VPN / прямое (unbind = `no ip hotspot host <MAC> policy`,
   prefix-форма) с inline-применением и тостом. Источник истины — живой

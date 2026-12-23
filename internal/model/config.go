@@ -148,7 +148,7 @@ type Config struct {
 		APIListen   string `yaml:"api_listen"` // ":9443"
 		WebRoot     string `yaml:"web_root"`   // server CA/certs on the router
 		Log         string `yaml:"log"`
-		LogMaxMB    int    `yaml:"log_max_mb,omitempty"` // ротация kgate.log: порог в MB, 0 = дефолт 50 (fillDefaults), <0 = ротация выключена
+		LogMaxMB    int    `yaml:"log_max_mb,omitempty"` // порог ротации собственных логов (kgate.log + singbox.log), MB: 0 = дефолт 50, <0 = выключена; цепь .1/.2 — daemon.go rotateLogTick
 		LogTZ       string `yaml:"log_tz"`               // таймзона логов демона (пусто = системная/UTC)
 	} `yaml:"daemon"`
 
@@ -996,7 +996,9 @@ const dnsDotDefaultPort = 853
 // LAN-апстримом ndnproxy, а апстримы резолвятся через туннель (detour).
 // Порты-исключения, занятые стеком: 53 (ndnproxy), 1080/1081/1090 (mixed/
 // redirect/relay), 5399 (dns.aaaa-фильтр), 40500/40501 (ndm-side stubby-
-// бридж — вне kgate-кода), 9443/8443 (kgate API/panel), 9090 (clash_api).
+// бридж — вне kgate-кода; ПОЛЕ 23.12: экземпляров stubby на Ultra не «×2»
+// по паре портов, а 6 суммарным RSS ≈36.4MB — memory-бюджет вычитает шесть,
+// docs/admin/requirements.md), 9443/8443 (kgate API/panel), 9090 (clash_api).
 // Выбран 5354: мнемоника семейства 53, bind на LAN-адрес роутера (host:),
 // свободен на Keenetic (5353 занята mDNS — соседство не путать); dport ≠ 53 —
 // OUTPUT SBREDIRECT-правило пробу не матчит (анти-петля dnsprobe сохраняется).
@@ -1592,7 +1594,9 @@ func (c *Config) fillDefaults() {
 		d.Log = "/opt/var/log/kgate.log"
 	}
 	// Поле 16.12: kgate.log разросся до 466MB за месяц (per-connection строки
-	// релея). Порог превышен на тике → усечение до последних 10MB (daemon).
+	// релея); поле 23.12: singbox.log до 751MB — с v1.19.0 leg-4 порог
+	// действует на все собственные логи, превышение на тике → хвост 10MB в
+	// цепь .1/.2, текущий файл до нуля (daemon.go rotateLogTick).
 	// Явный log_max_mb < 0 — сознательное отключение ротации владельцем.
 	if d.LogMaxMB == 0 {
 		d.LogMaxMB = 50

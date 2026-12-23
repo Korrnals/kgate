@@ -153,10 +153,11 @@ func TestNdmSegTokenOK_DelegatesToCanon(t *testing.T) {
 
 // ---- волна-4 docs: точный key-set JSON статуса панели ----
 
-// TestPanel_StatusJSONKeySet — payload statusHandler несёт РОВНО восемь
-// ключей карты (singbox/relay/proxy0/version/mode/uptime/exit_ip/failover).
-// До волна-4 docs/admin/panel.md перечислял несуществующие ключи
-// tun/kill_switch/aaaa — дрейф карты теперь ломает тест.
+// TestPanel_StatusJSONKeySet — payload statusHandler несёт РОВНО запиненный
+// набор ключей карты (singbox/relay/proxy0/version/mode/uptime/exit_ip/
+// failover/ru_mode + dns_state c v1.19.0). До волна-4 docs/admin/panel.md
+// перечислял несуществующие ключи tun/kill_switch/aaaa — дрейф карты теперь
+// ломает тест (dns_chain в наборе нет: фикстура unmanaged, ключ omit).
 func TestPanel_StatusJSONKeySet(t *testing.T) {
 	d := newPanelTestDaemon(t)
 	srv := newPanelServer(d)
@@ -183,7 +184,10 @@ func TestPanel_StatusJSONKeySet(t *testing.T) {
 		got = append(got, k)
 	}
 	sort.Strings(got)
-	want := []string{"exit_ip", "failover", "mode", "proxy0", "relay", "ru_mode", "singbox", "uptime", "version"}
+	// v1.19.0 (task:dns-dwell-v1190): +dns_state (первичная строка dns
+	// машины); dns_chain — только при данных (unmanaged-легаси его не несёт:
+	// omit, паритет с omitempty mTLS-эндпоинта).
+	want := []string{"dns_state", "exit_ip", "failover", "mode", "proxy0", "relay", "ru_mode", "singbox", "uptime", "version"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("key-set статуса панели дрейфует:\n got  %v\n want %v", got, want)
 	}

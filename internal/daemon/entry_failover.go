@@ -510,6 +510,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	fo.clearWarn("cooldown")
 	d.entryPinCoverage(logger, next) // WARN если пина на новый вход нет (syncServerPin запинит на ближайшем тике)
 	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
 // entryTunnelDegraded — сигнал fast-path автообновления подписки

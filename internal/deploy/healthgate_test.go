@@ -35,6 +35,12 @@ func withZeroGatePauses(t *testing.T) {
 	})
 }
 
+// confirmAlive — дефолтный мок commit-confirm-фазы (п.7): handshake жив,
+// решают существующие ниже egress-циклы. Существующие тесты пинят
+// egress-матрицу при ПОДТВЕРЖДЁННОМ handshake; сама confirm-фаза пинется
+// отдельными тестами Confirm* ниже (fake-часы confirmNow).
+func confirmAlive() GateConfirm { return GateConfirm{Alive: true, Detail: "mock handshake"} }
+
 // countingProbe — проба с журналом и скриптом зелёный/красный.
 func countingProbe(script []bool) func() bool {
 	i := 0
@@ -114,7 +120,7 @@ func TestApplyConfigWithGate_HealthOKWritesState(t *testing.T) {
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
 		func() bool { return true },
 		func() bool { waitUps++; return true },
-		func() bool { probes++; return true })
+		func() bool { probes++; return true }, confirmAlive)
 	if err != nil {
 		t.Fatalf("живой гейт обязан пройти: %v", err)
 	}
@@ -153,7 +159,7 @@ func TestApplyConfigWithGate_DeadRollsBackStateNotWritten(t *testing.T) {
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
 		func() bool { return true },
 		func() bool { return true },
-		probe)
+		probe, confirmAlive)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("мёртвый гейт обязан вернуть *GateFailure: %v (%T)", err, err)
@@ -202,7 +208,7 @@ func TestApplyConfigWithGate_PushConfigFailNoGateNoState(t *testing.T) {
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
 		func() bool { return true },
-		func() bool { probes++; return true })
+		func() bool { probes++; return true }, confirmAlive)
 	if err == nil {
 		t.Fatal("провал check обязан вернуть ошибку")
 	}
@@ -232,7 +238,7 @@ func TestApplyConfigWithGate_NoBackupCannotRollback(t *testing.T) {
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
-		func() bool { return true }, countingProbe([]bool{true, false}))
+		func() bool { return true }, countingProbe([]bool{true, false}), confirmAlive)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("невозможный откат — тоже провал гейта (*GateFailure): %v (%T)", err, err)
@@ -264,7 +270,7 @@ func TestApplyConfigWithGate_RestoreNotConfirmedNoRestart(t *testing.T) {
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
-		func() bool { return true }, countingProbe([]bool{true, false}))
+		func() bool { return true }, countingProbe([]bool{true, false}), confirmAlive)
 	if err == nil || !strings.Contains(err.Error(), "ОТКАТ НЕ УДАЛСЯ") {
 		t.Fatalf("пустой вывод возврата обязан быть fail-loud: %v", err)
 	}
@@ -297,7 +303,7 @@ func TestApplyConfigWithGate_RestartNotConfirmedStillFails(t *testing.T) {
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
-		func() bool { return true }, countingProbe([]bool{true, false}))
+		func() bool { return true }, countingProbe([]bool{true, false}), confirmAlive)
 	if err == nil || !strings.Contains(err.Error(), "рестарт НЕ подтверждён") {
 		t.Fatalf("неподтверждённый рестарт отката обязан быть fail-loud: %v", err)
 	}
@@ -322,7 +328,7 @@ func TestApplyConfigWithGate_DrySkipsGate(t *testing.T) {
 	r.ssh = tr
 	calls := 0
 	probe := func() bool { calls++; return true }
-	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`), func() bool { return true }, func() bool { return true }, probe); err != nil {
+	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`), func() bool { return true }, func() bool { return true }, probe, confirmAlive); err != nil {
 		t.Fatalf("dry-run обязан пройти без гейта: %v", err)
 	}
 	if calls != 0 {
@@ -340,7 +346,7 @@ func TestPostSwapHealthGate_WaitUpFalseEgressAliveNoRollback(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
 	probes := 0
-	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return false }, func() bool { probes++; return true }, true)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return false }, func() bool { probes++; return true }, true, confirmAlive)
 	if err != nil {
 		t.Fatalf("API-blind не должен валить живой конфиг: %v", err)
 	}
@@ -365,7 +371,7 @@ func TestPostSwapHealthGate_StreakResetsOnRed(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	probe := countingProbe([]bool{true, false, true, false})
-	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, probe, true)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, probe, true, confirmAlive)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("стрік с разрывом обязан привести к откату: %v", err)
@@ -379,14 +385,18 @@ func TestPostSwapHealthGate_StreakResetsOnRed(t *testing.T) {
 func TestApplyConfigWithGate_NilSeamsRefused(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
-	err := r.ApplyConfigWithGate([]byte(`{}`), []byte(`{}`), nil, func() bool { return true }, func() bool { return true })
-	if err == nil || !strings.Contains(err.Error(), "сеамы daemonUp/waitUp/probe не поданы") {
+	err := r.ApplyConfigWithGate([]byte(`{}`), []byte(`{}`), nil, func() bool { return true }, func() bool { return true }, confirmAlive)
+	if err == nil || !strings.Contains(err.Error(), "сеамы daemonUp/waitUp/probe/confirm не поданы") {
 		t.Fatalf("nil-сеам обязан отказывать до PushConfig: %v", err)
+	}
+	err = r.ApplyConfigWithGate([]byte(`{}`), []byte(`{}`), func() bool { return true }, func() bool { return true }, func() bool { return true }, nil)
+	if err == nil || !strings.Contains(err.Error(), "сеамы daemonUp/waitUp/probe/confirm не поданы") {
+		t.Fatalf("nil-сеам confirm обязан отказывать до PushConfig (тихий пропуск commit-confirm недопустим): %v", err)
 	}
 	if len(tr.scripts) != 0 {
 		t.Fatalf("при отказе сеамов ssh не исполняется: %v", tr.scripts)
 	}
-	if err := r.PostSwapHealthGate(nil, nil, nil, false); err == nil {
+	if err := r.PostSwapHealthGate(nil, nil, nil, false, nil); err == nil {
 		t.Fatal("PostSwapHealthGate с nil-сеамами обязан отказывать")
 	}
 }
@@ -414,7 +424,7 @@ func TestPostSwapHealthGate_BootWaitBeforeConsultAndLateGreens(t *testing.T) {
 	// 6 красных проб прогрева, затем 2 зелёных — гейт проходит на 8-й
 	probe := countingProbe([]bool{false, false, false, false, false, false, true, true})
 	probes := 0
-	err := r.PostSwapHealthGate(daemonUp, waitUp, func() bool { probes++; return probe() }, true)
+	err := r.PostSwapHealthGate(daemonUp, waitUp, func() bool { probes++; return probe() }, true, confirmAlive)
 	if err != nil {
 		t.Fatalf("поздние зелёные после прогрева обязаны пройти (boot-tolerant): %v", err)
 	}
@@ -435,7 +445,7 @@ func TestPostSwapHealthGate_BootWindowExhaustedEgressDecides(t *testing.T) {
 	withZeroGatePauses(t)
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
-	err := r.PostSwapHealthGate(func() bool { return false }, func() bool { return false }, countingProbe([]bool{true, true}), true)
+	err := r.PostSwapHealthGate(func() bool { return false }, func() bool { return false }, countingProbe([]bool{true, true}), true, confirmAlive)
 	if err != nil {
 		t.Fatalf("истёкшее окно бута не должно валить живой egress: %v", err)
 	}
@@ -458,7 +468,7 @@ func TestPostSwapHealthGate_LongBootWithinWindow(t *testing.T) {
 	probes := 0
 	base := countingProbe(script)
 	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
-		func() bool { probes++; return base() }, true)
+		func() bool { probes++; return base() }, true, confirmAlive)
 	if err != nil {
 		t.Fatalf("длинный бут в пределах окна обязан пройти: %v", err)
 	}
@@ -481,7 +491,7 @@ func TestApplyConfigWithGate_RedRedKeepsNoRollback(t *testing.T) {
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
-		func() bool { return true }, countingProbe([]bool{false}))
+		func() bool { return true }, countingProbe([]bool{false}), confirmAlive)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("red→red — провал гейта (*GateFailure): %v (%T)", err, err)
@@ -508,12 +518,141 @@ func TestPostSwapHealthGate_RedRedKeeps(t *testing.T) {
 	withZeroGatePauses(t)
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
-	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, countingProbe([]bool{false}), false)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, countingProbe([]bool{false}), false, confirmAlive)
 	var gf *GateFailure
 	if !errors.As(err, &gf) || !gf.ConfigKept {
 		t.Fatalf("preAlive=false + красный post-swap = keep: %v (%T)", err, err)
 	}
 	if countScripts(tr, "config.json.rollback") != 0 {
 		t.Fatalf("keep не откатывает: %v", tr.scripts)
+	}
+}
+
+// ---- commit-confirm-revert (п.7, архком 23.12) ----
+
+// withConfirmClock — fake-часы окна подтверждения: confirmNow шагает на step
+// при каждом вызове, пауза нулевая. Пин «решение за ≤15с seam-часами».
+func withConfirmClock(t *testing.T, step time.Duration) *time.Time {
+	t.Helper()
+	oldNow, oldGap := confirmNow, confirmGap
+	base := time.Unix(1766000000, 0)
+	clk := base
+	confirmNow = func() time.Time {
+		v := clk
+		clk = clk.Add(step)
+		return v
+	}
+	confirmGap = 0
+	t.Cleanup(func() { confirmNow, confirmGap = oldNow, oldGap })
+	return &clk
+}
+
+// ГЛАВНЫЙ ПИН п.7: auth-отказ в окне handshake при ЗЕЛОНОЙ базе =
+// АВТО-откат config.json.bak за ≤15с (решение принято в confirm-фазе —
+// egress-цикл НЕ запускается: ноль probe-вызовов, состояние не записано,
+// вердикт loud).
+func TestPostSwapHealthGate_ConfirmAuthRefusedGreenBaseRollsBackWithinWindow(t *testing.T) {
+	withZeroGatePauses(t)
+	clockEnd := withConfirmClock(t, 5*time.Second)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, "config.json.bak") {
+			return "restored\n", nil
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	calls := 0
+	confirm := func() GateConfirm {
+		calls++
+		if calls == 1 {
+			return GateConfirm{Detail: "socks: connection refused"} // не вердикт
+		}
+		return GateConfirm{AuthRefused: true, Detail: "socks5: auth method rejected"}
+	}
+	probes := 0
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
+		func() bool { probes++; return true }, true, confirm)
+	var gf *GateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("auth-отказ при живом прежнем обязан быть *GateFailure: %v (%T)", err, err)
+	}
+	if gf.ConfigKept {
+		t.Fatal("зелёная база + auth-отказ: invariant — неподтверждённое поколение НЕ оставляется при живом прежнем")
+	}
+	// ≤15с seam-часами: 1-я проба t0, 2-я t0+5с — решение в окне
+	if clockEnd.Sub(time.Unix(1766000000, 0)) > subConfirmWindow+10*time.Second {
+		t.Fatalf("окно превышено (fake-часы ушли на %v > 15с + шаг)", clockEnd.Sub(time.Unix(1766000000, 0)))
+	}
+	if probes != 0 {
+		t.Fatalf("решение принято в confirm-фазе — boot-tolerant egress-цикл не запускается (проб %d, хочу 0 = быстро, не ждём двор)", probes)
+	}
+	if !strings.Contains(err.Error(), "auth-отказ") || !strings.Contains(err.Error(), "commit-confirm") {
+		t.Fatalf("текст обязан называть класс отказа: %v", err)
+	}
+	if !ranScriptContaining(tr, wantRestoreScript) {
+		t.Fatalf("откат байт-в-байт (config.json.bak): %v", tr.scripts)
+	}
+	if ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
+		t.Fatalf("reject-до-записи: состояние не пишется при непройденном confirm: %v", tr.scripts)
+	}
+}
+
+// auth-отказ при КРАСНОЙ базе = громкий KEEP (кейс ротации 1.18.11: откат
+// вернул бы причину) — не ломать матрицу, увязать.
+func TestPostSwapHealthGate_ConfirmAuthRefusedRedBaseKeepsLoud(t *testing.T) {
+	withZeroGatePauses(t)
+	withConfirmClock(t, 5*time.Second)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
+		countingProbe([]bool{true, true}), false,
+		func() GateConfirm { return GateConfirm{AuthRefused: true, Detail: "auth rejected"} })
+	var gf *GateFailure
+	if !errors.As(err, &gf) || !gf.ConfigKept {
+		t.Fatalf("red→red-увязка: auth-отказ при мёртвой базе = keep (*GateFailure, ConfigKept=true): %v (%T)", err, err)
+	}
+	if !strings.Contains(err.Error(), "ОСТАВЛЕН") || !strings.Contains(err.Error(), "была ли ротация") {
+		t.Fatalf("keep обязан быть громким и нести вопрос выдаче: %v", err)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("keep не откатывает: %v", tr.scripts)
+	}
+}
+
+// Окно вышло без живого handshake и без auth-вербa (долгий бут data-plane)
+// — commit-confirm НЕ выносит ложного вердикта: решает boot-tolerant
+// egress-окно (board 7219a991 не регрессирован).
+func TestPostSwapHealthGate_ConfirmWindowExhaustedDefersToEgress(t *testing.T) {
+	withZeroGatePauses(t)
+	withConfirmClock(t, 10*time.Second)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
+		countingProbe([]bool{true, true}), true,
+		func() GateConfirm { return GateConfirm{Detail: "socks: i/o timeout"} })
+	if err != nil {
+		t.Fatalf("окно без вербa — не провал: решает egress-стрик (живой = pass): %v", err)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("отката по таймауту быть не должно (консервативный классификатор): %v", tr.scripts)
+	}
+}
+
+// Живой handshake в окне — фаза пропущена далee без задержек, egress-стрик
+// решает штатно (общая регрессия: обычный путь не замедлен).
+func TestPostSwapHealthGate_ConfirmAlivePassesThrough(t *testing.T) {
+	withZeroGatePauses(t)
+	withConfirmClock(t, 5*time.Second)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	confirmCalls := 0
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
+		countingProbe([]bool{true, true}), true,
+		func() GateConfirm { confirmCalls++; return GateConfirm{Alive: true, Detail: "exit-IP 203.0.113.9"} })
+	if err != nil {
+		t.Fatalf("живой confirm + живый egress = pass: %v", err)
+	}
+	if confirmCalls != 1 {
+		t.Fatalf("живой handshake — одна проба, без ожидания окна: %d", confirmCalls)
 	}
 }

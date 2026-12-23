@@ -33,6 +33,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -57,6 +58,107 @@ const udpIdleTimeout = 2 * time.Minute
 // RFC-клиентов рвут control-conn, продолжая слать датаграммы на BND. Тишина
 // дольше окна убивает сессию — дескрипторы не копятся.
 const udpPeerGraceTimeout = 15 * time.Second
+
+// relayKeepAlivePeriod — транспортный TCP keepalive на обе ноги релея
+// (архком 23.12 п.1, первая линия по SSE a635a5c0). Half-open без FIN
+// (upstream/WAN blackhole) иначе вешает обе io.Copy навсегда: accept-нога
+// живёт на sysctl tcp_keepalive_time (7200s на 4.9-ndm — неприемлемо),
+// dial-нога — на дефолт Go. Явный период даёт верх мёртвому пиру
+// ~(60s idle + KEEPCNT(дефолт ядра, Go его не ставит)×60s) ≈ ≤10 мин,
+// приёмка M1.1 blackhole→reap ≤11 мин;
+// live-сессия (≥2ч легитимного стрима) при этом НЕ рвётся — keepalive
+// прозрачен для трафика, app-layer idle/total-дедлайнов нет (решение
+// комитета: idle-reap вне батча, возврат по полю). 60s — компромисс
+// box-friendly (Ultra 1ГБ: зонды дёшевы). Тестовый шов d.relayKA.
+const relayKeepAlivePeriod = 60 * time.Second
+
+// relayTCPFinGrace — grace-окно pipe: после FIN/EOF с ОДНОЙ стороны
+// противоположное направление доживает relayTCPFinGrace, чтобы легитимный
+// односторонний поток (half-close: клиент закрыл запись, читает ответ)
+// слился, а не был обрезан мгновенным закрытием ноги-приёмника. Обрыв
+// half-open (мёртвый пир, тишина без FIN) закрытием не считается — тот
+// путь несёт keepalive. Прецедент тайминга: udpPeerGraceTimeout.
+const relayTCPFinGrace = 15 * time.Second
+
+// Словарь причин закрытия pipe (Status.RelayStats, AL M1.4 — приёмка п.1
+// без счётчика не принимается). idle = ка-dead/таймаут (keepalive убил
+// ногу), eof = чистый FIN/EOF с одной стороны (норма), reset = прочее
+// (ECONNRESET, обрыв, ошибка записи — аномалия).
+const (
+	relayCloseIdle  = "idle"
+	relayCloseEOF   = "eof"
+	relayCloseReset = "reset"
+)
+
+// tcpKeeper — тестируемый шов транспортного keepalive (константа SSE
+// a635a5c0): *net.TCPConn его удовлетворяет; fake-тест пишет вызовы.
+// accept-нога — *net.TCPConn из Accept, dial-нога — Dialer.KeepAlive сам
+// ставит SO_KEEPALIVE+период (net.DialTimeout период НЕ ставит — отсюда
+// замена Dialer{Timeout,KeepAlive}.DialContext на dial).
+type tcpKeeper interface {
+	SetKeepAlive(bool) error
+	SetKeepAlivePeriod(time.Duration) error
+}
+
+// applyKeepAlive включает tcpKeeper на ноге; не-TCP-конн (in-memory
+// fake/pipe) — тихо пропускаем. Ошибку глотаем: keepalive — гигиена,
+// рвать из-за неё сессию нельзя (legacy/экзотический стек).
+func applyKeepAlive(c net.Conn, period time.Duration) {
+	if tk, ok := c.(tcpKeeper); ok {
+		_ = tk.SetKeepAlive(true)
+		_ = tk.SetKeepAlivePeriod(period)
+	}
+}
+
+// relayDial — диал upstream с keepalive (замена net.DialTimeout :405).
+// net.DialTimeout НЕ выставляет KeepAlive; net.Dialer{KeepAlive} ставит
+// SO_KEEPALIVE+период на dial-ногу. 5s — прежний connect-таймаут.
+func relayDial(ctx context.Context, addr string, ka time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: ka}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// relayKeepAlive/relayFinGrace — эффективные тайминги pipe: прод-константы
+// либо тестовый шов (d.relayKA/d.relayGrace, 0 = прод).
+func (d *Daemon) relayKeepAlive() time.Duration {
+	if d.relayKA > 0 {
+		return d.relayKA
+	}
+	return relayKeepAlivePeriod
+}
+
+func (d *Daemon) relayFinGrace() time.Duration {
+	if d.relayGrace > 0 {
+		return d.relayGrace
+	}
+	return relayTCPFinGrace
+}
+
+// relayCloseReason классифицирует ошибку io.Copy в словарь причин.
+// nil (чистый EOF) → eof; ETIMEDOUT (keepalive/transport timeout убил
+// ногу half-open) → idle; всё прочее (RST/EPIPE/ENOTCONN…) → reset.
+func relayCloseReason(err error) string {
+	switch {
+	case err == nil:
+		return relayCloseEOF
+	case errors.Is(err, syscall.ETIMEDOUT):
+		return relayCloseIdle
+	default:
+		return relayCloseReset
+	}
+}
+
+// noteClose инкрементирует счётчик причины закрытия pipe.
+func (d *Daemon) noteClose(reason string) {
+	switch reason {
+	case relayCloseIdle:
+		d.relayCloseIdle.Add(1)
+	case relayCloseEOF:
+		d.relayCloseEOF.Add(1)
+	default:
+		d.relayCloseReset.Add(1)
+	}
+}
 
 // relayLogSample — сэмпл per-connection lifecycle-строк релея (поле 16.12:
 // «cmd=N x:y -> upstream accepted» писались на КАЖДОЕ соединение —
@@ -316,6 +418,11 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 			logl(s)
 		}
 	}
+	// Транспортный keepalive на accept-ноге (архком 23.12 п.1): обе ноги
+	// (здесь и dial ниже) получают явный период, accept-сторона иначе
+	// живёт на sysctl tcp_keepalive_time=7200s (4.9-ndm). Ставится и для
+	// CONNECT, и для UDP-ассоциации (control-conn — тоже TCP-нога).
+	applyKeepAlive(conn, d.relayKeepAlive())
 	conn.SetDeadline(time.Now().Add(10 * time.Second)) // handshake phase only
 
 	// 1) greeting: VER, NMETHODS, METHODS... accepted as-is, reply "no auth"
@@ -401,8 +508,10 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	life(fmt.Sprintf("cmd=%d %s:%d -> upstream accepted", req[1], host, port))
 	conn.SetDeadline(time.Time{}) // clear the handshake deadline
 
-	// 4) CONNECT to sing-box with the same target address
-	up, err := net.DialTimeout("tcp", upstream, 5*time.Second)
+	// 4) CONNECT to sing-box with the same target address. Dialer.KeepAlive
+	// (не net.DialTimeout): dial-нога получает транспортный keepalive так же,
+	// как accept-нога выше (архком 23.12 п.1).
+	up, err := relayDial(context.Background(), upstream, d.relayKeepAlive())
 	if err != nil {
 		logl("upstream dial err: " + err.Error())
 		return
@@ -439,11 +548,30 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	}
 	up.SetDeadline(time.Time{})
 
-	// 5) pipe
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(up, conn); done <- struct{}{} }()
-	go func() { io.Copy(conn, up); done <- struct{}{} }()
-	<-done
+	// 5) pipe — учёт сессий + grace после FIN/EOF с одной стороны
+	// (архком 23.12 п.1). Причина закрытия — ошибка ПЕРВОго завершившегося
+	// направления: nil (чистый EOF/FIN) → eof; ETIMEDOUT (транспортный
+	// keepalive убил ногу на half-open пире без FIN) → idle; прочее
+	// (RST/EPIPE) → reset. Второе направление дожидается до relayTCPFinGrace:
+	// легитимный half-close поток (upstream down→EOF при живом downlink и
+	// наоборот) сливается в окне; по истечении сессию закрываем — defer-
+	// закрытия ног будят оставшийся copy, мёртвая нога не держит
+	// fd/conntrack дольше окна. App-layer idle/total-дедлайнов здесь НЕТ
+	// (решение комитета: многочасовой live-стрим легитимен; рвёт только
+	// смерть пира — её чинит keepalive).
+	d.relaySessions.Add(1)
+	defer d.relaySessions.Add(-1)
+	done := make(chan error, 2)
+	go func() { _, err := io.Copy(up, conn); done <- err }()
+	go func() { _, err := io.Copy(conn, up); done <- err }()
+	first := <-done
+	grace := time.NewTimer(d.relayFinGrace())
+	select {
+	case <-done:
+	case <-grace.C:
+	}
+	grace.Stop()
+	d.noteClose(relayCloseReason(first))
 }
 
 // socksReply writes a SOCKS5 reply (VER REP RSV ATYP ADDR PORT) to a client.
@@ -534,7 +662,8 @@ func socksServerReply(r io.Reader) (net.IP, uint16, byte, error) {
 // grace-режим (udpPeerGraceTimeout) — датаграммы продолжают ходить, тишина
 // дольше окна завершает сессию (решение АрхКома фазы S по kgate-004).
 func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstream string) {
-	up, err := net.DialTimeout("tcp", upstream, 5*time.Second)
+	// control-dial с keepalive — тот же шов, что у CONNECT (лег-consistency)
+	up, err := relayDial(context.Background(), upstream, d.relayKeepAlive())
 	if err != nil {
 		logl("udp: upstream dial err: " + err.Error())
 		_ = socksReply(conn, 5, 1, net.IPv4zero, 0)

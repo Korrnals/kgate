@@ -1099,8 +1099,20 @@ type RouterState struct {
 	UpdatedAt   string            `json:"updated_at,omitempty"`   // момент записи состояния (CLI apply или refresh)
 	LastAttempt string            `json:"last_attempt,omitempty"` // последний цикл refresh (включая неудачный)
 	LastSuccess string            `json:"last_success,omitempty"` // последний ПОДТВЕРЖДЁННЫЙ (health-green) apply
-	LastResult  string            `json:"last_result,omitempty"`  // исход последнего цикла (applied-cli/no-change/rolled-back/…)
+	LastResult  string            `json:"last_result,omitempty"`  // исход последнего цикла (applied-cli/no-change/rolled-back/divergent/…)
 	FailStreak  int               `json:"fail_streak,omitempty"`  // подряд неудачных циклов — backoff
+	// Конвергенция поколения (архком 23.12 п.7, b587fe0d): feed_fp —
+	// GenerationFp СЫРОГО тела применённого фида (sha256+len), отдельный
+	// от FeedHash (канонический JSON распарсенных узлов): fp ловит
+	// расхождение САМОЙ выдачи до парсинга. Сбрасывается только при
+	// подтверждённом применении нового поколения — расхождение проб его НЕ
+	// трогает (старое поколение активно).
+	FeedFp string `json:"feed_fp,omitempty"`
+	// DivergedSince/DivergedPairs — счётчик пар, не сошедшихся ПОДРЯД
+	// (вердикт feed=divergent для `kgate subscribe status`: since +
+	// attempts; обнуляется первой совпавшей парой).
+	DivergedSince string `json:"diverged_since,omitempty"`
+	DivergedPairs int    `json:"diverged_pairs,omitempty"`
 }
 
 // ReadRouterState читает состояние по пути p: файла нет → (nil, nil) — это
@@ -1294,8 +1306,24 @@ func fetch(url string, client *http.Client) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	// Fail-loud при превышении капа (Security 5ead0d7f п.7): прежний
+	// io.LimitReader(8MiB) МОЛЧА усечь переполненный конверт — байтовый
+	// префикс чужого поколения, который прошёл бы и парсинг (обрыв после
+	// последнего валидного узла), и конвергенцию проб (усечение
+	// детерминировано). Читаем кап+1: факт «+1» доказывает переполнение —
+	// усечённое ПОКОЛЕНИЕ неприменимо, цикл проваливается громко.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxFetchBytes {
+		return nil, fmt.Errorf("конверт подписки превышает %d МиБ — усечение недопустимо (усечённый конверт = неполное поколение), цикл отложен", maxFetchBytes>>20)
+	}
+	return body, nil
 }
+
+// maxFetchBytes — кап размера конверта фида (был встроен в LimitReader).
+const maxFetchBytes = 8 << 20
 
 // sanitizeFetchErr — ошибка фетча БЕЗ полного URL (см. SanitizeFetchErr).
 func sanitizeFetchErr(err error) error {
