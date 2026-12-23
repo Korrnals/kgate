@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.18.10] - 2026-12-23
+
 ### Fixed
 
 - **DOT_DIRECT рендер-фикс — нога `dns.fallback.dot_direct` больше не валит
@@ -2869,7 +2871,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.9...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.10...HEAD
+[1.18.10]: https://github.com/Korrnals/kgate/compare/v1.18.9...v1.18.10
 [1.18.9]: https://github.com/Korrnals/kgate/compare/v1.18.8...v1.18.9
 [1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8
 [1.18.6]: https://github.com/Korrnals/kgate/compare/v1.18.5...v1.18.6
