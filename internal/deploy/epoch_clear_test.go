@@ -55,7 +55,7 @@ func TestApplyConfigWithGate_Green_ClearsEpoch(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
 	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
-		func() bool { return true }, func() bool { return true }, func() bool { return true }); err != nil {
+		func() bool { return true }, func() bool { return true }, func() bool { return true }, confirmAlive); err != nil {
 		t.Fatalf("живой гейт обязан пройти: %v", err)
 	}
 	if !ranScriptContaining(tr, wantEpochClearScript) {
@@ -82,7 +82,7 @@ func TestApplyConfigWithGate_GateFail_ClearsEpoch(t *testing.T) {
 	probes := 0
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true }, func() bool { return true },
-		func() bool { probes++; return probes == 1 }) // baseline зелёная, все пробы красные
+		func() bool { probes++; return probes == 1 }, confirmAlive) // baseline зелёная, все пробы красные
 	if err == nil {
 		t.Fatal("green→red обязан вернуть *GateFailure")
 	}
@@ -110,7 +110,7 @@ func TestApplyConfigWithGate_PushConfigFail_ClearsEpoch(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
-		func() bool { return true }, func() bool { return true }, func() bool { return true })
+		func() bool { return true }, func() bool { return true }, func() bool { return true }, confirmAlive)
 	if err == nil {
 		t.Fatal("провал check обязан вернуть ошибку")
 	}
@@ -125,7 +125,7 @@ func TestApplyConfigWithGate_Dry_NoStampNoClear(t *testing.T) {
 	r := New(&model.Config{}, true)
 	r.ssh = tr
 	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
-		func() bool { return true }, func() bool { return true }, func() bool { return true }); err != nil {
+		func() bool { return true }, func() bool { return true }, func() bool { return true }, confirmAlive); err != nil {
 		t.Fatalf("dry-run обязан пройти: %v", err)
 	}
 	if ranScriptContaining(tr, "deploy.epoch") {
@@ -145,7 +145,7 @@ func TestApplyConfigWithGate_ClearFailureKeepsVerdict(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
-		func() bool { return true }, func() bool { return true }, func() bool { return true }); err != nil {
+		func() bool { return true }, func() bool { return true }, func() bool { return true }, confirmAlive); err != nil {
 		t.Fatalf("провал снятия маркера не должен менять зелёный вердикт: %v", err)
 	}
 	if r.Failures() != 0 {

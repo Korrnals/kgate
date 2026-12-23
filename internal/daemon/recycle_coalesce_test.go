@@ -124,6 +124,10 @@ func TestFlapSelfHeal_MarkerCleared_TickFree(t *testing.T) {
 	d.intentPath = filepath.Join(dir, "intent")
 	d.singboxAliveFn = func() bool { return true }
 	d.singboxStartedAt = time.Now().Add(-10 * time.Minute) // давно жив — не warm-up
+	// гармонизация поезда L1×L6: adoption после снятия маркера возможен
+	// только для наблюдавшегося up (never-up окно закрыто лестницей autoup,
+	// п.6). Деплой штатно идёт на поднятом туннеле — флаг ставим в фикстуре.
+	d.proxyUpSeen.Store(true)
 	fake.responses["show interface Proxy0"] = "state: down"
 	os.WriteFile(d.intentPath, []byte("up\n"), 0o644)
 	ep := filepath.Join(dir, "deploy.epoch")
