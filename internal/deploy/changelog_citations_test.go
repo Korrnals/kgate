@@ -49,41 +49,19 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.9 (состав 7 ног; каждый пин проверен на диске
-	// release/v1.18.9 @ композиции; переводы: v1.18.8-девятка -> historical,
-	// configgen 777 -> 781 при src-fix routes_exit, см. historical) ----
-	"main.go": {
-		423: `Use: "devices"`, // kgate ru devices (владелец-свитч, нога C)
-		293: `Use:   "lint"`,  // kgate config lint (нога е3)
+	// ---- цикл v1.18.10 (нога L2, no-masq UTKG): v1.18.9-пины переведены
+	// в historical при переходе цикла (13 не-дрейфовавших пересверены с
+	// диском на этой ветке; routes_exit.go:76 сместился на :86 L2-хедером).
+	// При мердже волн L1/L2/L3 (одна база fc16849, один переход цикла)
+	// таблицы объединять union'ом — записи ног не пересекаются. ----
+	"exit_nat.go": {
+		157: "func (d *Daemon) applyExitNat(", // no-masq KGEXITNAT (нога L2)
 	},
-	"dnsfilter.go": {
-		76: `const dnsUpstreamPort = "5398"`, // пин порта анти-петли (нога е1)
+	"routes_exit.go": {
+		86: "func resolveExitDeviceHosts(", // единый резолв (нога L2, был :76 в v1.18.9)
 	},
-	"subscribe.go": {
-		88: `const RuntimeTagRUExit`, // managed-тег ru-exit (нога D)
-	},
-	"healthgate.go": {
-		43: "gateGreenStreak = 2", // зелёных проб для вердикта «жив» (нога D)
-	},
-	"config.go": {
-		923:  "DotDirect bool",          // dns.fallback.dot_direct (нога A)
-		1143: "DNSFallbackDotDirectLeg", // синтетика-нога (нога A)
-	},
-	"ridethrough.go": {
-		51:  "func (r *Runner) RideThroughOpen()",  // окно ride-through (нога B)
-		118: "func (r *Runner) RideThroughClose()", // закрытие окна (нога B)
-	},
-	"configgen.go": {
-		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (нога C, пре-пас)
-	},
-	"configlint.go": {
-		101: "func LintRender(", // roundtrip-гарантия (нога е3)
-	},
-	"deploy_ndm_test.go": {
-		30: "sync.Mutex", // mu-арбитраж журнала (нога е1)
-	},
-	"ru_bind_test.go": {
-		189: "var callsMu sync.Mutex", // callsMu (нога е1)
+	"tun_apply.go": {
+		228: "d.applyExitNat(logger, d.exitNatIPs(", // вайринг в тике (нога L2)
 	},
 }
 
@@ -143,10 +121,26 @@ var changelogHistoricalCites = map[string]string{
 	"configgen.go:669": "цитата цикла v1.18.8 (frozen в [1.18.8]; гео-ветка списочного)",
 	"tun_apply.go:100": "цитата цикла v1.18.8 (frozen в [1.18.8]; applyRUDirect в on-ветке)",
 	"configgen.go:777": "цитата цикла v1.18.8 (frozen в [1.18.8]; ruExitOn, строку сместил src-fix ноги C -> 781)",
-	// ---- цикл v1.18.9: заморожены в [1.18.9]; resolveExitDeviceHosts
-	// routes_exit.go:76 сместился на :86 (нога L2 v1.18.10 добавила абзац
-	// «третья поверхность единого резолва» в шапку routes_exit.go) ----
-	"routes_exit.go:76": "цитата цикла v1.18.9 (frozen в [1.18.9]; func resolveExitDeviceHosts, строку сместил no-masq L2 header -> 86)",
+	// ---- цикл v1.18.9: заморожены в [1.18.9]; переход цикла v1.18.10
+	// (нога L2): 13 пинов пересверены с диском — все несут свои токены на
+	// тех же строках текущего дерева (L2 их файлы не трогал);
+	// resolveExitDeviceHosts routes_exit.go:76 сместился на :86 (нога L2
+	// добавила абзац «третья поверхность единого резолва» в шапку
+	// routes_exit.go) ----
+	"routes_exit.go:76":     "цитата цикла v1.18.9 (frozen в [1.18.9]; func resolveExitDeviceHosts, строку сместил no-masq L2 header -> 86)",
+	"main.go:423":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate ru devices CLI)",
+	"main.go:293":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate config lint CLI)",
+	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли)",
+	"subscribe.go:88":       "цитата цикла v1.18.9 (frozen в [1.18.9]; managed-тег ru-exit)",
+	"healthgate.go:43":      "цитата цикла v1.18.9 (frozen в [1.18.9]; gateGreenStreak)",
+	"config.go:923":         "цитата цикла v1.18.9 (frozen в [1.18.9]; DotDirect)",
+	"config.go:1143":        "цитата цикла v1.18.9 (frozen в [1.18.9]; DNSFallbackDotDirectLeg)",
+	"ridethrough.go:51":     "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughOpen, deploy-окно)",
+	"ridethrough.go:118":    "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughClose, deploy-окно)",
+	"configgen.go:781":      "цитата цикла v1.18.9 (frozen в [1.18.9]; ruExitOn пре-пас)",
+	"configlint.go:101":     "цитата цикла v1.18.9 (frozen в [1.18.9]; LintRender)",
+	"deploy_ndm_test.go:30": "цитата цикла v1.18.9 (frozen в [1.18.9]; mu-арбитраж журнала)",
+	"ru_bind_test.go:189":   "цитата цикла v1.18.9 (frozen в [1.18.9]; callsMu)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
