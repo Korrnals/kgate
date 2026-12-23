@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,11 +181,20 @@ func TestHandleRU_OnRequiresAppliedRUExitOutbound(t *testing.T) {
 
 // P2a: обе цели набора — полный TLS-handshake с SNI сайта. SYN-ACK без
 // живого сайта (класс лжи поля 21.12) не считается здоровьем.
+// Детерминированная синхронизация (тикет 6a7b5559, -race база): probeIfacePath
+// гонит обе пробы в параллельных горутинах — журнал вызовов под мьютексом,
+// не голый append из двух горутин.
 func TestProbeIfacePath_TLSToBothSites(t *testing.T) {
 	d := &Daemon{cfg: &model.Config{}}
-	calls := []string{}
-	d.ruProbeTLS = func(iface, addr, sni string, timeout time.Duration) error {
+	var callsMu sync.Mutex
+	var calls []string
+	recordProbe := func(sni string) {
+		callsMu.Lock()
 		calls = append(calls, sni)
+		callsMu.Unlock()
+	}
+	d.ruProbeTLS = func(iface, addr, sni string, timeout time.Duration) error {
+		recordProbe(sni)
 		if sni == "ya.ru" {
 			return nil // TCP+TLS к ya.ru прошёл
 		}
@@ -200,7 +210,9 @@ func TestProbeIfacePath_TLSToBothSites(t *testing.T) {
 	if !strings.Contains(detail, "открытый порт не значит живой сайт") {
 		t.Fatalf("detail %q", detail)
 	}
+	callsMu.Lock()
 	calls = nil
+	callsMu.Unlock()
 	d.ruProbeTLS = func(iface, addr, sni string, timeout time.Duration) error { return nil }
 	ok, _ = d.probeIfacePath("ppp0")
 	if !ok {
