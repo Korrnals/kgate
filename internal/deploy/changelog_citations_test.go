@@ -49,38 +49,21 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
-	// + C status-coherence, база c754dad=v1.18.10; переход цикла: v1.18.10-набор
-	// -> historical ниже, дедуп; пины пересверены на диске финального
-	// merge-дерева; drift-ноты historical: config.go:1090 -> 1115 (A +25),
-	// daemon.go:1567 -> 1569 (B +2)) ----
-	"config.go": {
-		216: "func (c *Config) MergeRUExitFrom(", // credential-preserve при частичной декларации (A)
+	// ---- цикл v1.19.0-batch leg-5 (dns-dwell-v1190, archcom п.5; база
+	// cca6b89=v1.18.11; переход цикла: v1.18.11-набор -> historical ниже.
+	// ДРУГИЕ ноги батча, поднимая свои цитаты в [Unreleased], ДОБАВЛЯЮТ
+	// записи в этот блок (гармонизация поезда — дедуп при merge) ----
+	"dnshealth.go": {
+		181: "s.badRounds >= dwellRounds", // dwell-гейт выхода degraded→healthy (leg-5)
 	},
-	"deploy.go": {
-		528: `if !rc.RUExitDeclared() || rc.Subscription.RUExit.URI == "" {`, // merge и при частичной декларации (A)
-		582: "func (r *Runner) managedRenderTags()",                          // effective-декларация managed-набора Files() (A)
+	"dns_failover.go": {
+		116: "m.since = m.lastProbe", // since-метка флипа для chain-view pending (leg-5)
 	},
-	"ru_bind.go": {
-		560: "if err := d.persistRU(st); err != nil {", // персистентность ДО памяти (handleRU) (A)
-	},
-	"ru_failover.go": {
-		584: "func (d *Daemon) augmentRUExitOutbound(", // no-op при пустом uri — следствие затирания (A)
-	},
-	"healthgate.go": {
-		65:  "subGateProbeAttempts = 12",                                                                                  // boot-tolerant окно subscribe-гейта
-		139: "func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error", // baseline + сеам daemonUp
-		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
+	"dnschain.go": {
+		242: "func (c dnsHealthCore) machine(", // первичная строка dns_state из снимка (leg-5)
 	},
 	"daemon.go": {
-		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками (B)
-		1714: `proxyRender := d.ndm("show interface Proxy0")`,    // один рендер Proxy0/Stack/Debug (C)
-	},
-	"relay.go": {
-		142: "func (d *Daemon) relayAlive() bool {", // tracked-liveness под relayMu (C)
-	},
-	"subscribe.go": {
-		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
+		1768: "dnsState, dnsChain := d.dnsStateAndChain(", // chain-view в Status(): только кэш (leg-5)
 	},
 }
 
@@ -182,6 +165,24 @@ var changelogHistoricalCites = map[string]string{
 	"client.go:117":      "цитата цикла v1.18.10 (frozen в [1.18.10]; PingDaemon мягкая проба API, нога L4)",
 	"daemon.go:1567":     "цитата цикла v1.18.10 (frozen в [1.18.10]; bootAutoup intent-драйв, нога L4; строку сдвинул intent re-check gate-boot-subscribe -> 1569)",
 	"ru_failover.go:452": "цитата цикла v1.18.10 (frozen в [1.18.10]; ruModeStatusField effective-словарь, нога L4)",
+	// ---- цикл v1.18.11: заморожены в [1.18.11], пересверено с диска
+	// в wt/dns-dwell-v1190 при переводе в historical (переход цикла
+	// v1.19.0-batch leg-5: [Unreleased] получил цитаты dns-dwell — скан
+	// переключился; drift-нота: daemon.go:1714 сдвинул dns-dwell
+	// (Status-поля + сборка chain-view, +16) -> 1730, остальные 10 токенов
+	// на прежних номерах — ноги A/B/C файлов не тронуты) ----
+	"config.go:216":      "цитата цикла v1.18.11 (frozen в [1.18.11]; MergeRUExitFrom credential-preserve, нога A)",
+	"deploy.go:528":      "цитата цикла v1.18.11 (frozen в [1.18.11]; merge при частичной декларации, нога A)",
+	"deploy.go:582":      "цитата цикла v1.18.11 (frozen в [1.18.11]; managedRenderTags, нога A)",
+	"ru_bind.go:560":     "цитата цикла v1.18.11 (frozen в [1.18.11]; persistRU до памяти, нога A)",
+	"ru_failover.go:584": "цитата цикла v1.18.11 (frozen в [1.18.11]; augmentRUExitOutbound no-op следствие, нога A)",
+	"healthgate.go:65":   "цитата цикла v1.18.11 (frozen в [1.18.11]; subGateProbeAttempts=12, нога B)",
+	"healthgate.go:139":  "цитата цикла v1.18.11 (frozen в [1.18.11]; ApplyConfigWithGate daemonUp, нога B)",
+	"healthgate.go:192":  "цитата цикла v1.18.11 (frozen в [1.18.11]; PostSwapHealthGate окно бута, нога B)",
+	"daemon.go:1569":     "цитата цикла v1.18.11 (frozen в [1.18.11]; bootAutoup intent re-check, нога B)",
+	"daemon.go:1714":     "цитата цикла v1.18.11 (frozen в [1.18.11]; один рендер Proxy0/Stack/Debug, нога C; строку сдвинул dns-dwell -> 1730)",
+	"relay.go:142":       "цитата цикла v1.18.11 (frozen в [1.18.11]; relayAlive tracked-liveness, нога C)",
+	"subscribe.go:1284":  "цитата цикла v1.18.11 (frozen в [1.18.11]; cache-busting no-cache, нога D-fetch)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {

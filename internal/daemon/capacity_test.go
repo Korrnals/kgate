@@ -183,8 +183,11 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 	if st := d.status(); st.MemoryLimit != "256MiB" {
 		t.Fatalf("limits.memory_mb=256: memory_limit = %q, want 256MiB", st.MemoryLimit)
 	}
-	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n)
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB"}`+"\n") {
-		t.Fatal("memory_limit обязан замыкать Status-JSON (новые поля — только в конец)")
+	// JSON-поверхность: поле в конце (совместимость клиента; Encoder добавляет \n).
+	// С v1.19.0 хвост замыкает dns_state (dns_chain omitempty: при unmanaged
+	// монитора ключа нет); memory_limit стоит ПЕРЕД ним — порядок хвостовой
+	// пары запинен также в TestStatus_LegacyConfig_ByteCompat.
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","dns_state":"unmanaged"}`+"\n") {
+		t.Fatal("хвост Status-JSON изменился: новые поля — только в конец (память → dns_state)")
 	}
 }

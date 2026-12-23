@@ -68,6 +68,18 @@ const (
 	ndnProbeBudget = 2 * time.Second // таймаут ndnproxy-пробы (spec п. 2b)
 	ndnDeadStreak  = 2               // подряд провалов ndnproxy-пробы → degraded (ndnproxy dead) (каскад-2)
 
+	// dwellRounds — DWELL-гейт выхода (archcom 23.12 п.5, task:dns-dwell-v1190):
+	// degraded→healthy требует recoverStreak=2 И ≥ dwellRounds probe-раундов
+	// пребывания в нездоровом состоянии. Порог входа 1/3 НЕ поднят (маскировка
+	// хуже флапа — PA/AL единогласно); лечится именно ВЫХОД: p50-канал, где
+	// серия успехов уже выполнена на входе, давал эпизод за один раунд (~60с,
+	// строб); с dwell одиночный транзиент = один эпизод ≥2 раундов (~120с при
+	// дефолтном интервале). Потери-канал счётчиком не укорачивается
+	// (recoverStreak сам две пробы), dead-канал — не затронут (backoff
+	// гарантированно длиннее dwell). Счётчик раундов, НЕ wall-clock: dwell
+	// измеряется в РАУНДАХ пробы (интервал — knob dns.health.probe_interval).
+	dwellRounds = 2
+
 	// upBackoffCap — ПОТОЛОК backoff-паузы в раундах (ночной инцидент
 	// 20.12, тикет fd-шторма: мёртвый DoT-апстрим пробовался КАЖДЫЙ раунд
 	// вечно — ретрай без ограничения держал fd-пол демона на пиках 89%).
@@ -88,6 +100,15 @@ type upstreamState struct {
 	ringI     int
 	lats      []time.Duration // последние успешные латентности (окно p50)
 	lastLat   time.Duration   // латентность последней пробы (0 = не было)
+	// dwell/chain-view (task:dns-dwell-v1190): since — момент входа в ТЕКУЩЕЕ
+	// состояние; lastProbe — момент последней применённой пробы (не раунда —
+	// на скипе backoff пробы нет); badRounds — сколько probe-раундов апстрим
+	// ОТДАЛ в нездоровом состоянии (degraded|dead) — знаменатель dwell-гейта
+	// выхода. Все три пишет только горутина run()/round() через step()
+	// (шапка монитора: единый писатель), читатели — под m.mu.
+	since     time.Time
+	lastProbe time.Time
+	badRounds int
 	// skipRounds — раунды backoff до СЛЕДУЮЩЕЙ пробы мёртвого апстрима
 	// (экспоненциально от fails, потолок upBackoffCap; сброс успешной
 	// пробой). Владелец — единственная горутина run()/round(): пишется и
@@ -122,10 +143,20 @@ func upstreamBackoffSkip(fails int) int {
 	return s
 }
 
-// step — один результат пробы через машину (чистые переходы по spec п. 2c).
-func (s *upstreamState) step(ok bool, lat time.Duration, degradedMs int) {
+// step — один результат пробы через машину (чистые переходы по spec п. 2c
+// + dwell-гейт выхода archcom п.5). now — часы вызывающего (монитор передаёт
+// m.now(): фейковый clock в тестах таймит since/staleness; прод — time.Now).
+func (s *upstreamState) step(ok bool, lat time.Duration, degradedMs int, now time.Time) {
 	s.prevState = s.state
 	s.lastLat = lat
+	s.lastProbe = now
+	// dwell-знаменатель: раунд ЗАСЧИТЫВАется в эпизод, если апстрим В него
+	// вошёл (degraded|dead на входе шага). На раунде входа (здоров на входе)
+	// счётчик ещё нулевой — эпизод от потери длится ≥dwellRounds раундов
+	// наблюдений, при 60с-интервале ≈120с.
+	if s.state == upDegraded || s.state == upDead {
+		s.badRounds++
+	}
 	s.ring[s.ringI] = ok
 	s.ringI = (s.ringI + 1) % lossRingLen
 	if s.ringN < lossRingLen {
@@ -142,12 +173,15 @@ func (s *upstreamState) step(ok bool, lat time.Duration, degradedMs int) {
 		s.oks = 0
 		s.fails++
 	}
-	// 1. восстановление: 2 подряд успехов поднимают degraded|dead → healthy;
-	//    окно потерь сбрасывается — новый отсчёт после восстановления
-	//    (иначе застарелые потери держали бы «выздоровевшего» в degraded)
-	if (s.state == upDegraded || s.state == upDead) && s.oks >= recoverStreak {
+	// 1. восстановление: 2 подряд успехов И dwell ≥ dwellRounds раундов в
+	//    нездоровом состоянии поднимают degraded|dead → healthy; окно потерь
+	//    сбрасывается — новый отсчёт после восстановления (иначе застарелые
+	//    потери держали бы «выздоровевшего» в degraded). Вход 1/3 не тронут
+	//    (п.3 ниже): маскировка хуже флапа, строб лечится выходом (dwellRounds).
+	if (s.state == upDegraded || s.state == upDead) && s.oks >= recoverStreak && s.badRounds >= dwellRounds {
 		s.state = upHealthy
 		s.fails = 0
+		s.badRounds = 0
 		s.ringN = 0
 		s.ringI = 0
 	}
@@ -165,6 +199,11 @@ func (s *upstreamState) step(ok bool, lat time.Duration, degradedMs int) {
 	}
 	if s.state == upHealthy && (losses >= 1 || p50(s.lats) > time.Duration(degradedMs)*time.Millisecond) {
 		s.state = upDegraded
+	}
+	// chain-view: since — момент входа в ТЕКУЩЕЕ состояние (смена за раунд
+	// не видна снаружи: round логирует только итоговый переход prevState→state)
+	if s.state != s.prevState {
+		s.since = now
 	}
 }
 
@@ -196,6 +235,24 @@ type dnsHealthMonitor struct {
 	rounds    int
 	manageBad map[string]bool // proto → вербы семейства отклонены ndm (unsupported)
 	warned    map[string]bool // log-once per состояние (паттерн ksWarnOnce)
+
+	// chain-view кэш (task:dns-dwell-v1190, PA-поля вишлиста №4; читается
+	// status() ТОЛЬКО под mu — живых iptables/ndm в момент вызова status нет,
+	// класс b83f0d40):
+	//   lastRound  — wall-clock последнего завершённого раунда (staleness);
+	//   ndnBadSince— момент входа ndn-плеча в деградацию (streak≥2 или p50 за
+	//                порог; сбрасывается на здоровом показе);
+	//   dnsInSeen/dnsInOK/dnsInAt — итог последних проб, ЦЕЛЬЮ которых был
+	//                dns-in (detour-плечи бьют ровно в DNSInboundAddr):
+	//                yes = цепь отвечала, no = молчала; нет проб в тике —
+	//                «unknown» (dnsInAt старше тика).
+	lastRound   time.Time
+	ndnBadSince time.Time
+	dnsInSeen   bool
+	dnsInOK     bool
+	dnsInAt     time.Time
+	// nowFn — часы (nil = time.Now; тесты ставят фейковый clock).
+	nowFn func() time.Time
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -283,6 +340,9 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 		stopCh:        make(chan struct{}),
 		logger:        logger,
 	}
+	if m.nowFn == nil {
+		m.nowFn = time.Now
+	}
 	if m.detourMode {
 		// невалидный host (loopback/не литерал) → bridgeHost остаётся "":
 		// пробы detour и remediation откладываются с loud-строкой, демон живёт
@@ -366,6 +426,12 @@ func (m *dnsHealthMonitor) round() {
 		lat time.Duration
 	}
 	results := make([]probeRes, 0, len(m.ups))
+	now := m.now()
+	// dns-in кэш: detour-пробы бьют ровно в DNSInboundAddr — их итог и есть
+	// «dns-in :5354 слушает/нет» для chain-view (молчание = цепь dns-in→
+	// туннель не ответила, честный unknown-класс ниже в in-view).
+	var dnsInSaw bool
+	var dnsInAnyOK bool
 	for _, up := range m.ups {
 		if st, ok := m.st[up.ID()]; ok && st.skipRounds > 0 {
 			st.skipRounds-- // пауза: раунд молчания вместо пробы (fd-шторм 20.12)
@@ -373,6 +439,10 @@ func (m *dnsHealthMonitor) round() {
 		}
 		lat, err := m.probeFn(up, m.probeTimeout)
 		results = append(results, probeRes{up: up, ok: err == nil, lat: lat})
+		if up.Detour == model.DNSDetourTunnel {
+			dnsInSaw = true
+			dnsInAnyOK = dnsInAnyOK || err == nil
+		}
 	}
 	nlat, nerr := m.ndnFn(ndnProbeBudget)
 
@@ -384,7 +454,7 @@ func (m *dnsHealthMonitor) round() {
 			st = &upstreamState{state: upHealthy, prevState: upHealthy}
 			m.st[r.up.ID()] = st
 		}
-		st.step(r.ok, r.lat, m.degradedMs)
+		st.step(r.ok, r.lat, m.degradedMs, now)
 		if st.state != st.prevState {
 			m.logger("dns-health: " + r.up.ID() + " " + st.prevState + " → " + st.state + " " + st.detail())
 		}
@@ -429,8 +499,32 @@ func (m *dnsHealthMonitor) round() {
 			m.warnOnce("ndnproxy-dead", "ndnproxy-проба (127.0.0.1:53) не отвечает "+strconv.Itoa(m.ndnStreak)+" подряд — локальный резолв LAN под вопросом; status: degraded (ndnproxy dead)")
 		}
 	}
+	// chain-view кэш тика: ndn-эпизод (вход/выход по тому же критерию, что и
+	// словарь statusString — дериват и первичное поле из ОДНОГО состояния,
+	// двойной флап двух полей убивается как класс), dns-in итог тика,
+	// wall-clock раунда для staleness.
+	ndnBad := m.ndnStreak >= ndnDeadStreak || p50(m.ndnLats) > time.Duration(m.degradedMs)*time.Millisecond
+	if ndnBad && m.ndnBadSince.IsZero() {
+		m.ndnBadSince = now
+	} else if !ndnBad {
+		m.ndnBadSince = time.Time{}
+	}
+	if dnsInSaw {
+		m.dnsInSeen = true
+		m.dnsInOK = dnsInAnyOK
+		m.dnsInAt = now
+	}
+	m.lastRound = now
 	m.rounds++
 	m.remediateLocked()
+}
+
+// now — часы монитора (seam; nil = time.Now — прямые конструкции в тестах).
+func (m *dnsHealthMonitor) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
 }
 
 // detail — человеческая детализация последнего результата (лог переходов).

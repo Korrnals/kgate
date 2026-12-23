@@ -88,8 +88,160 @@ func pretty(b []byte) string {
 func Status(c *model.Config) {
 	b, code := api(c, "GET", "/api/v1/status", nil)
 	fmt.Println("=== status (mTLS", code, ") ===")
-	fmt.Println(pretty(b))
+	fmt.Println(prettyStatus(b))
+	if blk := formatDNSChain(b); blk != "" {
+		fmt.Println(blk)
+	}
 	warnVersionMismatch(c)
+}
+
+// prettyStatus — pretty() без dns_chain: вложенная структура однострочным
+// map-дампом нечитаема (её формат — formatDNSChain ниже). Ответ старого
+// демона (поля нет) выводит как pretty(b) байт-в-байт.
+func prettyStatus(b []byte) string {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return pretty(b)
+	}
+	if _, ok := m["dns_chain"]; !ok {
+		return pretty(b)
+	}
+	delete(m, "dns_chain")
+	out, err := json.Marshal(m)
+	if err != nil {
+		return pretty(b)
+	}
+	return pretty(out)
+}
+
+// ---- dns chain-view (task:dns-dwell-v1190, вишлист №4) ----
+// Зеркало JSON-структуры daemon.dnsChainView (прецедент policyHostView):
+// клиент не импортирует daemon (daemon импортирует client — цикла не будет).
+
+type cliDnsChain struct {
+	TickAt string `json:"tick_at"`
+	Stale  string `json:"stale"`
+	DnsIn  struct {
+		Addr    string `json:"addr"`
+		Mode    string `json:"mode"`
+		Answers string `json:"answers"`
+		At      string `json:"at"`
+	} `json:"dns_in"`
+	Detour    string `json:"detour"`
+	Upstreams []struct {
+		ID      string `json:"id"`
+		Detour  string `json:"detour"`
+		State   string `json:"state"`
+		Since   string `json:"since"`
+		Last    string `json:"last_probe"`
+		P50Ms   int64  `json:"p50_ms"`
+		Loss    string `json:"loss"`
+		Backoff int    `json:"backoff_rounds"`
+	} `json:"upstreams"`
+	Ndn struct {
+		State string `json:"state"`
+		Since string `json:"since"`
+		P50Ms int64  `json:"p50_ms"`
+		Fails int    `json:"streak_fails"`
+	} `json:"ndn"`
+	Failover *struct {
+		Monitor bool   `json:"monitor"`
+		On      bool   `json:"on"`
+		Since   string `json:"since"`
+		Pending string `json:"pending"`
+		Last    string `json:"last_probe"`
+		Stale   string `json:"stale"`
+	} `json:"failover"`
+}
+
+// hhmmss — RFC3339 → локальный HH:MM:SS для панели/терминала (пусто/нераспознано
+// как есть: честнее тишины).
+func hhmmss(ts string) string {
+	if ts == "" {
+		return "—"
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return t.Local().Format("15:04:05")
+	}
+	return ts
+}
+
+// formatDNSChain — текстовый dns-блок `kgate status`: первичная строка машины
+// + цепочка. Пустной "" — когда демон chain-view не прислал (старый демон /
+// unmanaged без данных): никакой выдуманной цепочки.
+func formatDNSChain(b []byte) string {
+	var top struct {
+		DNSState string       `json:"dns_state"`
+		DNSChain *cliDnsChain `json:"dns_chain"`
+	}
+	if json.Unmarshal(b, &top) != nil || (top.DNSState == "" && top.DNSChain == nil) {
+		return ""
+	}
+	var lines []string
+	lines = append(lines, "=== dns chain-view ===")
+	if ch := top.DNSChain; ch != nil {
+		head := "машина:   " + top.DNSState
+		if top.DNSState == "" {
+			head = "машина:   (нет dns_state)"
+		}
+		lines = append(lines, fmt.Sprintf("%s   [tick %s, %s]", head, hhmmss(ch.TickAt), ch.Stale))
+		if ch.DnsIn.Mode == "detour" {
+			lines = append(lines, fmt.Sprintf("dns-in:   %s — %s (проба %s)", ch.DnsIn.Addr, dnsInAnswerRu(ch.DnsIn.Answers), hhmmss(ch.DnsIn.At)))
+		} else {
+			lines = append(lines, "dns-in:   нет в конфиге (detour-апстримов нет)")
+		}
+		for _, u := range ch.Upstreams {
+			since := ""
+			if u.Since != "" {
+				since = " since " + hhmmss(u.Since)
+			}
+			p50 := "—"
+			if u.P50Ms > 0 {
+				p50 = fmt.Sprintf("%dms", u.P50Ms)
+			}
+			backoff := ""
+			if u.Backoff > 0 {
+				backoff = fmt.Sprintf(" backoff %dр", u.Backoff)
+			}
+			lines = append(lines, fmt.Sprintf("  %-24s %-6s %-8s p50 %-5s ring %s%s%s (проба %s)",
+				u.ID, u.Detour, u.State, p50, dash(u.Loss), backoff, since, hhmmss(u.Last)))
+		}
+		if ch.Ndn.State == "degraded" {
+			lines = append(lines, fmt.Sprintf("ndn:      degraded since %s (p50 %dms, провалов подряд %d)", hhmmss(ch.Ndn.Since), ch.Ndn.P50Ms, ch.Ndn.Fails))
+		}
+		lines = append(lines, "detour:   "+ch.Detour)
+		if f := ch.Failover; f != nil && f.Monitor {
+			on := "off"
+			if f.On {
+				on = "ON"
+			}
+			pend := ""
+			if f.Pending != "" {
+				pend = "  pending " + f.Pending
+			}
+			sm := ""
+			if f.Since != "" {
+				sm = "  since " + hhmmss(f.Since)
+			}
+			lines = append(lines, fmt.Sprintf("failover: %s%s%s (проба %s, %s)", on, pend, sm, hhmmss(f.Last), f.Stale))
+		}
+	} else {
+		lines = append(lines, "машина:   "+top.DNSState)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func dnsInAnswerRu(a string) string {
+	switch a {
+	case "yes":
+		return "отвечает"
+	case "no":
+		return "цепь молчит (dns-in→туннель без ответа)"
+	case "unknown":
+		return "ответ неизвестен (нет свежих проб по этой цели)"
+	default:
+		return a
+	}
 }
 
 // warnVersionMismatch: инцидент 16.11 — бинарник апгрейднули, демон остался

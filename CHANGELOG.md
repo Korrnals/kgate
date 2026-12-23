@@ -1,5 +1,48 @@
 ## [Unreleased]
 
+### Added
+
+- **DNS chain-view в status (вишлист №4, archcom 23.12 п.5, leg-5/kgate-015)**:
+  `status.dns_chain` (сборка — `dnschain.go:242`, подключение в status() —
+  `daemon.go:1768`) — цепочка DNS одним когерентным блоком: dns-in :5354
+  (`addr/mode/answers` — ответ по кэшированным detour-пробам тика),
+  per-upstream `{id, state, since, last_probe, p50_ms, loss ring «ok ok LOSS»,
+  backoff_rounds}`, ndn-плечо, detour, и `failover {on, since, pending
+  «2/3 to ON» / «8/10 to OFF»}` со своим staleness. Все поля читаются
+  СВОИМ кодом только из кэшированного валидированного tick-состояния
+  мониторов — ноль живых iptables/ndm-проб в момент вызова status
+  (класс b83f0d40; регресс-пин `TestStatus_DNSChain_NoLiveProbes` пинит
+  точное число shFn/ndmcFn-вызовов статуса), протухший кэш помечается
+  `stale Ns` вместо ретуши живой пробой. `kgate status` печатает
+  текстовый блок `=== dns chain-view ===`; панель несёт `dns_state`/
+  `dns_chain` данными (UI-карточка — отдельная линия, прецедент
+  failover/ru_mode).
+- **Первичное поле `status.dns_state` — одна строка dns state-машины**
+  (`healthy | degraded(since ts) | dead(all,since ts) |
+  failover-ON(since ts, n/10 to OFF)` + суффикс `failover-pending(n/3 to ON)`;
+  словари `unmanaged`/`starting` сохранены). Дериват — прежние `dns`,
+  `dns_rules`, `failover` остаются байт-совместимым словарём kgate-015 п.4
+  для клиентов ≤1.18.11 (аддитивность: новые ключи только в конец
+  структуры). Первичное и дериват поля собраны из ОДНОГО снимка состояния —
+  двойной флап двух статус-полей (3bd9fe18, семья «учётка врёт») убивается
+  как класс.
+
+### Changed
+
+- **DNS health: dwell-гейт выхода degraded→healthy (archcom 23.12 п.5)** —
+  восстановление (`dnshealth.go:181`) требует `recoverStreak=2` И пребывания
+  в нездоровом состоянии ≥2 probe-раунда (~120с при дефолтном интервале;
+  ts-метки эпизода — since/lastProbe в step, dns_failover.go:116 — since
+  флипа фейловера): одиночный
+  транзиент = один эпизод 2 минуты вместо стробоскопа (p50-канал, где
+  серия успехов уже выполнена на входе, раньше давал однораундовый флип).
+  Порог входа 1/3 НЕ поднят (маскировка хуже флапа — PA/AL единогласно),
+  `dead=3`, p50-канал входа, backoff мёртвого апстрима и гистерезис
+  DNS-FAILOVER 3/10 не тронуты (пины тестов). Счётчик dwell — в РАУНДАХ
+  пробы, не wall-clock (интервал — knob `dns.health.probe_interval`).
+  Приёмка волны — парой метрик M5.1 (flaps/hour ≤ pre-fix/2) + M5.2
+  (30% loss → degraded ≤2 циклов; 5% → healthy), pre-fix базлайны — leg-0.
+
 ## [1.18.11] - 2026-12-23
 
 ### Fixed

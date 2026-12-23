@@ -1682,6 +1682,22 @@ type Status struct {
 	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
 	// (совместимость, как RUMode выше).
 	MemoryLimit string `json:"memory_limit"`
+	// DNSState — ПЕРВИЧНОЕ поле dns state-машины (archcom 23.12 п.5,
+	// task:dns-dwell-v1190): одна когерентная строка
+	// healthy | degraded(since ts) | dead(all,since ts) |
+	// failover-ON(since ts[, n/10 to OFF]) (+ суффикс failover-pending) |
+	// unmanaged | starting. Дериват dns (прежний словарь kgate-015 п.4) и
+	// failover остаются байт-совместимы для клиентов ≤1.18.11; первичное
+	// поле собрано из ТОГО ЖЕ кэшированного состояния — рассинхрон двух
+	// полей (3bd9fe18) убивается как класс. ТОЛЬКО в конце структуры.
+	DNSState string `json:"dns_state"`
+	// DNSChain — chain-view вишлиста №4 (68a885ef): dns-in :5354,
+	// per-upstream {state,since,last_probe,p50,loss ring}, ndn, detour,
+	// failover {on,since,pending «2/3 to ON»} — СВОИМ кодом только из
+	// кэшированного валидированного tick-состояния со staleness-маркером
+	// (никаких iptables/ndm в момент status — класс b83f0d40). nil при
+	// unmanaged (omit). ТОЛЬКО в конце структуры.
+	DNSChain *dnsChainView `json:"dns_chain,omitempty"`
 }
 
 func (d *Daemon) status() Status {
@@ -1745,6 +1761,11 @@ func (d *Daemon) status() Status {
 	if killSwitch == "" {
 		killSwitch = "—" // секции нет в конфиге
 	}
+	// chain-view (dnschain.go): ПЕРВИЧНОЕ dns_state + структура dns_chain —
+	// только из кэша мониторов, ноль iptables/ndm сверх уже сделанных проб
+	// выше (класс b83f0d40; счёт shFn/ndmcFn в status() не меняется — пинен
+	// тестом TestStatus_DNSChain_NoLiveProbes).
+	dnsState, dnsChain := d.dnsStateAndChain(time.Now())
 	return Status{
 		Version:     build.Version,
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
@@ -1764,6 +1785,8 @@ func (d *Daemon) status() Status {
 		Failover:    d.failoverStatusField(),
 		RUMode:      d.ruModeStatusField(),
 		MemoryLimit: d.cfg.MemoryLimitField(),
+		DNSState:    dnsState,
+		DNSChain:    dnsChain,
 	}
 }
 

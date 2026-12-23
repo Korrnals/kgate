@@ -51,13 +51,29 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "tun": "absent",
   "kill_switch": "strict",
   "dns": "healthy",
-  "failover": "off"
+  "failover": "off",
+  "dns_state": "healthy",
+  "dns_chain": {
+    "tick_at": "2026-12-23T17:42:03Z", "stale": "ok",
+    "dns_in": {"addr": "192.168.1.1:5354", "mode": "detour", "answers": "yes", "at": "2026-12-23T17:42:03Z"},
+    "detour": "tunnel через dns-in 192.168.1.1:5354",
+    "upstreams": [
+      {"id": "dot:1.1.1.1:853", "proto": "dot", "server": "1.1.1.1", "detour": "tunnel",
+       "state": "degraded", "since": "2026-12-23T17:40:03Z", "last_probe": "2026-12-23T17:42:03Z",
+       "last_ms": 0, "p50_ms": 190, "loss": "ok ok LOSS", "backoff_rounds": 0}
+    ],
+    "ndn": {"state": "healthy", "since": "", "p50_ms": 10, "streak_fails": 0},
+    "failover": {"monitor": true, "on": false, "since": "", "pending": "2/3 to ON",
+                 "last_probe": "2026-12-23T17:42:05Z", "stale": "ok"}
+  }
 }
 ```
 
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
-(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`) добавлены В КОНЕЦ — клиенты,
-читающие JSON как есть, остаются совместимы.
+(`aaaa`, `tun`, `kill_switch`, `dns`, `failover`, `dns_state`, `dns_chain`)
+добавлены В КОНЕЦ — клиенты, читающие JSON как есть, остаются совместимы
+(≤1.18.11 читают прежние словари `dns`/`dns_rules`/`failover` без изменений;
+`dns_state`/`dns_chain` — дериват первичной машины, 1.19.0).
 
 | Поле | Значение |
 |---|---|
@@ -74,7 +90,9 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
 | `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
-| `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов |
+| `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов. Словарь значений НЕ изменён и в 1.19.0 (аддитивность ≤1.18.11); изменился только ВЫХОД degraded→healthy: recoverStreak=2 + dwell ≥2 probe-раунда (одиночный транзиент = один ~2-мин эпизод вместо строба; вход 1/3 — не тронут) |
+| `dns_state` | 1.19.0 (archcom п.5, task:dns-dwell-v1190) — ПЕРВИЧНАЯ строка dns state-машины, одна на весь dns-блок: `healthy` \| `degraded(since <RFC3339>)` \| `dead(all,since <RFC3339>)` \| `failover-ON(since <RFC3339>[, pending <n>/10 to OFF])` \| `<base> \| failover-pending(<n>/3 to ON)` \| `unmanaged` \| `starting (проб не было)`. since — РАНЕЕ начало активного эпизода (по апстримам и ndn-плечу). Собрана из того же кэшированного состояния, что и дериват `dns` — рассинхрон двух полей (флап degraded↔failover, 3bd9fe18) убивается как класс |
+| `dns_chain` | 1.19.0 — chain-view вишлиста №4 (68a885ef): `{tick_at, stale: ok\|stale Ns\|never, dns_in: {addr, mode detour\|absent, answers yes\|no\|unknown\|n/a, at}, detour, upstreams: [{id, proto, server, detour, state, since, last_probe, last_ms, p50_ms, loss: «ok ok LOSS» стар→нов, backoff_rounds}], ndn: {state, since, p50_ms, streak_fails}, failover?: {monitor, on, since, pending «2/3 to ON», last_probe, stale}}`. ВСЕ поля — из кэшированного валидированного tick-состояния мониторов; живых iptables/ndm-проб в момент status нет (класс b83f0d40), протухший кэш честно помечен `stale Ns`. Ключ отсутствует при `unmanaged` (omit) |
 | `failover` | состояние фейловера hy2-входа (`tun.entry_failover`, тикет 4697e8f6): `off` — список `tun.entry_failover` пуст, фича выключена \| `hy2-out` — канонический тег на месте, проблем нет \| `remap: <тег>` — канонический outbound переименован merge-ом подписки, фейловер громко работает по фактическому тегу \| `blocked: <причина>` — фейловер громко остановлен (ноль или несколько кандидатов с `server`, живой конфиг нечитаем) \| `off: single` — в декларации `tun.entry_failover` единственный вход, переключаться не на что — честное off с причиной |
 
 ### 🚫 Ошибки
