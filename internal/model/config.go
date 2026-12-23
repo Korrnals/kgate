@@ -200,12 +200,37 @@ func (c *Config) RUExitDeclared() bool {
 
 // MergeRUExitFrom — deploy merge ru_exit: блок живёт на роутере. Локальный
 // конфиг БЕЗ блока принимает роутерный целиком (enabled+uri+node+fronts) —
-// включение переживает deploy; локальный блок побеждает осознанно.
+// включение переживает deploy; локальный блок побеждает осознанно ДЛЯ РЕЖИМА
+// (enabled/node/fronts/exit_devices), но НЕ затирает роутерную учётку:
+// uri/account_ref пишет только демон (ru on --from → SourcePath роутера),
+// ноутбучный yaml учёта по дизайну не несёт. Полевые классы (23.12, 27fe5bdd):
+//   - локальный блок с enabled+exit_devices БЕЗ uri считался полной
+//     декларацией и перетирал роутерный uri пустым → augmentRUExitOutbound
+//     no-op → RU-выход умирал после каждого deploy («то работает то нет»);
+//   - локальный exit_devices без прочих полей не считается декларацией
+//     (RUExitDeclared) — wholesale-принятие роутерного блока теряло opt-in
+//     список владельца; список спасается, когда роутерный блок его не несёт.
+//
+// Локальный uri — осознанная замена учёта, побеждает целиком (вместе с
+// локальным account_ref).
 func (c *Config) MergeRUExitFrom(router *Config) {
-	if c.RUExitDeclared() || router == nil || !router.RUExitDeclared() {
+	if router == nil || !router.RUExitDeclared() {
 		return
 	}
+	if c.RUExitDeclared() {
+		if c.Subscription.RUExit.URI == "" {
+			c.Subscription.RUExit.URI = router.Subscription.RUExit.URI
+			if c.Subscription.RUExit.AccountRef == "" {
+				c.Subscription.RUExit.AccountRef = router.Subscription.RUExit.AccountRef
+			}
+		}
+		return
+	}
+	devices := c.Subscription.RUExit.ExitDevices
 	c.Subscription.RUExit = router.Subscription.RUExit
+	if len(c.Subscription.RUExit.ExitDevices) == 0 {
+		c.Subscription.RUExit.ExitDevices = devices
+	}
 }
 
 // Parse декодирует конфиг из байт (deploy: чтение текущего роутерного yaml
