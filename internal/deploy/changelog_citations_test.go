@@ -70,10 +70,10 @@ var changelogCitePin = map[string]map[int]string{
 		185: "sum := summarizeTunGuard(gen)",                                                                   // log-once по состоянию guard'а + в Status [route-loop-v119x]
 	},
 	"daemon.go": {
-		1667: "func (d *Daemon) proxyState",              // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
-		2029: "RouteGuard string `json:\"route_guard\"`", // статус-поле в хвосте структуры (совместимость) [route-loop-v119x]
-		2030: "RelayStats RelayStatus",                   // udp-поля аддитивно в конец relay_stats (board 81a8ce16) [obs-cli-v119x]
-		2105: "d.debugStatusField(debugRaw",              // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
+		1684: "func (d *Daemon) proxyState",              // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
+		2042: "RouteGuard string `json:\"route_guard\"`", // статус-поле в хвосте структуры (совместимость) [route-loop-v119x]
+		2034: "RelayStats RelayStatus",                   // udp-поля аддитивно в конец relay_stats (board 81a8ce16) [obs-cli-v119x]
+		2138: "d.debugStatusField(debugRaw",              // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
 	},
 	"ndmread.go": {
 		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
@@ -107,11 +107,11 @@ var changelogCitePin = map[string]map[int]string{
 var changelogHistoricalCites = map[string]string{
 	// ---- цикл v1.19.0-batch (семь кодовых ног, union-пины пересверены с
 	// финального дерева accept/v1190-train при фризе): заморожены в [1.19.0],
-	// переведены в historical ногой route-loop-v119x (переход цикла v1.19.x —
-	// прецедент conntrack-obs для v1.18.11; дрейф строк от этой ноги НЕ
-	// пересвёртывался — historical с диска не резолвится, номера
-	// информационные; гармонизацию/дедуп независимых переводов делает
-	// финализатор поезда) ----
+	// переведены в historical ногами цикла независимо (переход цикла v1.19.x —
+	// прецедент conntrack-obs для v1.18.11, дедуп независимых переводов —
+	// прецедент quad de17032); финализатор поезда оставил ОДНУ копию.
+	// Historical с диска не резолвится — номера информационные (как было в
+	// [1.19.0] на момент фриза), дрейф ног — в нот above/below ----
 	"config.go:998":            "цитата цикла v1.19.0 (frozen в [1.19.0]; коррекция stubby ×6 полевая, 4b)",
 	"conntrack_obs.go:60":      "цитата цикла v1.19.0 (frozen в [1.19.0]; пороги верба 50/70/90, п.2)",
 	"conntrack_obs.go:155":     "цитата цикла v1.19.0 (frozen в [1.19.0]; loud-триггер count>10000 ≥30м, п.2)",
