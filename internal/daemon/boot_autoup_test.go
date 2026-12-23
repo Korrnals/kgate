@@ -21,6 +21,10 @@ func autoupDaemon(t *testing.T, bootFlag *bool) (*Daemon, *fakeNDM, func()) {
 	t.Helper()
 	old := bootAutoupRetryPause
 	bootAutoupRetryPause = 0
+	// П.6: лестница — сеам (прод-значения 1/2/5/10/20м). Реальных пауз в
+	// тестах нет; длина остаётся ровно 5 шагов (пин «ровно 5» в wedge-тесте).
+	oldLadder := autoupLadder
+	autoupLadder = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
 	dir := t.TempDir()
 	cfg := &model.Config{}
 	cfg.Daemon.AutoupDelay = "1ms"
@@ -29,7 +33,7 @@ func autoupDaemon(t *testing.T, bootFlag *bool) (*Daemon, *fakeNDM, func()) {
 	fake := &fakeNDM{failOn: map[string]bool{}}
 	d.ndmcFn = fake.run
 	d.intentPath = filepath.Join(dir, "intent")
-	return d, fake, func() { bootAutoupRetryPause = old }
+	return d, fake, func() { bootAutoupRetryPause = old; autoupLadder = oldLadder }
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -126,6 +130,10 @@ func TestBootAutoup_EngineDead_NoTouch(t *testing.T) {
 
 // Рестарт-цикл: отказ ndm-core в окне бута — транзиент. Bounded-ретрай ровно
 // bootAutoupAttempts вербов (шторм недопустим), финальная строка с remedy.
+// П.6 (v1.19.0) поверх цикла — маркер autoup-failed + лестница ровно
+// len(autoupLadder)=5 шагов, затем потолок: failed-статус, тишина,
+// intent НЕ перевёрнут (полная механика — TestAutoup_WedgeBoot_* в
+// autoup_adoption_test.go).
 func TestBootAutoup_NdmFails_BoundedRetryLoudFail(t *testing.T) {
 	d, fake, done := autoupDaemon(t, nil)
 	defer done()
@@ -134,8 +142,9 @@ func TestBootAutoup_NdmFails_BoundedRetryLoudFail(t *testing.T) {
 	fake.failOn["interface Proxy0 up"] = true
 	var lines []string
 	d.bootAutoup(func(s string) { lines = append(lines, s) })
-	if got := upVerbs(fake); got != bootAutoupAttempts {
-		t.Fatalf("вербов %d, want ровно %d (bounded, без шторма)", got, bootAutoupAttempts)
+	if got := upVerbs(fake); got != bootAutoupAttempts+len(autoupLadder) {
+		t.Fatalf("вербов %d, want ровно %d (bounded: рестарт-цикл + лестница, без шторма)",
+			got, bootAutoupAttempts+len(autoupLadder))
 	}
 	joined := strings.Join(lines, "\n")
 	for _, sub := range []string{"попытка 1/3", "попытка 3/3", "kgate toggle on"} {
