@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Fixed
+
+- **relay TCP: транспортный keepalive на обе ноги + grace после FIN +
+  счётчики причин закрытия** (архком 23.12 п.1, консенсус acf5144d/план SSE
+  a635a5c0; накопитель «учётка врёт» 5c4c49c6: half-open без FIN вешал обе
+  io.Copy бессрочно — fd+goroutine+conntrack осадок на 1ГБ коробке). Первая
+  линия — детерминированный SO_KEEPALIVE: явный период 60с
+  (internal/daemon/relay.go:73) на accept-ноге через тестируемый шов
+  `tcpKeeper` (internal/daemon/relay.go:98) и на dial-ноге заменой
+  `net.DialTimeout` на `relayDial` = net.Dialer{Timeout 5s, KeepAlive}
+  (internal/daemon/relay.go:116, оба диала: CONNECT и UDP-control). Верх
+  мёртвому пиру ~(60s + KEEPCNT×60s) ≤ 10 мин вместо sysctl-рулетки
+  (tcp_keepalive_time=7200s на 4.9-ndm). App-layer idle/total-дедлайны НЕ
+  введены (возражение SSE принято: легитимная тишина VOD/long-poll;
+  многочасовой live ≥2ч не рвётся — в pipe дедлайнов нет вообще); условие
+  возврата к idle-reap зарегистрировано в протоколе (fd<200/conntrack<3000
+  за 7 суток). Вторая линия — grace: после FIN/EOF с одной стороны
+  противоположное направление доживает 15с-окно (relay.go:81, прецедент
+  udpPeerGraceTimeout) для легитимного half-close flush, затем сессия
+  закрывается — мёртвая нога не держит fd/conntrack. Причина закрытия
+  классифицируется по первому завершившемуся copy (relay.go:567: nil→eof,
+  ETIMEDOUT от умершего keepalive→idle, прочее→reset) и пишется в
+  атомарные счётчики + gauge живых сессий, видимые статус-блоком
+  `relay_stats` (internal/daemon/daemon.go:1704; instrument-first по AL
+  M1.4 — без причин приёмка п.1 не принимается). Новых обязательных
+  конф-ручек нет (knob relay_tcp_idle снят комитетом). Тесты: fake-шов
+  tcpKeeper (запись вызовов + период), half-open-классификация
+  idle/reset/eof, живая сессия переживает ×5 grace-окон тишины,
+  half-close-ответ доходит в окне, CLOSE_WAIT-сторона (клиентский FIN —
+  класс ~1k осадка на :1090 по атрибуции B0) закрывается grace-механизмом
+  с обеих ног, гонка счётчиков; getsockopt TCP_KEEPIDLE==60 на обеих
+  ногах (linux). Полевые fd-критерии — по p95/максимуму осциллирующей
+  базы (поправка B0, точные пороги за комитетом); M1.1
+  blackhole→reap ≤11м, soak 12ч Δfd<20, conntrack-дельта — за B0
+  базлайном (leg-0).
+
 ## [1.18.11] - 2026-12-23
 
 ### Fixed

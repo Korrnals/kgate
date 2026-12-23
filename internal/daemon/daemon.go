@@ -105,6 +105,20 @@ type Daemon struct {
 	// тестовый шов (0 = прод-дефолт relayLogSample).
 	relayLogSeq   atomic.Uint64
 	relayLogEvery int
+	// relaySessions — gauge живых TCP-pipe сессий релея; relayCloseIdle/EOF/Reset —
+	// счётчики причин закрытия pipe за жизнь демона (архком 23.12 п.1, AL M1.4:
+	// без них пункт не принимается): idle = транспортный keepalive убил ногу
+	// (ka-dead, blackhole без FIN), eof = чистый FIN/EOF, reset = прочее
+	// (ECONNRESET/EPIPE и обрывы). Атомарные: по инкременту на conn-горутину,
+	// читаются из status-горутин без блокировок.
+	relaySessions   atomic.Int64
+	relayCloseIdle  atomic.Int64
+	relayCloseEOF   atomic.Int64
+	relayCloseReset atomic.Int64
+	// relayGrace/relayKA — тестовые швы таймингов pipe (0 = прод-дефолты
+	// relayTCPFinGrace/relayKeepAlivePeriod). Пишутся до поднятия листенера.
+	relayGrace time.Duration
+	relayKA    time.Duration
 	// Трекинг живости relay-слушателя (тикет 358c19ff): accept-горутина при
 	// выходе закрывает relayDead (канал передан ей локально — урок 6afc8f69:
 	// никакого close по полю), relayHealthTick на тике ловит смерть и
@@ -1682,6 +1696,22 @@ type Status struct {
 	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
 	// (совместимость, как RUMode выше).
 	MemoryLimit string `json:"memory_limit"`
+	// RelayStats — блок instrument-first по архкому 23.12 п.1 (батч v1.19.0
+	// relay-ka): gauge живых TCP-pipe сессий + счётчик причин закрытия за
+	// жизнь демона (close_idle = ka-dead, close_eof, close_reset). Без него
+	// приёмка half-open reap не наблюдаета в поле (требование AL M1.4).
+	// ТОЛЬКО в конце структуры (совместимость, как MemoryLimit выше).
+	RelayStats RelayStatus `json:"relay_stats"`
+}
+
+// RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
+// в relay.go). Панельный payload поля не несёт (UI-карточки не рендерят);
+// источник — /api/v1/status JSON как есть.
+type RelayStatus struct {
+	Active     int64 `json:"active"`      // TCP-pipe сессий сейчас
+	CloseIdle  int64 `json:"close_idle"`  // закрыто по смерти транспортного keepalive
+	CloseEOF   int64 `json:"close_eof"`   // закрыто после чистого FIN/EOF
+	CloseReset int64 `json:"close_reset"` // закрыто по ошибке (RST/EPIPE/прочее)
 }
 
 func (d *Daemon) status() Status {
@@ -1764,6 +1794,12 @@ func (d *Daemon) status() Status {
 		Failover:    d.failoverStatusField(),
 		RUMode:      d.ruModeStatusField(),
 		MemoryLimit: d.cfg.MemoryLimitField(),
+		RelayStats: RelayStatus{
+			Active:     d.relaySessions.Load(),
+			CloseIdle:  d.relayCloseIdle.Load(),
+			CloseEOF:   d.relayCloseEOF.Load(),
+			CloseReset: d.relayCloseReset.Load(),
+		},
 	}
 }
 
