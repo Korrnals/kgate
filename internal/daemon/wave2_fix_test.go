@@ -32,15 +32,16 @@ import (
 // ---- P2-1: downgrade × KILLSWITCH-призраки ----
 
 // ksGhostTables — stateful фейк iptables/ip6tables для downgrade-пути: хранит
-// листинги -S KILLSWITCH4/6 и INPUT-accept призраки (поле 16.12), снимает
-// цепочки/правило реальными вербами removal-скрипта (-D/-F/-X), считает
-// прогоны removal.
+// листинги -S KILLSWITCH4/6, -S KGEXITNAT (nat, exit_nat.go) и INPUT-accept
+// призраки (поле 16.12), снимает цепочки/правило реальными вербами
+// removal-скрипта (-D/-F/-X), считает прогоны removal.
 type ksGhostTables struct {
 	mu         sync.Mutex
 	chains4    []string // листинг `-S KILLSWITCH4` (правила цепочки)
 	chains6    []string
-	input4     bool // INPUT-accept призрак v4 (-i utkg -j ACCEPT в INPUT)
-	input6     bool // INPUT-accept призрак v6
+	natChain   []string // листинг `-t nat -S KGEXITNAT` (no-masquerade исключение)
+	input4     bool     // INPUT-accept призрак v4 (-i utkg -j ACCEPT в INPUT)
+	input6     bool     // INPUT-accept призрак v6
 	removeRuns int
 }
 
@@ -55,6 +56,8 @@ func (g *ksGhostTables) run(script string) string {
 			out = append(out, g.chains4...)
 		case strings.Contains(line, " -S KILLSWITCH6"):
 			out = append(out, g.chains6...)
+		case strings.Contains(line, " -S "+exitNatChain):
+			out = append(out, g.natChain...)
 		case strings.Contains(line, " -S INPUT") && strings.Contains(line, "ip6tables"):
 			if g.input6 {
 				out = append(out, "-A INPUT -i utkg -j ACCEPT")
@@ -67,12 +70,15 @@ func (g *ksGhostTables) run(script string) string {
 			g.chains4 = nil
 		case strings.Contains(line, " -F KILLSWITCH6"), strings.Contains(line, " -X KILLSWITCH6"):
 			g.chains6 = nil
+		case strings.Contains(line, "-t nat -F "+exitNatChain), strings.Contains(line, "-t nat -X "+exitNatChain):
+			g.natChain = nil
 		case strings.Contains(line, "-D INPUT -i utkg -j ACCEPT") && strings.Contains(line, "ip6tables"):
 			g.input6 = false
 		case strings.Contains(line, "-D INPUT -i utkg -j ACCEPT"):
 			g.input4 = false
 		case strings.Contains(line, "-D FORWARD -j KILLSWITCH4"),
-			strings.Contains(line, "-D FORWARD -j KILLSWITCH6"):
+			strings.Contains(line, "-D FORWARD -j KILLSWITCH6"),
+			strings.Contains(line, "-t nat -D POSTROUTING -j "+exitNatChain):
 			// идемпотентная проба снятия позиции — ок
 		case line == "echo killswitch-removed":
 			out = append(out, "killswitch-removed")

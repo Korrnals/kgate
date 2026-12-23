@@ -49,44 +49,47 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.9 (состав 7 ног; каждый пин проверен на диске
-	// release/v1.18.9 @ композиции; переводы: v1.18.8-девятка -> historical,
-	// configgen 777 -> 781 при src-fix routes_exit, см. historical) ----
-	"main.go": {
-		423: `Use: "devices"`, // kgate ru devices (владелец-свитч, нога C)
-		293: `Use:   "lint"`,  // kgate config lint (нога е3)
-	},
-	"dnsfilter.go": {
-		76: `const dnsUpstreamPort = "5398"`, // пин порта анти-петли (нога е1)
-	},
-	"subscribe.go": {
-		88: `const RuntimeTagRUExit`, // managed-тег ru-exit (нога D)
-	},
-	"healthgate.go": {
-		43: "gateGreenStreak = 2", // зелёных проб для вердикта «жив» (нога D)
+	// ---- цикл v1.18.10 (ноги L1 dot_direct-фикс, L3 ride-through live,
+	// L2 no-masq-utkg, L4 autogate-wait; каждый пин пересверен на диске
+	// финальной merge-ветки v11810 в порядке L1->L3->L2->L4; переход цикла:
+	// v1.18.9-набор -> historical ниже, дедуп: drift-нота с финальными
+	// номерами строк) ----
+	"configgen.go": {
+		437: "func dnsDetourOf(", // direct-форма без detour-ключа (FATAL-фикс)
 	},
 	"config.go": {
-		923:  "DotDirect bool",          // dns.fallback.dot_direct (нога A)
-		1143: "DNSFallbackDotDirectLeg", // синтетика-нога (нога A)
-	},
-	"ridethrough.go": {
-		51:  "func (r *Runner) RideThroughOpen()",  // окно ride-through (нога B)
-		118: "func (r *Runner) RideThroughClose()", // закрытие окна (нога B)
-	},
-	"routes_exit.go": {
-		76: "func resolveExitDeviceHosts(", // kernel exit-rules (нога C)
-	},
-	"configgen.go": {
-		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (нога C, пре-пас)
+		146:  `BootAutoup`,                           // default-up ключ *bool (L4 грань 2)
+		1090: "func (u DNSUpstream) IsFallbackLeg()", // маркер ноги: порядок «декларация первична» (L1; строку сдвинула daemon-секция L4 -> 1090)
 	},
 	"configlint.go": {
-		101: "func LintRender(", // roundtrip-гарантия (нога е3)
+		315: "func lintNoDirectDetour(", // fail-loud инвариант FATAL-класса
 	},
-	"deploy_ndm_test.go": {
-		30: "sync.Mutex", // mu-арбитраж журнала (нога е1)
+	"ridethrough.go": {
+		148: "func CaptureRideThrough(",           // живой захват окна, чистая модель (internal/policy)
+		102: "func (d *Daemon) rideThroughOpen(",  // daemon-исполнитель окна (internal/daemon)
+		79:  "func (r *Runner) RideThroughOpen()", // deploy CLI-исполнитель окна (internal/deploy)
 	},
-	"ru_bind_test.go": {
-		189: "var callsMu sync.Mutex", // callsMu (нога е1)
+	"exit_nat.go": {
+		157: "func (d *Daemon) applyExitNat(", // no-masq KGEXITNAT (нога L2)
+	},
+	"routes_exit.go": {
+		86: "func resolveExitDeviceHosts(", // единый резолв (нога L2, был :76 в v1.18.9)
+	},
+	"tun_apply.go": {
+		228: "d.applyExitNat(logger, d.exitNatIPs(", // вайринг в тике (нога L2)
+	},
+	"autogate.go": {
+		123: "waitDaemonBoot(daemonUp func() bool) bool", // окно бута API (L4 грань 1)
+		151: "PostDeployGate(daemonUp, waitUp, probe",    // сеам daemonUp (L4 грань 1)
+	},
+	"client.go": {
+		117: "func PingDaemon(c *model.Config) bool", // мягкая проба API (L4 грань 1)
+	},
+	"daemon.go": {
+		1567: "func (d *Daemon) bootAutoup(logger func(string))", // intent-драйв (L4 грань 2; строку сдвинул L2 struct-поле +10 -> 1567)
+	},
+	"ru_failover.go": {
+		452: "func (d *Daemon) ruModeStatusField() string", // effective-словарь (L4 грань 3)
 	},
 }
 
@@ -146,6 +149,25 @@ var changelogHistoricalCites = map[string]string{
 	"configgen.go:669": "цитата цикла v1.18.8 (frozen в [1.18.8]; гео-ветка списочного)",
 	"tun_apply.go:100": "цитата цикла v1.18.8 (frozen в [1.18.8]; applyRUDirect в on-ветке)",
 	"configgen.go:777": "цитата цикла v1.18.8 (frozen в [1.18.8]; ruExitOn, строку сместил src-fix ноги C -> 781)",
+	// ---- цикл v1.18.9: заморожены в [1.18.9], значения пересверены с диском
+	// в wt/dot-direct-fix-v11810 при переводе в historical (переход цикла
+	// v1.18.10: [Unreleased] получил цитаты dot_direct-фикса; строки
+	// config.go 923->936 и 1143->1179 (dot_direct-фикс L1 + daemon-секция L4), configgen.go 781->818, configlint.go
+	// 101->104, main.go 423->428 сдвинул фикс — токены живы на диске) ----
+	"routes_exit.go:76":     "цитата цикла v1.18.9 (frozen в [1.18.9]; kernel exit-rules, нога C; строку сместил no-masq L2 header -> 86)",
+	"ridethrough.go:51":     "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughOpen, нога B; строку сдвинул ridethrough-live L3 -> 79)",
+	"ridethrough.go:118":    "цитата цикла v1.18.9 (frozen в [1.18.9]; RideThroughClose, нога B; строку сдвинул ridethrough-live L3 -> 167)",
+	"configgen.go:781":      "цитата цикла v1.18.9 (frozen в [1.18.9]; ruExitOn резолв списка, нога C; строку сдвинул dot_direct-фикс -> 818)",
+	"main.go:423":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate ru devices, нога C; строку сдвинул dot_direct-фикс -> 428)",
+	"main.go:293":           "цитата цикла v1.18.9 (frozen в [1.18.9]; kgate config lint, нога е3)",
+	"configlint.go:101":     "цитата цикла v1.18.9 (frozen в [1.18.9]; LintRender roundtrip-гарантия, нога е3; строку сдвинул dot_direct-фикс -> 104)",
+	"config.go:923":         "цитата цикла v1.18.9 (frozen в [1.18.9]; DotDirect декларация, нога A; строки сдвинули dot_direct-фикс L1 и daemon-секция L4 -> 936)",
+	"config.go:1143":        "цитата цикла v1.18.9 (frozen в [1.18.9]; DNSFallbackDotDirectLeg синтетика, нога A; строки сдвинули dot_direct-фикс L1 и daemon-секция L4 -> 1179)",
+	"deploy_ndm_test.go:30": "цитата цикла v1.18.9 (frozen в [1.18.9]; mu-арбитраж журнала, нога е1)",
+	"ru_bind_test.go:189":   "цитата цикла v1.18.9 (frozen в [1.18.9]; callsMu, нога е1)",
+	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли, нога е1)",
+	"subscribe.go:88":       "цитата цикла v1.18.9 (frozen в [1.18.9]; managed-тег ru-exit, нога D)",
+	"healthgate.go:43":      "цитата цикла v1.18.9 (frozen в [1.18.9]; gateGreenStreak, нога D)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {

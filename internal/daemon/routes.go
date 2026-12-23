@@ -443,18 +443,19 @@ func (e *routeEngine) killSwitch() string {
 	return model.KillSwitchStrict
 }
 
-// downgradeKillChains — призраки KILLSWITCH4/6 и INPUT-accept в downgrade-
-// режиме (волна 2 P2 + поле 16.12): kill -9 в tun-режиме оставляет
-// supervisor-цепочки и INPUT-accept tun data-path в iptables (оба переживают
-// смерть демона по построению, kgate-009), владелец перевёл конфиг в легаси,
-// S99kgate start — демон в downgrade-пути обязан их снять. Контракт: после
-// sweep'а правил листинги `iptables -S KILLSWITCH4` / `ip6tables -S
-// KILLSWITCH6` непусты ИЛИ листинг INPUT содержит accept для tun-интерфейса
-// (цепочки могли быть сняты, а INPUT-правило осталось жить) → ОДИН прогон
-// killswitchRemoveScript (идемпотентное снятие: -D/-F/-X с 2>/dev/null) +
-// log-once «сняты … tun-эпохи». Все листинги пусты (артефактов нет /
-// iptables не на хосте) — молча, zero-op. Отказ прогона — громкий warnOnce,
-// повтор на следующем тике.
+// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXITNAT в
+// downgrade-режиме (волна 2 P2 + поле 16.12): kill -9 в tun-режиме оставляет
+// supervisor-цепочки, INPUT-accept tun data-path и no-masquerade исключение
+// (exit_nat.go, v1.18.10) в iptables (все переживают смерть демона по
+// построению, kgate-009), владелец перевёл конфиг в легаси, S99kgate start —
+// демон в downgrade-пути обязан их снять. Контракт: после sweep'а правил
+// листинги `iptables -S KILLSWITCH4` / `ip6tables -S KILLSWITCH6` непусты,
+// ИЛИ листинг INPUT содержит accept для tun-интерфейса (цепочки могли быть
+// сняты, а INPUT-правило осталось жить), ИЛИ жива nat-цепочка KGEXITNAT →
+// ОДИН прогон killswitchRemoveScript (идемпотентное снятие: -D/-F/-X с
+// 2>/dev/null) + log-once «сняты … tun-эпохи». Все листинги пусты (артефактов
+// нет / iptables не на хосте) — молча, zero-op. Отказ прогона — громкий
+// warnOnce, повтор на следующем тике.
 func (e *routeEngine) downgradeKillChains(logger func(string)) {
 	s4 := strings.TrimSpace(e.run("/opt/sbin/iptables -t filter -S " + ksChain4 + " 2>/dev/null"))
 	s6 := strings.TrimSpace(e.run("/opt/sbin/ip6tables -t filter -S " + ksChain6 + " 2>/dev/null"))
@@ -463,7 +464,11 @@ func (e *routeEngine) downgradeKillChains(logger func(string)) {
 	// рождается), порт в spec не нужен — слушатель system-стека эфемерный
 	i4 := strings.Contains(e.run("/opt/sbin/iptables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
 	i6 := strings.Contains(e.run("/opt/sbin/ip6tables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
-	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") && !i4 && !i6 {
+	// призрак no-masquerade исключения (exit_nat.go): nat-цепочка переживает
+	// kill -9 так же, как filter-цепочки — положительное свидетельство жизни
+	// (имя в листинге), не «не ERR» (чужой вывод раннера не призрак)
+	natGhost := exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe)))
+	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") && !i4 && !i6 && !natGhost {
 		e.clearWarn("ksghost")
 		return // призраков нет: легаси-хост или артефакты уже сняты — молча
 	}

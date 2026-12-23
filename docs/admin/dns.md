@@ -221,8 +221,12 @@ detour-сервер резолвился бы доменным резолвер�
   ndm-вербов при мёртвой цепи НЕ дёргается (мост структурный, не
   health-gated).
 - Легаси-апстримы (`detour: ""`) того же списка пробуются напрямую и
-  рендерятся с `detour: direct` — per-upstream семантика, режимный
-  переключатель не глобальный.
+  рендерятся БЕЗ ключа detour (plain dialer движка = прямой dial по
+  OS-маршрутизации) — per-upstream семантика, режимный переключатель не
+  глобальный. Литерал `detour: "direct"` в dns-сервере невалиден для
+  sing-box 1.14: FATAL на старте «detour to an empty direct outbound makes
+  no sense», который `sing-box check` не ловит (фикс v1.18.10, полевой
+  дефект 23.12 — см. dnsDetourOf и lintNoDirectDetour).
 
 ### Как вернуть legacy
 

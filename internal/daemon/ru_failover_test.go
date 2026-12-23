@@ -575,9 +575,38 @@ func TestRUFailover_StatusField(t *testing.T) {
 	if got := d.ruModeStatusField(); got != ruModeTunnel {
 		t.Fatalf("ON с целью: %q, хочу failover-tunnel", got)
 	}
+	// v1.18.10 (семья b83f0d40): effective-словарь — ru_mode обязан отражать
+	// РЕАЛЬНУЮ конфигурацию, а не только эпизод монитора. Поле 23.12:
+	// ru_mode: direct при «kgate ru включен» + непустом exit_devices.
+	d2 := &Daemon{cfg: &model.Config{}, ruFO: &ruFailoverMonitor{}}
+	if got := d2.ruModeStatusField(); got != ruModeDirect {
+		t.Fatalf("ru off: %q, хочу direct", got)
+	}
+	d2.cfg.Subscription.RUExit.Enabled = true
+	if got := d2.ruModeStatusField(); got != ruModeDirect {
+		t.Fatalf("ru on без устройств (on ≡ off по правилам v1.18.8): %q, хочу direct", got)
+	}
+	d2.cfg.Subscription.RUExit.ExitDevices = []string{"abyss"}
+	if got := d2.ruModeStatusField(); got != ruModeRuNode {
+		t.Fatalf("ru on + exit_devices: %q, хочу ru-node", got)
+	}
+	// живой эпизод монитора сильнее декларации
+	m2 := &ruFailoverMonitor{}
+	m2.mu.Lock()
+	m2.on, m2.target = true, ruExitTag
+	m2.mu.Unlock()
+	d2.ruFO = m2
+	if got := d2.ruModeStatusField(); got != ruModeTunnel {
+		t.Fatalf("эпизод ON с целью поверх декларации: %q, хочу failover-tunnel", got)
+	}
 	b, err := json.Marshal(Status{RUMode: ruModeTunnel})
 	if err != nil || !strings.Contains(string(b), `"ru_mode":"failover-tunnel"`) {
 		t.Fatalf("json-ключ ru_mode потерян: %s (%v)", b, err)
+	}
+	// новое значение словаря проезжает тот же json-ключ (старый клиент печатает
+	// значение как есть — формат значений в ruModeStatusField задокументирован)
+	if b, err := json.Marshal(Status{RUMode: ruModeRuNode}); err != nil || !strings.Contains(string(b), `"ru_mode":"ru-node"`) {
+		t.Fatalf("json-ключ ru_mode для ru-node потерян: %s (%v)", b, err)
 	}
 	// панель несёт поле в payload
 	if !panelPayloadHasKey(t) {

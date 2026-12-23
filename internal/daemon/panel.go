@@ -322,7 +322,7 @@ func (p *panelServer) statusHandler(w http.ResponseWriter, r *http.Request) {
 		"version": st.Version,
 		"mode":    st.Mode, "uptime": st.Uptime, "exit_ip": exitIP,
 		"failover": st.Failover, // тикет 4697e8f6: в payload JSON панели (/kgate/api/status, парольная auth); UI-карточки поле не рендерят (см. CHANGELOG волна-3; значения — словарь failoverStatusField, теги outbound, не IP)
-		"ru_mode":  st.RUMode,   // RU-FAILOVER v1.18.4 (bookkeeping): direct | failover-tunnel | «—»; UI-карточки поле не рендерят, значения — словарь ruModeStatusField
+		"ru_mode":  st.RUMode,   // bookkeeping v1.18.10: direct | ru-node | failover-tunnel | «—» (effective-словарь ruModeStatusField); UI-карточки поле не рендерят
 	})
 }
 

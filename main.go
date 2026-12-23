@@ -328,8 +328,13 @@ dns.upstreams[] (server/port/sni/spki/detour), dns.blocklist.domains;
 				bridgeHost = "" // fail-closed рендера скажет сам, если детур-режим требует мост
 			}
 			rep, err := daemon.LintRender(daemon.LintInput{
-				Skeleton:          skel,
-				Upstreams:         c.DNS.Upstreams,
+				Skeleton: skel,
+				// ЭФФЕКТИВНОЕ множество (декларация + ноги dns.fallback):
+				// демон рендерит dns-блок из него (healthyDNSUpstreams), и
+				// lint обязан предсказывать рендер демона ЦЕЛИКОМ — дефект
+				// 23.12 (dot_direct → detour:"direct" → FATAL старта движка)
+				// жил именно в ноге, которой lint декларации не видел.
+				Upstreams:         c.DNS.EffectiveUpstreams(),
 				MTU:               c.Tun.MTU,
 				BlocklistDomains:  c.DNS.Blocklist.Domains,
 				BlocklistDeclared: c.DNS.Blocklist.Declared(),
@@ -647,6 +652,10 @@ Read-only диагностика: показывает, что реально в
 			// иначе громкий FAIL (прецедент 23.12 21:48Z: rc=0 при Proxy0 down).
 			// Окно ride-through закрывается при ЛЮБОМ исходе гейта — деплой не
 			// меняет policy-стейт молча; крах CLI посреди окна закрывает тик демона.
+			// daemonUp — сеам окна бута (v1.18.10, autogate-wait): одно-
+			// разовая проба mTLS API различает «демон ещё бутится» (skip
+			// недопустим) и «демона нет — staged/partial» (skip громкий).
+			daemonUp := func() bool { return client.PingDaemon(c) }
 			waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
 			probe := func() bool {
 				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
@@ -657,7 +666,7 @@ Read-only диагностика: показывает, что реально в
 				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
 				return true
 			}
-			gateErr := r.PostDeployGate(waitUp, probe)
+			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
 			r.RideThroughClose()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())

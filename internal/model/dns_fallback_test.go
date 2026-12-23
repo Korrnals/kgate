@@ -52,6 +52,13 @@ func TestDNSFallbackLegs(t *testing.T) {
 	if dot[0].ID() != "dot:1.1.1.1:853" {
 		t.Fatalf("ID dot-ноги: %q", dot[0].ID())
 	}
+	if !dot[0].IsFallbackLeg() {
+		t.Fatalf("dot-нога без маркера fallbackLeg: рендер не отличит синтетику от декларации (порядок «декларация первична» сломается): %+v", dot[0])
+	}
+	// декларация владельца маркер не несёт (порядок рендера: ноги последние)
+	if (DNSUpstream{Server: "1.1.1.1", Proto: DNSProtoDOT}).IsFallbackLeg() {
+		t.Fatal("апстрим декларации помечен как нога")
+	}
 
 	f = DNSFallback{DohTunnel: true}
 	doh := f.Legs()
@@ -96,6 +103,11 @@ func TestDNSEffectiveUpstreams(t *testing.T) {
 	}
 	if eff[2].Proto != DNSProtoDOH || eff[2].Detour != DNSDetourTunnel {
 		t.Fatalf("третья запись обязана быть doh-ногой через туннель: %+v", eff[2])
+	}
+	// маркер ноги живёт в эффективном множестве (копии структуры его несут):
+	// рендер dns-блока держит ноги после декларации — декларация первична
+	if eff[0].IsFallbackLeg() || !eff[1].IsFallbackLeg() || !eff[2].IsFallbackLeg() {
+		t.Fatalf("маркеры fallbackLeg в эффективном множестве сбиты: %+v / %+v / %+v", eff[0], eff[1], eff[2])
 	}
 
 	// чужие direct-апстримы (другой сервер) ногу не глушат — обе записи живут

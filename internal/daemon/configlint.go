@@ -64,10 +64,15 @@ type LintReport struct {
 	Findings []LintFinding `json:"findings,omitempty"`
 }
 
-// LintInput — вход lint: скелет + декларации yaml (как есть, без
-// health-фильтрации — lint проверяет, что ЗАДЕКЛАРИРОВАННОЕ рендерится).
+// LintInput — вход lint: скелет + декларации yaml как есть, без
+// health-фильтрации (lint проверяет, что ЗАДЕКЛАРИРОВАННОЕ рендерится);
+// Upstreams — эффективное множество (декларация + ноги dns.fallback), как
+// его подаёт CLI (main.go) и как рендерит демон при живом туннеле.
 type LintInput struct {
-	Skeleton          []byte
+	Skeleton []byte
+	// Upstreams — ЭФФЕКТИВНОЕ множество апстримов (декларация + синтетические
+	// ноги dns.fallback, DNS.EffectiveUpstreams): тот же вход, из которого
+	// демон рендерит dns-блок (healthyDNSUpstreams при живом туннеле).
 	Upstreams         []model.DNSUpstream
 	MTU               int
 	BlocklistDomains  []string
@@ -146,6 +151,7 @@ func lintDiff(in LintInput, skel, out map[string]any) *LintReport {
 	covered := lintCoverMTU(in.MTU, out, rep)
 	covered += lintCoverUpstreams(in.Upstreams, skel, out, rep)
 	covered += lintCoverBlocklist(in.BlocklistDomains, out, rep)
+	lintNoDirectDetour(out, rep) // жёсткий инвариант, не декларация — в Checked не входит
 	rep.Checked = covered
 	rep.Leaves = lintWalkSkeleton(skel, out, rep)
 	sort.SliceStable(rep.Findings, func(i, j int) bool {
@@ -205,26 +211,27 @@ func lintCoverUpstreams(ups []model.DNSUpstream, skel, out map[string]any, rep *
 		}
 	}
 	servers, _ := lookupPath(out, "dns.servers").([]any)
+	used := make([]bool, len(servers)) // одна декларация потребляет одну запись
 	for ui, up := range ups {
 		decl := fmt.Sprintf("dns.upstreams[%d]", ui)
+		if up.IsFallbackLeg() {
+			decl = "dns.fallback (синтетическая нога)"
+		}
 		typ := singboxDNSType(up.Proto)
 		want := expectedUpstreamEntry(up, tunnelTag)
-		idx := -1
-		for si, sv := range servers {
-			m, _ := sv.(map[string]any)
-			if t, _ := m["type"].(string); t != typ {
-				continue
-			}
-			if s, _ := m["server"].(string); s == want["server"] {
-				idx = si
-				break
-			}
+		idx := lintMatchServer(servers, used, typ, want, true)
+		if idx < 0 {
+			// lenient-проход: класс пути не совпал (рендер-регресс добавил/
+			// уронил detour-ключ) — матчим по (type, server), чтобы находка
+			// была ТОЧНОЙ (stray/lost detour), а не «запись не найдена».
+			idx = lintMatchServer(servers, used, typ, want, false)
 		}
 		if idx < 0 {
 			rep.Findings = append(rep.Findings, LintFinding{"lost", decl,
 				fmt.Sprintf("апстрим %s (proto %s) не найден в dns.servers по (type=%s, server=%s)", up.Server, up.Proto, typ, want["server"])})
 			continue
 		}
+		used[idx] = true
 		m, _ := servers[idx].(map[string]any)
 		// сверка поля-в-поле: ожидание = то, что rebuildDNSBlock обязан написать
 		for _, k := range []string{"server", "server_port", "path", "detour"} {
@@ -233,6 +240,16 @@ func lintCoverUpstreams(ups []model.DNSUpstream, skel, out map[string]any, rep *
 				continue
 			}
 			checkEntryField(rep, fmt.Sprintf("dns.servers[%d].%s", idx, k), decl, exp, m[k])
+		}
+		// stray-detour на нетуннельном апстриме: want ключа не несёт — любой
+		// живой ключ = регресс рендера (класс поля 23.12: detour:"direct" на
+		// direct-ноге = FATAL старта движка, см. lintNoDirectDetour).
+		if _, wantDetour := want["detour"]; !wantDetour {
+			if live, has := m["detour"]; has {
+				rep.Findings = append(rep.Findings, LintFinding{"changed",
+					fmt.Sprintf("dns.servers[%d].%s", idx, "detour"),
+					decl + ": direct-апстрим обязан рендериться БЕЗ ключа detour (в рендере " + fmtScalar(live) + ")"})
+			}
 		}
 		// tls-поддерево (dot/doh): server_name и SPKI-пин
 		if up.Proto == model.DNSProtoDOT || up.Proto == model.DNSProtoDOH {
@@ -254,11 +271,69 @@ func lintCoverUpstreams(ups []model.DNSUpstream, skel, out map[string]any, rep *
 	return len(ups)
 }
 
+// lintMatchServer — поиск записи dns.servers для декларации: (type, server)
+// + неиспользованность; strict добавляет сверку КЛАССА пути (присутствие
+// ключа detour: туннельная запись несёт ключ, direct-запись — нет). Класс —
+// часть идентичности (полевой случай P1: декларация 1.1.1.1 через туннель +
+// нога dns.fallback 1.1.1.1 direct — ОДИН сервер, ДВА пути; без класса нога
+// сматчила бы туннельную запись декларации). used потребляет записи
+// по одной на декларацию (двухпроходный матч strict→lenient не даёт
+// lenient-проходу украсть запись, уже отданную strict'ом).
+func lintMatchServer(servers []any, used []bool, typ string, want map[string]any, strict bool) int {
+	_, wantDetour := want["detour"]
+	for si, sv := range servers {
+		if used[si] {
+			continue
+		}
+		m, _ := sv.(map[string]any)
+		if t, _ := m["type"].(string); t != typ {
+			continue
+		}
+		if s, _ := m["server"].(string); s != want["server"] {
+			continue
+		}
+		if strict {
+			if _, liveDetour := m["detour"]; liveDetour != wantDetour {
+				continue
+			}
+		}
+		return si
+	}
+	return -1
+}
+
+// lintNoDirectDetour — жёсткий инвариант dns-блока (класс полевого дефекта
+// 23.12, фикс v1.18.10): НИ ОДНА запись dns.servers не может нести detour на
+// встроенный пустой direct-outbound — sing-box 1.14 отвергает его НА СТАРТЕ
+// (transport Start → InitializeDetour → «detour to an empty direct outbound
+// makes no sense», common/dialer/detour.go), а `sing-box check` класс не
+// ловит (конструирует box без Start): check→swap→restart проходит гейт и
+// убивает движок. Корректная direct-форма = ОТСУТСТВИЕ ключа detour (plain
+// dialer движка; dnsDetourOf). Скан независим от декларационного покрытия:
+// ловит регресс рендера на любой записи, включая синтетические ноги
+// dns.fallback, у которых нет пары в dns.upstreams.
+func lintNoDirectDetour(out map[string]any, rep *LintReport) {
+	servers, _ := lookupPath(out, "dns.servers").([]any)
+	for i, sv := range servers {
+		m, _ := sv.(map[string]any)
+		if d, _ := m["detour"].(string); d == directOutbound {
+			rep.Findings = append(rep.Findings, LintFinding{"changed",
+				fmt.Sprintf("dns.servers[%d].detour", i),
+				fmt.Sprintf("detour %q на dns-сервере = FATAL старта sing-box 1.14 («detour to an empty direct outbound makes no sense»): direct-апстрим рендерится БЕЗ ключа detour", d)})
+		}
+	}
+}
+
 // expectedUpstreamEntry — ожидаемая форма dns-server-а для декларации
 // (правила из rebuildDNSBlock: doh — host из URL + path + порт; detour —
-// dnsDetourOf). dec=false = поле в выход не пишется, сверке не подлежит.
+// dnsDetourOf: ключ присутствует ТОЛЬКО на туннельной ноге, нетуннельная
+// рендерится без detour — plain dialer движка). dec=false = поле в выход не
+// пишется, сверке не подлежит.
 func expectedUpstreamEntry(up model.DNSUpstream, tunnelTag string) map[string]any {
-	out := map[string]any{"server": up.Server, "detour": dnsDetourOf(up, tunnelTag)}
+	out := map[string]any{"server": up.Server}
+	if det := dnsDetourOf(up, tunnelTag); det != "" {
+		out["detour"] = det
+	}
 	switch up.Proto {
 	case model.DNSProtoDOT:
 		out["server_port"] = float64(up.EffPort())
