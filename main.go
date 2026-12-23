@@ -88,6 +88,51 @@ func readRUAccount(path string) (string, error) {
 	return string(b), nil
 }
 
+// orDash — пустая строка статуса печатается как «—» (поля state опциональны;
+// «нет данных» должно читаться, а не пугать пустотой).
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
+}
+
+// checkRUExpectFp — сверка учётки с парой fp из ready-верба провайдера до
+// ЛЮБОЙ записи (--expect-fp <bare>,<auth>; урок 97c7481b: двухфазная выдача
+// секретов, применять только после формального ready-верба с ДВУМЯ fp —
+// bare-password fp И auth fp). Несовпадение = отказ ДО RUApply: роутер и
+// учётка на нём не тронуты (reject-до-записи, Security 5ead0d7f). В тексте
+// ошибки только хэши и имена — учётка не печатается.
+func checkRUExpectFp(uri, expect string) error {
+	want := strings.Split(expect, ",")
+	if len(want) != 2 || strings.TrimSpace(want[0]) == "" || strings.TrimSpace(want[1]) == "" {
+		return fmt.Errorf("--expect-fp ждёт ДВА fp через запятую (bare,auth) из ready-верба провайдера — получено %q", expect)
+	}
+	bare, auth, err := subscribe.AccountFps(uri)
+	if err != nil {
+		return fmt.Errorf("учётка для сверки fp: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(want[0]), bare) || !strings.EqualFold(strings.TrimSpace(want[1]), auth) {
+		return fmt.Errorf("отказ ДО записи: fp учётки (%s,%s) НЕ совпали с ожиданием из ready-верба (%s,%s) — материал не выдан/полуротация/чужая учётка; роутер не тронут",
+			bare, auth, strings.TrimSpace(want[0]), strings.TrimSpace(want[1]))
+	}
+	fmt.Printf("expect-fp сошёлся: bare=%s auth=%s — применяю\n", bare, auth)
+	return nil
+}
+
+// egressAuthRefused — консервативный классификатор «auth-отказ» для
+// commit-confirm-пробы (healthgate.GateConfirm): только явные вербы об
+// аутентификации/методах SOCKS-рукопожатия. Прочие ошибки — НЕ вердикт
+// (ложный откат рабочего поколения хуже молчания; решает boot-tolerant
+// egress-окно, board 7219a991).
+func egressAuthRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := strings.ToLower(err.Error())
+	return strings.Contains(e, "auth") || strings.Contains(e, "credentials")
+}
+
 func load() *model.Config {
 	c, err := model.Load(cfgPath)
 	if err != nil {
@@ -802,8 +847,18 @@ Read-only диагностика: показывает, что реально в
 		Short: "подписка: узлы провайдера вместо статического конфига (vless/hysteria2/trojan/ss, sing-box JSON)",
 	}
 	applySubscription := func(c *model.Config, url string) error {
-		payload, err := subscribe.Fetch(url)
+		// Конвергенция поколения (архком 23.12 п.7): фид — ДВЕ пробы с
+		// интервалом 15–30с; разошлись → отказ ДО любых действий (роутер не
+		// тронут). Инцидент полуротации 23.12: один GET = «лотерея фронтов»,
+		// stale-edge отдаёт старое поколение при живом новом → час
+		// 404-шторма. Пауза платит оператор 15–30с за применение заведомо
+		// сошедшегося поколения.
+		payload, err := subscribe.FetchConverged(url, subscribe.HTTPSClient(60*time.Second))
 		if err != nil {
+			var de *subscribe.FeedDivergedError
+			if errors.As(err, &de) {
+				return fmt.Errorf("применение отменено ДО записи: %w\nповтори kgate subscribe update позже (backoff, не вслепую); если расхождение повторяется — вопрос провайдеру: была ли ротация", err)
+			}
 			return fmt.Errorf("подписка недоступна: %w", err)
 		}
 		nodes, err := subscribe.Parse(payload)
@@ -904,12 +959,17 @@ Read-only диагностика: показывает, что реально в
 		// hostname-пинов демона при refresh. Маршал до apply: ApplyConfigWithGate
 		// пишет его ТОЛЬКО после подтверждённого здоровья (push-first)
 		routerState, merr := json.MarshalIndent(subscribe.RouterState{
-			URL:        url,
-			Nodes:      tags,
-			FeedHash:   feedHash,
-			Resolved:   pins,
-			UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
-			LastResult: "applied-cli",
+			URL:      url,
+			Nodes:    tags,
+			FeedHash: feedHash,
+			// отпечаток ПОКОЛЕНИЯ по сырым байтам совпавшей пары (п.7):
+			// feed_fp виден в `kgate subscribe status` — частичное закрытие
+			// вишлиста №6 (68a885ef)
+			FeedFp:      subscribe.GenerationFp(payload),
+			Resolved:    pins,
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+			LastAttempt: time.Now().UTC().Format(time.RFC3339),
+			LastResult:  "applied-cli",
 		}, "", "  ")
 		if merr != nil {
 			return fmt.Errorf("состояние подписки (роутер): %w", merr)
@@ -937,7 +997,22 @@ Read-only диагностика: показывает, что реально в
 			fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
 			return true
 		}
-		if err := r.ApplyConfigWithGate(merged, routerState, daemonUp, waitUp, probe); err != nil {
+		// commit-confirm (п.7): та же socks/egress проба, но с классификацией
+		// auth-отказа — в окне 15с после apply он решает revert-or-keep сразу.
+		confirmFn := func() deploy.GateConfirm {
+			ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+			if err == nil && strings.TrimSpace(ip) != "" {
+				return deploy.GateConfirm{Alive: true, Detail: "exit-IP " + strings.TrimSpace(ip)}
+			}
+			if err != nil {
+				if egressAuthRefused(err) {
+					return deploy.GateConfirm{AuthRefused: true, Detail: err.Error()}
+				}
+				return deploy.GateConfirm{Detail: err.Error()}
+			}
+			return deploy.GateConfirm{Detail: "пустой exit-IP"}
+		}
+		if err := r.ApplyConfigWithGate(merged, routerState, daemonUp, waitUp, probe, confirmFn); err != nil {
 			var gf *deploy.GateFailure
 			if errors.As(err, &gf) {
 				if gf.ConfigKept {
@@ -1018,7 +1093,7 @@ Read-only диагностика: показывает, что реально в
 		},
 	}
 	subStatus := &cobra.Command{
-		Use: "status", Short: "статус подписки",
+		Use: "status", Short: "статус подписки (ноутбучное состояние + поколения с роутера: feed_fp / last_attempt / last_result)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := readSubState()
 			if err != nil {
@@ -1031,6 +1106,35 @@ Read-only диагностика: показывает, что реально в
 			}
 			b, _ := json.MarshalIndent(st, "", "  ")
 			fmt.Println(string(b))
+			// Роутерное состояние (вишлист №6, частичное — закрытие полей
+			// feed_fp/last_attempt/last_result + вердикта конвергенции):
+			// источник истины о ПОСЛЕДНЕМ подтверждённом поколении живёт на
+			// роутере (его пишет CLI apply и демон после каждого цикла).
+			// Недоступный роутер — честный WARN, не «поколения нет».
+			body, rerr := deploy.New(load(), false).FetchSubscriptionState()
+			if rerr != nil {
+				fmt.Println("WARN: состояние с роутера не читается:", rerr)
+				return nil
+			}
+			if body == nil {
+				fmt.Println("роутерного состояния подписки нет (degraded bootstrap — выполни kgate subscribe apply один раз)")
+				return nil
+			}
+			rst, perr := subscribe.ParseRouterState(body)
+			if perr != nil {
+				fmt.Println("WARN: роутерное состояние нечитаемо:", perr)
+				return nil
+			}
+			fmt.Printf("поколение на роутере: feed_fp=%s last_attempt=%s last_result=%s\n",
+				orDash(rst.FeedFp), orDash(rst.LastAttempt), orDash(rst.LastResult))
+			if rst.DivergedPairs > 0 {
+				// ГРОМКИЙ статус конвергенции (п.7): feed=divergent(since,
+				// attempts) + старое поколение активно — вопрос выдаче, не
+				// рефетч вслепую.
+				fmt.Printf("feed=divergent(since=%s, attempts=%d) — выдача не сходится; применённое поколение: feed_fp=%s (старое, активно)\n",
+					orDash(rst.DivergedSince), rst.DivergedPairs, orDash(rst.FeedFp))
+				fmt.Println("подозревай ротацию у провайдера — спроси выдачу: была ли ротация; демон сам продолжит пары с backoff")
+			}
 			return nil
 		},
 	}
@@ -1077,6 +1181,7 @@ Read-only диагностика: показывает, что реально в
 	root.AddCommand(toggle)
 	ruNode := ""
 	ruFrom := ""
+	ruExpectFp := ""
 	ruCmd := &cobra.Command{
 		Use:   "ru",
 		Short: "российский выход RU-сегмента: напрямую или через российский узел",
@@ -1090,6 +1195,9 @@ Read-only диагностика: показывает, что реально в
   kgate ru on --node auto          здоровый узел, не mid-flow; beget не берётся, пока cdn hy2 down
   kgate ru node auto|cloud.ru|beget
   kgate ru on --from FILE          прочитать учётку из локального файла (не печатается)
+  kgate ru on --from FILE --expect-fp bare,auth
+                                   сверить пару fp из ready-верба провайдера ДО записи
+                                   (несовпадение = отказ: двухфазная выдача, урок 23.12)
 
 Без реально прочитанной учётки включение отказывается: «учётка российского выхода не задана».
 На NL/sub-proxy молча не уходит. Секрет остаётся только в локальном yaml.`,
@@ -1105,6 +1213,18 @@ Read-only диагностика: показывает, что реально в
 			uri, err := readRUAccount(ruFrom)
 			if err != nil {
 				return err
+			}
+			// --expect-fp (протокол ready-верба 97c7481b): сверка пары fp
+			// ДО ЛЮБОЙ записи; несовпадение = отказ (двухфазная выдача —
+			// преждевременный файл с плейсхолдером/полуротацией не смеет
+			// стать живым поколением)
+			if ruExpectFp != "" {
+				if uri == "" {
+					return fmt.Errorf("--expect-fp требует --from FILE: сверять нечего (учётка не передана)")
+				}
+				if err := checkRUExpectFp(uri, ruExpectFp); err != nil {
+					return err
+				}
 			}
 			client.RUApply(load(), "on", ruNode, uri)
 			return nil
@@ -1129,6 +1249,7 @@ Read-only диагностика: показывает, что реально в
 	}
 	ruOn.Flags().StringVar(&ruNode, "node", "", "cloud.ru | beget | auto")
 	ruOn.Flags().StringVar(&ruFrom, "from", "", "локальный файл учётки (URI или base64); содержимое не печатается")
+	ruOn.Flags().StringVar(&ruExpectFp, "expect-fp", "", "пара fp из ready-верба провайдера: <bare>,<auth> (sha256[:12]); несовпадение = отказ ДО записи")
 	ruOff.Flags().StringVar(&ruNode, "node", "", "запомнить узел, не включая выход")
 	ruCmd.AddCommand(ruOn, ruOff, ruNodeCmd)
 	// devices (v1.18.9, тик 1c5b33c5): переключатель владельца «устройство

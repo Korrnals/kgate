@@ -104,6 +104,14 @@ func newRefreshEnv(t *testing.T, opts func(*refreshEnv)) *refreshEnv {
 		}
 		return nil, fmt.Errorf("сценарий фетча #%d не задан", i)
 	}
+	// Конвергенция поколения (п.7, 23.12): refresh-цикл = ОДНА converged-пара.
+	// Дефолт харнесса — обе пробы СОВПАДАЮТ (выдача сошлась), поэтому
+	// сценарный язык «payload на цикл» и пины env.fetches живут как прежде;
+	// расхождение включают тесты Converge*/Diverged* своим
+	// d.subFetchConvergedFn (вердикт *subscribe.FeedDivergedError, тела нет).
+	d.subFetchConvergedFn = func(u string, timeout time.Duration) ([]byte, error) {
+		return d.subFetchFn(u, timeout)
+	}
 	d.subRestartFn = func() error {
 		env.restarts++
 		if env.restartErr != nil {

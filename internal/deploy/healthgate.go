@@ -68,6 +68,35 @@ const (
 // gateProbePause — пауза между пробами; var — сеам тестов (нулевая пауза).
 var gateProbePause = 5 * time.Second
 
+// ---- commit-confirm-revert (архком 23.12 п.7, инвариант 2 протокола 8d94ea2a
+// / позиция PA b587fe0d: «живой handshake-probe 10-15с после apply,
+// auth-failed → авто-откат на config.json.bak + loud») ----
+
+// GateConfirm — вердикт одиночной handshake-пробы живого подключения в окне
+// подтверждения коммита. Для подписочной ноды достаточно socks/egress-пробы
+// (ратифицировано п.7) — прод-замыкание подаёт main.go, тесты моки.
+// AuthRefused = сервер отверг учётку НОВОГО поколения (явный auth-верб);
+// Alive=false, AuthRefused=false — вердикта нет (бут data-plane/таймаут),
+// решение остаётся boot-tolerant egress-циклу.
+type GateConfirm struct {
+	Alive       bool
+	AuthRefused bool
+	Detail      string
+}
+
+// subConfirmWindow — окно handshake-пробы после apply (10–15с, взята верхняя
+// граница: решение о revert обязано созреть ДО того, как оператор начал
+// гадать по 404-шторму). var — сеам тестов (не const: fake-часы двигают его
+// целиком через confirmNow/confirmGap).
+const subConfirmWindow = 15 * time.Second
+
+// confirmNow/confirmGap — сеамы часов/паузы окна подтверждения (fake-часы в
+// тестах пинят «откат за ≤15с»).
+var (
+	confirmNow = func() time.Time { return time.Now() }
+	confirmGap = 5 * time.Second
+)
+
 // GateFailure — вердикт health-gate «НЕ ПРОЙДЕН»: конфиг был применён
 // (swap+рестарт PushConfig состоялись), при возможности откачен на
 // config.json.bak; состояние подписки НЕ записано. errors.As-различима от
@@ -136,9 +165,9 @@ const gateRemedy = "если туннель не поднялся — kgate togg
 // + красный post-swap = регрессии НЕТ (кейс ротации: старый конфиг и есть
 // причина) — новый конверт ОСТАВЛЯЕТСЯ, откат вернул бы причину. Зелёная база
 // + красный post-swap = регрессия применённого фида → откат.
-func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error {
-	if daemonUp == nil || waitUp == nil || probe == nil {
-		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool, confirm func() GateConfirm) error {
+	if daemonUp == nil || waitUp == nil || probe == nil || confirm == nil {
+		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe/confirm не поданы — гейт обязателен, тихий пропуск недопустим")
 	}
 	preAlive := false
 	if !r.dry {
@@ -165,7 +194,7 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp
 	}
 	if r.dry {
 		fmt.Println("  (dry-run) health-gate пропущен — ничего не применялось")
-	} else if err := r.PostSwapHealthGate(daemonUp, waitUp, probe, preAlive); err != nil {
+	} else if err := r.PostSwapHealthGate(daemonUp, waitUp, probe, preAlive, confirm); err != nil {
 		return err // *GateFailure: откат выполнен (или задокументирован), состояние НЕ пишем
 	}
 	// состояние НА РОУТЕР (v1.17.0): владение прошлой подписки + hostname-пины
@@ -189,9 +218,9 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp
 // !preAlive (красная база, кейс ротации) → новый конфиг ОСТАВЛЕН громко
 // (откат вернул бы причину). *GateFailure наружу в обоих случаях.
 // daemonUp/waitUp/probe — обязательные сеамы (см. ApplyConfigWithGate).
-func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error {
-	if daemonUp == nil || waitUp == nil || probe == nil {
-		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
+func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool, confirm func() GateConfirm) error {
+	if daemonUp == nil || waitUp == nil || probe == nil || confirm == nil {
+		return fmt.Errorf("health-gate: сеамы daemonUp/waitUp/probe/confirm не поданы — гейт обязателен, тихий пропуск недопустим")
 	}
 	// Окно бута (гонка 23.12, board 7219a991): после swap+рестарта S99 API
 	// демона недоступен десятки секунд; прежний гейт начинал консультации и
@@ -207,6 +236,17 @@ func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAliv
 	raised := waitUp()
 	if !raised {
 		fmt.Printf("  %s демон не подтвердил подъём за 90s (API недоступен или движок не поднялся) — решает egress-проба\n", r.warnMark())
+	}
+	// commit-confirm-revert (п.7): handshake-проба живого подключения в окне
+	// subConfirmWindow ПОСЛЕ подтверждения подъёма. Auth-отказ — однозначное
+	// отвержение ПОКОЛЕНИЯ сервером: при живом прежнем (preAlive) откат
+	// немедленный, не дожидаясь длинного egress-окна; при красной базе —
+	// loud keep (матрица 1.18.11 red→red: откат вернул бы причину). Прочее
+	// (таймауты бута) вердиктом не является — решает boot-tolerant цикл ниже
+	// (board 7219a991: ложный FAIL в окне прогрева не смеёт откатывать
+	// рабочее поколение).
+	if err := r.commitConfirm(confirm, preAlive); err != nil {
+		return err
 	}
 	fmt.Printf("→ health-gate: egress-проба через роутерный socks (%d зелёных подряд, boot-tolerant окно %d попыток)…\n", gateGreenStreak, subGateProbeAttempts)
 	greens := 0
@@ -241,6 +281,52 @@ func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAliv
 	}
 	kept, rerr := r.rollbackAfterSwap(why)
 	return &GateFailure{Err: rerr, ConfigKept: kept}
+}
+
+// commitConfirm — окно handshake-пробы после apply (инвариант 2 протокола
+// 8d94ea2a, п.7 архкома 23.12): НИКОГДА не оставлять применённым
+// неподтверждённое ПОКОЛЕНИЕ при живом прежнем. Вердикты:
+//
+//	Alive       → nil (окно подтверждено, дальше штатный egress-стрик);
+//	AuthRefused + preAlive  → АВТО-откат config.json.bak + *GateFailure
+//	                          (новое поколение отвергнуто сервером, прежний
+//	                          туннель жив — revert решает, loud);
+//	AuthRefused + !preAlive → loud keep (*GateFailure, ConfigKept=true):
+//	                          кейс ротации — прежние креды и есть причина
+//	                          красной базы, откат вернул бы её (red→red keep
+//	                          subscribe-гейта 1.18.11 не сломан, увязан);
+//	иначе до истечения окна → повтор пробы; окно вышло без auth-вербa →
+//	nil — вердикт остаётся boot-tolerant egress-циклу (консервативно:
+//	ложный откат рабочего поколения хуже молчания, board 7219a991).
+//
+// Состояние подписки при любом *GateFailure НЕ пишется (reject-до-записи,
+// Security 5ead0d7f).
+func (r *Runner) commitConfirm(confirm func() GateConfirm, preAlive bool) error {
+	fmt.Printf("→ health-gate: commit-confirm handshake-проба (окно %v)…\n", subConfirmWindow)
+	deadline := confirmNow().Add(subConfirmWindow)
+	for {
+		c := confirm()
+		if c.Alive {
+			fmt.Printf("  ✓ commit-confirm: живой handshake (%s)\n", c.Detail)
+			return nil
+		}
+		if c.AuthRefused {
+			why := "commit-confirm: auth-отказ живого подключения в окне " + subConfirmWindow.String() + " — выдача отвергла новое поколение (" + c.Detail + ")"
+			if !preAlive {
+				return &GateFailure{
+					Err:        fmt.Errorf("%s, но проба ДО свопа тоже красная — регрессии нет: прежнее поколение и есть причина (кейс ротации: откат вернул бы её). Новый конфиг ОСТАВЛЕН; вопрос выдаче: была ли ротация; состояние подписки НЕ записано; %s", why, gateRemedy),
+					ConfigKept: true,
+				}
+			}
+			kept, rerr := r.rollbackAfterSwap(why)
+			return &GateFailure{Err: rerr, ConfigKept: kept}
+		}
+		if !confirmNow().Before(deadline) {
+			fmt.Printf("  %s commit-confirm: за %v нет ни живого handshake, ни auth-вербa — вердикт остаётся egress-окну (boot-tolerant)\n", r.warnMark(), subConfirmWindow)
+			return nil
+		}
+		time.Sleep(confirmGap)
+	}
 }
 
 // rollbackAfterSwap — автоматический откат применённого фида: возврат

@@ -171,7 +171,12 @@ type Daemon struct {
 	ruProbeDialFn func(addr string, timeout time.Duration) error
 	// Сеамы автообновления (nil = прод): фетч, рестарт движка, путь
 	// state-файла, рандом jitter — детерминированные тесты цикла.
-	subFetchFn           func(url string, timeout time.Duration) ([]byte, error)
+	subFetchFn func(url string, timeout time.Duration) ([]byte, error)
+	// subFetchConvergedFn — сеам ПАРНОЙ пробы поколения (конвергенция
+	// 23.12 п.7): возвращает СОВЕРШЕННО тело (или *subscribe.FeedDivergedError,
+	// или ошибку). nil = прод: два subFetch с интервалом PairGap. Тестам
+	// подаётся напрямую (одна «цикловая» проба очереди payload).
+	subFetchConvergedFn  func(url string, timeout time.Duration) ([]byte, error)
 	subRestartFn         func() error
 	subStatePathOverride string
 	subRandFn            func() float64
