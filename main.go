@@ -667,6 +667,13 @@ Read-only диагностика: показывает, что реально в
 				return true
 			}
 			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
+			// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
+			// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается
+			// FINALLY, до выноса вердикта и до os.Exit: «деплой кончился =
+			// тик свободен» для flapSelfHeal/subscribeRefresh/entry_failover/
+			// ridethroughTick. Провал снятия — WARN (TTL ≤4.5 мин —
+			// crash-fallback), вердикт не меняет.
+			r.ClearDeployEpoch()
 			r.RideThroughClose()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())

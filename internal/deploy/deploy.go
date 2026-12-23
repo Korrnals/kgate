@@ -60,6 +60,13 @@ type Runner struct {
 	stdinTTY     bool
 	stdinScanner *bufio.Scanner
 	cfgPath      string
+
+	// deployEpochStamped — штамп deploy.epoch реально записан на роутере этим
+	// прогоном (Services полного деплоя или ApplyConfigWithGate subscribe):
+	// по нему ClearDeployEpoch снимает маркер FINALLY по любому вердикту
+	// (v1.19.0 leg-1, архком п.3b clear-on-done). Не записан (dry-run,
+	// отмена до stamping, --only без services) — снятие не нужно.
+	deployEpochStamped bool
 }
 
 func New(c *model.Config, dry bool) *Runner {
@@ -683,11 +690,13 @@ func (r *Runner) Services() {
 	// (переживший killall) больше НЕ усыновляется свежим демоном: перед
 	// стартом демона глушим движки и чистим их pidfiles, иначе конфиги,
 	// заменённые files-стадией, не вступают в силу
-	r.step("S99kgate stop + свежий движок + start + статус", `set -e
+	servicesScript := `set -e
 # set -e (wave-2 F2); stop/killall «нет процесса» легитимен — || true,
 # финальный status остаётся честным гейтом шага
-# deploy-маркер: супервизор демона 3 минуты НЕ делает web-switch adoption
-# (окно рестарта движка выглядит как «внешнее выключение» — поле 2026-11-11)
+# deploy-маркер: супервизор/автообновление ≤4.5 мин НЕ делают web-switch
+# adoption (TTL — crash-fallback; CLI снимает маркер по любому вердикту —
+# «деплой кончился = тик свободен»). Окно рестарта движка выглядит как
+# «внешнее выключение» — поле 2026-11-11
 date +%s > /opt/etc/kgate/deploy.epoch
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true; sleep 1
 killall -9 sing-box xray 2>/dev/null || true
@@ -702,7 +711,36 @@ while [ $i -lt 20 ]; do
   sleep 1
   i=$((i+1))
 done
-/opt/etc/init.d/S99kgate status`)
+/opt/etc/init.d/S99kgate status`
+	r.step("S99kgate stop + свежий движок + start + статус", servicesScript)
+	// clear-on-done (v1.19.0 leg-1, архком п.3b): штамп ставится не в dry,
+	// снятие — на выходе deploy-команды после автогейта, по любому вердикту
+	// (main.go); провал шага не отключает снятие — rm -f идемпотентен, а
+	// зависший маркер при незакрытом окне дороже лишнего ssh-хопа.
+	if !r.dry {
+		r.deployEpochStamped = true
+	}
+}
+
+// deployEpochClearScript — снятие deploy.epoch. Идемпотентен (rm -f): чистый
+// роутер/снятый TTL — не ошибка.
+const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
+
+// ClearDeployEpoch — FINALLY-снятие deploy-маркера по любому вердикту CLI
+// (v1.19.0 leg-1, архком 23.12 п.3b): «деплой кончился = тик свободен».
+// Вызывается после пост-своп/автогейт-вердикта; внутренняя точка — defer в
+// ApplyConfigWithGate. Провал транспорта — WARN, НЕ отказ вердикта: маркер
+// погаснет TTL (crash-fallback), как при смерти CLI до снятия.
+func (r *Runner) ClearDeployEpoch() {
+	if !r.deployEpochStamped || r.dry {
+		return
+	}
+	r.deployEpochStamped = false
+	if _, err := r.ssh.run(deployEpochClearScript); err != nil {
+		fmt.Printf("  %s снятие deploy-маркера не удалось (%v) — окно погаснет само по TTL (≤4.5 мин, crash-fallback)\n", r.warnMark(), err)
+		return
+	}
+	fmt.Printf("  %s снятие deploy-маркера: супервизор/автообновление снова работают (деплой кончился — тик свободен)\n", r.mark(true))
 }
 
 // ---- destroy ----
