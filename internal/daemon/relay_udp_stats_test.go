@@ -183,7 +183,9 @@ func TestRelayUDP_CountersInStatus(t *testing.T) {
 	_ = conn.Close()
 	awaitCount(t, "close_udp_eof=1", func() bool { return d.relayUDPCloseEOF.Load() == 1 })
 	awaitCount(t, "udp_active→0", func() bool { return d.relayUDPSessions.Load() == 0 })
-	if !strings.HasSuffix(statusJSON(t, d), `,"relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":1}}`+"\n") {
-		t.Fatalf("relay_stats обязан замыкать Status-JSON с udp-полями в конце: %s", statusJSON(t, d))
+	// хвост поезда v1.19.x: udp-поля внутри relay_stats, relay_stats перед
+	// route_guard ноги route-loop (правило «новые поля только в конец»)
+	if !strings.HasSuffix(statusJSON(t, d), `,"relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":1},"route_guard":"off"}`+"\n") {
+		t.Fatalf("relay_stats+route_guard обязаны замыкать Status-JSON с udp-полями в конце: %s", statusJSON(t, d))
 	}
 }
