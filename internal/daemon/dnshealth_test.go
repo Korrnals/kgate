@@ -123,8 +123,12 @@ func newTestMonitor(t *testing.T, ups []model.DNSUpstream, ndm *healthNDM, probe
 
 // ---- state-машина (чистые переходы) ----
 
+// stepN — шаг машины на фейковом clock: +60с к последней пробе самой машины
+// (дефолтный probe_interval), чтобы since/dwell-тайминги были предсказуемы и
+// гонки на глобальных часах не было (task:dns-dwell-v1190: dwell таймится
+// РАУНДАМИ, ts — clock'ом).
 func stepN(st *upstreamState, ok bool, lat time.Duration, ms int) {
-	st.step(ok, lat, ms)
+	st.step(ok, lat, ms, st.lastProbe.Add(time.Minute))
 }
 
 func TestDNSStateMachine(t *testing.T) {

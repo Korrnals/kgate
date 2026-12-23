@@ -76,26 +76,44 @@ type dnsFailoverMonitor struct {
 	oks      int  // подряд успехов (плечо ON→OFF)
 	stopCh   chan struct{}
 	stopOnce sync.Once
+	// chain-view (task:dns-dwell-v1190): since — момент ПОСЛЕДНЕГО флипа,
+	// lastProbe — момент последней применённой пробы; пишутся только под mu
+	// (единый писатель — горутина run()). Живых проб в статус не попадает —
+	// status читает snapshot() (dnschain.go, контракт b83f0d40).
+	since     time.Time
+	lastProbe time.Time
 
 	// сеамы (nil в проде = прод-реализация; тесты подменяют): проба туннеля,
-	// логгер, ререндер (прод — d.ruRerender под tickMu).
+	// логгер, ререндер (прод — d.ruRerender под tickMu), часы (nil = Now).
 	probeFn  func() bool
 	logger   func(string)
 	rerender func()
+	nowFn    func() time.Time
 }
 
-// step — один результат пробы через счётчики (асимметричный гистерезис).
+// now — часы монитора (nil-safe: прямые конструкции в тестах без nowFn).
+func (m *dnsFailoverMonitor) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+// step — один результат пробы через счётчики (асимметричный гистерезис
+// 3/10 НЕ тронут — архком п.5; добавлены только ts-метки chain-view).
 // Возвращает факт флипа. Встречный результат обнуляет противоположное плечо;
 // состоявшийся флип обнуляет своё плечо (новая серия).
 func (m *dnsFailoverMonitor) step(ok bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.lastProbe = m.now()
 	if ok {
 		m.fails = 0
 		m.oks++
 		if m.on && m.oks >= dnsFOOkThreshold {
 			m.on = false
 			m.oks = 0
+			m.since = m.lastProbe
 			return true
 		}
 		return false
@@ -105,6 +123,7 @@ func (m *dnsFailoverMonitor) step(ok bool) bool {
 	if !m.on && m.fails >= dnsFOFailThreshold {
 		m.on = true
 		m.fails = 0
+		m.since = m.lastProbe
 		return true
 	}
 	return false

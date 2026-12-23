@@ -317,13 +317,24 @@ func (p *panelServer) statusHandler(w http.ResponseWriter, r *http.Request) {
 	if exitIP == "" {
 		exitIP = "недоступен"
 	}
-	json.NewEncoder(w).Encode(map[string]any{
+	payload := map[string]any{
 		"singbox": st.SingBox, "relay": st.Relay, "proxy0": st.Proxy0,
 		"version": st.Version,
 		"mode":    st.Mode, "uptime": st.Uptime, "exit_ip": exitIP,
 		"failover": st.Failover, // тикет 4697e8f6: в payload JSON панели (/kgate/api/status, парольная auth); UI-карточки поле не рендерят (см. CHANGELOG волна-3; значения — словарь failoverStatusField, теги outbound, не IP)
 		"ru_mode":  st.RUMode,   // bookkeeping v1.18.10: direct | ru-node | failover-tunnel | «—» (effective-словарь ruModeStatusField); UI-карточки поле не рендерят
-	})
+	}
+	// task:dns-dwell-v1190 (archcom п.5, вишлист №4): первичная строка машины
+	// + chain-view ДАННЫМИ в payload (прецедент failover/ru_mode: UI-карточку
+	// рендера делает фронтенд-линия). Критерий PA «цепочка degraded since →
+	// failover ON since читается с панели без ssh» закрывается payload'ом +
+	// текстовым dns-блоком kgate status. dns_chain — только когда есть
+	// данные (паритет с omitempty на mTLS-эндпоинте: null-ключа нет).
+	payload["dns_state"] = st.DNSState
+	if st.DNSChain != nil {
+		payload["dns_chain"] = st.DNSChain
+	}
+	json.NewEncoder(w).Encode(payload)
 }
 
 // toggleProxy: ТОТ ЖЕ кодовый путь, что у штатного API — делегация в
