@@ -266,6 +266,7 @@ func (d *Daemon) fallbackTransportSwitch(logger func(string), to string) error {
 		return err
 	}
 	logger("entry-failover: транспорт перепонтирован (" + from + " → " + target + ", замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён)")
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 	return nil
 }
 

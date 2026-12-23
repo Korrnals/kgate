@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -52,6 +53,23 @@ type Daemon struct {
 	// (движок свежий + Proxy0 вниз = прогрев, не оператор; поле 2026-11-11:
 	// рестарт стека дважды принимался за тумблер OFF — туннель зависал вниз).
 	singboxStartedAt time.Time
+	// proxyUpSeen (v1.19.0-батч п.6, протокол acf5144d / дизайн PA b587fe0d):
+	// Proxy0 наблюдался UP хотя бы раз с момента этого бута. Adoption-ветка
+	// flapSelfHeal принимает внешний down ТОЛЬКО с этим флагом: down при
+	// never-up — не операторский «веб-тумблер», а незавершённый autoup
+	// (поле 78e4b99/rc2: ложный отказ autoup через 90с атрибутировался
+	// оператору, intent переписывался в down — туннель висел вниз до
+	// ручного toggle).
+	proxyUpSeen atomic.Bool
+	// autoup-машинка статуса (п.6-г): "" (не запускался/пропущен) → pending →
+	// ok | failed(reason, ts). Поле отдаётся в Status.Aditive: клиенты
+	// ≤1.18.11 новый ключ игнорируют. neverUpWarned — log-once adoption-
+	// блокировки (единственный писатель — supervisor-горутина тика).
+	autoupMu            sync.Mutex
+	autoupPhase         string
+	autoupReason        string
+	autoupFailedAt      time.Time
+	autoupNeverUpWarned bool
 	// route-pin: источник истины — фактический `show ip route`; pins содержит
 	// только пины, которые мы сами подтвердили (ip → хост-владелец из конфига;
 	// "" = seed ServerIP от deploy до первой сверки)
@@ -89,6 +107,12 @@ type Daemon struct {
 	dnsF atomic.Pointer[dnsFilter]
 	// dnsFWarned — log-once: ошибка bind фильтра молчит после первой.
 	dnsFWarned bool
+	// ctObs — conntrack-observability (батч v1.19.0 п.2, conntrack_obs.go):
+	// read-only снапшот счётчиков ядерной таблицы conntrack на тик +
+	// пороги/триггер.
+	// Мутаций ядра нет по инварианту ADR-0002.8 (M1-manual). Писатель —
+	// тело тика, читатель — status() без tickMu → свой mutex внутри.
+	ctObs conntrackObs
 	// stopping — SIGTERM/SIGINT получен (каскад P2, Code-F3): тик после флага
 	// НЕ мутирует iptables; gracefulRestore дожидается текущего тика под
 	// tickMu и возвращает direct-форму.
@@ -133,6 +157,14 @@ type Daemon struct {
 	relayNextRebind time.Time
 	// logRotateKeep — тестовый шов размера хвоста ротации (0 = прод 10MB).
 	logRotateKeep int64
+	// memPress/memHeapMB — anti-thrash guard (v1.19.0 leg-4, memguard.go):
+	// факт heap-давления с последнего замера (status mem: ok|pressure|n/a) и
+	// HeapInuse MiB последнего замера (0 = кап выключен/замера не было).
+	// Писатель — memGuardTick (тик под tickMu + boot-вызов Run до старта
+	// горутин); читатели — status()/HTTP-горутины БЕЗ tickMu — atomic
+	// (класс гонок alive/poisonLogged, волна 4 P3).
+	memPress  atomic.Bool
+	memHeapMB atomic.Uint64
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
@@ -185,7 +217,12 @@ type Daemon struct {
 	ruProbeDialFn func(addr string, timeout time.Duration) error
 	// Сеамы автообновления (nil = прод): фетч, рестарт движка, путь
 	// state-файла, рандом jitter — детерминированные тесты цикла.
-	subFetchFn           func(url string, timeout time.Duration) ([]byte, error)
+	subFetchFn func(url string, timeout time.Duration) ([]byte, error)
+	// subFetchConvergedFn — сеам ПАРНОЙ пробы поколения (конвергенция
+	// 23.12 п.7): возвращает СОВЕРШЕННО тело (или *subscribe.FeedDivergedError,
+	// или ошибку). nil = прод: два subFetch с интервалом PairGap. Тестам
+	// подаётся напрямую (одна «цикловая» проба очереди payload).
+	subFetchConvergedFn  func(url string, timeout time.Duration) ([]byte, error)
 	subRestartFn         func() error
 	subStatePathOverride string
 	subRandFn            func() float64
@@ -1351,10 +1388,21 @@ func (d *Daemon) intentFile() string {
 // 2026-11-11 — «веб-тумблер должен работать»):
 //
 //	down + intent=down            → ничего (оператор выключил, уважаем)
-//	down + intent=up + sing-box ЖИВ  → ВНЕШНЕЕ выключение (веб-тумблер / ndmc) —
+//	down + intent=up + sing-box ЖИВ >90с + Proxy0 НАБЛЮДАЛСЯ up → ВНЕШНЕЕ
+//	                                  выключение (веб-тумблер / ndmc) —
 //	                                  ПРИНИМАЕМ: intent := down, НЕ поднимаем
+//	down + intent=up + sing-box ЖИВ >90с + never-up с бута → незавершённый
+//	                                  autoup (п.6): down НЕ принимаем — ретраи
+//	                                  за лестницей bootAutoup, тик тихий
 //	down + intent=up + sing-box МЁРТВ → крэш движка — flap self-heal: поднимаем
 //	up + intent=down + sing-box ЖИВ  → внешнее включение — принимаем: intent := up
+//
+// Ветку never-up вводит v1.19.0 п.6 (acf5144d): без перехода up→down
+// «отказ autoup» и «ручной тумблер» неразличимы (AL 6900aa43 M6.2) —
+// до флага первый же отказ подъёма ложно принимался за оператора.
+// Осознанный компромисс протокола: РЕАЛЬНЫЙ веб-down в never-up окне
+// будет принят только после исчерпания лестницы (≤38 мин) — см. header
+// bootAutoup и docs/admin/operations.md.
 //
 // Собственные toggle демона (CLI/API/autoup/heal) помечаются lastSelfToggle и
 // 30с не участвуют в adoption — гасит гонку «intent записан, верб в полёте».
@@ -1374,6 +1422,20 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 		// Свежий движок + Proxy0 вниз = рестарт/warm-up — НЕ оператор:
 		// adoption рвал сессии на каждом рестарте стека (поле 2026-11-11 ×2).
 		if d.singboxAlive() && time.Since(d.singboxStartedAt) > 90*time.Second {
+			if !d.proxyUpSeen.Load() {
+				// П.6 adoption-блок (дизайн PA, принята acf5144d целиком):
+				// Proxy0 с момента бута не поднимался НИ РАЗУ — это не
+				// операторский тумблер, а ложный/незавершённый autoup.
+				// Intent НЕ переворачиваем, вербов не шлём (шторм гасит
+				// лестница bootAutoup со своим бюджетом), статус — поле
+				// autoup. Реальный веб-down в этом окне будет принят после
+				// исчерпания лестницы — компромисс ≤38 мин, документирован.
+				if !d.autoupNeverUpWarned {
+					d.autoupNeverUpWarned = true
+					logger("supervisor: Proxy0 down и не поднимался с бута — принятие за веб-тумблер заблокировано (autoup не завершён; ретраи ведёт лестница, см. поле autoup в status)")
+				}
+				return
+			}
 			if err := d.writeIntent("down"); err != nil {
 				logger("supervisor: веб-тумблер опустил Proxy0, но intent записать не удалось: " + err.Error())
 				return
@@ -1390,6 +1452,12 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 		}
 		logger("supervisor: Proxy0 упал при intent=up (движок мёртв) — поднимаю (flap self-heal)")
 		return
+	}
+	// Proxy0 наблюдался up (п.6): включает adoption для последующих
+	// переходов down (up→down различим), снимает маркер autoup-failed по
+	// правилу «успешный up любым путём».
+	if strings.Contains(state, "state: up") {
+		d.markProxyUp(logger)
 	}
 	// Proxy0 поднят, но intent говорит down: внешний up (веб-тумблер ON) —
 	// принимаем как намерение (симметрично down), иначе self-heal позже
@@ -1418,6 +1486,105 @@ func (d *Daemon) markSelfToggle() {
 // вердикту деплоя (clear-on-done, п.3b) — TTL остаётся только
 // crash-fallback (CLI умер до снятия: окно живёт ≤4.5 мин, как прежде).
 const deployInFlightWindow = 270 * time.Second
+
+// ---- v1.19.0-батч п.6: маркер и статус autoup (дизайн PA b587fe0d, принята
+// acf5144d; приёмка AL 6900aa43 M6.1/M6.2). Маркер /opt/etc/kgate/autoup-failed
+// {reason, ts} — честное свидетельство отказавшего подъёма: пишется при
+// исчерпании bootAutoupAttempts, живёт до успешного up (любой путь), явного
+// kgate toggle off или перехода up→down (adoption с proxyUpSeen). Статусное
+// поле autoup: pending | ok | failed(reason, ts) — аддитивно в конец Status.
+
+// autoupReasonRejected — единственная на сегодня причина маркера: ndm отверг
+// подъём при исчерпании attempts (engine-down — путь супервизорного heal,
+// не приговор autoup; маркера нет по протоколу).
+const autoupReasonRejected = "ndm-rejected"
+
+func (d *Daemon) autoupMarkerFile() string {
+	return filepath.Join(filepath.Dir(d.intentFile()), "autoup-failed")
+}
+
+// writeAutoupMarker — {reason, ts}. Провал записи громок, но не фатален:
+// маркер — наблюдаемость, решение держат in-memory поля + лестница.
+func (d *Daemon) writeAutoupMarker(logger func(string), reason string) time.Time {
+	ts := time.Now()
+	body := fmt.Sprintf("reason=%s ts=%d\n", reason, ts.Unix())
+	if err := os.WriteFile(d.autoupMarkerFile(), []byte(body), 0644); err != nil {
+		logger("autoup: маркер " + d.autoupMarkerFile() + " не записан: " + err.Error())
+	}
+	return ts
+}
+
+func (d *Daemon) clearAutoupMarker(logger func(string)) {
+	if err := os.Remove(d.autoupMarkerFile()); err != nil && !os.IsNotExist(err) {
+		logger("autoup: маркер не снят (" + d.autoupMarkerFile() + "): " + err.Error())
+	}
+}
+
+// markProxyUp — Proxy0 поднят/наблюдался up: с этого момента переход down
+// различим как операторский (adoption включается), маркер autoup-failed
+// снят («успешный up любым путём»), статус ok. На горячих тиках (уже
+// видели, уже ok) — без fs-сисколлов.
+func (d *Daemon) markProxyUp(logger func(string)) {
+	first := !d.proxyUpSeen.Swap(true)
+	d.autoupMu.Lock()
+	alreadyOK := d.autoupPhase == "ok"
+	if !alreadyOK {
+		d.autoupPhase = "ok"
+		d.autoupReason = ""
+	}
+	d.autoupMu.Unlock()
+	if !first && alreadyOK {
+		return
+	}
+	d.clearAutoupMarker(logger)
+}
+
+// setAutoupPending — подъём задуман и ещё не доведён до вердикта.
+func (d *Daemon) setAutoupPending() {
+	d.autoupMu.Lock()
+	if d.autoupPhase == "" {
+		d.autoupPhase = "pending"
+	}
+	d.autoupMu.Unlock()
+}
+
+// setAutoupFailed — потолок достигнут: причина + момент исчерпания attempts
+// (ts маркера). Intent НЕ переворачивается — статус честный, действие за
+// владельцем (remedy: kgate toggle on).
+func (d *Daemon) setAutoupFailed(reason string, ts time.Time) {
+	d.autoupMu.Lock()
+	d.autoupPhase = "failed"
+	d.autoupReason = reason
+	d.autoupFailedAt = ts
+	d.autoupMu.Unlock()
+}
+
+// autoupOperatorOff — явное kgate toggle off: история autoup закрыта
+// (маркер снят, поле гасится, если ok не был достигнут). Дискриминатор AL
+// M6.2: ручной down после наблюдавшегося up выглядит как ok + proxy0 down;
+// ручной off в never-up окне — поля autoup нет вовсе, intent=down виден.
+func (d *Daemon) autoupOperatorOff(logger func(string)) {
+	d.clearAutoupMarker(logger)
+	d.autoupMu.Lock()
+	if d.autoupPhase != "ok" {
+		d.autoupPhase = ""
+		d.autoupReason = ""
+	}
+	d.autoupMu.Unlock()
+}
+
+// autoupStatusField — словарь поля Status.AutoUp ("" = ключ omission'ом).
+func (d *Daemon) autoupStatusField() string {
+	d.autoupMu.Lock()
+	defer d.autoupMu.Unlock()
+	switch d.autoupPhase {
+	case "pending", "ok":
+		return d.autoupPhase
+	case "failed":
+		return fmt.Sprintf("failed(%s,%s)", d.autoupReason, d.autoupFailedAt.UTC().Format(time.RFC3339))
+	}
+	return ""
+}
 
 // deployInFlight сообщает, что на роутере идёт/недавно прошёл deploy: штамп
 // deploy.epoch ставит Services-шаг деплоя перед рестартом движка (и CLI
@@ -1610,6 +1777,17 @@ var bootAutoupRetryPause = 10 * time.Second
 // state — в окне прогрева движка там закономерно `down`, и чек принимал
 // прогрев за операторский OFF, глуша подъём навсегда (field 2026-11-11).
 // OFF-клик в deploy-окне (~60-90с) — известная потеря, документирована.
+//
+// v1.19.0 п.6 (acf5144d): исчерпание рестарт-цикла больше не отдаёт туннель
+// на откуп adoption-ветке — пишется маркер autoup-failed{reason,ts},
+// запускается ОГРАНИЧЕННАЯ лестница ретраев autoupLadder (1/2/5/10/20 мин,
+// ≤38 суммарно; re-check intent перед КАЖДЫМ шагом — паттерн 42f51a52).
+// После лестницы — потолок: тишина (ни вербов, ни переворота intent),
+// статус failed(reason, ts), remedy остаётся ручной `kgate toggle on`.
+// КОМПРОМИСС ПРОТОКОЛА (осознанный; строка и в docs/admin/operations.md):
+// реальный веб-down, щёлкнутый в never-up окне, будет принят супервизором
+// только после исчерпания лестницы — лаг до ~38 мин; kgate toggle off
+// (intent=down) уважается мгновенно на любом шаге.
 func (d *Daemon) bootAutoup(logger func(string)) {
 	// Явный opt-out из задекларированного конфига (nil после fillDefaults не
 	// бывает; nil-проверка — прямые сборки в тестах).
@@ -1627,7 +1805,11 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		logger("autoup: пропущен — intent=down (туннель явно выключен владельцем)")
 		return
 	}
+	d.setAutoupPending() // п.6-г: попытка идёт — поле autoup виден с первого решения
 	if !d.waitPort("127.0.0.1:1080", 60*time.Second) {
+		// движок мёртв — это путь крэш-heal супервизора, не приговор
+		// autoup-вербу: маркер НЕ пишется, но статус честный.
+		d.setAutoupFailed("engine-down-60s", time.Now())
 		logger("autoup: sing-box не поднялся за 60с — Proxy0 не трогаю")
 		return
 	}
@@ -1642,12 +1824,14 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		return
 	}
 	if strings.Contains(d.proxyState(), "state: up") {
+		d.markProxyUp(logger) // п.6: up наблюдён — adoption включается, маркера нет
 		logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 		return
 	}
 	// toggleHandler-дисциплина (нога B): intent=up ДО верба — adoption
 	// супервизора читает файл, «intent записан, верб в полёте» не гонится.
 	if err := d.writeIntent("up"); err != nil {
+		d.setAutoupFailed("intent-write-failed", time.Now())
 		logger("autoup: intent=up НЕ записан (" + err.Error() + ") — подъём отменён (off-switch контракт, wave-2 F4)")
 		return
 	}
@@ -1655,6 +1839,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		out := d.toggle("up")
 		d.markSelfToggle()
 		if !ndmcFailed(out) {
+			d.markProxyUp(logger) // п.6: подъём удался — ok, маркер не пишут
 			logger("autoup: Proxy0 up (tunnel engine готов)")
 			return
 		}
@@ -1672,8 +1857,64 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 			}
 		}
 	}
-	logger("autoup: подъём Proxy0 отклонён ndm " + strconv.Itoa(bootAutoupAttempts) +
-		" раза подряд — вероятная причина: ndm-компонент «Клиент прокси» не установлен (см. kgate status → stack); remedy: kgate toggle on")
+	reject := "подъём Proxy0 отклонён ndm " + strconv.Itoa(bootAutoupAttempts) +
+		" раза подряд — вероятная причина: ndm-компонент «Клиент прокси» не установлен (см. kgate status → stack)"
+	ts := d.writeAutoupMarker(logger, autoupReasonRejected)
+	logger("autoup: " + reject + " — маркер " + filepath.Base(d.autoupMarkerFile()) +
+		" записан (reason=" + autoupReasonRejected + ", ts=" + strconv.FormatInt(ts.Unix(), 10) +
+		"), запускаю лестницу ретраев из " + strconv.Itoa(len(autoupLadder)) + " шагов (≤38 мин)")
+	if d.autoupRetryLadder(logger) {
+		return
+	}
+	if d.stopping.Load() || d.intentDown() {
+		return // стоп-сигнал или явный off (хендлер уже снял маркер) — вердикта нет: оператор, не autoup
+	}
+	d.setAutoupFailed(autoupReasonRejected, ts)
+	logger("autoup: " + reject + "; лестница ретраев из " + strconv.Itoa(len(autoupLadder)) +
+		" шагов (≤38 мин) исчерпана — туннель не поднят; статус autoup: failed(" +
+		autoupReasonRejected + ", ts маркера); дальше тишина (intent не тронут), remedy: kgate toggle on")
+}
+
+// autoupLadder — лестница ограниченных ретраев после отказа autoup ndm-ом
+// (v1.19.0 п.6, PA b587fe0d): 1/2/5/10/20 мин, ≤38 суммарно; re-check
+// intent перед КАЖДЫМ шагом (паттерн 42f51a52). var — сеам тестов.
+// Потолок после неё: тишина + статус failed(reason, ts), НИКАКОГО
+// переворота intent — веб-down в never-up окне принимается с лагом
+// (документированный компромисс acf5144d, строка и в operations.md).
+var autoupLadder = []time.Duration{
+	time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute,
+}
+
+// autoupRetryLadder ведёт лестницу; true — туннель поднят (наш верб либо
+// внешнее действие), false — остановлена (сигнал/off-клик) либо исчерпана.
+func (d *Daemon) autoupRetryLadder(logger func(string)) bool {
+	for i, wait := range autoupLadder {
+		time.Sleep(wait)
+		if d.stopping.Load() {
+			return false
+		}
+		if d.intentDown() { // явное kgate-действие посреди лестницы — мгновенно уважаем
+			logger("autoup: шаг лестницы " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
+				" не выполнен — intent=down (off-клик уважён мгновенно, маркер снят)")
+			d.autoupOperatorOff(logger)
+			return false
+		}
+		if strings.Contains(d.proxyState(), "state: up") {
+			logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
+			d.markProxyUp(logger)
+			return true
+		}
+		out := d.toggle("up")
+		d.markSelfToggle()
+		if !ndmcFailed(out) {
+			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
+			d.markProxyUp(logger)
+			return true
+		}
+		logger("autoup: шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
+			" лестницы отклонён ndm: " + strings.TrimSpace(out))
+	}
+	return false
 }
 
 // ---- status / verification ----
@@ -1723,9 +1964,50 @@ type Status struct {
 	RUMode string `json:"ru_mode"`
 	// MemoryLimit — capacity v1.18.8 (кнопка памяти): софт-лимит кучи НА
 	// ПРОЦЕСС из limits.memory_mb, «NMiB» или «off» (число или off —
-	// продуктовый контракт kgate status). ТОЛЬКО в конце структуры
-	// (совместимость, как RUMode выше).
+	// продуктовый контракт kgate status).
 	MemoryLimit string `json:"memory_limit"`
+	// AutoUp — v1.19.0-батч п.6 (acf5144d, приёмка AL 6900aa43 M6.2: без
+	// reason-поля «отказ autoup» и «ручной тумблер» в поле неразличимы):
+	// pending (подъём идёт/лестница жива) | ok (up наблюдался) |
+	// failed(<reason>,<RFC3339 ts>) (лестница ≤38м исчерпана, туннель не
+	// поднят); ключ omission'ом, когда autoup не запускался (скип:
+	// boot_autoup=false / intent=down / шаблон) или оператор взял off.
+	// ТОЛЬКО в конце структуры (совместимость, как MemoryLimit выше:
+	// клиенты ≤1.18.11 новый ключ игнорируют, прежние поля не тронуты).
+	AutoUp string `json:"autoup,omitempty"`
+	// DNSState — ПЕРВИЧНОЕ поле dns state-машины (archcom 23.12 п.5,
+	// task:dns-dwell-v1190): одна когерентная строка
+	// healthy | degraded(since ts) | dead(all,since ts) |
+	// failover-ON(since ts[, n/10 to OFF]) (+ суффикс failover-pending) |
+	// unmanaged | starting. Дериват dns (прежний словарь kgate-015 п.4) и
+	// failover остаются байт-совместимы для клиентов ≤1.18.11; первичное
+	// поле собрано из ТОГО ЖЕ кэшированного состояния — рассинхрон двух
+	// полей (3bd9fe18) убивается как класс. ТОЛЬКО в конце структуры.
+	DNSState string `json:"dns_state"`
+	// DNSChain — chain-view вишлиста №4 (68a885ef): dns-in :5354,
+	// per-upstream {state,since,last_probe,p50,loss ring}, ndn, detour,
+	// failover {on,since,pending «2/3 to ON»} — СВОИМ кодом только из
+	// кэшированного валидированного tick-состояния со staleness-маркером
+	// (никаких iptables/ndm в момент status — класс b83f0d40). nil при
+	// unmanaged (omit). ТОЛЬКО в конце структуры.
+	DNSChain *dnsChainView `json:"dns_chain,omitempty"`
+	// Conntrack — observability-строка таблицы conntrack (батч v1.19.0 п.2,
+	// conntrack_obs.go): «count=525/max=32768 (1%) recyc=3» [+ суффикс
+	// «TRIG>10000≥30m» при активном триггере], «n/a» — модуль выключен или
+	// тик ещё не был. Только счётчики, дамп таблицы (PII потоков) запрещён
+	// позицией Security. ТОЛЬКО в конце структуры (совместимость, как
+	// MemoryLimit выше).
+	Conntrack string `json:"conntrack"`
+	// HeapMB — HeapInuse в MiB по последнему замеру anti-thrash guard'а
+	// (v1.19.0 leg-4, memguard.go, п.4a): 0 = кап выключен либо замер ещё
+	// не случился (первый тик не пришёл). ТОЛЬКО в конце структуры.
+	HeapMB int64 `json:"heap_mb"`
+	// Mem — словарь guard-статуса (п.4a, карточки acf5144d/5ead0d7f):
+	// ok (куча ниже границы давления) | pressure (HeapInuse > 90% лимита —
+	// GOMEMLIMIT ниже живой кучи, GC-thrash; WARN log-once в логе) |
+	// n/a (limits.memory_mb off — сравнивать не с чем; та же дисциплина
+	// «n/a», что модуль conntrack, п.2). ТОЛЬКО в конце структуры.
+	Mem string `json:"mem"`
 	// RelayStats — блок instrument-first по архкому 23.12 п.1 (батч v1.19.0
 	// relay-ka): gauge живых TCP-pipe сессий + счётчик причин закрытия за
 	// жизнь демона (close_idle = ka-dead, close_eof, close_reset). Без него
@@ -1805,6 +2087,11 @@ func (d *Daemon) status() Status {
 	if killSwitch == "" {
 		killSwitch = "—" // секции нет в конфиге
 	}
+	// chain-view (dnschain.go): ПЕРВИЧНОЕ dns_state + структура dns_chain —
+	// только из кэша мониторов, ноль iptables/ndm сверх уже сделанных проб
+	// выше (класс b83f0d40; счёт shFn/ndmcFn в status() не меняется — пинен
+	// тестом TestStatus_DNSChain_NoLiveProbes).
+	dnsState, dnsChain := d.dnsStateAndChain(time.Now())
 	return Status{
 		Version:     build.Version,
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
@@ -1824,6 +2111,12 @@ func (d *Daemon) status() Status {
 		Failover:    d.failoverStatusField(),
 		RUMode:      d.ruModeStatusField(),
 		MemoryLimit: d.cfg.MemoryLimitField(),
+		AutoUp:      d.autoupStatusField(), // п.6: pending|ok|failed(reason,ts), omitempty
+		DNSState:    dnsState,
+		DNSChain:    dnsChain,
+		Conntrack:   d.conntrackStatus(),
+		HeapMB:      int64(d.memHeapMB.Load()),
+		Mem:         d.memStatusField(),
 		RelayStats: RelayStatus{
 			Active:     d.relaySessions.Load(),
 			CloseIdle:  d.relayCloseIdle.Load(),
@@ -2035,6 +2328,9 @@ func (d *Daemon) Run() error {
 		debug.SetMemoryLimit(b)
 		logger(fmt.Sprintf("memory limit: %dMiB (debug.SetMemoryLimit; движку — GOMEMLIMIT в cmd.Env, limits.memory_mb)", d.cfg.Limits.MemoryMB))
 	}
+	// anti-thrash guard (v1.19.0 leg-4, memguard.go): boot-замер — status
+	// mem/heap_mb честен с первого опроса; дальше тик обновляет (п.4a).
+	d.memGuardTick(logger)
 
 	// once at startup: clear foreign processes and take ownership of the stack
 	d.mgr.killAll()
@@ -2223,7 +2519,9 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	}
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
 	d.relayHealthTick(logger) // живость relay-слушателя: смерть → переподнятие (тикет 358c19ff)
-	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
+	d.rotateLogTick(logger)   // гигиена лога: порог размера → цепь .1/.2 (v1.19.0 leg-4; поле 16.12)
+	d.memGuardTick(logger)    // anti-thrash guard: HeapInuse против лимита (п.4a, memguard.go)
+	d.conntrackTick(logger)   // conntrack-observability: read-only count/max + пороги (v1.19.0 п.2, conntrack_obs.go)
 	// коалесинг reconfig-рестартов (v1.19.0 leg-1, п.3c): ДО tunTick —
 	// флуш закрывает накопленное окно, тик ниже может заявить новый pending.
 	d.reconfigRecycleTick(logger)
@@ -2237,68 +2535,134 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 // диагноза инцидента, не для архива).
 const logRotateKeepBytes int64 = 10 << 20
 
-// rotateLogTick — проверка порога размера собственного лога на ТИКАХ
-// супервизора (не отдельная горутина — тот же цикл, что и весь self-heal).
-// Файл держится демоном через O_APPEND-фд (logger) и построчные O_APPEND
-// открытия релея — truncate с сохранением inode безопасен: O_APPEND пишет от
-// текущего конца, offset writers пересчитывается сам.
+// logRotateCopies — глубина цепи поколений .1/.2 (v1.19.0 leg-4, п.4d;
+// значения в протоколе не было — фиксировано ногой, TL сверит): при
+// дефолтном пороге log_max_mb=50 потолок одного лога = 50 + 2×10 = 70МБ вместо
+// неограниченного роста (поле: singbox.log 751МБ). Два поколения перекрывают
+// два инцидентных окна подряд; нижняя граница knobs (12МБ) даёт 32МБ. Новый
+// knob не вводим — архком: обязательных новых knobs в батче нет (acf5144d,
+// п.4/semver-обоснование 1.18.12).
+const logRotateCopies = 2
+
+// rotateLogTick — bounded-ротация СОБСТВЕННЫХ логов продукта на ТИКАХ
+// супервизора (не отдельная горутина — тот же цикл, что и весь self-heal):
+// порог log_max_mb → сдвиг цепи поколений .1/.2 (logRotateCopies), текущий
+// файл усекается до нуля, его хвост (keep байт) уезжает в .1.
+//
+// Контур — ВСЕ продуктовые sinks (v1.19.0 leg-4, протокол п.4d): kgate.log
+// (писатели — O_APPEND-фд демона: logger и построчные открытия релея) И лог
+// движка singbox.log из procManager (писатель — sing-box, унаследовавший
+// O_APPEND-fd при spawn: поле 23.12 — singbox.log разросся до 751МБ именно
+// потому, что ротация знала только про kgate.log; карточка c1b97885).
+// rename текущего файла недопустим — оторвал бы держателей fd (паттерн
+// 16.12), поэтому copy(хвост)+truncate(0): inode текущего файла сохранён,
+// O_APPEND пишет от нового конца.
+//
+// Рестарт-совместимость: состояние цепи — имена файлов на диске (.1/.2),
+// НЕ память: ротация продолжает работать после рестарта демона. Легаси
+// singbox.log.old (ручная полевая гигиена) продуктом не трогается —
+// имена цепи с ним не пересекаются; удаление/сжатие .old — линия деплоя/SRE
+// (решение архкома acf5144d, п.4).
 func (d *Daemon) rotateLogTick(logger func(string)) {
 	if d.cfg.Daemon.LogMaxMB <= 0 {
 		return // log_max_mb < 0 — ротация сознательно выключена владельцем
-	}
-	path := d.cfg.Daemon.Log
-	st, err := os.Stat(path)
-	if err != nil {
-		return // лог ещё не создан — нечего ротировать
 	}
 	keep := d.logRotateKeep
 	if keep <= 0 {
 		keep = logRotateKeepBytes
 	}
 	threshold := int64(d.cfg.Daemon.LogMaxMB) << 20
-	// size <= keep: усекать нечего (весь файл — уже хвост). При заниженном
-	// пороге (< keep) файл ограничивается сверху keep'ом, а не порогом —
-	// honesty прежде точности маленьких порогов.
-	if st.Size() < threshold || st.Size() <= keep {
-		return
+	for _, path := range d.productLogPaths() {
+		st, err := os.Stat(path)
+		if err != nil {
+			continue // лог ещё не создан — нечего ротировать (тихо, как прежде)
+		}
+		// size <= keep: поколения создавать нечего (весь файл — уже хвост).
+		// При заниженном пороге (< keep) файл ограничивается сверху keep'ом,
+		// а не порогом — honesty прежде точности маленьких порогов.
+		if st.Size() < threshold || st.Size() <= keep {
+			continue
+		}
+		if err := rotateLogCopies(path, keep); err != nil {
+			logger("logrotate: ОШИБКА " + path + ": " + err.Error())
+			continue // следующий sink ротируем: ошибка одного лога не глушит гигиену остальных
+		}
+		logger(fmt.Sprintf("logrotate: %s %.0fMB → хвост %dMB в .1, цепь сдвинута (.1→.2, %d поколений; порог %dMB превышен, inode писателя сохранён)",
+			path, float64(st.Size())/(1<<20), keep>>20, logRotateCopies, d.cfg.Daemon.LogMaxMB))
 	}
-	if err := truncateLogTail(path, keep); err != nil {
-		logger("logrotate: ОШИБКА усечения " + path + ": " + err.Error())
-		return
-	}
-	logger(fmt.Sprintf("logrotate: %s %.0fMB → последние %dMB (порог %dMB превышен, inode сохранён)",
-		path, float64(st.Size())/(1<<20), keep>>20, d.cfg.Daemon.LogMaxMB))
 }
 
-// truncateLogTail усекает файл до последних keep байт С СОХРАНЕНИЕМ inode:
-// truncate(0) + перезапись хвоста тем же fd (rename/replace сломали бы fd
-// демона-держателя). Окно между Truncate(0) и WriteAt может съесть одну
-// чужую строку (O_APPEND-писатель успел влезть на offset 0) — приемлемая
-// цена против 466MB/мес; события ротации редки (раз на порог).
-func truncateLogTail(path string, keep int64) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0644) // файл существует — см. Stat в rotateLogTick
+// productLogPaths — sinks собственных логов продукта, подлежащие капу:
+// лог демона + логи управляемых процессов (singbox.log). nil-safe: тестовые
+// демоны без New() (mgr == nil) дают только лог демона; пустые пути
+// отфильтрованы (легаси-конфиг без секции daemon не плодит Stat по "").
+func (d *Daemon) productLogPaths() []string {
+	procs := 0
+	if d.mgr != nil {
+		procs = len(d.mgr.procs)
+	}
+	paths := make([]string, 0, 1+procs)
+	if d.cfg.Daemon.Log != "" {
+		paths = append(paths, d.cfg.Daemon.Log)
+	}
+	if d.mgr != nil {
+		for _, p := range d.mgr.procs {
+			if p.logfile != "" && p.logfile != d.cfg.Daemon.Log {
+				paths = append(paths, p.logfile)
+			}
+		}
+	}
+	return paths
+}
+
+// rotateLogCopies — один сдвиг цепи поколений path.1/path.2 (logRotateCopies
+// слотов): старое .2 сносится, .1 переезжает в .2, хвост текущего файла
+// (keep байт) пишется в .1, текущий усекается до нуля. Окно между копией
+// и truncate может съесть строку (O_APPEND-писатель влез в хвост копии) —
+// приемлемая цена против 751МБ/мес; события ротации редки (раз на порог).
+// Отказ чтения хвоста — truncate НЕ выполняется (полушагом историю не
+// теряем); отказ записи .1 — цепь уже сдвинута, текущий цел, следующий тик
+// повторит (logrotate: ОШИБКА громкая).
+func rotateLogCopies(path string, keep int64) error {
+	tail, err := readLogTail(path, keep)
 	if err != nil {
 		return err
+	}
+	if err := os.Remove(path + ".2"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(path+".1", path+".2"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.WriteFile(path+".1", tail, 0644); err != nil {
+		return err
+	}
+	return os.Truncate(path, 0)
+}
+
+// readLogTail — последние keep байт файла (весь файл, если короче keep).
+func readLogTail(path string, keep int64) ([]byte, error) {
+	f, err := os.Open(path) // файл существует — см. Stat в rotateLogTick
+	if err != nil {
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if st.Size() <= keep {
-		return nil
+	size := st.Size()
+	if size > keep {
+		if _, err := f.Seek(size-keep, io.SeekStart); err != nil {
+			return nil, err
+		}
+		size = keep
 	}
-	tail := make([]byte, keep)
-	if _, err := f.ReadAt(tail, st.Size()-keep); err != nil {
-		return err
+	b := make([]byte, size)
+	if _, err := io.ReadFull(f, b); err != nil {
+		return nil, err
 	}
-	if err := f.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := f.WriteAt(tail, 0); err != nil {
-		return err
-	}
-	return f.Sync()
+	return b, nil
 }
 
 // verifySupervisor — ensure() для /api/v1/verify. ensure мутирует proc-поля
@@ -2390,6 +2754,12 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		// сам toggle вниз отклонит ndm (Proxy0 останется up) — открытые зря
 		// привязки вернёт rideThroughTick за один тик (Proxy0 up → close).
 		if in.State == "off" {
+			// v1.19.0 п.6: явный kgate toggle off — оператор забирает туннель:
+			// маркер autoup-failed снимается сразу (PA: маркер живёт до
+			// явного toggle off), статусное поле гасится, если up не был
+			// достигнут. intent=down уже приземлён выше — лестница/тик
+			// уважают его на ближайшем re-check.
+			d.autoupOperatorOff(func(s string) { fmt.Println("kgate: " + s) })
 			rtLog := func(s string) { fmt.Println("kgate: " + s) }
 			if err := d.rideThroughOpen(rtLog); err != nil {
 				fmt.Printf("kgate: ride-through НЕ ОТКРЫТ (%v) — toggle продолжается (VPN-устройства в окне останутся без пути)\n", err)

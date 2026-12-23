@@ -479,6 +479,7 @@ func (d *Daemon) reconfigRecycleTick(logger func(string)) {
 	rc.pending = false
 	rc.count = 0
 	logger(fmt.Sprintf("tun: окно коалесинга закрыто — движок перезапущен под последний конфиг (%d правка(ок) слито в один recycle, recycle подтверждён)", n))
+	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go; гармонизация поезда: хук перенесён с legacy-вербы на вербу коалесинга — L1 п.3c)
 }
 
 // recycleStability — окно наблюдения за новым движком после спавна (BUG-S99):
