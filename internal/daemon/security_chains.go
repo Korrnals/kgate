@@ -300,6 +300,10 @@ func (k ksKill) echo() string {
 // все вербы — снятие возможно-отсутствующих артефактов, т.е. идемпотентные
 // пробы. INPUT-accept убирается тем же скриптом — он переживает kill -9
 // так же, как цепочки (iptables персистентен; поле 16.12).
+// No-masquerade исключение KGEXITNAT (v1.18.10, exit_nat.go) снимается
+// здесь же: nat-цепочка tun-эпохи переживает смерть демона так же, как
+// kill-цепочки, — выход из tun data-path обязан убрать и её (иначе LAN-src
+// exit-устройств навсегда останется без маскарада на utkg).
 func killswitchRemoveScript() string {
 	return `/opt/sbin/iptables -t filter -D FORWARD -j ` + ksChain4 + ` 2>/dev/null
 /opt/sbin/iptables -t filter -F ` + ksChain4 + ` 2>/dev/null
@@ -309,6 +313,9 @@ func killswitchRemoveScript() string {
 /opt/sbin/ip6tables -t filter -X ` + ksChain6 + ` 2>/dev/null
 /opt/sbin/iptables -t filter -D INPUT ` + ksInputAccept + ` 2>/dev/null
 /opt/sbin/ip6tables -t filter -D INPUT ` + ksInputAccept + ` 2>/dev/null
+/opt/sbin/iptables -t nat -D POSTROUTING -j ` + exitNatChain + ` 2>/dev/null
+/opt/sbin/iptables -t nat -F ` + exitNatChain + ` 2>/dev/null
+/opt/sbin/iptables -t nat -X ` + exitNatChain + ` 2>/dev/null
 echo killswitch-removed
 `
 }
