@@ -14,7 +14,7 @@
 [![api](https://img.shields.io/badge/API-mTLS%20%3A9443-2e7d32)](docs/api/authentication.md)
 [![docs](https://img.shields.io/badge/docs-полный%20комплект-blue)](#-документация)
 
-`kgate serve` · `kgate deploy` · `kgate config create` · `kgate status` · `kgate doctor` · `kgate policy` · `kgate subscribe` · `kgate update` · `kgate destroy` · `kgate ruexit on`
+`kgate serve` · `kgate deploy` · `kgate config create` · `kgate config lint` · `kgate status` · `kgate doctor` · `kgate policy` · `kgate subscribe` · `kgate update` · `kgate destroy` · `kgate ruexit on`
 
 </div>
 

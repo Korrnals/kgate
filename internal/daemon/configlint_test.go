@@ -1,0 +1,224 @@
+package daemon
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"kgate/internal/model"
+)
+
+// CONFIG LINT tests (wishlist №3, тикет 68a885ef п.3): известный класс —
+// yaml-декларации detour и mtu дважды терялись рендером МОЛЧА. Хеппи-путь
+// доказывает, что декларации ДОЕЗЖАЮТ до рендера; отрицательные тесты
+// мутируют выход (модель регрессии rebuild-степа) и требуют находок.
+
+// lintTestSkeleton — скелет из shipped-шаблона (тот же вход, что у тестов
+// configgen: examples/etc/sing-box/config.json).
+func lintTestSkeleton(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	if err != nil {
+		t.Fatalf("шаблон examples/etc/sing-box/config.json: %v", err)
+	}
+	return b
+}
+
+// lintTestUpstreams — декларации обоих исторических классов: dot-апстрим
+// с detour=tunnel (класс detour: рендерился direct — DNS мимо туннеля) и
+// plain-udp (легаси-ветка).
+func lintTestUpstreams() []model.DNSUpstream {
+	return []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel, SNI: "one.one.one.one", SPKI: "ME1tqohFzVFDh3bF4wlAdsd+RFv6YeTKuKprLVIuh7s=", Priority: 10},
+		{Server: "8.8.8.8", Proto: model.DNSProtoUDP},
+	}
+}
+
+func lintTestInput(t *testing.T) LintInput {
+	t.Helper()
+	return LintInput{
+		Skeleton:          lintTestSkeleton(t),
+		Upstreams:         lintTestUpstreams(),
+		MTU:               9000, // класс mtu: поле 16.12, откатывался на 1500 молча
+		BlocklistDomains:  []string{"ads.example.com", "tracker.example.net"},
+		BlocklistDeclared: true,
+		BridgeHost:        "192.168.1.1",
+	}
+}
+
+func lintRenderFor(t *testing.T, in LintInput) map[string]any {
+	t.Helper()
+	_, out, _, err := lintPipeline(in)
+	if err != nil {
+		t.Fatalf("lint-пайплайн: %v", err)
+	}
+	return out
+}
+
+func lintFindings(t *testing.T, in LintInput, skel, out map[string]any) []LintFinding {
+	t.Helper()
+	return lintDiff(in, skel, out).Findings
+}
+
+func lintSkelMap(t *testing.T, in LintInput) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(in.Skeleton, &m); err != nil {
+		t.Fatalf("скелет: %v", err)
+	}
+	return m
+}
+
+// Хеппи-путь: обе декларации исторических классов доезжают до рендера,
+// lint находит их на своих местах и не находит потерь.
+func TestConfigLint_HappyPath_DeclarationsReachRender(t *testing.T) {
+	in := lintTestInput(t)
+	rep, err := LintRender(in)
+	if err != nil {
+		t.Fatalf("LintRender: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("ожидание 0 находок, получены: %+v", rep.Findings)
+	}
+	if rep.Checked < len(in.Upstreams)+1 /*mtu*/ +1 /*blocklist*/ {
+		t.Fatalf("проверено деклараций %d, ожидалось ≥%d", rep.Checked, len(in.Upstreams)+2)
+	}
+	if rep.Leaves == 0 {
+		t.Fatal("обход скелета не сверил ни одного листа")
+	}
+	// прямые доказательства известного класса: detour и mtu В рендере
+	out := lintRenderFor(t, in)
+	tun, tunOK := lookupPath(out, "inbounds").([]any)
+	if !tunOK {
+		t.Fatal("inbounds не массив")
+	}
+	mtuSeen := false
+	for _, inb := range tun {
+		m, _ := inb.(map[string]any)
+		if tp, _ := m["type"].(string); tp == "tun" && num(m["mtu"]) == 9000 {
+			mtuSeen = true
+		}
+	}
+	if !mtuSeen {
+		t.Fatal("класс mtu: tun.mtu=9000 не доехал до tun-инбаунда рендера")
+	}
+	sv := lookupPath(out, "dns.servers[0]")
+	if sv == nil {
+		t.Fatal("dns.servers пуст")
+	}
+	if d, _ := sv.(map[string]any)["detour"].(string); d != "hy2-out" {
+		t.Fatalf("класс detour: dot-апстрим с detour=tunnel отрендерился с detour=%q, ожидался туннельный тег hy2-out", d)
+	}
+	if r := lookupPath(out, "dns.rules[0].rcode"); num(r) != 3 {
+		t.Fatalf("блоклист: NXDOMAIN-правило не первое в dns.rules (rcode=%v)", r)
+	}
+}
+
+// Отрицательный №1 (класс mtu): rebuild-степ потерял mtu tun-инбаунда —
+// lint обязан дать находку lost.
+func TestConfigLint_LostMTU_IsReported(t *testing.T) {
+	in := lintTestInput(t)
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	tun := lookupPath(out, "inbounds").([]any)
+	for _, inb := range tun {
+		m, _ := inb.(map[string]any)
+		if tp, _ := m["type"].(string); tp == "tun" {
+			delete(m, "mtu") // модель регрессии rebuildInbounds
+		}
+	}
+	f := lintFindings(t, in, skel, out)
+	if len(f) == 0 || !strings.Contains(f[0].Path, "mtu") || f[0].Kind != "lost" {
+		t.Fatalf("класс mtu: находка lost по mtu не поднялась, получены: %+v", f)
+	}
+}
+
+// Отрицательный №2 (класс detour): rebuild-степ отрендерил detour=direct —
+// lint обязан дать находку changed.
+func TestConfigLint_ChangedDetour_IsReported(t *testing.T) {
+	in := lintTestInput(t)
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	sv, _ := lookupPath(out, "dns.servers[0]").(map[string]any)
+	sv["detour"] = "direct" // модель регрессии dnsDetourOf
+	f := lintFindings(t, in, skel, out)
+	found := false
+	for _, x := range f {
+		if strings.Contains(x.Path, "detour") && x.Kind == "changed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("класс detour: находка changed по detour не поднялась, получены: %+v", f)
+	}
+}
+
+// Отрицательный №3 (общий обход): rebuild-степ снёс лист скелета вне зон
+// собственности (outbounds — источник истины по туннелю) — находка.
+func TestConfigLint_LostSkeletonLeaf_IsReported(t *testing.T) {
+	in := lintTestInput(t)
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	obs := lookupPath(out, "outbounds").([]any)
+	first, _ := obs[0].(map[string]any)
+	for _, k := range []string{"server", "password", "up", "down"} {
+		delete(first, k) // что-то из этого точно есть у hysteria2-аутбаунда
+	}
+	f := lintFindings(t, in, skel, out)
+	if len(f) == 0 {
+		t.Fatal("обход скелета: потерянные листья outbounds не подняты")
+	}
+	for _, x := range f {
+		if !strings.HasPrefix(x.Path, "outbounds") {
+			t.Fatalf("находка не по outbounds: %+v", x)
+		}
+	}
+}
+
+// Отрицательный №4 (блоклист): домен декларации потерян правилом — находка.
+func TestConfigLint_BlocklistDomainLost_IsReported(t *testing.T) {
+	in := lintTestInput(t)
+	skel, out := lintSkelMap(t, in), lintRenderFor(t, in)
+	rules := lookupPath(out, "dns.rules").([]any)
+	r0, _ := rules[0].(map[string]any)
+	r0["domain_suffix"] = []any{"ads.example.com"} // tracker.example.net потерян
+	f := lintFindings(t, in, skel, out)
+	found := false
+	for _, x := range f {
+		if strings.Contains(x.Path, "domain_suffix") && x.Kind == "changed" && strings.Contains(x.Detail, "tracker.example.net") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("блоклист: потеря домена не поднята, получены: %+v", f)
+	}
+}
+
+// Fail-closed честность: detour-декларации без моста — рендер отказывает,
+// lint НЕ маскирует это находкой, а громко отказывает (как тик демона).
+func TestConfigLint_DetourWithoutBridgeHost_FailClosed(t *testing.T) {
+	in := lintTestInput(t)
+	in.BridgeHost = ""
+	if _, err := LintRender(in); err == nil {
+		t.Fatal("detour без моста: ожидался fail-closed отказ рендера")
+	}
+}
+
+// Легаси-ветка: без апстримов dns-секция не трогается — lint молчит по
+// dns, но mtu и обход скелета остаются под проверкой.
+func TestConfigLint_Legacy_NoUpstreams_ZeroDnsFindings(t *testing.T) {
+	in := lintTestInput(t)
+	in.Upstreams = nil
+	in.BlocklistDomains = nil
+	in.BlocklistDeclared = false
+	rep, err := LintRender(in)
+	if err != nil {
+		t.Fatalf("LintRender: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if strings.HasPrefix(f.Path, "dns.") {
+			t.Fatalf("легаси: находка по dns при пустых декларациях — allow-list течёт: %+v", f)
+		}
+	}
+	if rep.Checked != 1 { // только mtu
+		t.Fatalf("легаси: проверено деклараций %d, ожидалась 1 (mtu)", rep.Checked)
+	}
+}
