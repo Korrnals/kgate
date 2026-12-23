@@ -764,10 +764,7 @@ func TestDNSFilterUpstream_SourceGated(t *testing.T) {
 		}
 	}()
 
-	f, err := startDNSFilter("127.0.0.1:0", up.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up.LocalAddr().String())
 	defer f.stop()
 
 	c, err := net.Dial("udp", f.udp.LocalAddr().String())

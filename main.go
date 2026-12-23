@@ -185,6 +185,9 @@ func printPassthroughReport(res subscribe.PassthroughResult) {
 	if len(res.Kept) > 0 {
 		fmt.Printf("passthrough: операторские аутбаунды сохранены (%d): %q\n", len(res.Kept), res.Kept)
 	}
+	for _, tg := range res.Refreshed {
+		fmt.Printf("passthrough: аутбаунд %q — kgate-рендер обновился на роутере, тело взято из живого конфига (копия отстала)\n", tg)
+	}
 	if len(res.SkippedUnchanged) > 0 {
 		fmt.Printf("passthrough: kgate-owned аутбаунды заменены штатно, тело живого без изменений (%d): %q\n", len(res.SkippedUnchanged), res.SkippedUnchanged)
 	}
@@ -203,13 +206,14 @@ func printPassthroughReport(res subscribe.PassthroughResult) {
 func configCmd() *cobra.Command {
 	cfg := &cobra.Command{
 		Use:   "config",
-		Short: "работа с yaml-конфигом (create/view/path/edit)",
+		Short: "работа с yaml-конфигом (create/view/path/edit/lint)",
 		Long: `Конфиг по дефолтному пути: ~/.kgate/kgate.yaml (переопределяется -c и $KGATE_CONFIG).
 
   kgate config create — создать конфиг из встроенного шаблона и открыть редактор
   kgate config view   — показать текущий конфиг
   kgate config path   — напечатать путь к конфигу
-  kgate config edit   — открыть конфиг в редакторе`,
+  kgate config edit   — открыть конфиг в редакторе
+  kgate config lint   — roundtrip-проверка рендера (потерянные/изменённые поля)`,
 	}
 	create := &cobra.Command{
 		Use:   "create",
@@ -278,10 +282,117 @@ func configCmd() *cobra.Command {
 			return runEditor(cfgPath)
 		},
 	}
-	for _, c := range []*cobra.Command{create, view, path, edit} {
+	// config lint — roundtrip-гарантия рендера (wishlist №3, тикет 68a885ef
+	// п.3): рендер дважды терял декларации молча (detour — DNS мимо туннеля;
+	// mtu — откат на 1500). lint исполняет прод-конвейер рендера офлайн и
+	// репортит каждое поле декларации, не доехавшее до конфига движка, и
+	// каждый лист скелета, потерянный rebuild-степами.
+	lintSkeletonPath := ""
+	lintJSON := false
+	lint := &cobra.Command{
+		Use:   "lint",
+		Short: "roundtrip-проверка рендера: yaml → конфиг движка, репорт потерянных/изменённых полей",
+		Long: `Roundtrip-гарантия рендера (класс молчаливых потерь detour/mtu).
+
+parse текущего yaml → тот же рендер, что у тика демона на роутере
+(блоклист-аугмент + генерация + dns-инвариант) → diff → репорт:
+  ПОТЕРЯНО — поле декларации не доехало до конфига движка (или лист
+             скелета снёс rebuild-степ);
+  ИЗМЕНЕНО — доехало, но со значением, отличным от декларации/скелета.
+
+Проверяются поля декларации, за которые отвечает рендер: tun.mtu,
+dns.upstreams[] (server/port/sni/spki/detour), dns.blocklist.domains;
+остальное — обход листьев скелета вне зон собственности рендера
+(outbounds, experimental, …). Матрица tun — синтетический lint-сегмент:
+политики устройств/сегментов требуют живой таблицы ndm и проверяются
+демоном на роутере.
+
+Скелет (вход рендера):
+  --skeleton <path>          — явный путь (напр. копия /opt/etc/sing-box/config.json);
+  иначе daemon.singbox_config с диска — на роутере это живой конфиг;
+  на ноутбуке скопируй живой конфиг: ssh router 'cat /opt/etc/sing-box/config.json' > /tmp/config.json.
+
+Код возврата 1 = есть находки (годится в CI/пре-деплой-проверку).`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			if err := c.Validate(); err != nil {
+				return fmt.Errorf("конфиг %s не прошёл валидацию — lint отклонён: %v", cfgPath, err)
+			}
+			skel, src, err := lintSkeletonBytes(c, lintSkeletonPath)
+			if err != nil {
+				return err
+			}
+			bridgeHost, bridgeErr := c.DNSBridgeHost()
+			if bridgeErr != nil {
+				bridgeHost = "" // fail-closed рендера скажет сам, если детур-режим требует мост
+			}
+			rep, err := daemon.LintRender(daemon.LintInput{
+				Skeleton:          skel,
+				Upstreams:         c.DNS.Upstreams,
+				MTU:               c.Tun.MTU,
+				BlocklistDomains:  c.DNS.Blocklist.Domains,
+				BlocklistDeclared: c.DNS.Blocklist.Declared(),
+				BridgeHost:        bridgeHost,
+			})
+			if err != nil {
+				return fmt.Errorf("config lint: %v", err)
+			}
+			rep.Skeleton = src
+			if lintJSON {
+				b, jerr := json.MarshalIndent(rep, "", "  ")
+				if jerr != nil {
+					return fmt.Errorf("config lint: json: %v", jerr)
+				}
+				fmt.Println(string(b))
+			} else {
+				fmt.Printf("скелет: %s\n%s\n", src, rep.Note)
+				fmt.Printf("проверено: деклараций %d, листьев скелета %d\n", rep.Checked, rep.Leaves)
+				if len(rep.Findings) == 0 {
+					fmt.Println("OK: потерь/изменений не найдено")
+				}
+				for _, f := range rep.Findings {
+					fmt.Printf("%s  %s\n    %s\n", lintKindLabel(f.Kind), f.Path, f.Detail)
+				}
+			}
+			if len(rep.Findings) > 0 {
+				return fmt.Errorf("config lint: %d находок (потеряно/изменено) — рендер не гарантирован", len(rep.Findings))
+			}
+			return nil
+		},
+	}
+	lint.Flags().StringVar(&lintSkeletonPath, "skeleton", "", "путь к config.json движка (скелет рендера; дефолт: daemon.singbox_config с диска)")
+	lint.Flags().BoolVar(&lintJSON, "json", false, "репорт в JSON (для скриптов/CI)")
+	for _, c := range []*cobra.Command{create, view, path, edit, lint} {
 		cfg.AddCommand(c)
 	}
 	return cfg
+}
+
+// lintSkeletonBytes — вход рендера lint: явный --skeleton, иначе путь
+// daemon.singbox_config с диска (на роутере это живой конфиг). На ноутбуке
+// файла нет — громкая подсказка вместо молчаливой подмены скелета.
+func lintSkeletonBytes(c *model.Config, flagPath string) ([]byte, string, error) {
+	path := flagPath
+	if path == "" {
+		path = c.Daemon.SingBoxConfig
+	}
+	if path == "" {
+		return nil, "", fmt.Errorf("скелет рендера не найден: ни --skeleton, ни daemon.singbox_config в конфиге — укажи путь к config.json движка")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("скелет %s не читается (%v) — на ноутбуке скопируй живой конфиг с роутера: ssh <router> 'cat /opt/etc/sing-box/config.json' > /tmp/config.json и передай --skeleton /tmp/config.json", path, err)
+	}
+	return b, path, nil
+}
+
+// lintKindLabel — человекочитаемая метка находки.
+func lintKindLabel(kind string) string {
+	if kind == "lost" {
+		return "ПОТЕРЯНО"
+	}
+	return "ИЗМЕНЕНО"
 }
 
 func policyCmd() *cobra.Command {
@@ -525,25 +636,50 @@ Read-only диагностика: показывает, что реально в
 				r.DNSUpstreams() // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
 			}
 			if only("services") {
+				// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
+				// VPN-устройства переживают рестарт на direct. Идемпотентно;
+				// без VPN-привязок — no-op; dry-run печатает план.
+				r.RideThroughOpen()
 				r.Services()
 			}
+			// DEPLOY-АВТОГЕЙТ (v1.18.9 б2, wishlist №2 68a885ef): финальный вердикт
+			// ЛЮБОГО недря-деплоя — proxy0 up + egress жив, ОДИН автотоггл-ретрай,
+			// иначе громкий FAIL (прецедент 23.12 21:48Z: rc=0 при Proxy0 down).
+			// Окно ride-through закрывается при ЛЮБОМ исходе гейта — деплой не
+			// меняет policy-стейт молча; крах CLI посреди окна закрывает тик демона.
+			waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+			probe := func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      egress: %v\n", err)
+					return false
+				}
+				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+				return true
+			}
+			gateErr := r.PostDeployGate(waitUp, probe)
+			r.RideThroughClose()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
 				os.Exit(1)
 			}
-			if !dryRun && onlyStage == "all" {
-				fmt.Println("=== ждём демона и подъём туннеля (до 90с) ===")
-				if client.WaitProxyUp(c, 90*time.Second) {
-					fmt.Println("=== туннель поднят — верифицируем ===")
-					time.Sleep(3 * time.Second)
-					client.Status(c)
-					client.Verify(c)
+			if gateErr != nil {
+				// наследник wave-1 MINOR-4: недоказанный туннель невидим для скриптов
+				// быть не должен — гейт всегда оканчивается вердиктом и rc != 0
+				var gf *deploy.DeployGateFailure
+				if errors.As(gateErr, &gf) {
+					fmt.Println("=== DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН ===")
+					fmt.Println(gateErr.Error())
 				} else {
-					// wave-1 review MINOR-4: таймаут невидим для скриптов —
-					// стек установлен, но туннель не подтверждён → ненулевой exit
-					fmt.Println("туннель не поднялся за 90с — стек установлен, НО туннель НЕ подтверждён; диагностика: kgate verify, kgate logs")
-					os.Exit(1)
+					fmt.Println("deploy завершён с ошибкой автогейта:", gateErr)
 				}
+				os.Exit(1)
+			}
+			if !dryRun && onlyStage == "all" {
+				fmt.Println("=== туннель подтверждён автогейтом — финальная верификация ===")
+				time.Sleep(3 * time.Second)
+				client.Status(c)
+				client.Verify(c)
 			}
 			return nil
 		},
@@ -791,6 +927,25 @@ Read-only диагностика: показывает, что реально в
 		if err := r.ApplyConfigWithGate(merged, routerState, waitUp, probe); err != nil {
 			var gf *deploy.GateFailure
 			if errors.As(err, &gf) {
+				if gf.ConfigKept {
+					// Порядок снятия apply-копии (тикет f1e759e8, самострел
+					// деплоя v1.18.6 22.12): конфиг ОСТАЛСЯ на роутере (откат
+					// невозможен/не подтверждён — healthgate.go), а копия на
+					// ноутбуке отстала бы от живого → следующий deploy упирается
+					// в свой же гейт «расхождение версий». Копия синхронизируется
+					// с применённым merged: деплой-гейт сравнивает live с копией
+					// идемпотентно и проходит без ручной сверки. Состояние
+					// подписки при этом НЕ пишется (push-first доктрина — живым
+					// конфиг гейт не подтвердил).
+					subCfgPath := filepath.Join(homeDir, "subscribe-config.json")
+					if cerr := writeFileAtomic(subCfgPath, merged, 0o600); cerr != nil {
+						fmt.Println("WARN: конфиг остался на роутере, но локальную копию сохранить не удалось:", cerr)
+						fmt.Println("      следующий deploy может упереться в гейт расхождения копии — ремеди: kgate subscribe update, затем повтори deploy")
+					} else {
+						fmt.Println("конфиг остался на роутере — apply-копия обновлена под него (состояние подписки НЕ записано: гейт не подтверждён)")
+						fmt.Println("      следующий deploy пройдёт гейт копии без ручной сверки; сперва подними туннель: kgate toggle on / kgate verify")
+					}
+				}
 				return fmt.Errorf("конфиг подписки был применён, но health-gate НЕ ПРОЙДЕН — %w", err)
 			}
 			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
@@ -962,6 +1117,49 @@ Read-only диагностика: показывает, что реально в
 	ruOn.Flags().StringVar(&ruFrom, "from", "", "локальный файл учётки (URI или base64); содержимое не печатается")
 	ruOff.Flags().StringVar(&ruNode, "node", "", "запомнить узел, не включая выход")
 	ruCmd.AddCommand(ruOn, ruOff, ruNodeCmd)
+	// devices (v1.18.9, тик 1c5b33c5): переключатель владельца «устройство
+	// через RU-узел ↔ RU напрямую» — opt-in список exit_devices. Устройство
+	// из списка получает RU-класс через российский узел (требует kgate ru on
+	// и VPN-политику устройства), остальные — RU напрямую по матрице.
+	ruDevices := &cobra.Command{
+		Use:   "devices",
+		Short: "список устройств российского выхода (переключатель RU-узел ↔ direct)",
+		Long: `Opt-in список exit_devices: перечисленные устройства получают RU-класс
+через российский узел (ru-exit), остальные — RU напрямую.
+
+  kgate ru devices list            текущий список
+  kgate ru devices add abyss       abyss — через RU-узел
+  kgate ru devices remove abyss    abyss — обратно RU напрямую
+
+Правила существуют при включённом режиме (kgate ru on) и для устройств,
+резолвящихся в VPN-политику; нерезолвленное имя шумит громкой строкой в логе
+демона, список и стек не роняет. Повторный add/remove — честный no-op.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "list", "")
+			return nil
+		},
+	}
+	ruDevicesAdd := &cobra.Command{
+		Use:   "add <имя>",
+		Short: "добавить устройство в список ru-exit",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "add", args[0])
+			return nil
+		},
+	}
+	ruDevicesRemove := &cobra.Command{
+		Use:   "remove <имя>",
+		Short: "убрать устройство из списка (RU напрямую)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client.RUDevices(load(), "remove", args[0])
+			return nil
+		},
+	}
+	ruDevicesList := &cobra.Command{Use: "list", Short: "показать список", RunE: ruDevices.RunE}
+	ruDevices.AddCommand(ruDevicesAdd, ruDevicesRemove, ruDevicesList)
+	ruCmd.AddCommand(ruDevices)
 	root.AddCommand(ruCmd)
 	tunnelCmd := &cobra.Command{
 		Use:   "tunnel",

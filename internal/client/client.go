@@ -341,6 +341,33 @@ func RUApply(c *model.Config, op, node, uri string) {
 	fmt.Println(formatRU(b))
 }
 
+// RUDevices — kgate ru devices list|add|remove (v1.18.9, тик 1c5b33c5):
+// переключатель владельца opt-in списка exit_devices. list — GET статуса
+// (список в ruPublic); add/remove — POST op devices-add/devices-remove.
+// Имя валидируется на клиенте рано (тот же hostname-токен, что сервер и
+// писатель), барьер сервера остаётся истиной.
+func RUDevices(c *model.Config, action, name string) {
+	switch action {
+	case "list":
+		RUStatus(c)
+		return
+	case "add", "remove":
+		name = strings.TrimSpace(name)
+		if !model.ValidEntryToken(name) {
+			fatal("%q — не имя устройства (hostname-токен: буквы/цифры/./-, 1..253)", name)
+		}
+	default:
+		fatal("ru devices %s: действие не поддержано (list|add|remove)", action)
+	}
+	body, err := json.Marshal(map[string]string{"op": "devices-" + action, "device": name})
+	if err != nil {
+		fatal("не собрал запрос")
+	}
+	b, code := api(c, "POST", "/api/v1/ru", bytes.NewReader(body))
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRU(b))
+}
+
 func formatRU(b []byte) string {
 	var m map[string]any
 	if json.Unmarshal(b, &m) != nil {

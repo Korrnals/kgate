@@ -49,29 +49,44 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.8 (DNS-пара цитат не несёт; capacity + ru-exit per-device;
-	// каждый пин проверен на диске своей ветки; позиции перепинены по гейту
-	// на композиции) ----
-	"limits.go": {
-		35: "MemoryLimitMinMB = 128", // границы валидации limits.memory_mb (128–512)
+	// ---- цикл v1.18.9 (состав 7 ног; каждый пин проверен на диске
+	// release/v1.18.9 @ композиции; переводы: v1.18.8-девятка -> historical,
+	// configgen 777 -> 781 при src-fix routes_exit, см. historical) ----
+	"main.go": {
+		423: `Use: "devices"`, // kgate ru devices (владелец-свитч, нога C)
+		293: `Use:   "lint"`,  // kgate config lint (нога е3)
 	},
-	"daemon.go": {
-		617:  "cmd.Env = m.cfg.MemoryLimitEnv(os.Environ())", // GOMEMLIMIT движку при спавне
-		1840: "debug.SetMemoryLimit(b)",                      // лимит себе при любом старте serve
+	"dnsfilter.go": {
+		76: `const dnsUpstreamPort = "5398"`, // пин порта анти-петли (нога е1)
+	},
+	"subscribe.go": {
+		88: `const RuntimeTagRUExit`, // managed-тег ru-exit (нога D)
+	},
+	"healthgate.go": {
+		43: "gateGreenStreak = 2", // зелёных проб для вердикта «жив» (нога D)
 	},
 	"config.go": {
-		95:  `ExitDevices []string`,       // декларация opt-in списка
-		751: "func ValidExitDeviceNames(", // единый барьер имён списка
+		923:  "DotDirect bool",          // dns.fallback.dot_direct (нога A)
+		1143: "DNSFallbackDotDirectLeg", // синтетика-нога (нога A)
 	},
-	"yaml.go": {
-		136: "func SetExitDevices(", // писатель списка (!!str-гигиена)
+	"ridethrough.go": {
+		51:  "func (r *Runner) RideThroughOpen()",  // окно ride-through (нога B)
+		118: "func (r *Runner) RideThroughClose()", // закрытие окна (нога B)
+	},
+	"routes_exit.go": {
+		76: "func resolveExitDeviceHosts(", // kernel exit-rules (нога C)
 	},
 	"configgen.go": {
-		669: "if dev.RUExit {",                               // гео-ветка списочного устройства
-		777: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка
+		781: "ruExitOn := d.cfg.Subscription.RUExit.Enabled", // резолв списка (нога C, пре-пас)
 	},
-	"tun_apply.go": {
-		100: "d.applyRUDirect(logger, &cur, segs)", // RU-нога всех гранул в on-ветке
+	"configlint.go": {
+		101: "func LintRender(", // roundtrip-гарантия (нога е3)
+	},
+	"deploy_ndm_test.go": {
+		30: "sync.Mutex", // mu-арбитраж журнала (нога е1)
+	},
+	"ru_bind_test.go": {
+		189: "var callsMu sync.Mutex", // callsMu (нога е1)
 	},
 }
 
@@ -118,6 +133,19 @@ var changelogHistoricalCites = map[string]string{
 	"select.go:185":  "цитата цикла v1.18.5 (frozen в [1.18.5]; NormalizeAccount)",
 	"ru_bind.go:65":  "цитата цикла v1.18.5 (frozen в [1.18.5]; prodDirectHealth)",
 	"ru_bind.go:206": "цитата цикла v1.18.5 (frozen в [1.18.5]; ruTransitionOff)",
+	// ---- цикл v1.18.8: заморожены в [1.18.8], значения пересверены с диском
+	// main @ 6ef52aa при переводе в historical (переход цикла v1.18.9;
+	// configgen.go:777 цикла v1.18.8 перекочевал в активный 781 при src-fix
+	// resolveExitDeviceHosts -> routes_exit.go, нога C) ----
+	"limits.go:35":     "цитата цикла v1.18.8 (frozen в [1.18.8]; границы limits)",
+	"daemon.go:617":    "цитата цикла v1.18.8 (frozen в [1.18.8]; GOMEMLIMIT движку)",
+	"daemon.go:1840":   "цитата цикла v1.18.8 (frozen в [1.18.8]; SetMemoryLimit себе)",
+	"config.go:95":     "цитата цикла v1.18.8 (frozen в [1.18.8]; ExitDevices-декларация)",
+	"config.go:751":    "цитата цикла v1.18.8 (frozen в [1.18.8]; ValidExitDeviceNames)",
+	"yaml.go:136":      "цитата цикла v1.18.8 (frozen в [1.18.8]; SetExitDevices писатель)",
+	"configgen.go:669": "цитата цикла v1.18.8 (frozen в [1.18.8]; гео-ветка списочного)",
+	"tun_apply.go:100": "цитата цикла v1.18.8 (frozen в [1.18.8]; applyRUDirect в on-ветке)",
+	"configgen.go:777": "цитата цикла v1.18.8 (frozen в [1.18.8]; ruExitOn, строку сместил src-fix ноги C -> 781)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
