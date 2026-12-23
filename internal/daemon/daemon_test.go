@@ -899,9 +899,10 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	// memory_limit «off» (capacity v1.18.8: секции limits нет — лимит выключен),
 	// dns_state «unmanaged» (dns v1.19.0 п.5: nil-монитор; dns_chain omit),
 	// conntrack «n/a» (v1.19.0 п.2), heap_mb 0 / mem «n/a» (guard leg-4: лимит
-	// off — memstats не читается), relay_stats нули (v1.19.0 п.1) — порядок
-	// хвоста по canonical-гармонизации поезда
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0}}`
+	// off — memstats не читается), relay_stats нули (v1.19.0 п.1),
+	// route_guard «off» (route-loop v1.19.x: до первого рендера guard не
+	// заявлял ног) — порядок хвоста по canonical-гармонизации поезда
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0},"route_guard":"off"}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

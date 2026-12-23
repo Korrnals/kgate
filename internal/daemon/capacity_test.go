@@ -184,9 +184,10 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 		t.Fatalf("limits.memory_mb=256: memory_limit = %q, want 256MiB", st.MemoryLimit)
 	}
 	// Хвост v1.19.0 (гармонизация поезда: dns_state п.5 → conntrack п.2 →
-	// guard-поля leg-4 → relay_stats п.1; dns_chain omitempty при unmanaged);
-	// правило «новые поля только в конец» сохранено байтово.
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"ok","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0}}`+"\n") {
-		t.Fatal("хвост Status-JSON: memory_limit → dns_state → conntrack → heap_mb/mem → relay_stats (новые поля — только в конец)")
+	// guard-поля leg-4 → relay_stats п.1; dns_chain omitempty при unmanaged)
+	// + route_guard ноги route-loop v1.19.x; правило «новые поля только в
+	// конец» сохранено байтово.
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"ok","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0},"route_guard":"off"}`+"\n") {
+		t.Fatal("хвост Status-JSON: memory_limit → dns_state → conntrack → heap_mb/mem → relay_stats → route_guard (новые поля — только в конец)")
 	}
 }

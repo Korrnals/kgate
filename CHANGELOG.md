@@ -1,5 +1,62 @@
 ## [Unreleased]
 
+### Added
+
+- **Anti-loop guard рендера: разрыв петли t2s0 × ip_is_private→direct и
+  рекурсии ядра туннеля через собственный uplink** (батч v1.19.x, нога
+  route-loop; полевая петля 866b7a56 + усилитель 81a8ce16: при поднятом
+  ndm-мосте Proxy0 main default = dev t2s0 (hev-socks5-tunnel → relay
+  :1090 → sing-box), и catch-all скелета `ip_is_private→direct` резолвится
+  обратно в движок — ре-инъекция с оборотом ~20с, хроника с 22.12:
+  conntrack 73 %, fd-пик 14887 с EMFILE, DNS dead-эпизоды; CONNECT
+  sing-box на собственный RFC1918-uplink 192.168.67.178:8443 (294/окно) =
+  рекурсия ядра туннеля). Слой — РЕНДЕР, не скелет: скелет
+  (deploy-шаблон/подписочный merge) — собственность провайдера и
+  пересобирается при каждом refresh; матрица route.rules в tun-режиме уже
+  принадлежит генератору (ADR-0002 п. 14), guard живёт там же —
+  internal/daemon/configgen.go:203 (`buildTunSingBoxConfigGuarded`;
+  нулевой guard инертен, легаси golden байт-в-байт). (1) **Throw-нога**:
+  декларация `tun.private_throws` (internal/model/config.go:341 — CIDR
+  только private-пространства, без дублей; форма ловится Validate'ом
+  internal/model/config.go:729, коллизия с подсетью сегмента — fail-closed
+  отказ генерации до записи) встаёт ОДНИМ правилом `action: reject`
+  СТРОГО перед catch-all (internal/daemon/configgen.go:1080 — в скелете
+  catch-all стоит раньше матрицы, first-match-wins: позиция после него
+  означала бы мёртвое правило), собственные utkg-ноги движка
+  (10.54.1.0/30, fd5a:1f:5401::/126 — direct-dial в них тот же hairpin)
+  входят в набор всегда, когда guard активен; артефакты помечены
+  source_ip_cidr — идемпотентность держится той же ногой чистки, что и
+  матрица. (2) **Uplink-нога (авто)**: множество uplink'ов =
+  ЛИТЕРАЛЬНЫЕ private-IP в `server` outbounds фида
+  (internal/daemon/configgen.go:911; ВСЕ ноды, не только активная —
+  entry-failover/ru-sticky переписывают server, цель флипа обязана иметь
+  путь без петли с первого пакета; hostname-серверы пропускаются,
+  bootstrap-пин subscribe приводит их к литералу и следующий рендер
+  увидит); каждый получает `bind_interface` на живой не-VPN интерфейс
+  (тот же выбор ноги, что у direct-ru: набор проб ya.ru+lenta.ru TLS с
+  привязкой, sticky — ruexit.SelectInterface; прецедент механики
+  augmentRUDirectBind) + правило `dest_ip→uplink-direct`
+  (internal/daemon/configgen.go:879 — синтетический direct-outbound с тем
+  же bind) раньше catch-all: outer-dial ядра проходит насквозь iface,
+  минуя main default, ре-инжект приземляется на прямую ногу — туннель не
+  проксирует сам себя. Нет живого интерфейса — пин СНИМАЕТСЯ целиком
+  (устаревший bind к мёртвому iface хуже отсутствия пина), отсутствие
+  catch-all — правила не заводятся (перекрывать нечего), bind ноды
+  ставляется. (3) **Loud-счётчик**: `kgate status` поле `route_guard`
+  (internal/daemon/daemon.go:2029; разбор отрендеренного конфига
+  internal/daemon/configgen.go:1123) — «throw=N pin=M iface=X» |
+  «… iface=none pending=K» (K — private-uplink'и без пина: деградация не
+  молчит) | «off»; верба log-once по смене состояния
+  (internal/daemon/tun_apply.go:170 — wiring тика,
+  internal/daemon/tun_apply.go:185 — счётчик); sing-box пишет
+  каждый reject в свой лог. Конфиг-пин-тесты: легаси-публичный uplink —
+  рендер не меняется вовсе; uplink=RFC1918 → пин сгенерирован; mesh/tun
+  пулы → reject раньше catch-all (не-реинжект); пересборка по собственному
+  выходу байт-в-байт; потеря iface снимает артефакты; коллизия с сегментом
+  — отказ. Поле НЕ трогалось (деплой — стадия координатора после приёмки);
+  приёмка в поле — спад conntrack/fd против базы 866b7a56 и ноль
+  CONNECT-на-свой-uplink в relay-профиле.
+
 ## [1.19.0] - 2026-12-23
 
 ### Fixed

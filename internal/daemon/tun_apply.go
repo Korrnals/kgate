@@ -161,7 +161,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// DNS-BLOCKLIST: NXDOMAIN-правило в dns.rules (паттерн skel-аугментации,
 	// идемпотентно по контенту; OFF — чистка артефактов = снятие).
 	cur = d.augmentDNSBlocklist(cur, bl, logger)
-	gen, gerr := buildTunSingBoxConfigFull(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost)
+	// ANTI-LOOP guard (нога route-loop v1.19.x, петли 866b7a56/81a8ce16):
+	// uplink-литералы фида пинуются bind_interface на живой не-VPN интерфейс
+	// (ТОТ ЖЕ выбор ноги, что у direct-ru — currentRUIface: refresh едет
+	// стартом/монитором, тик читает кэш; iface пуст = пин не едет, только
+	// громкая строка в summary), пулы из tun.private_throws режут catch-all
+	// ip_is_private→direct строго перед ним.
+	guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}
+	gen, gerr := buildTunSingBoxConfigGuarded(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost, guard)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
 		// (пропажа .srs, мусор в живом конфиге, коллизия подсетей…) — смена
@@ -170,12 +177,27 @@ func (d *Daemon) tunTick(logger func(string)) {
 			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
 		d.ksClearWarnPrefix("genfail")
+		// loud-счётчик guard'а (route-loop leg): summary последнего рендера
+		// едет в Status.RouteGuard; log-once по СОСТОЯНИЮ (смена iface/пулов
+		// = новая верба, повтор = тишина; off — ключ снят). sing-box при
+		// этом пишет каждый reject в свой лог — приёмка поля: спад
+		// conntrack/fd против базы 866b7a56.
+		sum := summarizeTunGuard(gen)
+		d.routeGuard.Store(sum)
+		if sum != "off" {
+			d.ksWarnOnce(logger, "routeguard:"+sum, "tun: anti-loop guard: "+sum+" — re-инъекция приватных назначений в direct перекрыта (петли 866b7a56/81a8ce16)")
+		} else {
+			d.ksClearWarnPrefix("routeguard")
+		}
 		if !bytes.Equal(gen, curFile) {
 			// Рестарт движка ради ТОЛЬКО dns-блока не делаем (спека kgate-015 п. 3:
 			// 3с-штраф рестарта хуже несвежего dns-сервера в sing-box): если без
 			// dns-обновления конфиг совпадает с живым — dns-уедет при следующей
 			// содержательной перегенерации (дрейф матрицы/DHCP) или деплое.
-			genBase, berr := buildTunSingBoxConfig(cur, segs, d.cfg.Tun.MTU)
+			// genBase — тот же guard, без dns-блока: иначе dns-only-diff
+			// сверка ловила бы guard-дельту как «не только dns» (guard
+			// одинаков в gen/genBase — дельта остаётся строго dns)
+			genBase, berr := buildTunSingBoxConfigGuarded(cur, segs, nil, d.cfg.Tun.MTU, "", guard)
 			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {

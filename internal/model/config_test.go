@@ -935,6 +935,67 @@ func TestTunEntryFailover_Declaration(t *testing.T) {
 	}
 }
 
+// ---- tun.private_throws (нога route-loop v1.19.x: анти-петля direct) ----
+
+// Валидация: CIDR private-пространства без дублей; публичный пул, голый IP
+// и хост/сеть-дубль той же сети отклоняются на границе (класс молчаливого
+// неприменения запрещён — форма ловится до рендера).
+func TestTunPrivateThrows_Validation(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		valid bool
+		want  string // подстрока ошибки для невалидных
+	}{
+		{"ok", "tun:\n  private_throws:\n    - 192.168.4.0/24\n    - 10.1.10.0/24\n    - fd00:abcd::/64\n", true, ""},
+		{"host form ok", "tun:\n  private_throws: [10.54.1.5/30]\n", true, ""},
+		{"public rejected", "tun:\n  private_throws: [8.8.8.0/24]\n", false, "вне private-пространства"},
+		{"bare ip rejected", "tun:\n  private_throws: [192.168.4.7]\n", false, "не CIDR"},
+		{"dup same net rejected", "tun:\n  private_throws:\n    - 192.168.4.0/24\n    - 192.168.4.7/24\n", false, "дважды"},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), "kgate.yaml")
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("%s: разбор: %v", tc.name, err)
+		}
+		verr := c.Validate()
+		if tc.valid && verr != nil {
+			t.Errorf("%s: валидная декларация отвергнута: %v", tc.name, verr)
+		}
+		if !tc.valid {
+			if verr == nil || !strings.Contains(verr.Error(), tc.want) {
+				t.Errorf("%s: хочу отказ %q, получил %v", tc.name, tc.want, verr)
+			}
+		}
+	}
+}
+
+// Легаси-совместимость: поля нет — список пуст, Validate зелёный, yaml не
+// пухнет от omitempty-ключа, fillDefaults сюда не пишет.
+func TestTunPrivateThrows_Absent_IsOffAndOmitted(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Tun.PrivateThrows) != 0 {
+		t.Fatalf("легаси: хочу пустой PrivateThrows, получил %v", c.Tun.PrivateThrows)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("легаси-конфиг обязан проходить валидацию: %v", err)
+	}
+	b, err := yaml.Marshal(&c.Tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "private_throws") {
+		t.Errorf("marshal добавил мёртвый ключ: %s", b)
+	}
+}
+
 // Байт-в-байт совместимость: секции tun нет (или пуста) — поле отсутствует и
 // в структуре, и в yaml-рендере; fillDefaults в entry_failover не пишет.
 func TestTunEntryFailover_Absent_IsOffAndOmitted(t *testing.T) {

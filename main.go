@@ -384,6 +384,7 @@ dns.upstreams[] (server/port/sni/spki/detour), dns.blocklist.domains;
 				BlocklistDomains:  c.DNS.Blocklist.Domains,
 				BlocklistDeclared: c.DNS.Blocklist.Declared(),
 				BridgeHost:        bridgeHost,
+				PrivateThrows:     c.Tun.PrivateThrows, // route-loop leg: покрытие throw-декларации
 			})
 			if err != nil {
 				return fmt.Errorf("config lint: %v", err)

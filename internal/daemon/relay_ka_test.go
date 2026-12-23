@@ -607,7 +607,9 @@ func TestRelayPipe_CountersInStatus(t *testing.T) {
 			t.Fatalf("status JSON потерял relay_stats-поле %s: %s", want, jsonStr)
 		}
 	}
-	if !strings.HasSuffix(jsonStr, `,"relay_stats":{"active":0,"close_idle":0,"close_eof":2,"close_reset":0}}`+"\n") {
-		t.Fatal("relay_stats обязан замыкать Status-JSON (новые поля — только в конец)")
+	// relay_stats замыкал хвост до ноги route-loop v1.19.x — теперь перед
+	// route_guard (правило «новые поля только в конец» не нарушено)
+	if !strings.HasSuffix(jsonStr, `,"relay_stats":{"active":0,"close_idle":0,"close_eof":2,"close_reset":0},"route_guard":"off"}`+"\n") {
+		t.Fatal("relay_stats+route_guard обязаны замыкать Status-JSON (новые поля — только в конец)")
 	}
 }

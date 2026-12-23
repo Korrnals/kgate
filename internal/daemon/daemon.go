@@ -239,6 +239,11 @@ type Daemon struct {
 	ruFrontProbe  func(ruexit.Front) bool
 	ruNodeSticky  string
 	ruPrevEnabled bool
+	// routeGuard — loud-счётчик anti-loop guard'а последнего рендера
+	// (нога route-loop v1.19.x, summarizeTunGuard): «throw=N pin=M iface=X»
+	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
+	// новой блокировки (паттерн memHeapMB).
+	routeGuard atomic.Value // string
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
@@ -2014,6 +2019,14 @@ type Status struct {
 	// приёмка half-open reap не наблюдаета в поле (требование AL M1.4).
 	// ТОЛЬКО в конце структуры (совместимость, как MemoryLimit выше).
 	RelayStats RelayStatus `json:"relay_stats"`
+	// RouteGuard — loud-счётчик anti-loop guard'а последнего рендера (нога
+	// route-loop v1.19.x, петли 866b7a56/81a8ce16): «throw=<N пулов>
+	// pin=<M uplink-нод> iface=<живой не-VPN интерфейс>» (iface=none —
+	// живой интерфейс не разрешён, пин не едет) | «off» — guard спит или
+	// первый тик не был. Приёмка поля: спад conntrack/fd против базы
+	// 866b7a56 + reject-строки sing-box. ТОЛЬКО в конце структуры (как
+	// RelayStats выше; панель поле не рендерит — /api/v1/status JSON).
+	RouteGuard string `json:"route_guard"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2123,7 +2136,18 @@ func (d *Daemon) status() Status {
 			CloseEOF:   d.relayCloseEOF.Load(),
 			CloseReset: d.relayCloseReset.Load(),
 		},
+		RouteGuard: d.routeGuardStatus(),
 	}
+}
+
+// routeGuardStatus — поле Status.RouteGuard: summary anti-loop guard'а
+// последнего рендера (route-loop leg); до первого тика — честный «off»
+// (guard не заявлял ни одной ноги), не пустая строка-загадка.
+func (d *Daemon) routeGuardStatus() string {
+	if v, ok := d.routeGuard.Load().(string); ok && v != "" {
+		return v
+	}
+	return "off"
 }
 
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция

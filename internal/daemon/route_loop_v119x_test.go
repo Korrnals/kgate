@@ -1,0 +1,353 @@
+package daemon
+
+// route_loop_v119x_test — инварианты anti-loop guard'а (нога route-loop
+// v1.19.x; петли 866b7a56 + 81a8ce16):
+//   - легаси-публичный uplink: рендер байт-в-байт как до ноги (guard инертен);
+//   - uplink=RFC1918: bind_interface на ноду + синтетика uplink-direct +
+//     pin-правило СТАЛЬШЕ catch-all ip_is_private;
+//   - tun-пул/mesh (declared throws + utkg-ноги): throw action:reject
+//     раньше catch-all — ре-инжект не доходит до direct;
+//   - идемпотентность пересборки (скелет = выход прошлого рендера);
+//   - loud-счётчик summarizeTunGuard (off / counts / pending при потере iface).
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// skelWithServer — меняет server outbound'а с тегом tag (мутация фикстуры
+// через map: порядок/прочие ключи скелета не трогаются).
+func skelWithServer(t *testing.T, skel []byte, tag, server string) []byte {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal(skel, &cfg); err != nil {
+		t.Fatalf("скелет-фикстура не парсится: %v", err)
+	}
+	obs, _ := cfg["outbounds"].([]any)
+	found := false
+	for _, o := range obs {
+		m, _ := o.(map[string]any)
+		if tg, _ := m["tag"].(string); tg == tag {
+			m["server"] = server
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("outbound %q в фикстуре нет", tag)
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(b, '\n')
+}
+
+// skelWithoutCatchAll — скелет без правила ip_is_private (другая среда —
+// guard-блок вставлять не перед чем).
+func skelWithoutCatchAll(t *testing.T, skel []byte) []byte {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal(skel, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	route, _ := cfg["route"].(map[string]any)
+	rules, _ := route["rules"].([]any)
+	var kept []any
+	for _, r := range rules {
+		m, _ := r.(map[string]any)
+		if p, _ := m["ip_is_private"].(bool); p {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	route["rules"] = kept
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(b, '\n')
+}
+
+func guardRuleIndexes(v tunConfigView) (pin, throw, catchIdx int) {
+	pin, throw, catchIdx = -1, -1, -1
+	for i, r := range v.Route.Rules {
+		if catchIdx < 0 && r.IPIsPrivate {
+			catchIdx = i
+		}
+		if len(r.SourceIPCIDR) != 1 || r.SourceIPCIDR[0] != guardAnySource {
+			continue
+		}
+		switch {
+		case r.Outbound == uplinkDirectTag && pin < 0:
+			pin = i
+		case r.Action == "reject" && throw < 0:
+			throw = i
+		}
+	}
+	return
+}
+
+func countTag(v tunConfigView, tag string) int {
+	n := 0
+	for _, ob := range v.Outbounds {
+		if ob.Tag == tag {
+			n++
+		}
+	}
+	return n
+}
+
+func boundOf(v tunConfigView, tag string) string {
+	for _, ob := range v.Outbounds {
+		if ob.Tag == tag {
+			return ob.BindInterface
+		}
+	}
+	return ""
+}
+
+// Легаси: публичный/hostname uplink, пустая декларация — вывод
+// buildTunSingBoxConfigGuarded обязан совпасть с buildTunSingBoxConfigFull
+// байт-в-байт даже с непустым iface (hostname — не литерал, пин невестим).
+func TestRouteLoopGuard_LegacyPublicInert(t *testing.T) {
+	skel := testSkeleton(t)
+	segs := []tunSegmentInput{baseSeg()}
+	base, err := buildTunSingBoxConfigFull(skel, segs, nil, tunMTU, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, guard := range map[string]tunGuardInput{
+		"zero":    {},
+		"iface":   {UplinkIface: "eth3"},
+		"ifaceIP": {UplinkIface: "eth3", PrivateThrows: nil},
+	} {
+		out, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", guard)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(out, base) {
+			t.Errorf("%s: легаси-рендер изменился — guard НЕ инертен для публичного uplink", name)
+		}
+		if s := summarizeTunGuard(out); s != "off" {
+			t.Errorf("%s: хочу off, получил %q", name, s)
+		}
+	}
+}
+
+// uplink=RFC1918 (192.168.67.178, как в карточке 81a8ce16) + живой iface:
+// пин ноды, синтетика, правило раньше catch-all, utkg-ноги в throw.
+func TestRouteLoopGuard_PrivateUplinkPins(t *testing.T) {
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	out, err := buildTunSingBoxConfigGuarded(skel, []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
+		tunGuardInput{UplinkIface: "eth3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := unmarshalGen(t, out)
+	if got := boundOf(v, "hy2-out"); got != "eth3" {
+		t.Errorf("hy2-out bind_interface = %q, хочу eth3 (outer-dial мимо main default)", got)
+	}
+	if n := countTag(v, uplinkDirectTag); n != 1 {
+		t.Errorf("uplink-direct outbound = %d шт, хочу 1", n)
+	}
+	if got := boundOf(v, uplinkDirectTag); got != "eth3" {
+		t.Errorf("uplink-direct bind = %q, хочу eth3", got)
+	}
+	pin, throw, catchIdx := guardRuleIndexes(v)
+	if pin < 0 {
+		t.Fatalf("pin-правило нет в рендере:\n%s", out)
+	}
+	if pin >= catchIdx {
+		t.Errorf("pin-правило rules[%d] НЕ раньше catch-all rules[%d] (first match wins — правило мертво)", pin, catchIdx)
+	}
+	if dst := v.Route.Rules[pin].DestIP; len(dst) != 1 || dst[0] != "192.168.67.178/32" {
+		t.Errorf("pin dest_ip = %v", dst)
+	}
+	if throw < 0 || throw >= catchIdx {
+		t.Errorf("throw-правило (utkg-ноги) отсутствует/после catch-all: throw=%d catch=%d", throw, catchIdx)
+	} else {
+		want := map[string]bool{"10.54.1.0/30": false, "fd5a:1f:5401::/126": false}
+		for _, d := range v.Route.Rules[throw].DestIP {
+			if _, ok := want[d]; ok {
+				want[d] = true
+			}
+		}
+		for c, ok := range want {
+			if !ok {
+				t.Errorf("собственная utkg-нога %s не в throw-наборе (self-loop hairpin)", c)
+			}
+		}
+	}
+	if s := summarizeTunGuard(out); s != "throw=2 pin=1 iface=eth3" {
+		t.Errorf("loud-счётчик = %q, хочу throw=2 pin=1 iface=eth3", s)
+	}
+}
+
+// mesh/tun-пулы провайдера из карточки 866b7a56: декларация throws →
+// reject-правило раньше catch-all, пулы НЕ уезжают ни в direct, ни в tun.
+func TestRouteLoopGuard_MeshPoolsNotReinjected(t *testing.T) {
+	skel := testSkeleton(t)
+	out, err := buildTunSingBoxConfigGuarded(skel, []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := unmarshalGen(t, out)
+	pin, throw, catchIdx := guardRuleIndexes(v)
+	if pin >= 0 {
+		t.Errorf("pin-правило без private-uplink не должно рендериться")
+	}
+	if throw < 0 || throw >= catchIdx {
+		t.Fatalf("throw-правило нет/после catch-all: throw=%d catch=%d", throw, catchIdx)
+	}
+	r := v.Route.Rules[throw]
+	if r.Action != "reject" || r.Outbound != "" {
+		t.Errorf("форма throw-правила: action=%q outbound=%q, хочу terminal reject без outbound", r.Action, r.Outbound)
+	}
+	want := []string{"10.1.10.0/24", "10.54.1.0/30", "192.168.4.0/24", "fd5a:1f:5401::/126"}
+	if strings.Join(r.DestIP, " ") != strings.Join(want, " ") {
+		t.Errorf("dest_ip = %v, хочу канон+sorted %v", r.DestIP, want)
+	}
+	// матрица цела: relay-гранула (geo-оси = geosite+geoip пара) не тронута
+	base, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()}, tunMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, n0 := len(rulesWithSource(v, relayLoopbackCIDR)), len(rulesWithSource(unmarshalGen(t, base), relayLoopbackCIDR)); n != n0 {
+		t.Errorf("relay-гранул %d, в baseline без guard %d — матрица сдвинулась", n, n0)
+	}
+	if s := summarizeTunGuard(out); s != "throw=4 pin=0 iface=none" {
+		t.Errorf("loud-счётчик = %q", s)
+	}
+}
+
+// Идемпотентность: скелет = выход прошлого рендера → байт-в-байт тот же
+// выход; ни дублей синтетики, ни накопления guard-правил.
+func TestRouteLoopGuard_Idempotent(t *testing.T) {
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	guard := tunGuardInput{PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"}, UplinkIface: "eth3"}
+	segs := []tunSegmentInput{baseSeg()}
+	r1, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := buildTunSingBoxConfigGuarded(r1, segs, nil, tunMTU, "", guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(r1, r2) {
+		t.Errorf("пересборка по собственному выходу НЕ байт-в-байт (%d vs %d байт)", len(r1), len(r2))
+	}
+	v := unmarshalGen(t, r2)
+	if n := countTag(v, uplinkDirectTag); n != 1 {
+		t.Errorf("дубль uplink-direct: %d", n)
+	}
+	pin, throw, catch := 0, 0, 0
+	for _, r := range v.Route.Rules {
+		if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == guardAnySource {
+			if r.Outbound == uplinkDirectTag {
+				pin++
+			}
+			if r.Action == "reject" {
+				throw++
+			}
+		}
+		if r.IPIsPrivate {
+			catch++
+		}
+	}
+	if pin != 1 || throw != 1 || catch != 1 {
+		t.Errorf("после пересборки: pin=%d throw=%d catch=%d, хочу 1/1/1", pin, throw, catch)
+	}
+}
+
+// Потеря iface: bind/синтетика/pin-правило СНИМАЮТСЯ (устаревший bind к
+// мёртвому iface хуже отсутствия пина), throw-нога по декларации живёт,
+// pending-счётчик горит громко.
+func TestRouteLoopGuard_IfaceLossStripsAndShouts(t *testing.T) {
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	segs := []tunSegmentInput{baseSeg()}
+	r1, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", tunGuardInput{UplinkIface: "eth3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := buildTunSingBoxConfigGuarded(r1, segs, nil, tunMTU, "", tunGuardInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := unmarshalGen(t, r2)
+	if got := boundOf(v, "hy2-out"); got != "" {
+		t.Errorf("hy2-out сохранил bind %q при потере iface", got)
+	}
+	if n := countTag(v, uplinkDirectTag); n != 0 {
+		t.Errorf("uplink-direct не снят: %d шт", n)
+	}
+	pin, throw, _ := guardRuleIndexes(v)
+	if pin >= 0 || throw >= 0 {
+		t.Errorf("guard-правила не сняты: pin=%d throw=%d", pin, throw)
+	}
+	if s := summarizeTunGuard(r2); s != "throw=0 pin=0 iface=none pending=1" {
+		t.Errorf("хочу pending-вербу, получил %q", s)
+	}
+}
+
+// Нет catch-all в скелете — перекрывать нечего: bind ноды ставится
+// (outer-dial чинится независимо), синтетика/правила НЕ заводятся.
+func TestRouteLoopGuard_NoCatchAllNoSynth(t *testing.T) {
+	skel := skelWithoutCatchAll(t, skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178"))
+	out, err := buildTunSingBoxConfigGuarded(skel, []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
+		tunGuardInput{UplinkIface: "eth3", PrivateThrows: []string{"192.168.4.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := unmarshalGen(t, out)
+	if got := boundOf(v, "hy2-out"); got != "eth3" {
+		t.Errorf("bind ноды должен пережить отсутствие catch-all: %q", got)
+	}
+	if n := countTag(v, uplinkDirectTag); n != 0 {
+		t.Errorf("синтетика без цели не заводится: %d шт", n)
+	}
+	pin, throw, _ := guardRuleIndexes(v)
+	if pin >= 0 || throw >= 0 {
+		t.Errorf("guard-правил без catch-all быть не должно: pin=%d throw=%d", pin, throw)
+	}
+}
+
+// Коллизия declared-пула с подсетью сегмента — fail-closed до записи.
+func TestRouteLoopGuard_ThrowSegmentCollisionFailClosed(t *testing.T) {
+	_, err := buildTunSingBoxConfigGuarded(testSkeleton(t), []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.1.0/24"}})
+	if err == nil || !strings.Contains(err.Error(), "пересекается") {
+		t.Fatalf("хочу fail-closed на коллизию с сегментом, получил %v", err)
+	}
+}
+
+// Кривая форма, дожившая до рендера (мимо Validate) — тоже fail-closed.
+func TestRouteLoopGuard_BadCIDRFailClosed(t *testing.T) {
+	_, err := buildTunSingBoxConfigGuarded(testSkeleton(t), []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.4.0"}})
+	if err == nil || !strings.Contains(err.Error(), "не CIDR") {
+		t.Fatalf("хочу fail-closed на кривую форму, получил %v", err)
+	}
+}
+
+func TestSummarizeTunGuard_OffOnGarbage(t *testing.T) {
+	if s := summarizeTunGuard([]byte("{не json")); s != "off" {
+		t.Errorf("битый вход: %q, хочу off", s)
+	}
+}
+
+// Status.RouteGuard: до первого рендера — честный «off», после Store —
+// summary последнего рендера как есть (nil-safe atomic, без блокировок).
+func TestRouteGuardStatus_DefaultOffRenders(t *testing.T) {
+	var d Daemon
+	if got := d.routeGuardStatus(); got != "off" {
+		t.Errorf("до тика: %q, хочу off", got)
+	}
+	d.routeGuard.Store("throw=4 pin=1 iface=eth3")
+	if got := d.routeGuardStatus(); got != "throw=4 pin=1 iface=eth3" {
+		t.Errorf("status = %q", got)
+	}
+}

@@ -326,6 +326,19 @@ type TunConfig struct {
 	// fillDefaults сюда не пишет). Авто-возврата на первый вход НЕТ
 	// (осознано): вход с хвостом отказов не подхватывается молча.
 	EntryFailover []string `yaml:"entry_failover,omitempty"`
+	// PrivateThrows — приватные пулы, которые ЗАПРЕЩЕНО ре-инжектить в
+	// direct по catch-all скелета ip_is_private→direct (нога route-loop
+	// v1.19.x, петля 866b7a56/81a8ce16: на поле с поднятым ndm-мостом
+	// Proxy0 direct резолвится через main default = dev t2s0 → relay :1090
+	// → sing-box = цикл ~20с; mesh-пулы провайдера типа 192.168.4.0/24 /
+	// 10.1.10.0/24 — среда владельца, продукт их не угадывает). Рендер
+	// вставляет явный throw (action:reject) СТРОГО перед catch-all +
+	// собственные utkg-ноги движка; коллизия с подсетью сегмента из
+	// tun.segments = fail-closed отказ генерации (матрица владеет
+	// подсетью). Формы — CIDR private-пространства (RFC1918/ULA), без
+	// дублей; пусто = пуловая нога guard'а спит (легаси golden
+	// байт-в-байт; uplink-pin — отдельная auto-нога рендера).
+	PrivateThrows []string `yaml:"private_throws,omitempty"`
 }
 
 // Policies — секция policies в kgate.yaml. Ключ сегмента — ndm-имя интерфейса
@@ -704,6 +717,25 @@ func (t *TunConfig) Validate() error {
 			return fmt.Errorf("tun.entry_failover[%d]: вход %q указан дважды — порядок списка и есть приоритет", i, e)
 		}
 		seenEntry[e] = true
+	}
+	// private_throws (route-loop leg): CIDR private-пространства без дублей.
+	// Пустой список = нога спит. Коллизия с сегментами — РАНТАЙМ-нога
+	// рендера (подсети сегментов резолвятся на роутере): fail-closed в
+	// configgen, здесь — только форма и пространство.
+	seenThrow := map[string]bool{}
+	for i, p := range t.PrivateThrows {
+		_, netp, err := net.ParseCIDR(strings.TrimSpace(p))
+		if err != nil {
+			return fmt.Errorf("tun.private_throws[%d]: %q — не CIDR (адрес/маска, как 192.168.4.0/24)", i, p)
+		}
+		if !netp.IP.IsPrivate() {
+			return fmt.Errorf("tun.private_throws[%d]: %q — вне private-пространства (RFC1918/ULA): throw публичного пула — другой механизм (dns/geosite), сюда не входит", i, p)
+		}
+		key := netp.String() // канон: хост-форма (10.54.1.1/30) и сетевая — один дубль-ключ
+		if seenThrow[key] {
+			return fmt.Errorf("tun.private_throws[%d]: пул %q указан дважды (в т.ч. другой формой той же сети)", i, key)
+		}
+		seenThrow[key] = true
 	}
 	return nil
 }

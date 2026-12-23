@@ -188,6 +188,19 @@ func finishRenderedConfig(b []byte) ([]byte, error) {
 // рестарта движка ради DNS-здоровья нет — 3с-штраф рестарта хуже несвежего
 // dns-блока (решение о применении — tunTick, см. tun_apply.go).
 func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int, bridgeHost string) ([]byte, error) {
+	return buildTunSingBoxConfigGuarded(skel, segs, dnsUps, mtu, bridgeHost, tunGuardInput{})
+}
+
+// buildTunSingBoxConfigGuarded — генерация с anti-loop guard'ом (нога
+// route-loop v1.19.x): private-литералы uplink'ов фида пинуются на
+// стабильную прямую ногу (bind_interface живой не-VPN интерфейс),
+// декларированные пулы throw'ятся перед catch-all ip_is_private→direct.
+// Нулевой guard инертен — вывод байт-в-байт как buildTunSingBoxConfigFull.
+// Легаси-путь без сегментов и dns-блоков (ранний возврат) guard'а НЕ
+// получает осознанно: там kgate файл не перегенерирует (контракт
+// байт-в-байт), а declaration-гейт model требует tun.segments для
+// private_throws.
+func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []model.DNSUpstream, mtu int, bridgeHost string, guard tunGuardInput) ([]byte, error) {
 	if len(segs) == 0 && len(dnsUps) == 0 {
 		// легаси-гарантия: вывод байт-в-байт как сегодня — ДЛЯ ЧИСТОГО
 		// скелета (санитайзер no-op); poison-скелет санитизируется инвариантом
@@ -234,6 +247,34 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 			return nil, err
 		}
 	}
+	// ---- anti-loop guard (нога route-loop v1.19.x, см. секцию guard'а ниже) ----
+	uplinks := privateLiteralUplinks(cfg)
+	// канонизация декларации (defense-in-depth: Validate нормализацию не
+	// делал, а host-форма 10.54.1.5/30 и сетевая обязаны сойтись в один
+	// дест-лист; кривая форма, дожившая до рендера, = fail-closed генерации)
+	throwsIn := make([]string, 0, len(guard.PrivateThrows))
+	for _, p := range guard.PrivateThrows {
+		_, netp, err := net.ParseCIDR(strings.TrimSpace(p))
+		if err != nil {
+			return nil, fmt.Errorf("tun: private_throws: %q — не CIDR (model.Validate обязан отклонять до рендера; defense-in-depth, fail-closed)", p)
+		}
+		throwsIn = append(throwsIn, netp.String())
+	}
+	for _, p := range throwsIn {
+		for _, s := range segs {
+			for _, c := range s.CIDR4s {
+				if overlapsCIDR(p, c) {
+					return nil, fmt.Errorf("tun: private_throws: пул %q пересекается с подсетью сегмента %q (%s) — throw съел бы гранулы матрицы этого сегмента (fail-closed, до записи)", p, s.Name, c)
+				}
+			}
+		}
+	}
+	pinIface := guard.UplinkIface
+	if len(uplinks) == 0 {
+		pinIface = "" // пустой set — только снятие артефактов прошлого рендера
+	}
+	augmentUplinkPins(cfg, pinIface, uplinks, hasPrivateCatchAll(cfg))
+	throws := guardThrowPools(throwsIn, uplinks, pinIface)
 
 	if len(segs) > 0 {
 		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"], mtu)
@@ -241,6 +282,11 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 		if err != nil {
 			return nil, err
 		}
+		// guard-блок вставляется строго перед catch-all ip_is_private (он в
+		// ДО-гео базе, раньше матрицы — first match wins; иначе правило
+		// мертво). Артефакты прошлого рендера помечены source_ip_cidr —
+		// вычищены той же ногой чистки в rebuildRouteRules.
+		rules, _, _ = guardPrivateCatchAll(rules, throws, uplinks, pinIface)
 		if route == nil {
 			route = map[string]any{}
 		}
@@ -791,6 +837,344 @@ func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag, ru
 			return geoPair()
 		}
 	}
+}
+
+// ---- anti-loop guard (нога route-loop v1.19.x, петля 866b7a56/81a8ce16) ----
+
+// Петля поля 22–23.12: catch-all скелета ip_is_private→direct резолвится
+// ядром через main default, а на поле с поднятым ndm-мостом Proxy0 этот
+// default = dev t2s0 (hev-socks5-tunnel → relay :1090 → sing-box). Любое
+// назначение из «не-назначенных» приватных пулов (mesh-подсети провайдера,
+// tun-пул самого релея) и любой RFC1918-uplink туннельной ноги, не
+// приписанный route-pin'у, ре-инжектится обратно в движок = цикл ~20с
+// (conntrack 73%, fd-шторм EMFILE, хроника с 22.12).
+//
+// Разрыв на рендер-слое (скелет — собственность провайдера/подписки,
+// пересобирается при каждом refresh; правка шаблона = патч чужого
+// артефакта, а не продукт):
+//   - не-назначенные приватные пулы → явный throw (action:reject) ПЕРЕД
+//     catch-all: честный отказ вместо ре-инъекции (значения — декларация
+//     tun.private_throws, среда владельца);
+//   - uplink-адреса фида (литеральные private IP в outbounds) →
+//     стабильная прямая нога: bind_interface на сам аутбаунд (outer-dial
+//     ядром мимо main default) + правило dest_ip→uplink-direct (тот же
+//     bind) для ре-инжекта. Механика — прецедент augmentRUDirectBind
+//     (direct-ru: живой не-VPN интерфейс, набор проб, sticky).
+//
+// Оба артефакта несут source_ip_cidr (= маркер генератора, см. шапку
+// файла): идемпотентность пересборки держится той же ногой чистки, что и
+// матрица. Позиция вставки — строго перед catch-all: в скелете он стоит
+// РАНЬШЕ матрицы, правило после него мертво (first match wins).
+//
+// ВАЖНО про порядок в скелете: [sniff, clash×2, ip_is_private→direct,
+// гео-суффикс] — матрица вставляется ПОСЛЕ catch-all, поэтому сегментные
+// /32-гранулы приватные назначения не видят; guard — единственная нога,
+// которая лезет в ДО-гео базу.
+
+const (
+	// uplinkDirectTag — синтетический direct-outbound с bind_interface на
+	// живой не-VPN интерфейс: цель правила для uplink-назначений. Тег не
+	// конфликтует с direct-ru (тот живёт по RU-машинерии и может не
+	// существовать в RU-off).
+	uplinkDirectTag = "uplink-direct"
+	// guardAnySource — источник throw/pin-правил: любой v4-источник. Роль
+	// двойная: семантика (петля приходит с любых src — relay 127.0.0.1,
+	// LAN-клиенты, роутер) и маркер артефакта генератора (чистка по
+	// наличию source_ip_cidr). v6-источники не матчатся — на поле пути
+	// v6-src→v4-dst нет (NAT64 отсутствует), в6-назначения в пулах
+	// намеренно не обслуживаются этой формой.
+	guardAnySource = "0.0.0.0/0"
+)
+
+// tunGuardInput — вход anti-loop guard'а (route-loop leg). Нулевое значение
+// полностью инертно: ни throw, ни pin (легаси golden байт-в-байт).
+type tunGuardInput struct {
+	// PrivateThrows — пулы из декларации tun.private_throws (model: CIDR,
+	// private-пространство). Пусто = набор не заводится без живой uplink-ноги
+	// (uplink целивается в пин, в throw идут только utkg-ноги).
+	PrivateThrows []string
+	// UplinkIface — живой не-VPN интерфейс для прямой ноги uplink
+	// (currentRUIface, прецедент direct-ru). Пусто = uplink НЕ пинуется
+	// (без iface привязка убила бы туннель сильнее петли; громкая строка
+	// в тике, summary «iface:none»).
+	UplinkIface string
+}
+
+// privateLiteralUplinks — литеральные private-IP в поле server outbounds'ов
+// фида (hysteria2/tuic/... ; type direct и синтетика без server — мимо).
+// ВСЕ ноды, не только активная: entry_failover/ru-sticky переписывают
+// server на живый вход, и target флипа обязан иметь непротиворечивый путь с
+// первого пакета (смена входа — худшее окно для петли). Hostname-серверы
+// пропускаются: пин hostname'а невозможен без резолва, а bootstrap-пин
+// (subscribe.resolve) приводит server к литералу — тогда uplink увидит
+// следующий рендер. Возврат — детерминированный CIDR-формой /32-список.
+func privateLiteralUplinks(cfg map[string]any) []string {
+	var out []string
+	obs, _ := cfg["outbounds"].([]any)
+	for _, o := range obs {
+		m, _ := o.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if t, _ := m["type"].(string); t == "direct" || t == "block" {
+			continue
+		}
+		srv, _ := m["server"].(string)
+		ip := net.ParseIP(srv)
+		if ip == nil || !ip.IsPrivate() {
+			continue
+		}
+		out = append(out, toCIDR(ip))
+	}
+	sorted := sortedCIDRs(out)
+	dedup := make([]string, 0, len(sorted))
+	for i, c := range sorted {
+		if i > 0 && dedup[i-1] == c { // дубль сервера на нодах (hop-нода) — одна запись
+			continue
+		}
+		dedup = append(dedup, c)
+	}
+	return dedup
+}
+
+// toCIDR — IP-литерал в CIDR-форму полного хоста (dest_ip/server пин-формы
+// sing-box одинаково принимают хост; CIDR — канон для дедупа и теста).
+func toCIDR(ip net.IP) string {
+	if ip.To4() != nil {
+		return ip.String() + "/32"
+	}
+	return ip.String() + "/128"
+}
+
+// augmentUplinkPins — привязка uplink-ноги: bind_interface на каждый
+// outbound с private-литералом server (outer-dial идёт наисквозь iface,
+// минуя main default = t2s0 — рекурсия ядра туннеля снята) + синтетика
+// uplink-direct (цель правила для ре-инжекта). Идемпотентно по содержимому
+// (паттерн augmentRUDirectBind); iface пуст → артефакты СНЯТОЙ привязки
+// вычищаются (устаревший bind к мёртвому iface хуже отсутствия пина).
+// Возвращает число запиненных literal-нод.
+// addSynth — синтетический uplink-direct outbound нужен ТОЛЬКО когда есть
+// правило-цель (catch-all в скелете найден, см. guardPrivateCatchAll);
+// иначе висячий outbound — мусор в генерируемом артефакте (no dead code,
+// bind'ы при этом ставятся: они чинят outer-dial независимо от правил).
+func augmentUplinkPins(cfg map[string]any, iface string, uplinks []string, addSynth bool) int {
+	bound := map[string]bool{}
+	for _, c := range uplinks {
+		bound[strings.TrimSuffix(c, "/32")] = true
+		bound[strings.TrimSuffix(c, "/128")] = true
+	}
+	pinned := 0
+	obs, _ := cfg["outbounds"].([]any)
+	var kept []any
+	synthDone := false
+	for _, o := range obs {
+		m, _ := o.(map[string]any)
+		if m == nil {
+			kept = append(kept, o)
+			continue
+		}
+		if tag, _ := m["tag"].(string); tag == uplinkDirectTag {
+			if iface == "" || !addSynth || synthDone {
+				continue // артефакт прошлого рендера без iface/цели (или дубль) — снят
+			}
+			m["bind_interface"] = iface // re-point на живую ногу
+			kept = append(kept, m)
+			synthDone = true
+			continue
+		}
+		if iface != "" {
+			if t, _ := m["type"].(string); t != "direct" && t != "block" {
+				srv, _ := m["server"].(string)
+				if bound[srv] {
+					if m["bind_interface"] != iface {
+						m["bind_interface"] = iface
+					}
+					pinned++
+					kept = append(kept, m)
+					continue
+				}
+			}
+		}
+		// снятие устаревшего bind (uplink исчез из фида / iface упал):
+		if t, _ := m["type"].(string); t != "direct" && t != "block" {
+			srv, _ := m["server"].(string)
+			if ip := net.ParseIP(srv); ip != nil && ip.IsPrivate() {
+				delete(m, "bind_interface")
+			}
+		}
+		kept = append(kept, m)
+	}
+	if iface != "" && len(uplinks) > 0 && addSynth && !synthDone {
+		kept = append(kept, map[string]any{
+			"type":           "direct",
+			"tag":            uplinkDirectTag,
+			"bind_interface": iface,
+		})
+	}
+	cfg["outbounds"] = kept
+	return pinned
+}
+
+// guardThrowPools — итоговый throw-набор: канонизированная декларация +
+// собственные ноги utkg (v4/v6 tun-адреса движка: direct-dial в них =
+// hairpin utkg → tun-in → та же нога — тот же класс петли). Блок
+// включается ТОЛЬКО когда активен (есть declared throws или живой
+// uplink-pin) — легаси-рендер публичного uplink остаётся байт-в-байт.
+func guardThrowPools(throwsIn, uplinks []string, iface string) []string {
+	active := len(throwsIn) > 0 || (len(uplinks) > 0 && iface != "")
+	if !active {
+		return nil
+	}
+	set := make([]string, 0, len(throwsIn)+2)
+	seen := map[string]bool{}
+	add := func(c string) {
+		if !seen[c] {
+			seen[c] = true
+			set = append(set, c)
+		}
+	}
+	for _, p := range throwsIn {
+		add(p)
+	}
+	add(tunSelfLegV4())
+	add(tunSelfLegV6())
+	return sortedCIDRs(set)
+}
+
+// tunSelfLegV4/V6 — utkg-ноги движка в CIDR-форме (константы шапки файла:
+// 10.54.1.1/30, fd5a:1f:5401::1/126 — сети, не хосты).
+func tunSelfLegV4() string { return maskOf(tunInetAddress4) }
+func tunSelfLegV6() string { return maskOf(tunInetAddress6) }
+
+// maskOf — адрес/маска → network/prefix (10.54.1.1/30 → 10.54.1.0/30).
+func maskOf(addr string) string {
+	ip, netp, err := net.ParseCIDR(addr)
+	if err != nil {
+		return addr
+	}
+	_ = ip
+	return netp.String()
+}
+
+// hasPrivateCatchAll — в скелете есть что перекрывать (правило
+// ip_is_private; синтетика uplink-direct нужна только тогда, когда
+// найдётся и позиция вставки — иначе цель висела бы без правила).
+func hasPrivateCatchAll(cfg map[string]any) bool {
+	route, _ := cfg["route"].(map[string]any)
+	rules, _ := route["rules"].([]any)
+	for _, r := range rules {
+		m, _ := r.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if p, _ := m["ip_is_private"].(bool); p {
+			return true
+		}
+	}
+	return false
+}
+
+// guardPrivateCatchAll — вставка throw/pin-блоков СТРОГО перед catch-all
+// ip_is_private. Нет catch-all или нечего вставлять → rules как есть
+// (инертность golden). Возвращает (rules, throwCount, pinCount).
+func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string) ([]any, int, int) {
+	idx := -1
+	for i, r := range rules {
+		m, _ := r.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if p, _ := m["ip_is_private"].(bool); p {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || (len(throws) == 0 && (len(uplinks) == 0 || iface == "")) {
+		return rules, 0, 0
+	}
+	var block []any
+	if len(uplinks) > 0 && iface != "" {
+		block = append(block, map[string]any{
+			"source_ip_cidr": []string{guardAnySource},
+			"dest_ip":        uplinks,
+			"outbound":       uplinkDirectTag,
+		})
+	}
+	if len(throws) > 0 {
+		block = append(block, map[string]any{
+			"source_ip_cidr": []string{guardAnySource},
+			"dest_ip":        throws,
+			"action":         "reject",
+		})
+	}
+	out := make([]any, 0, len(rules)+len(block))
+	out = append(out, rules[:idx]...)
+	out = append(out, block...)
+	out = append(out, rules[idx:]...)
+	return out, len(throws), len(uplinks)
+}
+
+// summarizeTunGuard — loud-счётчик рендера по ОТРЕНДЕРЕННОМУ файлу (один
+// источник истины — фактическое содержимое, не намерения): «off» |
+// «throw=<N> pin=<M> iface=<if>» | «throw=<N> pin=0 iface:none». Строка
+// едет в Status.RouteGuard и в log-once вербу тика; sing-box при этом
+// пишет reject каждого ре-инжекта в свой лог — счётчики сходятся по
+// conntrack-спаду (приёмка поля).
+func summarizeTunGuard(gen []byte) string {
+	var cfg struct {
+		Outbounds []struct {
+			Tag           string `json:"tag"`
+			Type          string `json:"type"`
+			Server        string `json:"server"`
+			BindInterface string `json:"bind_interface"`
+		} `json:"outbounds"`
+		Route struct {
+			Rules []struct {
+				SourceIPCIDR []string `json:"source_ip_cidr"`
+				DestIP       []string `json:"dest_ip"`
+				Outbound     string   `json:"outbound"`
+				Action       string   `json:"action"`
+			} `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(gen, &cfg); err != nil {
+		return "off"
+	}
+	throw, pin, iface, pending := 0, 0, "", 0
+	for _, ob := range cfg.Outbounds {
+		if ob.Tag == uplinkDirectTag && ob.BindInterface != "" {
+			iface = ob.BindInterface
+		}
+		// private-литерал без пина = pending-нода (iface не разрешён —
+		// деградация обязана шуметь, не молчать в «off»)
+		if ob.Type != "direct" && ob.Type != "block" && ob.BindInterface == "" {
+			if ip := net.ParseIP(ob.Server); ip != nil && ip.IsPrivate() {
+				pending++
+			}
+		}
+	}
+	for _, r := range cfg.Route.Rules {
+		if len(r.SourceIPCIDR) != 1 || r.SourceIPCIDR[0] != guardAnySource {
+			continue
+		}
+		switch {
+		case r.Action == "reject":
+			throw = len(r.DestIP)
+		case r.Outbound == uplinkDirectTag:
+			pin = len(r.DestIP)
+		}
+	}
+	if throw == 0 && pin == 0 && pending == 0 {
+		return "off"
+	}
+	if iface == "" {
+		iface = "none"
+	}
+	s := "throw=" + strconv.Itoa(throw) + " pin=" + strconv.Itoa(pin) + " iface=" + iface
+	if pending > 0 {
+		s += " pending=" + strconv.Itoa(pending)
+	}
+	return s
 }
 
 // ---- резолверы (daemon-глюк генератора; тесты подменяют ndmcFn) ----
