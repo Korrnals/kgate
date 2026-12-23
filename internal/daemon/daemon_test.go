@@ -692,6 +692,10 @@ func TestSuperviseProxy_ExternalDown_AdoptedAsIntent(t *testing.T) {
 	intent := filepath.Join(t.TempDir(), "intent")
 	d.intentPath = intent
 	d.singboxAliveFn = func() bool { return true } // sing-box жив → это ВЫКЛЮЧАТЕЛЬ, не крэш
+	// П.6 (v1.19.0): adoption требует наблюдавшегося перехода up→down —
+	// штатный тумблер щёлкается по ПОДНЯТОМУ туннелю (never-up down —
+	// незавершённый autoup, см. TestFlapSelfHeal_NeverUp_*).
+	d.proxyUpSeen.Store(true)
 	fake.responses["show interface Proxy0"] = "state: down"
 	os.WriteFile(intent, []byte("up\n"), 0644)
 
