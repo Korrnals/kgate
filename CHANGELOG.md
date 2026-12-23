@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.18.9] - 2026-12-23
+
 ### Added
 
 - **RIDE-THROUGH — VPN-устройства переживают окна kgate-операций на direct**
@@ -2728,7 +2730,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.8...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.18.9...HEAD
+[1.18.9]: https://github.com/Korrnals/kgate/compare/v1.18.8...v1.18.9
 [1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8
 [1.18.6]: https://github.com/Korrnals/kgate/compare/v1.18.5...v1.18.6
 [1.15.0]: https://github.com/Korrnals/kgate/compare/v1.14.0...v1.15.0
