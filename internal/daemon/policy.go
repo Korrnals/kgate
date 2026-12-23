@@ -5,7 +5,10 @@ package daemon
 // truth is `show ip hotspot` (running-config does NOT reflect host binds).
 // Mutating verbs are idempotent: a set to the ALREADY-BOUND policy sends no
 // ndmc writes at all (no bind verb, no flash save); all-vpn/all-direct skip
-// hosts whose binding already matches.
+// hosts whose binding already matches. Fixation (v1.19.2 D1, policy_persist.go):
+// every successful set-* records the outcome in policy-baseline.json and
+// adopts the line into the router kgate.yaml (change-only file writes; the
+// already-bound branch still sends zero ndmc verbs).
 
 import (
 	"encoding/json"
@@ -13,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 
+	"kgate/internal/bindings"
 	"kgate/internal/policy"
 )
 
@@ -221,14 +225,18 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 		return nil, userErrf("политика %s не найдена в ndm (show ip policy) — сначала kgate deploy: ndm-commands.sh v2 создаёт VPN/NO-VPN", pol)
 	}
 	// idempotence (wave-1 C6): the binding already matches — no bind verb,
-	// no flash save (each ndm-save wears the flash).
+	// no flash save (each ndm-save wears the flash). Фиксация (v1.19.2 D1)
+	// идёт и на этой ветке: успех утилиты = намерение владельца, baseline и
+	// декларация обязаны его нести, даже если ndm писать не пришлось.
 	if h.Policy == bind {
-		return map[string]any{
+		out := map[string]any{
 			"resolved": map[string]string{
 				"hostname": h.Hostname, "mac": h.MAC, "ip": h.IP, "segment": h.Segment,
 			},
 			"policy": pol, "ndmc": "(уже привязан — ndmc-записей не было)", "save": "", "already": true,
-		}, nil
+		}
+		d.persistPolicySet(out, bindings.DeviceKey(h.MAC), bind, pol)
+		return out, nil
 	}
 	cmd, err := policy.BindDeviceCmd(h.MAC, bind)
 	if err != nil {
@@ -237,14 +245,16 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 	if err := d.policyBind(cmd); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"resolved": map[string]string{
 			"hostname": h.Hostname, "mac": h.MAC, "ip": h.IP, "segment": h.Segment,
 		},
 		"policy": pol,
 		"ndmc":   cmd,
 		"save":   d.policySave(),
-	}, nil
+	}
+	d.persistPolicySet(out, bindings.DeviceKey(h.MAC), bind, pol)
+	return out, nil
 }
 
 // policySetSegment binds target (bridge/ap token or description) to
@@ -270,12 +280,15 @@ func (d *Daemon) policySetSegment(target, pol string) (map[string]any, error) {
 	} else if !exists {
 		return nil, userErrf("политика %s не найдена в ndm (show ip policy) — сначала kgate deploy: ndm-commands.sh v2 создаёт VPN/NO-VPN", pol)
 	}
-	// idempotence (wave-1 C6): see policySetDevice
+	// idempotence (wave-1 C6): see policySetDevice (фиксация v1.19.2 D1 —
+	// тоже на обеих ветках)
 	if s.Policy == bind {
-		return map[string]any{
+		out := map[string]any{
 			"resolved": map[string]string{"name": s.Name, "description": s.Description},
 			"policy":   pol, "ndmc": "(уже привязан — ndmc-записей не было)", "save": "", "already": true,
-		}, nil
+		}
+		d.persistPolicySet(out, bindings.SegmentKey(s.Name), bind, pol)
+		return out, nil
 	}
 	cmd, err := policy.BindSegmentCmd(s.Name, bind)
 	if err != nil {
@@ -284,12 +297,14 @@ func (d *Daemon) policySetSegment(target, pol string) (map[string]any, error) {
 	if err := d.policyBind(cmd); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"resolved": map[string]string{"name": s.Name, "description": s.Description},
 		"policy":   pol,
 		"ndmc":     cmd,
 		"save":     d.policySave(),
-	}, nil
+	}
+	d.persistPolicySet(out, bindings.SegmentKey(s.Name), bind, pol)
+	return out, nil
 }
 
 // policyAllVPN binds EVERY ACTIVE host to VPN (design §CLI: all-vpn).
@@ -402,6 +417,11 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 				summary = fmt.Sprintf("bound=%v skipped=%v total=%v", b, out["skipped"], out["total"])
 			} else if u, ok := out["unbound"]; ok {
 				summary = fmt.Sprintf("unbound=%v skipped=%v total=%v", u, out["skipped"], out["total"])
+			}
+			// отказ фиксации (v1.19.2 D1) — в лог ГРОМКО: утилита применена,
+			// но персистентный слой не обновлён (молчать не право)
+			if pe, ok := out["persist_error"].(string); ok && pe != "" {
+				summary += " | PERSIST ОШИБКА: " + pe
 			}
 			logger("policy: " + r.URL.Path + " " + summary)
 			// fallback-режим: ndm-привязка не маршрутизирует (Proxy0 мёртв) —

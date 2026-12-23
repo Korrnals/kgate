@@ -139,15 +139,39 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 		case ResolveAdoptUser:
 			def = decisionAdopt
 		}
+		// binding-persist v1.19.2 (D3, аудит 7711424d, поле 23.12): дефолт
+		// АВТОРАЗРЕШЕНИЯ (non-tty/--yes без bulk-флагов) для U4-строк —
+		// реставрация, не keep. U4 = D≠Ø ∧ B≠Ø ∧ L=Ø: привязку писал kgate
+		// (baseline — свидетельство), и живое исчезло без ведома утилиты;
+		// типичный источник — не рука владельца, а ndm (реаквация компонента
+		// «Клиент прокси», прошивка/сброс). Прежний keep-дефолт делал тезис
+		// «следующий Policies-прогон восстановит из декларации» ЛОЖНЫМ:
+		// стадия сохраняла снос. U1/U2 (живая правка, которая ВЕЗДЕ видна
+		// как воля) и UB (B неизвестен — различать нечем) остаются keep;
+		// явный --keep-user перекрывает реставрацию (воля оператора —
+		// старше), bulk-флаги работают как прежде. В tty-диалоге дефолт
+		// Enter=keep не меняется: там решение принимает человек построчно.
+		autoU4 := def == decisionKeep && r.resolution == ResolveInteractive
+		u4Restored := 0
 		for _, row := range drift {
+			if autoU4 && row.Class == bindings.ClassU4 {
+				decisions[row.Key] = decisionRevert
+				u4Restored++
+				continue
+			}
 			decisions[row.Key] = def
 		}
 		switch def {
 		case decisionKeep:
 			if r.resolution == ResolveKeepUser {
 				fmt.Printf("  %s --keep-user: дрейф сохранён как есть, живое состояние не трогается\n", r.mark(true))
+			} else if kept := len(drift) - u4Restored; kept > 0 {
+				fmt.Printf("  %s stdin — не терминал (или --yes): %d строк сохранено как есть (keep-user); таблица выше — для ручного разбора\n", r.warnMark(), kept)
 			} else {
-				fmt.Printf("  %s stdin — не терминал (или --yes): дрейф сохранён как есть (keep-user); таблица выше — для ручного разбора\n", r.warnMark())
+				fmt.Printf("  %s stdin — не терминал (или --yes): keep-строк не осталось после реставрации U4\n", r.warnMark())
+			}
+			if u4Restored > 0 {
+				fmt.Printf("  %s U4: %d привязок снесено при известном baseline — по умолчанию реставрируются из декларации (восстановлено: снесено не владельцем); --keep-user отменяет\n", r.warnMark(), u4Restored)
 			}
 		case decisionRevert:
 			fmt.Printf("  %s --enforce-declaration: %d строк будет возвращено к декларации\n", r.mark(true), len(drift))

@@ -177,13 +177,18 @@ subscription:
 	}
 }
 
-// Полная локальная декларация (со своим uri) не читает роутерный yaml:
-// merge не нужен, ssh-чтение не тратится.
+// Полная локальная декларация (ru_exit со своим uri + своя секция policies)
+// не читает роутерный yaml: ни один merge не нужен, ssh-чтение не тратится.
+// (v1.19.2: policies-merge добавил второй повод для чтения — отсутствие
+// локальной секции; инвариант «нет поводов — нет чтения» жив.)
 func TestConfigAndCerts_DeclaredWithURI_NoRouterRead(t *testing.T) {
 	laptop := `host: 192.0.2.1
 server_ip: 192.0.2.10
 api:
   ca: ` + trTempCA(t) + `
+policies:
+  segments:
+    Home: VPN
 subscription:
   ru_exit:
     enabled: true

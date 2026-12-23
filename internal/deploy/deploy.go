@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/bindings"
 	"kgate/internal/certs"
 	"kgate/internal/model"
 	"kgate/internal/policy"
@@ -67,6 +68,13 @@ type Runner struct {
 	// (v1.19.0 leg-1, архком п.3b clear-on-done). Не записан (dry-run,
 	// отмена до stamping, --only без services) — снятие не нужно.
 	deployEpochStamped bool
+
+	// routerCfg — кэш чтения роутерного kgate.yaml (v1.19.2 D1b): один cat
+	// на прогон обслуживает merge ru_exit, merge policies и стадию Policies
+	// (конвейер деплоя не пересобирает yaml между стадиями).
+	routerCfg     *model.Config
+	routerCfgErr  error
+	routerCfgRead bool
 }
 
 func New(c *model.Config, dry bool) *Runner {
@@ -546,8 +554,17 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 			fmt.Printf("  %s deploy: роутерный yaml не прочитан (%v) — merge ru_exit пропущен (новая установка?)\n", r.warnMark(), err)
 		}
 	}
+	// policies-merge по образцу ru_exit (v1.19.2 D1, mergeRouterPolicies):
+	// ноутбучный конфиг без секции policies не стирает роутерный источник
+	// истины утилитных привязок. Осторожно с алиасом: rc — shallow-копия
+	// cfg, поэтому merge пишет в rc CLONE (ClonePolicies), а не общий map.
+	r.mergeRouterPolicies(&rc.Policies)
 	yml, _ := yamlMarshal(&rc)
 	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
+	// кэш routerConfig обновлён содержимым выката: стадия Policies читает
+	// ТУ ЖЕ декларацию, что легла на роутер (v1.19.2 D1b; без этого кэш
+	// держал бы преддеплойный yaml — на чистой установке «файла нет»).
+	r.routerCfg, r.routerCfgErr, r.routerCfgRead = &rc, nil, true
 	if r.dry {
 		fmt.Printf("  %s mTLS-сертификаты (dry-run: генерация и чтение пропущены)\n", r.mark(true))
 		return
@@ -600,17 +617,60 @@ func (r *Runner) managedRenderTags() map[string]bool {
 	return managed
 }
 
-// routerConfig — текущий yaml роутера (deploy merge ru_exit). Пусто/ошибка
-// = «нечего мерджить» (новая установка): деплоится локальный конфиг как прежде.
+// routerConfig — текущий yaml роутера (deploy merge ru_exit; с v1.19.2 и
+// merge policies — тот же читатель). Кэш на прогон: ru_exit-merge,
+// policies-merge и стадия Policies ходят в один cat (между стадиями деплоя
+// yaml не пересобирается). Пусто/ошибка = «нечего мерджить» (новая
+// установка): деплоится локальный конфиг как прежде.
 func (r *Runner) routerConfig() (*model.Config, error) {
+	if r.routerCfgRead {
+		return r.routerCfg, r.routerCfgErr
+	}
+	r.routerCfgRead = true
 	out, err := r.ssh.run(`cat /opt/etc/kgate/kgate.yaml 2>/dev/null`)
 	if err != nil {
+		r.routerCfgErr = err
 		return nil, err
 	}
 	if strings.TrimSpace(out) == "" {
-		return nil, fmt.Errorf("роутерный yaml пуст или отсутствует")
+		r.routerCfgErr = fmt.Errorf("роутерный yaml пуст или отсутствует")
+		return nil, r.routerCfgErr
 	}
-	return model.Parse([]byte(out))
+	cfg, err := model.Parse([]byte(out))
+	if err != nil {
+		r.routerCfgErr = err
+		return nil, err
+	}
+	r.routerCfg = cfg
+	return cfg, nil
+}
+
+// mergeRouterPolicies — policies-merge по образцу ru_exit-merge
+// (binding-persist v1.19.2, D1): демон `policy set-*` усыновляет строку в
+// секцию policies роутерного kgate.yaml — она источник истины для
+// утилитных привязок (v1.19.2). Локальный конфиг БЕЗ секции policies не
+// должен стирать её ни при рендере (ConfigAndCerts — поле «deploy теряет
+// поля», прецедент ru_exit 23.12), ни при классификации дрейфа (стадия
+// Policies иначе не увидела бы снос как U4: D=Ø → строка вне таблицы).
+// Локальная секция есть — локальная побеждает ЦЕЛИКОМ: удаление строки из
+// декларации ноутбука — осознанный unbind-интент, и роутерный остаток не
+// должен его воскрешать. Возвращает true, если merge что-то дал.
+func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
+	if policiesDeclared(*dst) {
+		return false
+	}
+	cur, err := r.routerConfig()
+	if err != nil {
+		fmt.Printf("  %s deploy: роутерный yaml не прочитан (%v) — merge policies пропущен (новая установка?)\n", r.warnMark(), err)
+		return false
+	}
+	if !policiesDeclared(cur.Policies) {
+		return false
+	}
+	*dst = bindings.ClonePolicies(cur.Policies)
+	fmt.Printf("  %s deploy: policies сохранены из роутерного yaml (сегментов %d, устройств %d) — в локальном блоке секции нет; локальная секция побеждает целиком\n",
+		r.mark(true), len(cur.Policies.Segments), len(cur.Policies.Devices))
+	return true
 }
 
 func (r *Runner) NDM() {
@@ -656,7 +716,27 @@ echo "standby default via Proxy0 present (активный дефолт = ISP п
 	// best-effort доставка компонента: manifest refresh + queue + commit.
 	// Докачка идёт фоном и применяется при следующем ребуте роутера; на
 	// ТСПУ-провайдерах канал может быть закрыт — шаг не фейлится.
-	if _, err := r.ndmStep("ndm-компонент «Клиент прокси» (best-effort)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`, ndmCompBudget); err != nil {
+	// binding-persist v1.19.2 (D2, аудит 7711424d, поле 23.12): шаг гейтен
+	// фактом ОТСУТСТВИЯ Proxy0 — прежний безусловный `components install
+	// proxy` + commit на роутере с ЖИВЫМ Proxy0 «реактивировал» компонент,
+	// и ndm снёс явные host-биндинги (ip hotspot host … policy). Снос
+	// прилетал в NDM-стадию — ДО стадии Policies и ДО открытия окна
+	// ride-through, поэтому ни окно (захватывает состояние ПОСЛЕ ndm), ни
+	// тихий декларационный apply того же прогона его не закрывали; при
+	// keep-дефолте U4 (прежнем) потеря ещё и переживала деплой. При живом
+	// Proxy0 шаг бессмыслен (компонент установлен, его версией kgate не
+	// управляет) — риск без выгоды убран целиком; при отсутствующем Proxy0
+	// шаг нужен, а его потенциальный снос (в т.ч. отложенный, после ребута)
+	// закрывает стадия Policies ЭТОГО же прогона: дефолт U4 — реставрация
+	// (D3, policies_drift.go resolveDrift), baseline пишется утилитой
+	// (D1, daemon/policy_persist.go). Surround capture/re-assert вокруг
+	// шага сознательно НЕ выбран: отложенное применение («докачка фоном,
+	// применяется при ребуте») re-assert вокруг шага не накрывает вовсе,
+	// а синхронный кейс уже накрыт конвейром NDM→Policies — второй захват
+	// дублировал бы механику окна в обход её же fail-closed дисциплины.
+	if !proxy0Missing(probe) {
+		fmt.Printf("  %s ndm-компонент «Клиент прокси» не перевыставляется: Proxy0 есть — install/commit при живом Proxy0 реактивирует компонент и сносит host-биндинги (поле 23.12)\n", r.mark(true))
+	} else if _, err := r.ndmStep("ndm-компонент «Клиент прокси» (best-effort, Proxy0 отсутствует)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`, ndmCompBudget); err != nil {
 		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
 	}
 

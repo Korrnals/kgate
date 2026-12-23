@@ -105,8 +105,7 @@ type Class int
 
 const (
 	// ClassC0 — L==D: живое совпадает с декларацией, no-op (baseline не важен:
-	// применять нечего, даже если B разъехался — например после set-* демона
-	// вне этого среза).
+	// применять нечего, даже если B разъехался — например после set-* демона).
 	ClassC0 Class = iota
 	// ClassC1 — L==B, D≠B: живое = то, что kgate сам записал, декларация с тех
 	// пор изменилась. Штатная декларационная дельта — применяется ТИХО (это не
@@ -123,7 +122,11 @@ const (
 	ClassU3
 	// ClassU4 — D≠Ø, B≠Ø, L=Ø: привязка была (kgate записывал), живое пропало —
 	// ручное удаление; «ndm снёс» (прошивка/сброс) сознательно НЕ отличать —
-	// сворачивается сюда (спека).
+	// сворачивается сюда (спека). Разрешение по умолчанию авторежима (non-tty/
+	// --yes без bulk-флагов) с v1.19.2 — РЕСТАВРАЦИЯ декларации, не keep:
+	// снос kgate-записи без ведома утилиты — штатный слепок поля (компонент
+	// «Клиент прокси», реаквация ndm), а не воля владельца; разрешение — в
+	// deploy/policies_drift.go (resolveDrift), границы — docs/admin/operations.md.
 	ClassU4
 	// ClassK1 — ключ в deploy.result последнего деплоя: ndm ОТКЛОНИЛ верб
 	// применения. Не ручное действие — K1 перекрывает U-класс (иначе отказ ndm
@@ -219,6 +222,31 @@ func DeclaredSnapshot(p model.Policies) Snapshot {
 		s[DeviceKey(d.MAC)] = NormalizePolicy(d.Policy)
 	}
 	return s
+}
+
+// ClonePolicies — глубокая копия декларации policies (maps и срез devices
+// независимы). Нужна обоим мержам v1.19.2: deploy-merge роутерной секции в
+// рендер не должен алиасить ноутбучный конфиг в памяти (shallow-копия
+// Config разделяет maps/slice), и наоборот — писатель yaml-адопта демона.
+func ClonePolicies(p model.Policies) model.Policies {
+	out := model.Policies{IPv6: p.IPv6}
+	if p.Segments != nil {
+		out.Segments = make(map[string]string, len(p.Segments))
+		for k, v := range p.Segments {
+			out.Segments[k] = v
+		}
+	}
+	if p.SegmentBindings != nil {
+		out.SegmentBindings = make(map[string]model.SegmentPolicy, len(p.SegmentBindings))
+		for k, v := range p.SegmentBindings {
+			out.SegmentBindings[k] = v
+		}
+	}
+	if p.Devices != nil {
+		out.Devices = make([]model.DevicePolicy, len(p.Devices))
+		copy(out.Devices, p.Devices)
+	}
+	return out
 }
 
 // LiveSnapshot — L-снимок из running-config (парсеры internal/policy — те же,

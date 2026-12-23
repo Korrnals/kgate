@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -57,6 +58,15 @@ const policyFixturePolicies = `
 func policyTestDaemon(t *testing.T) (*Daemon, *fakeNDM) {
 	t.Helper()
 	d, fake := testDaemon(t, "203.0.113.10")
+	// v1.19.2 D1: фиксация set-* пишет baseline/декларацию рядом с
+	// SourcePath — тестам нужен temp (иначе baseline шёл бы в прод-путь
+	// /opt/etc/kgate, недоступный для записи вне роутера, и каждый тест
+	// получал бы ложный persist_error).
+	sp := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(sp, []byte("host: 192.0.2.1\nserver_ip: 203.0.113.10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.SourcePath = sp
 	fake.responses = map[string]string{
 		"show ip hotspot": policyFixtureHotspot,
 		"show ip policy":  policyFixturePolicies,
