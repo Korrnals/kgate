@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Чтение ndm-состояния различает реальный вывод / пустоту / garbage-обрывок;
+  bounded-ретрай свежей PTY-сессией** (task:pty-robust-v119x; деплой-гейт
+  v1.19.0 23.12: при живом туннеле `show interface Proxy0` вернулся
+  повреждённым PTY-рендером — строка из нулевых байт + обрывок «priority:
+  1200»; читалка вернула его как обычный вывод, гейт записал «неубедительно»
+  в корзину down и получил ГРОМКИЙ FAIL, автотоггл-ретрай — пустой ответ).
+  Демонская нога: классификатор strict (полная структура state:/presence-
+  маркер; control-байты = garbage, ноль значимых байт = empty) —
+  internal/daemon/ndmread.go:88, ретрающий читатель (до 2 свежих PTY-сессий,
+  каждая через дверь breaker'а — бюджет не обходится; ERR-поверхность не
+  ретраится — её ведёт лестница; read-only вербы, мутации сюда не ходят) —
+  internal/daemon/ndmread.go:143; proxyState переведён на строгое чтение —
+  internal/daemon/daemon.go:1667; в Status.Debug — честный класс последнего
+  чтения + pty-счётчики — internal/daemon/daemon.go:2105.
+- **Deploy-автогейт: «неубедительное чтение» ≠ «Proxy0 down»** — качество
+  чтения отделено от состояния (internal/deploy/autogate.go:95), proxy0-проба
+  идёт через ssh PTY-сессию с bounded-ретраем на empty/garbage
+  (internal/deploy/autogate.go:120); при неубедительном чтении вердикт
+  решает финальная сверка с egress-стриком (fail-closed сохранён — двух
+  зелёных подряд никто не отменял), а текст FAIL атрибутирует причину:
+  реальный down и «не прочитали достоверно» — разные утверждения
+  (internal/deploy/autogate.go:259). Автотоггл больше не тратится на
+  транспортный артефакт, а ложный FAIL живого туннеля — на битое чтение.
+
+### Changed
+
+- **Счётчики PTY-сессий в debug-статусе + panic-safe закрытие мастера** —
+  open/total/peak gauge (internal/daemon/pty.go:31) в Status.Debug
+  (`pty_open=/pty_total=/pty_peak=`); аудит веток ptyRun подтвердил
+  отсутствие утечки (штатный выход, таймаут-SIGHUP, SIGKILL-реквизиция,
+  exec-отказ до регистрации сессии — все закрывают мастер; добавлен
+  panic-safe defer). Полевой вывод зафиксирован: pipe-составляющая fd-штормов
+  20.12/23.12 — exec-пайпы sh()/CombinedOutput-ноги (шапка ndm_budget.go),
+  НЕ PTY-сессии. Тесты: фейк-PTY режимы garbage/empty, ретраи без утечки,
+  fd-монотонность по /proc/self/fd — internal/daemon/pty_test.go:209.
+
 ## [1.19.0] - 2026-12-23
 
 ### Fixed

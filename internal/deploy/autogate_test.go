@@ -220,6 +220,129 @@ func TestGateEgress_StreakDiscipline(t *testing.T) {
 	}
 }
 
+// --- task:pty-robust-v119x: неубедительное чтение ≠ down ---
+
+func TestGateReadQuality(t *testing.T) {
+	cases := []struct {
+		out  string
+		err  error
+		want string
+	}{
+		{"        state: up\n", nil, "ok"},
+		{"ndm: unable to find Proxy0\n", nil, "ok"}, // missing — легитимный полный ответ
+		{"        state: down\n", nil, "ok"},
+		{"", nil, "empty"},
+		{"   \n ", nil, "empty"},
+		{"\x00\x00priority: 1200", nil, "garbage"}, // полевой класс 23.12
+		{"обрывок без структуры", nil, "garbage"},
+		{"", errors.New("broken pipe"), "transport"},
+	}
+	for _, c := range cases {
+		if got := gateReadQuality(c.out, c.err); got != c.want {
+			t.Fatalf("gateReadQuality(%q,%v) = %s, want %s", c.out, c.err, got, c.want)
+		}
+	}
+}
+
+func respondProxy0Seq(calls *int, seq []string) func(string) (string, error) {
+	return func(script string) (string, error) {
+		if strings.Contains(script, "show interface Proxy0") && !strings.Contains(script, "interface Proxy0 up") {
+			i := *calls
+			*calls++
+			if i < len(seq) {
+				return seq[i], nil
+			}
+			return seq[len(seq)-1], nil
+		}
+		return "", nil
+	}
+}
+
+// garbage → свежая PTY-сессия → up: гейт проходит БЕЗ автотоггла (field
+// 23.12: автотоггл жрал пустой ответ на транспортном артефакте).
+func TestPostDeployGate_GarbageThenUp_NoToggle(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0Seq(&proxyCalls, []string{"\x00\x00priority: 1200", "state: up"})))
+	if err := r.PostDeployGate(seamUp, seamUp, seamUp); err != nil {
+		t.Fatalf("ретрай свежей сессией обязан закрыть гейт: %v", err)
+	}
+	if proxyCalls != 2 {
+		t.Fatalf("proxy0 пробован %d раз, want 2 (garbage → 1 повтор)", proxyCalls)
+	}
+	if toggleCount(r) != 0 {
+		t.Fatal("автотоггл на исправившемся чтении недопустим")
+	}
+}
+
+// неубедительное чтение + зелёный egress = финальная сверка решает: PASS,
+// громко, без мутаций.
+func TestPostDeployGate_Inconclusive_EgressSaves(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0Seq(&proxyCalls, []string{"\x00junk"})))
+	probeCalls := 0
+	if err := r.PostDeployGate(seamUp, seamUp, func() bool { probeCalls++; return true }); err != nil {
+		t.Fatalf("egress-стрик при битом чтении — PASS с атрибуцией: %v", err)
+	}
+	if want := 1 + gateReadRetries; proxyCalls != want {
+		t.Fatalf("proxy0 пробован %d раз, want %d (bounded)", proxyCalls, want)
+	}
+	if toggleCount(r) != 0 {
+		t.Fatal("зелёный egress исключает автотоггл")
+	}
+	if probeCalls < 2 {
+		t.Fatalf("egress проб %d, want ≥2 (стрик двух зелёных)", probeCalls)
+	}
+}
+
+// неубедительное чтение + мёртвый egress = ГРОМКИЙ FAIL, но текст НЕ
+// утверждает «proxy0 down»: причина — недостоверное чтение + мёртвый egress.
+func TestPostDeployGate_Inconclusive_EgressDead_AccurateFail(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0Seq(&proxyCalls, []string{"   "})))
+	err := r.PostDeployGate(seamUp, seamUp, seamDown)
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("ждём *DeployGateFailure: %v", err)
+	}
+	msg := err.Error()
+	for _, sub := range []string{"НЕ «proxy0 down»", "класс empty", "kgate status", "kgate toggle on"} {
+		if !strings.Contains(msg, sub) {
+			t.Fatalf("FAIL-текст без %q: %v", sub, msg)
+		}
+	}
+	if toggleCount(r) != 1 {
+		t.Fatalf("автотогглов %d, want 1", toggleCount(r))
+	}
+	if want := 2 * (1 + gateReadRetries); proxyCalls != want {
+		t.Fatalf("proxy0 пробован %d раз, want %d (два раунда по bounded)", proxyCalls, want)
+	}
+}
+
+// транспортная ошибка пробы: НЕ ретраится контент-ретраем (ssh.exec уже
+// переподключается внутри), вердикт — по финальной сверке с egress; при
+// мёртвом egress — FAIL, и тоже без лжи «down».
+func TestPostDeployGate_TransportErr_EgressDecides(t *testing.T) {
+	r := gateTestRunner(t, func(script string) (string, error) {
+		if strings.Contains(script, "KGATE_STACK") {
+			return "KGATE_STACK=up\n", nil
+		}
+		if strings.Contains(script, "show interface Proxy0") {
+			return "", errors.New("ssh pty: connection reset")
+		}
+		return "", nil
+	})
+	proxyCalls := 0
+	if err := r.PostDeployGate(seamUp, seamUp, func() bool { proxyCalls++; return true }); err != nil {
+		t.Fatalf("transport-класс + зелёный egress — PASS по сверке: %v", err)
+	}
+	if proxyCalls < 2 {
+		t.Fatalf("egress проб %d, want ≥2", proxyCalls)
+	}
+	if toggleCount(r) != 0 {
+		t.Fatal("автотоггл при спасшем egress не нужен")
+	}
+}
+
 func TestStackRunnable_TransportFailIsFailClosed(t *testing.T) {
 	tr := &fakeTransport{respond: func(string) (string, error) { return "", errors.New("ssh broken pipe") }}
 	r := ndmTestRunner(t, tr)

@@ -33,6 +33,12 @@ func TestPtyHelperProcess(t *testing.T) {
 		os.Exit(3)
 	case "hang":
 		time.Sleep(30 * time.Second)
+	case "empty":
+		// полевой класс 23.12: ноль байт при нулевом exit (обрыв рендера)
+	case "garbage":
+		// репликация повреждённого рендера гейта v1.19.0: нулевые байты +
+		// обрывок чужого вывода; парсер обязан видеть control-мусор
+		fmt.Fprint(os.Stdout, "\x00\x00\x00priority: 1200\x1b[K\r\n")
 	}
 	os.Exit(0)
 }
@@ -131,6 +137,91 @@ func TestPtyRunTimeout(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("ptyRun висел %v — реквизиция не сработала", elapsed)
+	}
+}
+
+// TestPtyRunGarbageAndEmptyRender — репликация полевого инцидента 23.12
+// на живом PTY-механизме: нулевой-байтовый обрывок читается ЦЕЛИКО
+// (читалка не клипует, control-байты доживают до классификатора —
+// StripANSI их не снимает, и именно это ловит readGarbage), пустой вывод —
+// readEmpty. Строка-позитив state: up рядом читается ok — калибровка.
+func TestPtyRunGarbageAndEmptyRender(t *testing.T) {
+	out, err := ptyHelper(t, "garbage", 30*time.Second)
+	if err != nil {
+		t.Fatalf("ptyRun(garbage): %v", err)
+	}
+	if !strings.ContainsRune(out, '\x00') {
+		t.Fatalf("control-мусор не дошёл до классификатора: %q", out)
+	}
+	if state, cls := classifyInterfaceRender(out); cls != readGarbage || state != "" {
+		t.Fatalf("рендер = (%q,%s), want garbage — полевой класс не пойман", state, cls)
+	}
+	out, err = ptyHelper(t, "empty", 30*time.Second)
+	if err != nil {
+		t.Fatalf("ptyRun(empty): %v", err)
+	}
+	if _, cls := classifyInterfaceRender(out); cls != readEmpty {
+		t.Fatalf("пустой вывод = класс %s, want empty", cls)
+	}
+}
+
+// TestPtyRunCountersNoLeak — аудит веток закрытия (ok / exit-fail / empty /
+// timeout-SIGHUP / exec-fail): gauge возвращается к нулю, total считает
+// РЕАЛЬНО запущенные сессии (exec-отказ — не сессия), peak ≥ 1.
+func TestPtyRunCountersNoLeak(t *testing.T) {
+	baseOpen, baseTotal, _ := PtyCounters()
+	for _, mode := range []string{"ansi", "fail", "empty", "garbage"} {
+		_, _ = ptyHelper(t, mode, 30*time.Second)
+	}
+	_, _ = ptyHelper(t, "hang", 500*time.Millisecond) // ветка таймаута: Close+SIGHUP/Kill
+	// exec-отказ: команда, которой нет — Start проваливается ДО регистрации
+	// сессии (creack закрывает мастер сам).
+	bad := exec.Command("/nonexistent-ndmc-binary-kgate-test")
+	if _, err := ptyRun(bad, time.Second); err == nil {
+		t.Fatal("ptyRun на отсутствующем бинаре обязан ошибкой")
+	}
+	open, total, peak := PtyCounters()
+	if open != baseOpen {
+		t.Fatalf("открытых сессий %d ≠ baseline %d — утечка gauge по одной из веток", open, baseOpen)
+	}
+	if want := baseTotal + 5; total != want {
+		t.Fatalf("total %d, want %d (5 сессий: 4 штатных + 1 таймаут; exec-отказ не считается)", total, want)
+	}
+	if peak < 1 {
+		t.Fatalf("peak %d — счётчик пика не жив", peak)
+	}
+}
+
+// countOpenFDs — снимок числа открытых fd процесса (Linux; /proc/self/fd).
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	des, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("/proc/self/fd недоступен: %v", err)
+	}
+	return len(des)
+}
+
+// TestPtyRunFdMonotonic — fd-монотонность на реальном PTY: N полных циклов
+// (штатные, exit-fail, таймаут-реквизиция) НЕ поднимают floor процесса.
+// Именно этот инвариант полевого «pty ли?» решал на роутере (/dev = 3 fd);
+// здесь он проверяется детерминированно на фейк-нагрузке.
+func TestPtyRunFdMonotonic(t *testing.T) {
+	// прогреть: аллокатор Go может открыть свои fd на первых циклах
+	if _, err := ptyHelper(t, "empty", 30*time.Second); err != nil {
+		t.Fatalf("прогрев: %v", err)
+	}
+	base := countOpenFDs(t)
+	for i := 0; i < 6; i++ {
+		if _, err := ptyHelper(t, "garbage", 30*time.Second); err != nil {
+			t.Fatalf("цикл %d: %v", i, err)
+		}
+	}
+	if _, err := ptyHelper(t, "hang", 500*time.Millisecond); err == nil {
+		t.Fatal("hang обязан дать ошибку по таймауту")
+	}
+	if got := countOpenFDs(t); got > base {
+		t.Fatalf("fd floor вырос: base %d → %d — PTY-сессия не закрыла fd на одной из веток", base, got)
 	}
 }
 
