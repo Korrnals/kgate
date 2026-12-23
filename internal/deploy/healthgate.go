@@ -60,8 +60,11 @@ const (
 	// истекало ДО подъёма → EOF×4 → ложный FAIL → откат РАБОЧЕГО поколения.
 	// 12 попыток × 5s паузы ≈ 55-60с при быстрых отказах (EOF/refused) покрывают
 	// штатный бут с запасом; 2 зелёных подряд по-прежнему обязательны. Худший
-	// случай (каждая проба висит до 5s таймаута) ≈ 115с — деплой-окно
-	// deployInFlight 3 мин покрывает и его; на зелёном пути окно не выбирается.
+	// случай (каждая проба висит до 5s таймаута) ≈ 115с; полная сумма
+	// худшего пути boot-wait ≤45 + рестарт + waitUp ≤90 + пробы ≤115 ≈ 250с
+	// — деплой-окно deployInFlight 4.5 мин (270с, v1.19.0 leg-1 п.3a) покрывает
+	// и его с запасом (прежние 180с — нет: поле 23.12, гонка health-гейта);
+	// на зелёном пути окно не выбирается.
 	subGateProbeAttempts = 12
 )
 
@@ -143,13 +146,20 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp
 	preAlive := false
 	if !r.dry {
 		// deploy-маркер ДО рестарта движка (P1 ре-ревью d28ee5d2): окно
-		// deployInFlight ≤3 мин покрывает гейт (штатно ~60-100с: boot-wait
-		// ≤45s + waitUp ≤90s + boot-tolerant пробы; на зелёном пути boot-wait
-		// и waitUp возвращаются быстро). Провал записи — отмена apply ДО
-		// свопа: без маркера демон может вмешаться в окно.
-		if err := r.stepErr("deploy-маркер: супервизор/автообновление молчат 3 мин (deploy.epoch)", deployEpochScript); err != nil {
+		// deployInFlight ≤4.5 мин покрывает худший путь (штатно ~60-100с:
+		// boot-wait ≤45s + waitUp ≤90s + boot-tolerant пробы ≤115s — сумма
+		// ~250с; на зелёном пути boot-wait и waitUp возвращаются быстро).
+		// FINALLY-снятие по любому вердикту — clear-on-done (v1.19.0 leg-1,
+		// архком п.3b): defer ниже; TTL остаётся crash-fallback.
+		// Провал записи — отмена apply ДО свопа: без маркера демон может
+		// вмешаться в окно.
+		if err := r.stepErr("deploy-маркер: супервизор/автообновление молчат ≤4.5 мин, снимаем по вердикту (deploy.epoch)", deployEpochScript); err != nil {
 			return fmt.Errorf("deploy-маркер deploy.epoch не записан — apply отменён ДО свопа (без маркера демон может вмешаться в окно CLI-apply/гейта): %w", err)
 		}
+		// штамп жив с этой строки — снять обязан defer, каким бы ни был
+		// вердикт (успех / *GateFailure / отказ PushConfig / паника)
+		r.deployEpochStamped = true
+		defer r.ClearDeployEpoch()
 		// baseline-проба ДО свопа (read-only egress через текущий туннель):
 		// база матрицы было/стало для confirm-or-revert (8d94ea2a). Одна проба,
 		// не стрик: база лишь различает регрессию и ротационный red→red.

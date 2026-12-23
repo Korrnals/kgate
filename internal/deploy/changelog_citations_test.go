@@ -49,20 +49,77 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.19.0-batch (нога relay-ka, архком 23.12 п.1, база main
-	// cca6b89=v1.18.11; переход цикла: v1.18.11-набор -> historical ниже;
-	// drift от этой ноги: relay.go:142(relayAlive) -> 244 (+102 константы/шов
-	// над ней), daemon.go:1569 -> 1583 (+14 поля счётчиков), 1714 -> 1744
-	// (+30 RelayStatus-блок); токены живы, номера в historical информационны) ----
-	"relay.go": {
-		73:  "const relayKeepAlivePeriod = 60 * time.Second", // явный период KA (п.1)
-		81:  "const relayTCPFinGrace = 15 * time.Second",     // grace после FIN/EOF (п.1)
-		98:  "type tcpKeeper interface {",                    // тестируемый шов KA (п.1)
-		116: "func relayDial(ctx context.Context",            // Dialer{Timeout,KeepAlive} (п.1)
-		567: "first := <-done",                               // pipe: причина по первому copy (п.1)
+	// ---- цикл v1.19.0-batch (финальная гармонизация поезда: union пинов всех
+	// семи кодовых ног; absolute line numbers пересверены с финального дерева
+	// accept/v1190-train; переход цикла: v1.18.11-набор -> changelogHistoricalCites,
+	// дедуп независимых переводов — прецедент quad de17032) ----
+	"config.go": {
+		998: "40500/40501 (ndm-side stubby-", // коррекция stubby ×6 полевая (4b) [mem-hygiene-v1190]
+	},
+	"conntrack_obs.go": {
+		60:  "var conntrackBands = []conntrackBand{",                         // пороги верба 50/70/90 (log-once, гистерезис −5 п.п.) [conntrack-obs-v1190]
+		155: "o.fullFired = true",                                            // loud-триггер count>10000 ≥30 мин [conntrack-obs-v1190]
+		185: "func (o *conntrackObs) recycleSnapshot(logger func(string)) {", // «строка на recycle» + счётчик [conntrack-obs-v1190]
+	},
+	"converge.go": {
+		62: "func GenerationFp(body []byte) string {",                                      // generation-fp = sha256(raw body)+len (L7 п.7) [feed-convergence-v1190]
+		97: "func ConvergeWith(locator string, do func() ([]byte, error)) ([]byte, error)", // протокол пары проб (L7 п.7) [feed-convergence-v1190]
 	},
 	"daemon.go": {
-		1704: "RelayStats RelayStatus `json:\"relay_stats\"`", // статус-блок причин (п.1)
+		1425: "!d.proxyUpSeen.Load()",                         // п.6 adoption never-up: down ≠ оператор [autoup-adoption-v1190]
+		1488: "deployInFlightWindow = 270",                    // 3a: окно покрывает худший полевой гейт ~255с [recycle-coalesce-v1190]
+		1527: "func (d *Daemon) markProxyUp",                  // up-переход: маркер снят, статус ok [autoup-adoption-v1190]
+		1862: "ts := d.writeAutoupMarker",                     // M6.1: маркер при исчерпании attempts=3 [autoup-adoption-v1190]
+		1884: "var autoupLadder = []time.Duration{",           // лестница 1/2/5/10/20м (≤38), потолок — тишина [autoup-adoption-v1190]
+		2000: `json:"conntrack"`,                              // статус-поле в хвосте структуры (совместимость) [conntrack-obs-v1190]
+		2016: "RelayStats RelayStatus `json:\"relay_stats\"`", // статус-блок причин (п.1) [relay-ka-v1190]
+		2094: "dnsState, dnsChain := d.dnsStateAndChain(",     // chain-view в Status(): только кэш (leg-5) [dns-dwell-v1190]
+		2114: "d.autoupStatusField()",                         // п.6-г: поле autoup аддитивно в конец Status [autoup-adoption-v1190]
+		2524: "d.conntrackTick(logger)",                       // read-only нога supervisorTick [conntrack-obs-v1190]
+		2527: "d.reconfigRecycleTick(logger)",                 // 3c: флуш в тике супервизора, перед tunTick [recycle-coalesce-v1190]
+		2566: "func (d *Daemon) rotateLogTick(",               // контур ротации всех sinks (4d) [mem-hygiene-v1190]
+		2626: "func rotateLogCopies(",                         // цепь .1/.2 с сохранением inode (4d) [mem-hygiene-v1190]
+	},
+	"deploy.go": {
+		734: "func (r *Runner) ClearDeployEpoch()", // 3b: снятие deploy-пути (провал — WARN, не вердикт) [recycle-coalesce-v1190]
+	},
+	"dns_failover.go": {
+		116: "m.since = m.lastProbe", // since-метка флипа для chain-view pending (leg-5) [dns-dwell-v1190]
+	},
+	"dnschain.go": {
+		242: "func (c dnsHealthCore) machine(", // первичная строка dns_state из снимка (leg-5) [dns-dwell-v1190]
+	},
+	"dnshealth.go": {
+		181: "s.badRounds >= dwellRounds", // dwell-гейт выхода degraded→healthy (leg-5) [dns-dwell-v1190]
+	},
+	"healthgate.go": {
+		191: "defer r.ClearDeployEpoch()",      // 3b: FINALLY-снятие по любому вердикту subscribe apply [recycle-coalesce-v1190]
+		314: "func (r *Runner) commitConfirm(", // commit-confirm-revert окно 15с (L7, инвариант 2 8d94ea2a) [feed-convergence-v1190]
+	},
+	"main.go": {
+		106: "func checkRUExpectFp(uri, expect string) error", // --expect-fp reject-до-записи (L7, урок 97c7481b) [feed-convergence-v1190]
+		721: "r.ClearDeployEpoch()",                           // 3b: deploy-команда снимает сразу после PostDeployGate [recycle-coalesce-v1190]
+	},
+	"memguard.go": {
+		39: "var MemStatsFn",                 // seam fake-HeapInuse (4a) [mem-hygiene-v1190]
+		58: "func (d *Daemon) memGuardTick(", // anti-thrash guard на тике (4a) [mem-hygiene-v1190]
+	},
+	"relay.go": {
+		73:  "const relayKeepAlivePeriod = 60 * time.Second", // явный период KA (п.1) [relay-ka-v1190]
+		81:  "const relayTCPFinGrace = 15 * time.Second",     // grace после FIN/EOF (п.1) [relay-ka-v1190]
+		98:  "type tcpKeeper interface {",                    // тестируемый шов KA (п.1) [relay-ka-v1190]
+		116: "func relayDial(ctx context.Context",            // Dialer{Timeout,KeepAlive} (п.1) [relay-ka-v1190]
+		567: "first := <-done",                               // pipe: причина по первому copy (п.1) [relay-ka-v1190]
+	},
+	"subscribe.go": {
+		1319: "if len(body) > maxFetchBytes {", // fail-loud переполнения капа (L7, Security п.7) [feed-convergence-v1190]
+	},
+	"subscribe_refresh.go": {
+		861: "func (d *Daemon) subscribeDivergedCycle(", // divergent: не применяем, backoff пар, старое поколение активно (L7) [feed-convergence-v1190]
+	},
+	"tun_apply.go": {
+		414: "func (d *Daemon) requestReconfigRecycle(", // 3c: pending-цель, «последняя декларация побеждает» [recycle-coalesce-v1190]
+		439: "func (d *Daemon) reconfigRecycleTick(",    // 3c: один recycle по тишине, не через deploy.epoch [recycle-coalesce-v1190]
 	},
 }
 
@@ -72,6 +129,28 @@ var changelogCitePin = map[string]map[int]string{
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
 	"entry_failover.go:280": "историческая ranged-цитата lifecycle-карты (дерево волны-5 / раунда-7; актуальная 304-478 пинится отдельно)",
+	// ---- цикл v1.18.11 hotfix-train (ноги A ru-cred-sync + B gate-boot-subscribe
+	// + C status-coherence): заморожены в [1.18.11], переведены в historical
+	// ногой v1.19.0-leg-1 (переход цикла; гармонизацию/дедуп нот делает
+	// финализатор поезда). Drift-ноты с дерева leg-1: deploy.go 528->535 и
+	// 582->589 (+7, поле deployEpochStamped), healthgate.go 65->68 (+3,
+	// арифметика п.3a), 139->142 (+3), 192->202 (+10, defer п.3b),
+	// daemon.go 1569->1599 и 1714->1744 (+30: deployInFlightWindow +
+	// reconfigRecycle-поля/wiring); config.go:216, ru_bind.go:560,
+	// ru_failover.go:584, relay.go:142->244 (relay-ka), subscribe.go:1284 — без дрейфа.
+	// Токены живы на диске; historical с диска не резолвится ----
+	"config.go:216":      "цитата цикла v1.18.11 (frozen в [1.18.11]; MergeRUExitFrom credential-preserve, нога A)",
+	"deploy.go:528":      "цитата цикла v1.18.11 (frozen в [1.18.11]; merge при частичной декларации, нога A; строку сдвинул leg-1 +7 -> 535)",
+	"deploy.go:582":      "цитата цикла v1.18.11 (frozen в [1.18.11]; managedRenderTags, нога A; строку сдвинул leg-1 +7 -> 589)",
+	"ru_bind.go:560":     "цитата цикла v1.18.11 (frozen в [1.18.11]; персистентность ДО памяти, нога A)",
+	"ru_failover.go:584": "цитата цикла v1.18.11 (frozen в [1.18.11]; augmentRUExitOutbound no-op-следствие, нога A)",
+	"healthgate.go:65":   "цитата цикла v1.18.11 (frozen в [1.18.11]; subGateProbeAttempts=12, нога B; строку сдвинула арифметика п.3a -> 68)",
+	"healthgate.go:139":  "цитата цикла v1.18.11 (frozen в [1.18.11]; ApplyConfigWithGate baseline+сеамы, нога B; строку сдвинул clear-on-done -> 142)",
+	"healthgate.go:192":  "цитата цикла v1.18.11 (frozen в [1.18.11]; PostSwapHealthGate окно бута, нога B; строку сдвинул defer п.3b -> 202)",
+	"daemon.go:1569":     "цитата цикла v1.18.11 (frozen в [1.18.11]; bootAutoup intent re-check, нога B; строку сдвинул leg-1 +30 -> 1599)",
+	"daemon.go:1714":     "цитата цикла v1.18.11 (frozen в [1.18.11]; один рендер Proxy0/Stack/Debug, нога C; строку сдвинул leg-1 +30 -> 1744)",
+	"relay.go:142":       "цитата цикла v1.18.11 (frozen в [1.18.11]; relayAlive tracked-liveness, нога C)",
+	"subscribe.go:1284":  "цитата цикла v1.18.11 (frozen в [1.18.11]; cache-busting no-cache, нога B)",
 	// ---- цикл v1.18.6: заморожены в [1.18.6], значения пересверены с диском
 	// main @ 8065de6 при переводе в historical (переход цикла: [Unreleased]
 	// получил цитаты capacity-слайса — скан switched на [Unreleased]) ----
@@ -164,23 +243,13 @@ var changelogHistoricalCites = map[string]string{
 	"client.go:117":      "цитата цикла v1.18.10 (frozen в [1.18.10]; PingDaemon мягкая проба API, нога L4)",
 	"daemon.go:1567":     "цитата цикла v1.18.10 (frozen в [1.18.10]; bootAutoup intent-драйв, нога L4; строку сдвинул intent re-check gate-boot-subscribe -> 1569)",
 	"ru_failover.go:452": "цитата цикла v1.18.10 (frozen в [1.18.10]; ruModeStatusField effective-словарь, нога L4)",
-	// ---- цикл v1.18.11: заморожены в [1.18.11], перевод в historical при
-	// открытии цикла v1.19.0-batch (relay-ka п.1 дал цитаты в [Unreleased];
-	// drift этой ноги: relay.go 142->244, daemon.go 1569->1583, 1714->1744;
-	// скан с этого момента идёт по [Unreleased], раздел ниже в таблице
-	// changelogCitePin не дублируется) ----
-	"config.go:216":      "цитата цикла v1.18.11 (frozen в [1.18.11]; MergeRUExitFrom, нога A)",
-	"deploy.go:528":      "цитата цикла v1.18.11 (frozen в [1.18.11]; merge при частичной декларации, нога A)",
-	"deploy.go:582":      "цитата цикла v1.18.11 (frozen в [1.18.11]; managedRenderTags effective-набор, нога A)",
-	"ru_bind.go:560":     "цитата цикла v1.18.11 (frozen в [1.18.11]; персистентность ДО памяти, нога A)",
-	"ru_failover.go:584": "цитата цикла v1.18.11 (frozen в [1.18.11]; augmentRUExitOutbound no-op, нога A)",
-	"healthgate.go:65":   "цитата цикла v1.18.11 (frozen в [1.18.11]; subGateProbeAttempts окно бута, нога B)",
-	"healthgate.go:139":  "цитата цикла v1.18.11 (frozen в [1.18.11]; ApplyConfigWithGate сеам daemonUp, нога B)",
-	"healthgate.go:192":  "цитата цикла v1.18.11 (frozen в [1.18.11]; PostSwapHealthGate матрица было/стало, нога B)",
-	"daemon.go:1569":     "цитата цикла v1.18.11 (frozen в [1.18.11]; bootAutoup intent re-check, нога B; строку сдвинул relay-ka -> 1583)",
-	"daemon.go:1714":     "цитата цикла v1.18.11 (frozen в [1.18.11]; один рендер Proxy0 status-coherence, нога C; строку сдвинул relay-ka -> 1744)",
-	"relay.go:142":       "цитата цикла v1.18.11 (frozen в [1.18.11]; relayAlive tracked-liveness, нога C; строку сдвинул relay-ka -> 244)",
-	"subscribe.go:1284":  "цитата цикла v1.18.11 (frozen в [1.18.11]; cache-busting no-cache, нога B fetch)",
+	// ---- цикл v1.18.11 hotfix-train: заморожены в [1.18.11], токены
+	// пересверены с диском ветки feat/conntrack-obs-v1190 @ базы cca6b89 при
+	// переводе в historical (переход цикла v1.19.0-batch ногой conntrack-obs;
+	// drift-ноты: daemon.go:1569 -> 1575 (+6, поле ctObs в Daemon-структуре),
+	// daemon.go:1714 -> 1727 (+13, ctObs + Conntrack + строка status());
+	// прочие 10 пинов не сдвинуты — нога их файлы не трогает сверх
+	// supervisorTick-хука ниже :2175) ----
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
