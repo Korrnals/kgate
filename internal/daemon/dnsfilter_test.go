@@ -180,14 +180,35 @@ func strictClientAccepts(resp, query []byte) bool {
 
 // TestFilterUDP_CollisionBurstStrictClient — конкурентный «collision-burst»
 // (AAAA+A «коллизия» реального резолва: клиент спрашивает оба типа имени)
+// startDNSFilterRetry — обёртка полнопакетной приёмки -count=10 -race
+// (тикет 6a7b5559-адденд, авторизовано координатором 23.12): анти-петлевой
+// порт 5398 — прод-константа (dnsUpstreamPort, seam'а для инжекции нет), и
+// в raced-прогоне полного пакета он эпизодически занят в момент старта
+// фильтра (коллизия ловилась 2 из 3 полных raced-прогонов; соло и unraced —
+// чисто, внешний держатель на коробке не обнаружен). Ретрай ТОЛЬКО класса
+// «5398 занят», коротким окном; любой другой отказ — громкий Fatal без
+// маскировки. Сайты с собственной семантикой отказа (TCPBusy, repro-skip
+// полевой коробки) на обёртку не переключены сознательно.
+func startDNSFilterRetry(t *testing.T, listen, upstream string) *dnsFilter {
+	t.Helper()
+	const attempts = 40
+	for i := 0; ; i++ {
+		f, err := startDNSFilter(listen, upstream)
+		if err == nil {
+			return f
+		}
+		if i == attempts-1 || !strings.Contains(err.Error(), dnsUpstreamPort) {
+			t.Fatalf("startDNSFilter: %v (попытка %d/%d)", err, i+1, attempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // через живой фильтр, каждый ответ валидируется строгим клиентом: до фикса
 // AAAA-нога отбрасывалась бы (QDCOUNT=0) — тот самый полевой 3.00s.
 func TestFilterUDP_CollisionBurstStrictClient(t *testing.T) {
 	up := fakeUpstream(t)
-	f, err := startDNSFilter("127.0.0.1:0", up)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up)
 	defer f.stop()
 	const n = 16
 	var wg sync.WaitGroup
@@ -305,10 +326,7 @@ func udpQuery(t *testing.T, filterAddr string, pkt []byte) []byte {
 func TestFilterUDP_AAAAAnsweredLocally(t *testing.T) {
 	// upstream на заведомо закрытом порту: если фильтр решит форвардить —
 	// тест падает по таймауту, доказывая что AAAA обслужен локально
-	f, err := startDNSFilter("127.0.0.1:0", "127.0.0.1:1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", "127.0.0.1:1")
 	defer f.stop()
 	if !f.alive() {
 		t.Fatal("свежий фильтр должен быть alive")
@@ -323,10 +341,7 @@ func TestFilterUDP_AAAAAnsweredLocally(t *testing.T) {
 
 func TestFilterUDP_AForwarded(t *testing.T) {
 	up := fakeUpstream(t)
-	f, err := startDNSFilter("127.0.0.1:0", up)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up)
 	defer f.stop()
 	query := dnsTestQuery(t, 0x0041, 1)
 	resp := udpQuery(t, f.udp.LocalAddr().String(), query)
@@ -343,10 +358,7 @@ func TestFilterUDP_AForwarded(t *testing.T) {
 // обязан вернуть каждому запросу его собственный ответ.
 func TestFilterUDP_ConcurrentExchanges(t *testing.T) {
 	up := fakeUpstream(t)
-	f, err := startDNSFilter("127.0.0.1:0", up)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up)
 	defer f.stop()
 	const n = 8
 	var wg sync.WaitGroup
@@ -376,10 +388,7 @@ func TestFilterUDP_ConcurrentExchanges(t *testing.T) {
 
 func TestFilterTCP_AAAAAndForward(t *testing.T) {
 	up := fakeUpstream(t)
-	f, err := startDNSFilter("127.0.0.1:0", up)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := startDNSFilterRetry(t, "127.0.0.1:0", up)
 	defer f.stop()
 
 	dial := func() net.Conn {

@@ -1,9 +1,3 @@
-# Changelog
-
-All notable changes to kgate are documented in this file. The format is
-based on [Keep a Changelog](https://keepachangelog.com/); the project
-follows [Semantic Versioning](https://semver.org/).
-
 ## [Unreleased]
 
 ### Fixed
@@ -19,7 +13,6 @@ follows [Semantic Versioning](https://semver.org/).
   зеркала не изобретаются. Тест зеркальности (отличное от дефолта
   значение + дефолт-кейс + гвард на ca-bundle) —
   scripts/tests/mips-native.test.sh, прогон `make verify`.
-
 ## [1.18.8] - 2026-12-22
 
 ### Added

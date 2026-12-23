@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"kgate/internal/model"
@@ -19,7 +20,14 @@ import (
 // состояние через ptyRun, вербы через run — логика респондера та же);
 // ptyCalls считает pty-чтения отдельно — пины маршрутизации (FetchLive
 // обязан ходить через pty, не через run: полевой дефект Entware sshd 19.12).
+//
+// Детерминированная синхронизация (тикет 6a7b5559, -race база): ndmStep
+// гонит каждую попытку в собственной горутине — при blockRun три ретрая
+// пишут журнал ОДНОВРЕМЕННО, поэтому мутаторы арбитражуются mu. Прямые
+// чтения полей в тестах — только из тестовой горутины после синхронного
+// вызова прод-кода (happens-before через join) — остались без блоков.
 type fakeTransport struct {
+	mu        sync.Mutex
 	scripts   []string
 	respond   func(script string) (string, error)
 	uploadErr error         // не nil: upload-транспорт сломан (тесты провала передачи)
@@ -29,7 +37,9 @@ type fakeTransport struct {
 }
 
 func (f *fakeTransport) run(script string) (string, error) {
+	f.mu.Lock()
 	f.scripts = append(f.scripts, script)
+	f.mu.Unlock()
 	if f.blockRun != nil {
 		<-f.blockRun // зависший транспорт: per-call watchdog ndmStep (hotfix3 P2)
 		return "", nil
@@ -41,13 +51,17 @@ func (f *fakeTransport) run(script string) (string, error) {
 }
 
 func (f *fakeTransport) ptyRun(script string) (string, error) {
+	f.mu.Lock()
 	f.ptyCalls++
+	f.mu.Unlock()
 	return f.run(script)
 }
 
 func (f *fakeTransport) upload(data []byte, remoteCmd string) error {
+	f.mu.Lock()
 	f.scripts = append(f.scripts, remoteCmd) // upload-команда в общем журнале: пины mkdir/rollback видят её
 	f.uploads = append(f.uploads, data)
+	f.mu.Unlock()
 	return f.uploadErr
 }
 
@@ -62,6 +76,8 @@ func ndmTestRunner(t *testing.T, tr *fakeTransport) *Runner {
 }
 
 func ranScriptContaining(tr *fakeTransport, sub string) bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
 	for _, s := range tr.scripts {
 		if strings.Contains(s, sub) {
 			return true
