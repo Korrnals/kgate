@@ -209,6 +209,24 @@ type Daemon struct {
 	// список = ноль вербов. Оба поля пишет ТОЛЬКО тиковая горутина (tickMu).
 	exitNatArmed        bool
 	exitNatGhostChecked bool
+	// reconfigRecycle — коалесинг целевых reconfig-рестартов движка (v1.19.0
+	// leg-1, архком 23.12 п.3c): tunTick меняет конфиг на диске сразу,
+	// recycle откладывается до истечения окна тишины (reconfigRecycleWindow);
+	// повторная декларация внутри окна переставляет pending-цель (последняя
+	// побеждает) — полевой churn «одна правка = 2 полных рестарта через
+	// 7-14с» (31 recycle/сутки, позиция SRE c1b97885) схлопывается в один.
+	// Путь crash-restart супервизора (mgr.ensure) сюда не проходит и НЕ
+	// подавляется (resilience); pending не переносится через deploy.epoch
+	// (отменяется — деплой сам рестартует движок, тик перезаявит при надобности).
+	// Писатель — только тиковая горутина (tickMu).
+	reconfigRecycle struct {
+		pending bool
+		since   time.Time // момент последней декларации — окно отсчитывается от неё
+		count   int       // сколько деклараций сливается в этот recycle
+	}
+	// reconfigRestartFn — сеам recycle-флуша (nil = прод mgr.restart),
+	// паттерн entryRestartFn: тесты — spy без реального спавна.
+	reconfigRestartFn func() error
 }
 
 // dnsFilterLoad / dnsFilterStore — единственный доступ к dnsF (atomic).
@@ -1404,7 +1422,7 @@ func (d *Daemon) deployInFlight() bool {
 	if err != nil {
 		return false
 	}
-	return time.Since(time.Unix(epoch, 0)) < 3*time.Minute
+	return time.Since(time.Unix(epoch, 0)) < deployInFlightWindow
 }
 
 func (d *Daemon) selfToggleFresh() bool {
@@ -2170,7 +2188,10 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.relayAssertTick(logger) // loopback-ассерт релея каждый тик (ADR-0002 п.8)
 	d.relayHealthTick(logger) // живость relay-слушателя: смерть → переподнятие (тикет 358c19ff)
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → усечение до хвоста (поле 16.12)
-	d.tunTick(logger)         // reconciler tun data-path (легаси — downgrade-путь route-engine)
+	// коалесинг reconfig-рестартов (v1.19.0 leg-1, п.3c): ДО tunTick —
+	// флуш закрывает накопленное окно, тик ниже может заявить новый pending.
+	d.reconfigRecycleTick(logger)
+	d.tunTick(logger) // reconciler tun data-path (легаси — downgrade-путь route-engine)
 	d.dnsFilterTick(logger)
 	d.subscribeRefreshTick(logger) // автообновление подписки (v1.17.0) — последним: apply видит конфиг после reconciler'ов
 }
