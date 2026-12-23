@@ -185,6 +185,9 @@ func printPassthroughReport(res subscribe.PassthroughResult) {
 	if len(res.Kept) > 0 {
 		fmt.Printf("passthrough: операторские аутбаунды сохранены (%d): %q\n", len(res.Kept), res.Kept)
 	}
+	for _, tg := range res.Refreshed {
+		fmt.Printf("passthrough: аутбаунд %q — kgate-рендер обновился на роутере, тело взято из живого конфига (копия отстала)\n", tg)
+	}
 	if len(res.SkippedUnchanged) > 0 {
 		fmt.Printf("passthrough: kgate-owned аутбаунды заменены штатно, тело живого без изменений (%d): %q\n", len(res.SkippedUnchanged), res.SkippedUnchanged)
 	}
@@ -791,6 +794,25 @@ Read-only диагностика: показывает, что реально в
 		if err := r.ApplyConfigWithGate(merged, routerState, waitUp, probe); err != nil {
 			var gf *deploy.GateFailure
 			if errors.As(err, &gf) {
+				if gf.ConfigKept {
+					// Порядок снятия apply-копии (тикет f1e759e8, самострел
+					// деплоя v1.18.6 22.12): конфиг ОСТАЛСЯ на роутере (откат
+					// невозможен/не подтверждён — healthgate.go), а копия на
+					// ноутбуке отстала бы от живого → следующий deploy упирается
+					// в свой же гейт «расхождение версий». Копия синхронизируется
+					// с применённым merged: деплой-гейт сравнивает live с копией
+					// идемпотентно и проходит без ручной сверки. Состояние
+					// подписки при этом НЕ пишется (push-first доктрина — живым
+					// конфиг гейт не подтвердил).
+					subCfgPath := filepath.Join(homeDir, "subscribe-config.json")
+					if cerr := writeFileAtomic(subCfgPath, merged, 0o600); cerr != nil {
+						fmt.Println("WARN: конфиг остался на роутере, но локальную копию сохранить не удалось:", cerr)
+						fmt.Println("      следующий deploy может упереться в гейт расхождения копии — ремеди: kgate subscribe update, затем повтори deploy")
+					} else {
+						fmt.Println("конфиг остался на роутере — apply-копия обновлена под него (состояние подписки НЕ записано: гейт не подтверждён)")
+						fmt.Println("      следующий deploy пройдёт гейт копии без ручной сверки; сперва подними туннель: kgate toggle on / kgate verify")
+					}
+				}
 				return fmt.Errorf("конфиг подписки был применён, но health-gate НЕ ПРОЙДЕН — %w", err)
 			}
 			return fmt.Errorf("конфиг подписки НЕ применён (роутер не тронут, состояние не записано): %w", err)
