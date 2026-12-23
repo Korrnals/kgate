@@ -59,6 +59,22 @@ const udpIdleTimeout = 2 * time.Minute
 // дольше окна убивает сессию — дескрипторы не копятся.
 const udpPeerGraceTimeout = 15 * time.Second
 
+// Словарь причин закрытия UDP-ассоциаций (Status.RelayStats, заполнение
+// наблюдаемости по полю v1.19.0-соака, board 81a8ce16: reap UDP жив —
+// accept 713 ≤ closed 743 — но gauge считал только TCP-pipe, UDP-закрытия
+// были слепы, close_idle=0 «всегда» был дефектом наблюдаемости, не жнеца).
+// eof = control-нога умерла чистым EOF (клиент штатно свернул сессию), затем
+// истёк grace-дедлайн; idle = udpIdleTimeout тишины при ЖИВОЙ control-ноге
+// (тот самый reap — после этой ноги обязан перестать быть нулём в поле);
+// timeout = прочее завершение: grace истёк после ошибки control-ноги
+// (RST/транспортный таймаут) либо UDP-сокет закрыт принудительно
+// (рассинхрон ndm-потока / отказ моста в sing-box).
+const (
+	udpCloseIdle    = "idle"
+	udpCloseTimeout = "timeout"
+	udpCloseEOF     = "eof"
+)
+
 // relayKeepAlivePeriod — транспортный TCP keepalive на обе ноги релея
 // (архком 23.12 п.1, первая линия по SSE a635a5c0). Half-open без FIN
 // (upstream/WAN blackhole) иначе вешает обе io.Copy навсегда: accept-нога
@@ -134,6 +150,23 @@ func (d *Daemon) relayFinGrace() time.Duration {
 	return relayTCPFinGrace
 }
 
+// udpIdleTimeoutFor/udpPeerGraceFor — эффективные таймеры UDP-ассоциации:
+// прод-константы либо тестовый шов (d.udpIdle/d.udpGrace, 0 = прод).
+// Прецедент шва: relayKeepAlive/relayFinGrace.
+func (d *Daemon) udpIdleTimeoutFor() time.Duration {
+	if d.udpIdle > 0 {
+		return d.udpIdle
+	}
+	return udpIdleTimeout
+}
+
+func (d *Daemon) udpPeerGraceFor() time.Duration {
+	if d.udpGrace > 0 {
+		return d.udpGrace
+	}
+	return udpPeerGraceTimeout
+}
+
 // relayCloseReason классифицирует ошибку io.Copy в словарь причин.
 // nil (чистый EOF) → eof; ETIMEDOUT (keepalive/transport timeout убил
 // ногу half-open) → idle; всё прочее (RST/EPIPE/ENOTCONN…) → reset.
@@ -157,6 +190,40 @@ func (d *Daemon) noteClose(reason string) {
 		d.relayCloseEOF.Add(1)
 	default:
 		d.relayCloseReset.Add(1)
+	}
+}
+
+// udpCloseReason классифицирует ошибку выхода из read-лупа ассоциации
+// (uc.ReadFromUDP). Дедлайн сокета (os.ErrDeadlineExceeded): при живой
+// control-ноге это idle-reap (udpIdleTimeout тишины); после закрытия
+// control-ноги — истечение grace-окна, чистый EOF её смерти даёт eof,
+// ошибка (RST/таймаут) — timeout. Любая прочая ошибка — принудительное
+// закрытие сокета из readControlFrames (рассинхрон кадрирования / отказ
+// записи в sing-box) — timeout.
+func udpCloseReason(err error, peerClosed, ctrlEOF bool) string {
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		return udpCloseTimeout
+	}
+	switch {
+	case !peerClosed:
+		return udpCloseIdle
+	case ctrlEOF:
+		return udpCloseEOF
+	default:
+		return udpCloseTimeout
+	}
+}
+
+// noteUDPClose инкрементирует счётчик причины закрытия UDP-ассоциации
+// (зеркало noteClose, словарь udpClose*).
+func (d *Daemon) noteUDPClose(reason string) {
+	switch reason {
+	case udpCloseIdle:
+		d.relayUDPCloseIdle.Add(1)
+	case udpCloseEOF:
+		d.relayUDPCloseEOF.Add(1)
+	default:
+		d.relayUDPCloseTimeout.Add(1)
 	}
 }
 
@@ -730,7 +797,14 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 
 	// kgate-004 session state: the client leg is dual-path (RFC UDP socket
 	// or ndm UDP-over-TCP framing inside the control conn)
-	s := &udpSession{conn: conn, uc: uc, sbAddr: sbAddr, logl: logl, life: life}
+	s := &udpSession{conn: conn, uc: uc, sbAddr: sbAddr, logl: logl, life: life,
+		idleDL: d.udpIdleTimeoutFor(), graceDL: d.udpPeerGraceFor()}
+
+	// gauge UDP-ассоциаций (board 81a8ce16): сессия живёт от принятого
+	// ASSOCIATE до выхода read-лупа — закрытия шли и раньше, но relay_stats
+	// их не видел (TCP-only). Причина пишется под выходом лупа.
+	d.relayUDPSessions.Add(1)
+	defer d.relayUDPSessions.Add(-1)
 
 	// control-conn reader: for the ndm client this is the DATA transport;
 	// for RFC clients it is just the liveness anchor (RFC: closing the TCP
@@ -740,11 +814,13 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 
 	buf := make([]byte, 65535)
 	sbKey := sbAddr.String()
+	var loopErr error
 	for {
 		s.armRead()
 		n, src, err := uc.ReadFromUDP(buf)
 		if err != nil {
-			break // idle timeout / grace истёк / shutdown
+			loopErr = err // idle timeout / grace истёк / принудительное закрытие
+			break
 		}
 		if n < 4 || buf[0] != 0 || buf[1] != 0 {
 			continue // malformed frame
@@ -762,6 +838,7 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 		}
 		// datagrams from anyone else: not this association's client
 	}
+	d.noteUDPClose(s.closeReason(loopErr))
 	life("udp: associate closed")
 }
 
@@ -807,6 +884,11 @@ type udpSession struct {
 	udpPeer    *net.UDPAddr // RFC-пир (peerUDP)
 	hdr        [8]byte      // последний ndm-заголовок: dst_ip(4) src_port(2) dst_port(2)
 	peerClosed bool         // control-conn закрыт → дедлайн сессии = grace-окно
+	ctrlEOF    bool         // control-conn умер чистым EOF (классификация close_udp_eof)
+	// idleDL/graceDL — эффективные таймеры (шов d.udpIdle/d.udpGrace, в проде
+	// = udpIdleTimeout/udpPeerGraceTimeout).
+	idleDL  time.Duration
+	graceDL time.Duration
 }
 
 // readControlFrames читает UDP-over-TCP кадры ndm-клиента
@@ -819,7 +901,7 @@ func (s *udpSession) readControlFrames() {
 	meta := make([]byte, 8)
 	for {
 		if _, err := io.ReadFull(s.conn, lhdr); err != nil {
-			s.peerGone()
+			s.peerGone(err)
 			return
 		}
 		n := int(binary.BigEndian.Uint16(lhdr))
@@ -835,12 +917,12 @@ func (s *udpSession) readControlFrames() {
 			return
 		}
 		if _, err := io.ReadFull(s.conn, meta); err != nil {
-			s.peerGone()
+			s.peerGone(err)
 			return
 		}
 		data := make([]byte, n)
 		if _, err := io.ReadFull(s.conn, data); err != nil {
-			s.peerGone()
+			s.peerGone(err)
 			return
 		}
 		first := s.lockNDMPeer(meta, n)
@@ -872,14 +954,25 @@ func (s *udpSession) readControlFrames() {
 }
 
 // peerGone — control-conn закрылся (EOF/ошибка). Ассоциация НЕ умирает
-// мгновенно: она переживает udpPeerGraceTimeout (решение АрхКома фазы S),
-// датаграммы на BND продолжают ходить; мгновенно взводим grace-дедлайн,
-// чтобы прервать текущий idle-вэйтом read-цикл сессии.
-func (s *udpSession) peerGone() {
+// мгновенно: она переживает grace-окно (udpPeerGraceTimeout в проде, шов
+// d.udpGrace; решение АрхКома фазы S), датаграммы на BND продолжают ходить;
+// мгновенно взводим grace-дедлайн, чтобы прервать текущий idle-вэйтом
+// read-цикл сессии. Смерть чистым EOF запоминается: она отличает штатное
+// сворачивание клиента от обрыва (close_udp_eof vs close_udp_timeout).
+func (s *udpSession) peerGone(err error) {
 	s.mu.Lock()
 	s.peerClosed = true
-	_ = s.uc.SetReadDeadline(time.Now().Add(udpPeerGraceTimeout))
+	s.ctrlEOF = errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	_ = s.uc.SetReadDeadline(time.Now().Add(s.graceDL))
 	s.mu.Unlock()
+}
+
+// closeReason — причина закрытия ассоциации по ошибке выхода из read-лупа;
+// флаги control-ноги читаются под mu (гонка с peerGone исключена).
+func (s *udpSession) closeReason(err error) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return udpCloseReason(err, s.peerClosed, s.ctrlEOF)
 }
 
 // armRead взводит read-дедлайн UDP-сокета: полное idle-окно при живом
@@ -887,9 +980,9 @@ func (s *udpSession) peerGone() {
 // чтобы арминг не перезаписал только что взведённый grace-дедлайн.
 func (s *udpSession) armRead() {
 	s.mu.Lock()
-	dl := udpIdleTimeout
+	dl := s.idleDL
 	if s.peerClosed {
-		dl = udpPeerGraceTimeout
+		dl = s.graceDL
 	}
 	_ = s.uc.SetReadDeadline(time.Now().Add(dl))
 	s.mu.Unlock()
