@@ -877,15 +877,23 @@ func statusJSON(t *testing.T, d *Daemon) string {
 // клиента: порядок ключей = порядок полей структуры).
 func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	d := statusTestDaemon(t)
+	// task:pty-robust-v119x: Debug несёт pty-счётчики — package-global
+	// gauge'и; для байт-пина обнуляем ПЕРЕД снимком (здесь ptyRun не
+	// зовётся — ndmcFn фейк, значит open/total/peak=0 честные).
+	ptySessionsOpen.Store(0)
+	ptySessionsTotal.Store(0)
+	ptySessionsPeak.Store(0)
 	got := statusJSON(t, d)
 
 	// реконструкция ДО-slice вывода: те же легаси-поля и замыкающая "}"
 	// (debug теперь из ndm-seam — тот же рендер show interface Proxy0, что у
-	// proxy0; pins — grep счётчиком по ndm-рендеру show ip route)
+	// proxy0; pins — grep счётчиком по ndm-рендеру show ip route; с этого
+	// slice debug-хвост расширен диагностикой чтения read=/attempts=/pty_*;
+	// легаси-префикс raw="…" байт-в-байт сохранён)
 	legacy := `{"version":"` + build.Version + `","singbox":"DEAD","relay":"DEAD",` +
 		`"fd_limit":"open files            8192","proxy0":"state: up","stack":"proxy0",` +
 		`"pins":"pins: 2","dns_rules":"dns rules: 3","aaaa":"deny (filter DEAD)","mode":"rule",` +
-		`"uptime":"1337.42s","debug":"raw=\"state: up\""}`
+		`"uptime":"1337.42s","debug":"raw=\"state: up\" read=ok attempts=1 pty_open=0 pty_total=0 pty_peak=0"}`
 	if !strings.HasSuffix(legacy, "}") {
 		t.Fatal("broken fixture")
 	}

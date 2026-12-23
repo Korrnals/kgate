@@ -1659,14 +1659,13 @@ func (d *Daemon) writeIntent(state string) error {
 	return os.WriteFile(d.intentFile(), []byte(state+"\n"), 0644)
 }
 
+// proxyState — состояние Proxy0 по строгому чтению (ndmread.go): garbage/
+// пустота рендера получают bounded-ретрай свежей PTY-сессией, а не первую
+// попавшуюся строку «state:» из повреждённого вывода (поле 23.12: обрывок
+// чужого рендера матчился «state:» и уводил супервизора в ложные ветки).
+// Контракт строк прежний: "state: up" | "state: down" | "state: unknown".
 func (d *Daemon) proxyState() string {
-	out := d.ndm("show interface Proxy0")
-	for _, l := range strings.Split(out, "\n") {
-		if strings.Contains(l, "state:") {
-			return strings.TrimSpace(l)
-		}
-	}
-	return "state: unknown"
+	return d.ndmInterfaceRead("Proxy0").proxyLine()
 }
 
 // proxyUnavailable сообщает, что usable Proxy0 в ndm нет: интерфейс не создан,
@@ -2053,14 +2052,13 @@ func (d *Daemon) status() Status {
 	// жгли общий per-tick бюджет ndm_budget.go и могли разойтись ВНУТРИ одного
 	// ответа — breaker_cutoff посреди status давал Proxy0=up при Stack=fallback.
 	// Один рендер = когерентная тройка + 1 вызов вместо 3).
-	proxyRender := d.ndm("show interface Proxy0")
-	proxyStateStr := "state: unknown"
-	for _, l := range strings.Split(proxyRender, "\n") {
-		if strings.Contains(l, "state:") {
-			proxyStateStr = strings.TrimSpace(l)
-			break
-		}
-	}
+	// task:pty-robust-v119x: строгое чтение с классом качества — garbage/
+	// пусто получают bounded-ретрай свежей PTY, а честный «не прочитали»
+	// виден в read=/pty_* полях Debug, не маскируется первым «state:»-
+	// подстрочником битого рендера.
+	proxyRead := d.ndmInterfaceRead("Proxy0")
+	proxyRender := proxyRead.Render
+	proxyStateStr := proxyRead.proxyLine()
 	debugRaw := truncateRender(strings.TrimSpace(proxyRender), 200)
 	aaaaMode := "allow"
 	if d.cfg.DNS.AAAA == "deny" {
@@ -2104,7 +2102,7 @@ func (d *Daemon) status() Status {
 		AAAA:        aaaaMode,
 		Mode:        d.clashState(),
 		Uptime:      strings.Fields(up)[0] + "s",
-		Debug:       "raw=" + strconv.Quote(debugRaw),
+		Debug:       d.debugStatusField(debugRaw, proxyRead),
 		Tun:         tunState,
 		KillSwitch:  killSwitch,
 		DNS:         d.dnsStatusField(),

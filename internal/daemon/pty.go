@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"fmt"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,6 +20,24 @@ import (
 
 	"kgate/internal/policy"
 )
+
+// Счётчики PTY-сессий (task:pty-robust-v119x): gauge живых сессий +
+// накопительный total + пик. Ветка close-аудита: decrem ент sits в defer
+// рядом с ptmx.Close — любая ветка выхода (ok/err/timeout/panic) снимает
+// единицу, gauge не может «прирасти» без утечки fd. Пик пишется без CAS —
+// debug-гейдж, потерянная редкая вершина не контракт (в контракте: open==0
+// в покое, см. TestPtyRunCountersNoLeak).
+var (
+	ptySessionsOpen  atomic.Int64
+	ptySessionsTotal atomic.Int64
+	ptySessionsPeak  atomic.Int64
+)
+
+// PtyCounters — debug-поверхность: сейчас открыто / всего запущено / пик
+// одновременных. Живёт в Status.Debug и `kgate ndm`-диагностике.
+func PtyCounters() (open, total, peak int64) {
+	return ptySessionsOpen.Load(), ptySessionsTotal.Load(), ptySessionsPeak.Load()
+}
 
 const (
 	// ndmcPtyRows/ndmcPtyCols — профиль PTY-окна: тот же, что в deploy
@@ -86,8 +105,24 @@ func NdmRun(verb string) (string, error) {
 func ptyRun(cmd *exec.Cmd, timeout time.Duration) (string, error) {
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: ndmcPtyRows, Cols: ndmcPtyCols})
 	if err != nil {
+		// creack/pty сам закрывает мастер при провале cmd.Start — здесь
+		// открывать нечего (проверено по источнику пакета; тестовая ветка
+		// exec-отказа ниже держит счётчик на нуле).
 		return "", err
 	}
+	ptySessionsTotal.Add(1)
+	if n := ptySessionsOpen.Add(1); n > ptySessionsPeak.Load() {
+		ptySessionsPeak.Store(n)
+	}
+	// panic-safe гарантия закрытия (аудит веток 23.12): явный _ = ptmx.Close()
+	// в конце штатных веток остаётся — он закрывает ДО возвратa по смыслу
+	// (SIGHUP/EBADF читателю); этот defer — страховка для нестандартного
+	// выхода (panic в вызывающем слое между чтениями), кратное закрытие
+	// безвредно (EBADF). Счётчик снимается ровно здесь же — на все ветки.
+	defer func() {
+		_ = ptmx.Close()
+		ptySessionsOpen.Add(-1)
+	}()
 
 	// Мастер — в O_NONBLOCK и читаем сырым syscall.Read. Причина: /dev/ptmx
 	// не попадает в runtime-poller (зонд 2026-11-14: SetReadDeadline

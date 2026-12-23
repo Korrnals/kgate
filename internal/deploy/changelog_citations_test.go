@@ -49,77 +49,30 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
+	// ---- (v1.19.0-batch пины переведены в historical ногой pty-robust-v119x)
 	// ---- цикл v1.19.0-batch (финальная гармонизация поезда: union пинов всех
 	// семи кодовых ног; absolute line numbers пересверены с финального дерева
 	// accept/v1190-train; переход цикла: v1.18.11-набор -> changelogHistoricalCites,
 	// дедуп независимых переводов — прецедент quad de17032) ----
-	"config.go": {
-		998: "40500/40501 (ndm-side stubby-", // коррекция stubby ×6 полевая (4b) [mem-hygiene-v1190]
-	},
-	"conntrack_obs.go": {
-		60:  "var conntrackBands = []conntrackBand{",                         // пороги верба 50/70/90 (log-once, гистерезис −5 п.п.) [conntrack-obs-v1190]
-		155: "o.fullFired = true",                                            // loud-триггер count>10000 ≥30 мин [conntrack-obs-v1190]
-		185: "func (o *conntrackObs) recycleSnapshot(logger func(string)) {", // «строка на recycle» + счётчик [conntrack-obs-v1190]
-	},
-	"converge.go": {
-		62: "func GenerationFp(body []byte) string {",                                      // generation-fp = sha256(raw body)+len (L7 п.7) [feed-convergence-v1190]
-		97: "func ConvergeWith(locator string, do func() ([]byte, error)) ([]byte, error)", // протокол пары проб (L7 п.7) [feed-convergence-v1190]
-	},
 	"daemon.go": {
-		1425: "!d.proxyUpSeen.Load()",                         // п.6 adoption never-up: down ≠ оператор [autoup-adoption-v1190]
-		1488: "deployInFlightWindow = 270",                    // 3a: окно покрывает худший полевой гейт ~255с [recycle-coalesce-v1190]
-		1527: "func (d *Daemon) markProxyUp",                  // up-переход: маркер снят, статус ok [autoup-adoption-v1190]
-		1862: "ts := d.writeAutoupMarker",                     // M6.1: маркер при исчерпании attempts=3 [autoup-adoption-v1190]
-		1884: "var autoupLadder = []time.Duration{",           // лестница 1/2/5/10/20м (≤38), потолок — тишина [autoup-adoption-v1190]
-		2000: `json:"conntrack"`,                              // статус-поле в хвосте структуры (совместимость) [conntrack-obs-v1190]
-		2016: "RelayStats RelayStatus `json:\"relay_stats\"`", // статус-блок причин (п.1) [relay-ka-v1190]
-		2094: "dnsState, dnsChain := d.dnsStateAndChain(",     // chain-view в Status(): только кэш (leg-5) [dns-dwell-v1190]
-		2114: "d.autoupStatusField()",                         // п.6-г: поле autoup аддитивно в конец Status [autoup-adoption-v1190]
-		2524: "d.conntrackTick(logger)",                       // read-only нога supervisorTick [conntrack-obs-v1190]
-		2527: "d.reconfigRecycleTick(logger)",                 // 3c: флуш в тике супервизора, перед tunTick [recycle-coalesce-v1190]
-		2566: "func (d *Daemon) rotateLogTick(",               // контур ротации всех sinks (4d) [mem-hygiene-v1190]
-		2626: "func rotateLogCopies(",                         // цепь .1/.2 с сохранением inode (4d) [mem-hygiene-v1190]
+		1667: "func (d *Daemon) proxyState", // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
+		2105: "d.debugStatusField(debugRaw", // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
 	},
-	"deploy.go": {
-		734: "func (r *Runner) ClearDeployEpoch()", // 3b: снятие deploy-пути (провал — WARN, не вердикт) [recycle-coalesce-v1190]
+	// ---- цикл pty-robust-v119x (task:pty-robust-v119x, нога M2/П2) ----
+	"ndmread.go": {
+		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
+		143: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
 	},
-	"dns_failover.go": {
-		116: "m.since = m.lastProbe", // since-метка флипа для chain-view pending (leg-5) [dns-dwell-v1190]
+	"autogate.go": {
+		95:  "func gateReadQuality",            // качество чтения отдельно от состояния [pty-robust-v119x]
+		120: "func (r *Runner) gateProxy0Read", // proxy0-проба через ssh PTY + bounded-ретрай [pty-robust-v119x]
+		259: "НЕ «proxy0 down»",                // accurate-атрибуция FAIL-вердикта [pty-robust-v119x]
 	},
-	"dnschain.go": {
-		242: "func (c dnsHealthCore) machine(", // первичная строка dns_state из снимка (leg-5) [dns-dwell-v1190]
+	"pty.go": {
+		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
 	},
-	"dnshealth.go": {
-		181: "s.badRounds >= dwellRounds", // dwell-гейт выхода degraded→healthy (leg-5) [dns-dwell-v1190]
-	},
-	"healthgate.go": {
-		191: "defer r.ClearDeployEpoch()",      // 3b: FINALLY-снятие по любому вердикту subscribe apply [recycle-coalesce-v1190]
-		314: "func (r *Runner) commitConfirm(", // commit-confirm-revert окно 15с (L7, инвариант 2 8d94ea2a) [feed-convergence-v1190]
-	},
-	"main.go": {
-		106: "func checkRUExpectFp(uri, expect string) error", // --expect-fp reject-до-записи (L7, урок 97c7481b) [feed-convergence-v1190]
-		721: "r.ClearDeployEpoch()",                           // 3b: deploy-команда снимает сразу после PostDeployGate [recycle-coalesce-v1190]
-	},
-	"memguard.go": {
-		39: "var MemStatsFn",                 // seam fake-HeapInuse (4a) [mem-hygiene-v1190]
-		58: "func (d *Daemon) memGuardTick(", // anti-thrash guard на тике (4a) [mem-hygiene-v1190]
-	},
-	"relay.go": {
-		73:  "const relayKeepAlivePeriod = 60 * time.Second", // явный период KA (п.1) [relay-ka-v1190]
-		81:  "const relayTCPFinGrace = 15 * time.Second",     // grace после FIN/EOF (п.1) [relay-ka-v1190]
-		98:  "type tcpKeeper interface {",                    // тестируемый шов KA (п.1) [relay-ka-v1190]
-		116: "func relayDial(ctx context.Context",            // Dialer{Timeout,KeepAlive} (п.1) [relay-ka-v1190]
-		567: "first := <-done",                               // pipe: причина по первому copy (п.1) [relay-ka-v1190]
-	},
-	"subscribe.go": {
-		1319: "if len(body) > maxFetchBytes {", // fail-loud переполнения капа (L7, Security п.7) [feed-convergence-v1190]
-	},
-	"subscribe_refresh.go": {
-		861: "func (d *Daemon) subscribeDivergedCycle(", // divergent: не применяем, backoff пар, старое поколение активно (L7) [feed-convergence-v1190]
-	},
-	"tun_apply.go": {
-		414: "func (d *Daemon) requestReconfigRecycle(", // 3c: pending-цель, «последняя декларация побеждает» [recycle-coalesce-v1190]
-		439: "func (d *Daemon) reconfigRecycleTick(",    // 3c: один recycle по тишине, не через deploy.epoch [recycle-coalesce-v1190]
+	"pty_test.go": {
+		209: "func TestPtyRunFdMonotonic", // fd-монотонность PTY-веток по /proc/self/fd [pty-robust-v119x]
 	},
 }
 
@@ -250,6 +203,53 @@ var changelogHistoricalCites = map[string]string{
 	// daemon.go:1714 -> 1727 (+13, ctObs + Conntrack + строка status());
 	// прочие 10 пинов не сдвинуты — нога их файлы не трогает сверх
 	// supervisorTick-хука ниже :2175) ----
+
+	// ---- цикл v1.19.0-batch: заморожены в [1.19.0], переведены в historical
+	// ногой pty-robust-v119x (переход цикла v1.19.x — прецедент gate-boot-
+	// subscribe 1567→1569; гармонизацию/дедup делает финализатор поезда).
+	// Drift-ноты от ноги pty-robust (секция [1.19.0] заморожена со старыми
+	// номерами, резолва с диска нет по определению): daemon.go 1862->1861,
+	// 1884->1883, 2000->1999, 2016->2015, 2094->2092, 2114->2112,
+	// 2524->2522, 2527->2525, 2566->2564, 2626->2624 (правки proxyState/
+	// status-блока/структуры Status); прочие файлы нога не трогала. ----
+	"config.go:998":            "цитата цикла v1.19.0-batch (frozen в [1.19.0]; коррекция stubby ×6 полевая (4b) [mem-hygiene-v1190])",
+	"conntrack_obs.go:155":     "цитата цикла v1.19.0-batch (frozen в [1.19.0]; loud-триггер count>10000 ≥30 мин [conntrack-obs-v1190])",
+	"conntrack_obs.go:185":     "цитата цикла v1.19.0-batch (frozen в [1.19.0]; «строка на recycle» + счётчик [conntrack-obs-v1190])",
+	"conntrack_obs.go:60":      "цитата цикла v1.19.0-batch (frozen в [1.19.0]; пороги верба 50/70/90 (log-once, гистерезис −5 п.п.) [conntrack-obs-v1190])",
+	"converge.go:62":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; generation-fp = sha256(raw body)+len (L7 п.7) [feed-convergence-v1190])",
+	"converge.go:97":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; протокол пары проб (L7 п.7) [feed-convergence-v1190])",
+	"daemon.go:1425":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; п.6 adoption never-up: down ≠ оператор [autoup-adoption-v1190])",
+	"daemon.go:1488":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3a: окно покрывает худший полевой гейт ~255с [recycle-coalesce-v1190])",
+	"daemon.go:1527":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; up-переход: маркер снят, статус ok [autoup-adoption-v1190])",
+	"daemon.go:1862":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; M6.1: маркер при исчерпании attempts=3 [autoup-adoption-v1190])",
+	"daemon.go:1884":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; лестница 1/2/5/10/20м (≤38), потолок — тишина [autoup-adoption-v1190])",
+	"daemon.go:2000":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; статус-поле в хвосте структуры (совместимость) [conntrack-obs-v1190])",
+	"daemon.go:2016":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; статус-блок причин (п.1) [relay-ka-v1190])",
+	"daemon.go:2094":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; chain-view в Status(): только кэш (leg-5) [dns-dwell-v1190])",
+	"daemon.go:2114":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; п.6-г: поле autoup аддитивно в конец Status [autoup-adoption-v1190])",
+	"daemon.go:2524":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; read-only нога supervisorTick [conntrack-obs-v1190])",
+	"daemon.go:2527":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: флуш в тике супервизора, перед tunTick [recycle-coalesce-v1190])",
+	"daemon.go:2566":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; контур ротации всех sinks (4d) [mem-hygiene-v1190])",
+	"daemon.go:2626":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; цепь .1/.2 с сохранением inode (4d) [mem-hygiene-v1190])",
+	"deploy.go:734":            "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: снятие deploy-пути (провал — WARN, не вердикт) [recycle-coalesce-v1190])",
+	"dns_failover.go:116":      "цитата цикла v1.19.0-batch (frozen в [1.19.0]; since-метка флипа для chain-view pending (leg-5) [dns-dwell-v1190])",
+	"dnschain.go:242":          "цитата цикла v1.19.0-batch (frozen в [1.19.0]; первичная строка dns_state из снимка (leg-5) [dns-dwell-v1190])",
+	"dnshealth.go:181":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; dwell-гейт выхода degraded→healthy (leg-5) [dns-dwell-v1190])",
+	"healthgate.go:191":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: FINALLY-снятие по любому вердикту subscribe apply [recycle-coalesce-v1190])",
+	"healthgate.go:314":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; commit-confirm-revert окно 15с (L7, инвариант 2 8d94ea2a) [feed-convergence-v1190])",
+	"main.go:106":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; --expect-fp reject-до-записи (L7, урок 97c7481b) [feed-convergence-v1190])",
+	"main.go:721":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3b: deploy-команда снимает сразу после PostDeployGate [recycle-coalesce-v1190])",
+	"memguard.go:39":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; seam fake-HeapInuse (4a) [mem-hygiene-v1190])",
+	"memguard.go:58":           "цитата цикла v1.19.0-batch (frozen в [1.19.0]; anti-thrash guard на тике (4a) [mem-hygiene-v1190])",
+	"relay.go:116":             "цитата цикла v1.19.0-batch (frozen в [1.19.0]; Dialer{Timeout,KeepAlive} (п.1) [relay-ka-v1190])",
+	"relay.go:567":             "цитата цикла v1.19.0-batch (frozen в [1.19.0]; pipe: причина по первому copy (п.1) [relay-ka-v1190])",
+	"relay.go:73":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; явный период KA (п.1) [relay-ka-v1190])",
+	"relay.go:81":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; grace после FIN/EOF (п.1) [relay-ka-v1190])",
+	"relay.go:98":              "цитата цикла v1.19.0-batch (frozen в [1.19.0]; тестируемый шов KA (п.1) [relay-ka-v1190])",
+	"subscribe.go:1319":        "цитата цикла v1.19.0-batch (frozen в [1.19.0]; fail-loud переполнения капа (L7, Security п.7) [feed-convergence-v1190])",
+	"subscribe_refresh.go:861": "цитата цикла v1.19.0-batch (frozen в [1.19.0]; divergent: не применяем, backoff пар, старое поколение активно (L7) [feed-convergence-v1190])",
+	"tun_apply.go:414":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: pending-цель, «последняя декларация побеждает» [recycle-coalesce-v1190])",
+	"tun_apply.go:439":         "цитата цикла v1.19.0-batch (frozen в [1.19.0]; 3c: один recycle по тишине, не через deploy.epoch [recycle-coalesce-v1190])",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
