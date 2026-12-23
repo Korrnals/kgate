@@ -93,6 +93,13 @@ func tunTickDriverCfg(t *testing.T, cfgFile string, cfg *model.Config) (*Daemon,
 	}
 	logs := &logcap{}
 	scripts := []string{}
+	// exitNatRules — stateful-фейк nat-цепочки KGEXITNAT (v1.18.10,
+	// exit_nat.go): apply-скрипт запоминает свои -A-вербы, -S-проба отдаёт
+	// их же (сигнатура сходится), remove-скрипт очищает состояние. Без
+	// состояния дефолтная строка «killswitch4-applied» на пробу KGEXITNAT
+	// дала бы ложную сигнатуру и шторм sig2/призрачного снятия в каждом
+	// RU-тесте.
+	var exitNatRules []string
 	d.shRunFn = func(script string) string {
 		scripts = append(scripts, script)
 		if strings.Contains(script, "check -c") {
@@ -103,6 +110,31 @@ func tunTickDriverCfg(t *testing.T, cfgFile string, cfg *model.Config) (*Daemon,
 		}
 		if strings.Contains(script, "-S KILLSWITCH6") {
 			return "-A KILLSWITCH6 -o utkg -j TCPMSS --clamp-mss-to-pmtu"
+		}
+		// ---- KGEXITNAT (no-masquerade исключение, exit_nat.go) ----
+		if strings.Contains(script, "-S "+exitNatChain) {
+			if len(exitNatRules) == 0 {
+				return "ERR(iptables: No chain/target/match by that name)"
+			}
+			return strings.Join(exitNatRules, "\n")
+		}
+		if strings.Contains(script, "-t nat -A "+exitNatChain) {
+			// apply-скрипт: -F сбрасывает, -A-вербы набирают состояние
+			exitNatRules = nil
+			for _, line := range strings.Split(script, "\n") {
+				if i := strings.Index(line, "-A "+exitNatChain+" -s "); i >= 0 {
+					spec := line[i:]
+					if j := strings.Index(spec, " ||"); j >= 0 {
+						spec = spec[:j]
+					}
+					exitNatRules = append(exitNatRules, spec)
+				}
+			}
+			return "exitnat-applied"
+		}
+		if strings.Contains(script, "exitnat-removed") || strings.Contains(script, "-t nat -X "+exitNatChain) {
+			exitNatRules = nil
+			return "exitnat-removed"
 		}
 		return "killswitch4-applied\nkillswitch6-applied"
 	}
