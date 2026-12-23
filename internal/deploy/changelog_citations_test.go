@@ -49,47 +49,20 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
-	// ---- цикл v1.18.10 (ноги L1 dot_direct-фикс, L3 ride-through live,
-	// L2 no-masq-utkg, L4 autogate-wait; каждый пин пересверен на диске
-	// финальной merge-ветки v11810 в порядке L1->L3->L2->L4; переход цикла:
-	// v1.18.9-набор -> historical ниже, дедуп: drift-нота с финальными
-	// номерами строк) ----
-	"configgen.go": {
-		437: "func dnsDetourOf(", // direct-форма без detour-ключа (FATAL-фикс)
-	},
-	"config.go": {
-		146:  `BootAutoup`,                           // default-up ключ *bool (L4 грань 2)
-		1090: "func (u DNSUpstream) IsFallbackLeg()", // маркер ноги: порядок «декларация первична» (L1; строку сдвинула daemon-секция L4 -> 1090)
-	},
-	"configlint.go": {
-		315: "func lintNoDirectDetour(", // fail-loud инвариант FATAL-класса
-	},
-	"ridethrough.go": {
-		148: "func CaptureRideThrough(",           // живой захват окна, чистая модель (internal/policy)
-		102: "func (d *Daemon) rideThroughOpen(",  // daemon-исполнитель окна (internal/daemon)
-		79:  "func (r *Runner) RideThroughOpen()", // deploy CLI-исполнитель окна (internal/deploy)
-	},
-	"exit_nat.go": {
-		157: "func (d *Daemon) applyExitNat(", // no-masq KGEXITNAT (нога L2)
-	},
-	"routes_exit.go": {
-		86: "func resolveExitDeviceHosts(", // единый резолв (нога L2, был :76 в v1.18.9)
-	},
-	"tun_apply.go": {
-		228: "d.applyExitNat(logger, d.exitNatIPs(", // вайринг в тике (нога L2)
-	},
-	"autogate.go": {
-		123: "waitDaemonBoot(daemonUp func() bool) bool", // окно бута API (L4 грань 1)
-		151: "PostDeployGate(daemonUp, waitUp, probe",    // сеам daemonUp (L4 грань 1)
-	},
-	"client.go": {
-		117: "func PingDaemon(c *model.Config) bool", // мягкая проба API (L4 грань 1)
+	// ---- цикл gate-boot-subscribe (фикс гонки health-гейта subscribe-update
+	// 23.12 board 7219a991 + autoup intent re-check + fetch cache-busting;
+	// пины пересверены на диске ветки feat/gate-boot-subscribe, base c754dad;
+	// переход цикла: v1.18.10-набор -> historical ниже) ----
+	"healthgate.go": {
+		65:  "subGateProbeAttempts = 12",                                                                                  // boot-tolerant окно subscribe-гейта
+		139: "func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp, probe func() bool) error", // baseline + сеам daemonUp
+		192: "func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAlive bool) error",              // окно бута + матрица было/стало
 	},
 	"daemon.go": {
-		1567: "func (d *Daemon) bootAutoup(logger func(string))", // intent-драйв (L4 грань 2; строку сдвинул L2 struct-поле +10 -> 1567)
+		1569: "func (d *Daemon) bootAutoup(logger func(string))", // intent re-check после waitPort/между попытками
 	},
-	"ru_failover.go": {
-		452: "func (d *Daemon) ruModeStatusField() string", // effective-словарь (L4 грань 3)
+	"subscribe.go": {
+		1284: `req.Header.Set("Cache-Control", "no-cache")`, // cache-busting против stale-edge конверта
 	},
 }
 
@@ -168,6 +141,26 @@ var changelogHistoricalCites = map[string]string{
 	"dnsfilter.go:76":       "цитата цикла v1.18.9 (frozen в [1.18.9]; пин порта анти-петли, нога е1)",
 	"subscribe.go:88":       "цитата цикла v1.18.9 (frozen в [1.18.9]; managed-тег ru-exit, нога D)",
 	"healthgate.go:43":      "цитата цикла v1.18.9 (frozen в [1.18.9]; gateGreenStreak, нога D)",
+	// ---- цикл v1.18.10: заморожены в [1.18.10], значения пересверены с диском
+	// на ветке feat/gate-boot-subscribe (base c754dad) при переводе в historical
+	// (переход цикла gate-boot-subscribe: [Unreleased] получил цитаты фикса
+	// гонки subscribe-гейта; daemon.go:1567 сдвинул intent re-check bootAutoup
+	// -> 1569, остальные файлы цикла не тронуты — токены живы на диске) ----
+	"configgen.go:437":   "цитата цикла v1.18.10 (frozen в [1.18.10]; dnsDetourOf direct-форма без detour, нога L1)",
+	"config.go:146":      "цитата цикла v1.18.10 (frozen в [1.18.10]; BootAutoup default-up *bool, нога L4)",
+	"config.go:1090":     "цитата цикла v1.18.10 (frozen в [1.18.10]; IsFallbackLeg декларация первична, нога L1)",
+	"configlint.go:315":  "цитата цикла v1.18.10 (frozen в [1.18.10]; lintNoDirectDetour fail-loud, нога L1)",
+	"ridethrough.go:148": "цитата цикла v1.18.10 (frozen в [1.18.10]; CaptureRideThrough чистая модель, нога L3)",
+	"ridethrough.go:102": "цитата цикла v1.18.10 (frozen в [1.18.10]; rideThroughOpen daemon-исполнитель, нога L3)",
+	"ridethrough.go:79":  "цитата цикла v1.18.10 (frozen в [1.18.10]; RideThroughOpen deploy CLI-исполнитель, нога L3)",
+	"exit_nat.go:157":    "цитата цикла v1.18.10 (frozen в [1.18.10]; applyExitNat no-masq KGEXITNAT, нога L2)",
+	"routes_exit.go:86":  "цитата цикла v1.18.10 (frozen в [1.18.10]; resolveExitDeviceHosts единый резолв, нога L2)",
+	"tun_apply.go:228":   "цитата цикла v1.18.10 (frozen в [1.18.10]; applyExitNat вайринг в тике, нога L2)",
+	"autogate.go:123":    "цитата цикла v1.18.10 (frozen в [1.18.10]; waitDaemonBoot окно бута API, нога L4)",
+	"autogate.go:151":    "цитата цикла v1.18.10 (frozen в [1.18.10]; PostDeployGate сеам daemonUp, нога L4)",
+	"client.go:117":      "цитата цикла v1.18.10 (frozen в [1.18.10]; PingDaemon мягкая проба API, нога L4)",
+	"daemon.go:1567":     "цитата цикла v1.18.10 (frozen в [1.18.10]; bootAutoup intent-драйв, нога L4; строку сдвинул intent re-check gate-boot-subscribe -> 1569)",
+	"ru_failover.go:452": "цитата цикла v1.18.10 (frozen в [1.18.10]; ruModeStatusField effective-словарь, нога L4)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {

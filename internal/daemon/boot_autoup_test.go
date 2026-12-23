@@ -157,3 +157,60 @@ func TestBootAutoup_MarksSelfToggle(t *testing.T) {
 		t.Fatal("autoup не пометил self-toggle — adoption собьёт intent на первом тике")
 	}
 }
+
+// P2 follow-up приёмки L4 (чекпойнт 42f51a52): off-клик владельца В ОКНЕ
+// ожидания движка (waitPort до 60с) не затирается writeIntent("up") — autoup
+// обязан перепроверить intent ПОСЛЕ waitPort и отмениться, не трогая Proxy0.
+func TestBootAutoup_IntentFlipDuringWaitPort_Aborts(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool {
+		// владелец щёлкнул off, пока autoup ждал движок
+		if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if got := upVerbs(fake); got != 0 {
+		t.Fatalf("verboв up %d, хочу 0: off-клик в окне ожидания обязан отменить подъём", got)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("intent=down владельца затёрт на up: %q (%v)", b, err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "окне ожидания движка") {
+		t.Fatalf("лог обязан назвать причину отмены (окно ожидания): %v", lines)
+	}
+}
+
+// P2 follow-up 42f51a52: off-клик МЕЖДУ попытками retry (ndmc отказал, пауза,
+// владелец щёлкнул off) — следующая попытка НЕ затирает intent вербом up.
+func TestBootAutoup_IntentFlipDuringRetry_Aborts(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	fake.failOn["interface Proxy0 up"] = true
+	// первый верб up отказывает; в паузе перед 2-й попыткой владелец жмёт off
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 up" && upVerbs(fake) == 0 {
+			if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return fake.run(cmd)
+	}
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if got := upVerbs(fake); got != 1 {
+		t.Fatalf("verboв up %d, хочу ровно 1: retry после off-клика обязан прерваться", got)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("intent=down владельца затёрт: %q (%v)", b, err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "между попытками") {
+		t.Fatalf("лог обязан назвать причину прерывания (между попытками): %v", lines)
+	}
+}

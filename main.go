@@ -918,11 +918,15 @@ Read-only диагностика: показывает, что реально в
 		fmt.Printf("узлов: %d — применяю на роутер…\n", len(nodes))
 		// push FIRST (wave-1 MAJOR-4) + post-swap health-gate (тикет d28ee5d2,
 		// приёмка 19.12): своп+рестарт «готово» при мёртвом туннеле = strict
-		// kill-switch закрыл LAN до ручного вмешательства. Гейт: подтверждение
-		// подъёма (mTLS, ≤90s) → egress-проба через роутерный socks (2 зелёных
-		// подряд) → мертво = автоматический откат на config.json.bak + рестарт,
-		// состояние подписки НЕ пишется, ошибка наружу. Прод-замыкания здесь:
-		// client импортирует deploy (doctor) — прод-ветки не могут жить в deploy.
+		// kill-switch закрыл LAN до ручного вмешательства. Гейт: окно бута
+		// демона (PingDaemon, L4-паттерн — гонка 23.12 board 7219a991) →
+		// подтверждение подъёма (mTLS, ≤90s) → boot-tolerant egress-окно через
+		// роутерный socks (2 зелёных подряд) → мертво при зелёной базе =
+		// автоматический откат на config.json.bak + рестарт; красная база
+		// (ротация) = новый конфиг оставлен; состояние подписки НЕ пишется,
+		// ошибка наружу. Прод-замыкания здесь: client импортирует deploy
+		// (doctor) — прод-ветки не могут жить в deploy.
+		daemonUp := func() bool { return client.PingDaemon(c) }
 		waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
 		probe := func() bool {
 			ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
@@ -933,13 +937,14 @@ Read-only диагностика: показывает, что реально в
 			fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
 			return true
 		}
-		if err := r.ApplyConfigWithGate(merged, routerState, waitUp, probe); err != nil {
+		if err := r.ApplyConfigWithGate(merged, routerState, daemonUp, waitUp, probe); err != nil {
 			var gf *deploy.GateFailure
 			if errors.As(err, &gf) {
 				if gf.ConfigKept {
 					// Порядок снятия apply-копии (тикет f1e759e8, самострел
 					// деплоя v1.18.6 22.12): конфиг ОСТАЛСЯ на роутере (откат
-					// невозможен/не подтверждён — healthgate.go), а копия на
+					// невозможен/не подтверждён, ИЛИ red→red keep кейса ротации
+					// — healthgate.go), а копия на
 					// ноутбуке отстала бы от живого → следующий deploy упирается
 					// в свой же гейт «расхождение версий». Копия синхронизируется
 					// с применённым merged: деплой-гейт сравнивает live с копией

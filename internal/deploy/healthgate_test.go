@@ -1,26 +1,38 @@
 package deploy
 
 // healthgate_test — post-swap health-gate CLI apply (тикет d28ee5d2): после
-// swap+рестарта PushConfig — подтверждение подъёма + egress-проба через
-// роутерный socks; мертво = автоматический откат (config.json.bak + рестарт),
-// состояние подписки НЕ пишется (push-first), *GateFailure наружу.
-// Сеамы waitUp/probe — параметры (client импортирует deploy — прод-замыкания
-// живут в main), тесты подают моки; rollback-скрипты пиннуты байт-в-байт.
-// Выломы проверены отдельно (мутации → красный → restore).
+// swap+рестарта PushConfig — окно бута демона + подтверждение подъёма +
+// boot-tolerant egress-окно через роутерный socks; мертво при ЗЕЛЁНОЙ базе =
+// автоматический откат (config.json.bak + рестарт), при КРАСНОЙ базе (кейс
+// ротации) = новый конфиг оставлен; состояние подписки НЕ пишется (push-first),
+// *GateFailure наружу. Сеамы daemonUp/waitUp/probe — параметры (client
+// импортирует deploy — прод-замыкания живут в main), тесты подают моки;
+// rollback-скрипты пиннуты байт-в-байт. Выломы проверены отдельно (мутации →
+// красный → restore).
+//
+// Контракт окна обновлён под фикс гонки 23.12 (board 7219a991): пробы стартуют
+// ПОСЛЕ окна бута (waitDaemonBoot), окно boot-tolerant (subGateProbeAttempts),
+// pre-swap baseline-проба различает регрессию (green→red откат) и ротацию
+// (red→red keep). Пины количества проб/рестартов ниже отражают НОВЫЙ контракт.
 
 import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"kgate/internal/model"
 )
 
-func withZeroProbePause(t *testing.T) {
+// withZeroGatePauses — нулевые паузы проб и окна бута + мгновенный дедлайн
+// бута (паттерн gateTestRunner autogate_test.go): тесты не спят.
+func withZeroGatePauses(t *testing.T) {
 	t.Helper()
-	old := gateProbePause
-	gateProbePause = 0
-	t.Cleanup(func() { gateProbePause = old })
+	oldProbe, oldPause, oldDeadline := gateProbePause, gateBootPause, gateBootDeadline
+	gateProbePause, gateBootPause, gateBootDeadline = 0, 0, 10*time.Millisecond
+	t.Cleanup(func() {
+		gateProbePause, gateBootPause, gateBootDeadline = oldProbe, oldPause, oldDeadline
+	})
 }
 
 // countingProbe — проба с журналом и скриптом зелёный/красный.
@@ -90,22 +102,24 @@ func assertEpochBeforeRestart(t *testing.T, tr *fakeTransport) {
 	}
 }
 
-// ГЛАВНЫЙ ПИН alive: 2 зелёных подряд → гейт пройден, состояние подписки
-// ЗАПИСАНО (push-first: только после подтверждённого здоровья), отката нет.
+// ГЛАВНЫЙ ПИН alive: baseline (1) + 2 зелёных подряд → гейт пройден, состояние
+// подписки ЗАПИСАНО (push-first: только после подтверждённого здоровья),
+// отката нет.
 func TestApplyConfigWithGate_HealthOKWritesState(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
 	probes := 0
 	waitUps := 0
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
+		func() bool { return true },
 		func() bool { waitUps++; return true },
 		func() bool { probes++; return true })
 	if err != nil {
 		t.Fatalf("живой гейт обязан пройти: %v", err)
 	}
-	if probes != 2 {
-		t.Fatalf("для streak=2 нужно ровно 2 пробы, было %d", probes)
+	if probes != 3 {
+		t.Fatalf("baseline (1) + streak=2 = ровно 3 пробы, было %d", probes)
 	}
 	if waitUps != 1 {
 		t.Fatalf("ожидание подъёма один раз: %d", waitUps)
@@ -121,10 +135,11 @@ func TestApplyConfigWithGate_HealthOKWritesState(t *testing.T) {
 	}
 }
 
-// ГЛАВНЫЙ ПИН dead: пробы красные весь двор → откат (возврат бэкапа +
-// рестарт) байт-в-байт, состояние НЕ записано, *GateFailure наружу.
+// ГЛАВНЫЙ ПИН dead (РЕГРЕССИЯ green→red): baseline зелёный, post-swap красные
+// весь двор → откат (возврат бэкапа + рестарт) байт-в-байт, состояние НЕ
+// записано, *GateFailure наружу.
 func TestApplyConfigWithGate_DeadRollsBackStateNotWritten(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "config.json.bak") {
 			return "restored\n", nil
@@ -133,12 +148,21 @@ func TestApplyConfigWithGate_DeadRollsBackStateNotWritten(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	probes := 0
+	base := countingProbe([]bool{true, false}) // baseline зелёный, post-swap весь двор красный
+	probe := func() bool { probes++; return base() }
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{"url":"https://sub.example.net/sub/x"}`),
 		func() bool { return true },
-		func() bool { probes++; return false })
+		func() bool { return true },
+		probe)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("мёртвый гейт обязан вернуть *GateFailure: %v (%T)", err, err)
+	}
+	if gf.ConfigKept {
+		t.Fatal("green→red регрессия обязана ОТКАТИТЬ (ConfigKept=false), не оставить")
+	}
+	if probes != 1+subGateProbeAttempts {
+		t.Fatalf("проб %d, хочу baseline (1) + всё окно %d", probes, subGateProbeAttempts)
 	}
 	if !strings.Contains(err.Error(), "прежний конфиг восстановлен") {
 		t.Fatalf("текст ошибки обязан называть факт отката: %v", err)
@@ -159,14 +183,14 @@ func TestApplyConfigWithGate_DeadRollsBackStateNotWritten(t *testing.T) {
 	if ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
 		t.Fatalf("rollback НЕ должен писать состояние подписки (push-first): %v", tr.scripts)
 	}
-	if probes != gateProbeAttempts {
-		t.Fatalf("проб %d, хочу всё окно %d", probes, gateProbeAttempts)
-	}
 }
 
 // Отказ PushConfig (check на роутере) = роутер не тронут: гейт не стартует,
 // состояние не пишется, ошибка БЕЗ GateFailure (CLI рендерит другой текст).
+// baseline-проба — read-only egress ДО свопа, она исполняется и при отказе
+// check (1 проба); собственно гейт (окно бута/waitUp/post-swap пробы) — нет.
 func TestApplyConfigWithGate_PushConfigFailNoGateNoState(t *testing.T) {
+	withZeroGatePauses(t)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "sing-box check") {
 			return "ERR(invalid)", errors.New("check failed")
@@ -177,6 +201,7 @@ func TestApplyConfigWithGate_PushConfigFailNoGateNoState(t *testing.T) {
 	probes := 0
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
 		func() bool { return true },
+		func() bool { return true },
 		func() bool { probes++; return true })
 	if err == nil {
 		t.Fatal("провал check обязан вернуть ошибку")
@@ -185,8 +210,8 @@ func TestApplyConfigWithGate_PushConfigFailNoGateNoState(t *testing.T) {
 	if errors.As(err, &gf) {
 		t.Fatalf("отказ PushConfig не является GateFailure (роутер не тронут): %v", err)
 	}
-	if probes != 0 {
-		t.Fatalf("гейт не должен стартовать при провале PushConfig: проб %d", probes)
+	if probes != 1 {
+		t.Fatalf("только baseline-проба до свопа, гейт не стартует: проб %d", probes)
 	}
 	if ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
 		t.Fatalf("состояние при провале PushConfig не пишется: %v", tr.scripts)
@@ -195,8 +220,9 @@ func TestApplyConfigWithGate_PushConfigFailNoGateNoState(t *testing.T) {
 
 // Бэкапа нет (первый конфиг на чистом роутере) = откат невозможен: fail-loud,
 // БЕЗ рестарта (слепой рестарт под видом отката оставил бы битый конфиг).
+// Сценарий регрессии: baseline зелёный.
 func TestApplyConfigWithGate_NoBackupCannotRollback(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "config.json.bak") {
 			return "NO-BACKUP\n", nil
@@ -205,7 +231,8 @@ func TestApplyConfigWithGate_NoBackupCannotRollback(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
-		func() bool { return true }, func() bool { return false })
+		func() bool { return true },
+		func() bool { return true }, countingProbe([]bool{true, false}))
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("невозможный откат — тоже провал гейта (*GateFailure): %v (%T)", err, err)
@@ -225,9 +252,9 @@ func TestApplyConfigWithGate_NoBackupCannotRollback(t *testing.T) {
 }
 
 // Пустой вывод возврата (Entware-квирк транспорта) — НЕ успех: fail-loud
-// «ОТКАТ НЕ УДАЛСЯ», рестарт не исполняется.
+// «ОТКАТ НЕ УДАЛСЯ», рестарт не исполняется. Сценарий регрессии.
 func TestApplyConfigWithGate_RestoreNotConfirmedNoRestart(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "config.json.bak") {
 			return "", nil // пустой вывод = неубедительная проба
@@ -236,7 +263,8 @@ func TestApplyConfigWithGate_RestoreNotConfirmedNoRestart(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
-		func() bool { return true }, func() bool { return false })
+		func() bool { return true },
+		func() bool { return true }, countingProbe([]bool{true, false}))
 	if err == nil || !strings.Contains(err.Error(), "ОТКАТ НЕ УДАЛСЯ") {
 		t.Fatalf("пустой вывод возврата обязан быть fail-loud: %v", err)
 	}
@@ -250,10 +278,9 @@ func TestApplyConfigWithGate_RestoreNotConfirmedNoRestart(t *testing.T) {
 
 // 4-й путь rollback (P2 ре-ревью): бэкап возвращён, но рестарт-цепочка
 // провалилась — конфиг на диске ПРАВЫЙ, движок может не подняться на нём;
-// fail-loud с remedy (супервизор поднимет движок, но туннель при принятом
-// intent=down сам не встанет — рецепт оператору обязателен).
+// fail-loud с remedy. Сценарий регрессии.
 func TestApplyConfigWithGate_RestartNotConfirmedStillFails(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	chainRuns := 0
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "config.json.bak") {
@@ -269,7 +296,8 @@ func TestApplyConfigWithGate_RestartNotConfirmedStillFails(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
-		func() bool { return true }, func() bool { return false })
+		func() bool { return true },
+		func() bool { return true }, countingProbe([]bool{true, false}))
 	if err == nil || !strings.Contains(err.Error(), "рестарт НЕ подтверждён") {
 		t.Fatalf("неподтверждённый рестарт отката обязан быть fail-loud: %v", err)
 	}
@@ -285,7 +313,7 @@ func TestApplyConfigWithGate_RestartNotConfirmedStillFails(t *testing.T) {
 }
 
 // dry-run: ничего не применялось — гейт не стартует (90s ожидания впустую),
-// состояние не передаётся (dry-печатание без ssh), ошибки нет.
+// baseline-проба тоже не исполняется, состояние не передаётся, ошибки нет.
 func TestApplyConfigWithGate_DrySkipsGate(t *testing.T) {
 	tr := &fakeTransport{}
 	c := &model.Config{}
@@ -294,7 +322,7 @@ func TestApplyConfigWithGate_DrySkipsGate(t *testing.T) {
 	r.ssh = tr
 	calls := 0
 	probe := func() bool { calls++; return true }
-	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`), func() bool { return true }, probe); err != nil {
+	if err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`), func() bool { return true }, func() bool { return true }, probe); err != nil {
 		t.Fatalf("dry-run обязан пройти без гейта: %v", err)
 	}
 	if calls != 0 {
@@ -308,11 +336,11 @@ func TestApplyConfigWithGate_DrySkipsGate(t *testing.T) {
 // Недоступный API — НЕ вердикт: waitUp=false при зелёном egress гейт ПАССАЕТ
 // (ложный откат работающего конфига недопустим).
 func TestPostSwapHealthGate_WaitUpFalseEgressAliveNoRollback(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
 	probes := 0
-	err := r.PostSwapHealthGate(func() bool { return false }, func() bool { probes++; return true })
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return false }, func() bool { probes++; return true }, true)
 	if err != nil {
 		t.Fatalf("API-blind не должен валить живой конфиг: %v", err)
 	}
@@ -325,10 +353,10 @@ func TestPostSwapHealthGate_WaitUpFalseEgressAliveNoRollback(t *testing.T) {
 }
 
 // Стрик сбрасывается красной (зеркало гейта демона): зелёный, красный,
-// зелёный, красный — 2 подряд НИКОГДА не набираются → откат, все 4 попытки
-// израсходованы (финальные зелёные через красную не спасают).
+// зелёный, красный — 2 подряд НИКОГДА не набираются → откат (регрессия,
+// baseline зелёный), всё boot-tolerant окно израсходовано.
 func TestPostSwapHealthGate_StreakResetsOnRed(t *testing.T) {
-	withZeroProbePause(t)
+	withZeroGatePauses(t)
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "config.json.bak") {
 			return "restored\n", nil
@@ -337,7 +365,7 @@ func TestPostSwapHealthGate_StreakResetsOnRed(t *testing.T) {
 	}}
 	r := ndmTestRunner(t, tr)
 	probe := countingProbe([]bool{true, false, true, false})
-	err := r.PostSwapHealthGate(func() bool { return true }, probe)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, probe, true)
 	var gf *GateFailure
 	if !errors.As(err, &gf) {
 		t.Fatalf("стрік с разрывом обязан привести к откату: %v", err)
@@ -351,14 +379,141 @@ func TestPostSwapHealthGate_StreakResetsOnRed(t *testing.T) {
 func TestApplyConfigWithGate_NilSeamsRefused(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
-	err := r.ApplyConfigWithGate([]byte(`{}`), []byte(`{}`), nil, func() bool { return true })
-	if err == nil || !strings.Contains(err.Error(), "сеамы waitUp/probe не поданы") {
+	err := r.ApplyConfigWithGate([]byte(`{}`), []byte(`{}`), nil, func() bool { return true }, func() bool { return true })
+	if err == nil || !strings.Contains(err.Error(), "сеамы daemonUp/waitUp/probe не поданы") {
 		t.Fatalf("nil-сеам обязан отказывать до PushConfig: %v", err)
 	}
 	if len(tr.scripts) != 0 {
 		t.Fatalf("при отказе сеамов ssh не исполняется: %v", tr.scripts)
 	}
-	if err := r.PostSwapHealthGate(nil, nil); err == nil {
+	if err := r.PostSwapHealthGate(nil, nil, nil, false); err == nil {
 		t.Fatal("PostSwapHealthGate с nil-сеамами обязан отказывать")
+	}
+}
+
+// ---- фикс гонки 23.12 (board 7219a991) ----
+
+// Окно бута ПРЕДШЕСТВУЕТ консультации waitUp и пробам: API оживает с 3-й
+// пробы (бэкофф), waitUp вызывается ТОЛЬКО после этого; поздние зелёные
+// (после красных проб прогрева) проходят — boot-tolerant окно покрывает бут.
+func TestPostSwapHealthGate_BootWaitBeforeConsultAndLateGreens(t *testing.T) {
+	withZeroGatePauses(t)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	daemonCalls := 0
+	daemonUp := func() bool {
+		daemonCalls++
+		return daemonCalls >= 3 // API оживает с 3-й пробы
+	}
+	waitUp := func() bool {
+		if daemonCalls < 3 {
+			t.Fatal("waitUp вызван ДО окна бута — консультация обязана ждать API")
+		}
+		return true
+	}
+	// 6 красных проб прогрева, затем 2 зелёных — гейт проходит на 8-й
+	probe := countingProbe([]bool{false, false, false, false, false, false, true, true})
+	probes := 0
+	err := r.PostSwapHealthGate(daemonUp, waitUp, func() bool { probes++; return probe() }, true)
+	if err != nil {
+		t.Fatalf("поздние зелёные после прогрева обязаны пройти (boot-tolerant): %v", err)
+	}
+	if daemonCalls < 3 {
+		t.Fatalf("окно бута обязано retry до ожил API: %d", daemonCalls)
+	}
+	if probes != 8 {
+		t.Fatalf("проб %d, хочу 8 (6 красных прогрева + 2 зелёных)", probes)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("откат при прошедшем гейте недопустим: %v", tr.scripts)
+	}
+}
+
+// Окно бута истекло (API так и не ожил) — НЕ вердикт: egress-пробы решают,
+// живой конфиг не откатывается (контракт API-blind сохранён).
+func TestPostSwapHealthGate_BootWindowExhaustedEgressDecides(t *testing.T) {
+	withZeroGatePauses(t)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	err := r.PostSwapHealthGate(func() bool { return false }, func() bool { return false }, countingProbe([]bool{true, true}), true)
+	if err != nil {
+		t.Fatalf("истёкшее окно бута не должно валить живой egress: %v", err)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("откат при живом egress недопустим: %v", tr.scripts)
+	}
+}
+
+// Boot-tolerant окно покрывает ДЛИННЫЙ бут: 10 красных, затем 2 зелёных —
+// проход на границе окна (subGateProbeAttempts). Прежнее окно 4 попыток
+// откатило бы рабочий конфиг на 4-й красной (ложный FAIL 23.12).
+func TestPostSwapHealthGate_LongBootWithinWindow(t *testing.T) {
+	withZeroGatePauses(t)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	script := make([]bool, subGateProbeAttempts)
+	for i := range script {
+		script[i] = i >= subGateProbeAttempts-2 // последние 2 — зелёные
+	}
+	probes := 0
+	base := countingProbe(script)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true },
+		func() bool { probes++; return base() }, true)
+	if err != nil {
+		t.Fatalf("длинный бут в пределах окна обязан пройти: %v", err)
+	}
+	if probes != subGateProbeAttempts {
+		t.Fatalf("проб %d, хочу всё окно %d", probes, subGateProbeAttempts)
+	}
+}
+
+// red→red (кейс ротации, протокол 8d94ea2a): baseline красный + post-swap
+// красный = регрессии НЕТ → новый конфиг ОСТАВЛЕН (ConfigKept=true), отката
+// и рестарта отката НЕТ, состояние не пишется, громкий текст.
+func TestApplyConfigWithGate_RedRedKeepsNoRollback(t *testing.T) {
+	withZeroGatePauses(t)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, "config.json.bak") {
+			return "restored\n", nil // не должен быть востребован
+		}
+		return "", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`),
+		func() bool { return true },
+		func() bool { return true }, countingProbe([]bool{false}))
+	var gf *GateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("red→red — провал гейта (*GateFailure): %v (%T)", err, err)
+	}
+	if !gf.ConfigKept {
+		t.Fatal("red→red обязан ОСТАВИТЬ новый конфиг (ConfigKept=true): откат вернул бы причину ротации")
+	}
+	if !strings.Contains(err.Error(), "регрессии нет") || !strings.Contains(err.Error(), "ОСТАВЛЕН") {
+		t.Fatalf("текст обязан называть keep-вердикт ротации: %v", err)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("red→red не должен откатывать: %v", tr.scripts)
+	}
+	if got := countScripts(tr, wantRestartChain); got != 1 {
+		t.Fatalf("рестартов %d (только PushConfig), откат-рестарта быть не должно: %v", got, tr.scripts)
+	}
+	if ranScriptContaining(tr, `cat > /opt/etc/kgate/subscribe-state.json.new`) {
+		t.Fatalf("состояние при непройденном гейте не пишется (push-first): %v", tr.scripts)
+	}
+}
+
+// red→red на уровне PostSwapHealthGate (preAlive=false): keep без отката.
+func TestPostSwapHealthGate_RedRedKeeps(t *testing.T) {
+	withZeroGatePauses(t)
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	err := r.PostSwapHealthGate(func() bool { return true }, func() bool { return true }, countingProbe([]bool{false}), false)
+	var gf *GateFailure
+	if !errors.As(err, &gf) || !gf.ConfigKept {
+		t.Fatalf("preAlive=false + красный post-swap = keep: %v (%T)", err, err)
+	}
+	if countScripts(tr, "config.json.rollback") != 0 {
+		t.Fatalf("keep не откатывает: %v", tr.scripts)
 	}
 }

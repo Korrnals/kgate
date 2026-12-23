@@ -1552,7 +1552,9 @@ var bootAutoupRetryPause = 10 * time.Second
 //     (:1080, окно 60с) и поднимаем Proxy0 дисциплиной toggleHandler
 //     (нога B): intent=up ДО верба (wave-2 F4: незаписанный intent гонит
 //     adoption), markSelfToggle ПОСЛЕ, ndmc-отказ громкий, bounded-retry
-//     рестарт-цикла (bootAutoupAttempts);
+//     рестарт-цикла (bootAutoupAttempts); intent re-check ПОСЛЕ waitPort и
+//     МЕЖДУ попытками (P2 follow-up 42f51a52: off-клик владельца в окне
+//     ожидания/ретрая не затирается вербом up);
 //   - Proxy0 уже up → верба нет (лишняя ndm-запись/моментум ни к чему);
 //   - daemon.boot_autoup — СМЕНА ДЕФОЛТА (model *bool, fillDefaults: недекларированный
 //     = true): поле ×2 молчало именно потому, что zero-value false глушил подъём.
@@ -1588,6 +1590,13 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	if d.stopping.Load() {
 		return // сигнал получен, пока ждали движок — мутаций нет (Code-F3)
 	}
+	// Re-check intent ПОСЛЕ окна ожидания движка (P2 follow-up приёмки L4,
+	// чекпойнт 42f51a52): off-клик владельца в 60с окне waitPort иначе
+	// затирался бы writeIntent("up") ниже — тумблер обязан уважаться.
+	if d.intentDown() {
+		logger("autoup: пропущен — intent=down принят в окне ожидания движка (off-клик владельца уважается)")
+		return
+	}
 	if strings.Contains(d.proxyState(), "state: up") {
 		logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 		return
@@ -1609,6 +1618,12 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		if attempt < bootAutoupAttempts {
 			time.Sleep(bootAutoupRetryPause)
 			if d.stopping.Load() {
+				return
+			}
+			// Re-check intent между попытками (P2 follow-up 42f51a52):
+			// off-клик в retry-окне не затирается следующим вербом up.
+			if d.intentDown() {
+				logger("autoup: подъём прерван — intent=down принят между попытками (off-клик владельца уважается)")
 				return
 			}
 		}
