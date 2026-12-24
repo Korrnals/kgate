@@ -266,6 +266,17 @@ type Daemon struct {
 	// было. Пишет HTTP-горутина toggleHandler, читает status() — atomic
 	// (паттерн routeGuard).
 	lastOscVerdict atomic.Value // string
+	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
+	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
+	// сериализуются им; вторая мутация при открытом круге (или при
+	// deploy-окне deployInFlight) отказывается ДО любых вербов. Под этим же
+	// mutex'ом выполняются baseline-писатели read-modify-write
+	// (policy_persist.go recordPolicyBinding) — конкуренция двух записей
+	// baseline физически исключена. circleStamp — содержимое штампа
+	// deploy.epoch, записанного ЭТИМ кругом (снятие — только своё: чужой
+	// штамп deploy-CLI не затирается).
+	circleMu    sync.Mutex
+	circleStamp string
 	// sbDestIP — capability-кэш зонда sbcaps.go: ядро sing-box знает
 	// route-rule поле dest_ip (P1 24.12: 1.14.10 не знает — легаси-рендер).
 	// atomic.Value(bool), пишется один раз при первом зонде.
@@ -1630,8 +1641,7 @@ func (d *Daemon) autoupStatusField() string {
 // (поле 2026-11-11: туннель завис вниз после деплоя, autoup пропустил
 // подъём по принятому intent=down).
 func (d *Daemon) deployInFlight() bool {
-	path := filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(d.deployEpochPath())
 	if err != nil {
 		return false
 	}
@@ -1640,6 +1650,49 @@ func (d *Daemon) deployInFlight() bool {
 		return false
 	}
 	return time.Since(time.Unix(epoch, 0)) < deployInFlightWindow
+}
+
+// deployEpochPath — путь штампа deploy.epoch (рядом с intent-файлом; тот же
+// файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
+func (d *Daemon) deployEpochPath() string {
+	return filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
+}
+
+// beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
+// Отказ (false): deploy-окно открыто (CLI-деплой на роутере — вслепую не
+// мутацируем) ИЛИ другой круг уже идёт (TryLock — вторая мутация отказом,
+// не очередью). На успех: штамп deploy.epoch на СВОЁ время — супервизор/
+// adoption молчат в круге (та же механика деплоя), снимается endMutationCircle.
+func (d *Daemon) beginMutationCircle() bool {
+	if d.deployInFlight() {
+		return false
+	}
+	if !d.circleMu.TryLock() {
+		return false
+	}
+	stamp := fmt.Sprint(time.Now().Unix())
+	if err := os.WriteFile(d.deployEpochPath(), []byte(stamp), 0644); err != nil {
+		// штамп не записан — супервизор не уведомлён о круге; круг всё равно
+		// идёт под mutex'ом (вторая мутация отказом), запись intent/верб
+		// продолжается: окно короче deployInFlightWindow, риск гонки
+		// adoption-тика минимален, а отказывать мутацию из-за fs-ошибки
+		// маркера — ломать оператора об наблюдаемость.
+		fmt.Printf("kgate: штамп %s не записан (%v) — супервизор НЕ уведомлён о круге мутации\n", d.deployEpochPath(), err)
+	}
+	d.circleStamp = stamp
+	return true
+}
+
+// endMutationCircle — выход из круга: штамп снимается ТОЛЬКО свой
+// (чужой штамп deploy-CLI переживает конец круга), mutex отпускается.
+func (d *Daemon) endMutationCircle() {
+	if b, err := os.ReadFile(d.deployEpochPath()); err == nil && string(b) == d.circleStamp {
+		if err := os.Remove(d.deployEpochPath()); err != nil && !os.IsNotExist(err) {
+			fmt.Printf("kgate: штамп %s не снят (%v) — TTL ≤%v подстрахуют\n", d.deployEpochPath(), err, deployInFlightWindow)
+		}
+	}
+	d.circleStamp = ""
+	d.circleMu.Unlock()
 }
 
 func (d *Daemon) selfToggleFresh() bool {
@@ -2907,6 +2960,16 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		}
 		verb := map[string]string{"on": "up", "off": "down"}[in.State]
 		oscLog := func(s string) { fmt.Println("kgate: " + s) }
+		// GUARD (каскад-ревью, спека §4): вторая мутация при открытом круге
+		// (deploy-окно / другой toggle/ policy set) = отказ ДО мутаций —
+		// ноль вербов, ноль записей intent/osc-state.
+		if !d.beginMutationCircle() {
+			logger := oscLog
+			logger("toggle: ОТКАЗАН — открыт другой круг мутации (deploy-окно или предыдущий круг не завершён)")
+			http.Error(w, "toggle отложен: открыт другой круг мутации (deploy на роутере или предыдущий toggle/policy set ещё идёт) — вторая мутация при открытом окне запрещена (§4); повтори после завершения", http.StatusConflict)
+			return
+		}
+		defer d.endMutationCircle()
 		// OSC PRE (OSC-1): HS + ndm-предполёт ДО любой записи окна (intent —
 		// тоже запись). Отказ = «toggle отложен», ноль мутаций.
 		pre, preEgress, perr := d.togglePreflight(oscLog)

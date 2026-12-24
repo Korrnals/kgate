@@ -444,6 +444,17 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 				writeErr(w, policyUserErr{msg: "метод " + r.Method + " запрещён: endpoint мутирует — используй POST"}, http.StatusMethodNotAllowed)
 				return
 			}
+			// GUARD (каскад-ревью, спека §4): мутация при открытом круге
+			// (deploy-окно / toggle / другой set) = отказ ДО вербов — ноль
+			// ndmc-вызовов, ноль записей baseline/декларации. Baseline-писатели
+			// (recordPolicyBinding, read-modify-write) исполняются внутри круга
+			// — сериализованы тем же circleMu.
+			if !d.beginMutationCircle() {
+				logger("policy: ОТКАЗАН " + r.URL.Path + " — открыт другой круг мутации (deploy-окно или предыдущий круг не завершён)")
+				http.Error(w, "policy set отложен: открыт другой круг мутации (deploy на роутере или toggle/policy set ещё идёт) — вторая мутация при открытом окне запрещена (§4); повтори после завершения", http.StatusConflict)
+				return
+			}
+			defer d.endMutationCircle()
 			out, err := wrap(r)
 			if err != nil {
 				code := http.StatusInternalServerError
