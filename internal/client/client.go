@@ -376,8 +376,9 @@ func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 var ToggleOscWait = 4 * time.Minute
 
 // toggleReply — ответ /api/v1/toggle с OSC-полями (фаза-1 К2): osc — вердикт
-// («green» | «rolled_back» | «rollback_failed»), osc_report — рендер конверта
-// §1.3 (печатается в stdout как есть; rc = ExitCode конверта). Демон старой
+// («green» | «rolled_back» | «rollback_failed» | «kept»; словарь
+// osc.Verdict, К5-hardening п.5), osc_report — рендер конверта §1.3
+// (печатается в stdout как есть; rc = ExitCode конверта). Демон старой
 // версии полей не несёт — оба optional.
 type toggleReply struct {
 	Ndmc      string `json:"ndmc"`
@@ -386,11 +387,24 @@ type toggleReply struct {
 	OscReport string `json:"osc_report"`
 }
 
+// toggleWaitMessage — совет оператору при исчерпании окна круга toggle
+// (К5-hardening п.12, quality F9/design F9): ДВЕ ветки. Отказ транспорта
+// («connection refused» — демон мёртв/не слушает) ≠ таймаут окна круга
+// (демон жив, круг мог продолжаться — поле osc статуса покажет «running»
+// + osc_taken_at из п.4, вердикт доедет по завершении круга).
+func toggleWaitMessage(err error) string {
+	if err != nil && strings.Contains(err.Error(), "connection refused") {
+		return fmt.Sprintf("демон недоступен (%v) — жив ли S99kgate? проверь: kgate status; рестарт: /opt/etc/init.d/S99kgate start", err)
+	}
+	return fmt.Sprintf("вердикт: см. kgate status поле osc — osc=\"running\" + osc_taken_at значит круг ещё идёт (до ~12 мин), вердикт появится по завершении (ожидание круга не уложилось: %v)", err)
+}
+
 // Toggle выполняет полный круг toggle: печатает ndmc/proxy0 как прежде,
 // затем конверт OSC (зелёный = ровно одна строка «✓ PV», не-зелёный = блок
-// ROLLED BACK / ROLLBACK FAILED) и возвращает rc (OSC-4: rc≠0 у любого
-// не-зелёного). Таймаут ожидания: вердикт неизвестен ≠ успех — rc≠0 + строка
-// «вердикт: см. kgate status поле osc» (вердикт доезжает в статус асинхронно).
+// ROLLED BACK / ROLLBACK FAILED / KEPT) и возвращает rc (OSC-4: rc≠0 у любого
+// не-зелёного). Таймаут ожидания: вердикт неизвестен ≠ успех — rc≠0 и
+// человеческий совет toggleWaitMessage (К5-hardening п.12: отказ транспорта
+// и таймаут окна круга — разные советы).
 func Toggle(c *model.Config, state string) int {
 	b, code, err := apiRaw(c, "POST", "/api/v1/toggle",
 		strings.NewReader(`{"state":"`+state+`"}`), ToggleOscWait)
@@ -398,7 +412,7 @@ func Toggle(c *model.Config, state string) int {
 		// окно круга исчерпано (или демон недоступен): круг мог продолжаться —
 		// вердикт смотрят в статусе, rc≠0 (непроверенный исход ≠ успех, OSC-4)
 		fmt.Println("=== toggle", state, "===")
-		fmt.Printf("вердикт: см. kgate status поле osc (ожидание круга не уложилось: %v)\n", err)
+		fmt.Println(toggleWaitMessage(err))
 		return 1
 	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
