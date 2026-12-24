@@ -483,7 +483,9 @@ func lintCoverPrivateThrows(pools []string, skel, out map[string]any, rep *LintR
 			if a, _ := m["action"].(string); a != "reject" {
 				continue
 			}
-			dst, _ := m["dest_ip"].([]any)
+			// K6 24.12: throw-форма генератора несёт назначение в ip_cidr
+			// (dest_ip не существует upstream — шапка sbcaps.go)
+			dst, _ := m["ip_cidr"].([]any)
 			for _, d := range dst {
 				if s, _ := d.(string); s == key {
 					found = i

@@ -168,11 +168,10 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// громкая строка в summary), пулы из tun.private_throws режут catch-all
 	// ip_is_private→direct строго перед ним.
 	guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}
-	// P1 (поле 24.12, sbcaps.go): ядро без dest_ip — легаси-рендер
-	// «нулевой guard» (ADR-0002 п.17 golden); capability один зонд на процесс.
-	if !d.destIPRules(logger) {
-		guard.NoDestIP = true
-	}
+	// K6 24.12: guard рендерится ВСЕГДА (ip_cidr-форма, field-verified на
+	// 1.14.10/1.14.11/1.15.0-beta.6; dest_ip не существует upstream) —
+	// верси-гейт P1/sbcaps (destIPRules + NoDestIP) снят с пути рендера;
+	// сам зонд жив как инфраструктура (sbcaps.go, потребителей нет).
 	gen, gerr := buildTunSingBoxConfigGuarded(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost, guard)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная

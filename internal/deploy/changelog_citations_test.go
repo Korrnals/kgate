@@ -76,6 +76,14 @@ var changelogCitePin = map[string]map[int]string{
 	// ноги K4 — расширенная чистка rebuildRouteRules + driftStripLine +8
 	// caller-блока); configgen.go:203 ушёл в historical (цитата [1.19.1]
 	// заморожена на старом номере) ----
+	// ---- переход K4 -> K6 guard-ip_cidr (срез K6 поезда v1.19.2, пробы
+	// 24.12: dest_ip не существует upstream на трёх ядрах): guard-эмиссия
+	// переведена на ip_cidr, верси-гейт P1 с пути рендера снят — снесены
+	// NoDestIP-ветка buildTunSingBoxConfigGuarded (-10 выше зоны guard) и
+	// поле NoDestIP tunGuardInput (-6); буллет К6 в [Unreleased] БЕЗ
+	// цитат .go:N (без новых активных пинов), активный tun_apply.go:170 не
+	// сдвинут (снос ниже него); historical-ноты 4 configgen-цитат +
+	// tun_apply.go:185 получили K6-хвосты (номера информационные) ----
 	"config.go": {
 		341: "PrivateThrows []string `yaml:\"private_throws,omitempty\"`", // tun.private_throws — декларация throw-пулов [route-loop-v119x]
 		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
@@ -118,12 +126,12 @@ var changelogHistoricalCites = map[string]string{
 	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12;
 	// дрейф-ноты в комментарии над changelogCitePin): токены живы на диске,
 	// номера информационные, с диска не резолвятся ----
-	"configgen.go:879":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; uplinkDirectTag uplink-нога; строку сместила нога P1 NoDestIP-даунгрейд -> 889, нога K4 drift-чистки -> 954)",
-	"configgen.go:911":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; privateLiteralUplinks; строку сместила нога P1 -> 927, нога K4 drift-чистки -> 992)",
-	"configgen.go:1080": "цитата цикла v1.19.x-train (frozen в [1.19.1]; guardPrivateCatchAll; строку сместила нога P1 -> 1096, нога K4 drift-чистки -> 1161)",
-	"configgen.go:1123": "цитата цикла v1.19.x-train (frozen в [1.19.1]; summarizeTunGuard; строку сместила нога P1 -> 1139, нога K4 drift-чистки -> 1204)",
-	"configgen.go:203":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; buildTunSingBoxConfigGuarded; строку сместила нога K4 drift-чистки (шапка +4, доктрина dest-only) -> 207)",
-	"tun_apply.go:185":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; sum-Store guard'а в тике; строку сместила нога P1 NoDestIP-вайринг -> 190)",
+	"configgen.go:879":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; uplinkDirectTag uplink-нога; строку сместила нога P1 NoDestIP-даунгрейд -> 889, нога K4 drift-чистки -> 954, нога K6 guard-ip_cidr без сдвига)",
+	"configgen.go:911":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; privateLiteralUplinks; строку сместила нога P1 -> 927, нога K4 drift-чистки -> 992, нога K6 guard-ip_cidr -> 986)",
+	"configgen.go:1080": "цитата цикла v1.19.x-train (frozen в [1.19.1]; guardPrivateCatchAll; строку сместила нога P1 -> 1096, нога K4 drift-чистки -> 1161, нога K6 guard-ip_cidr -> 1159)",
+	"configgen.go:1123": "цитата цикла v1.19.x-train (frozen в [1.19.1]; summarizeTunGuard; строку сместила нога P1 -> 1139, нога K4 drift-чистки -> 1204, нога K6 guard-ip_cidr -> 1206)",
+	"configgen.go:203":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; buildTunSingBoxConfigGuarded; строку сместила нога K4 drift-чистки (шапка +4, доктрина dest-only) -> 207, нога K6 guard-ip_cidr (шапка ip_cidr, снос NoDestIP-ветки) -> 213)",
+	"tun_apply.go:185":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; sum-Store guard'а в тике; строку сместила нога P1 NoDestIP-вайринг -> 190, нога K6 сняла вайринг (зонд отвязан) -> 189)",
 	"daemon.go:1684":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; proxyState; строку сместила нога P1 поля Daemon -> 1691)",
 	"daemon.go:2034":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RelayStats; строку сместила нога P1 -> 2041)",
 	"daemon.go:2042":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RouteGuard статус-поле; строку сместила нога P1 -> 2049)",
