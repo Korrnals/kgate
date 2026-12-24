@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 	"kgate/internal/build"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 	"kgate/internal/policy"
 	"kgate/internal/ruexit"
 )
@@ -2185,6 +2186,90 @@ func (d *Daemon) routeGuardStatus() string {
 	return "off"
 }
 
+// snapshotHealth — health-снапшот OSC по осям §1.1 спеки docs/spec-osc-v1.md
+// (срез К1 фазы-1): источник (а) pre-flight инвариантов (OSC-1), (б)
+// сравнения post-verify «биндинги = HS» и (в) отката. РЯДОМ с status() и по
+// его дисциплине: ТОЛЬКО кэш мониторов и существующие поверхности — ноль
+// живых DNS-проб (класс b83f0d40):
+//   - proxy0+класс чтения — ndmInterfaceRead (ndmread.go, task:pty-robust);
+//   - dns_in+ndn+upstreams — кэш мониторов (dnsStateAndChain, dnschain.go);
+//   - ndnproxy canary — ndn-плечо того же кэша (dnshealth.go, ndnProbeBudget);
+//   - ndm/breaker sentinel — ERR-поверхность того же чтения Proxy0 (через
+//     d.ndm: breaker-сентинел ndm_budget.go попадает сюда без доп. вызова);
+//   - биндинги живые — policy.CaptureRideThrough (формат ride-through-стейта
+//     = источник отката (в) «re-bind из HS-захвата», §2);
+//   - intent, sha256 живого config.json, route_guard apply-маркер (нога F1:
+//     apply=* зелёным НЕ заметается — Snapshot.ApplyMarker).
+//
+// now — часы вызова (staleness кэша мониторов; API-нога зовёт с time.Now()).
+// Read-only: ни одного верба, ни одного файла не пишет (артефакт osc-state —
+// writeOscState, osc_state.go, по решению мутации).
+func (d *Daemon) snapshotHealth(cmd string, now time.Time) osc.Snapshot {
+	s := osc.Snapshot{Schema: osc.SnapshotSchema, Cmd: cmd, TakenAt: now.UTC().Format(time.RFC3339)}
+
+	// proxy0 + ndm: ОДНО строгое чтение (семья b83f0d40 — когерентная пара,
+	// класс чтения и sentinel из одного рендера).
+	read := d.ndmInterfaceRead("Proxy0")
+	if read.Class == readExecErr {
+		cause := firstLine(policy.StripANSI(read.Render))
+		s.Proxy0 = osc.Axis{Detail: "ndm не ответил: " + cause}
+		s.NDM = osc.Axis{Detail: "sentinel: " + cause}
+	} else {
+		s.Proxy0 = osc.Axis{OK: read.State == "up",
+			Detail: fmt.Sprintf("%s (read=%s, attempts=%d)", read.proxyLine(), read.Class, read.Attempts)}
+		s.NDM = osc.Axis{OK: true,
+			Detail: fmt.Sprintf("ndm отвечает (sentinel: show interface Proxy0, read=%s, attempts=%d)", read.Class, read.Attempts)}
+	}
+
+	// dns_in + ndn + upstreams: кэш мониторов, ноль живых проб (пинен
+	// TestStatus_DNSChain_NoLiveProbes — snapshotHealth расширяет тот же класс).
+	state, chain := d.dnsStateAndChain(now)
+	if chain == nil {
+		s.DNSIn = osc.Axis{OK: true, Detail: "unmanaged: dns.upstreams пуст (dns-in не заведён)"}
+		s.NdnProxy = osc.Axis{OK: true, Detail: "unmanaged: canary ndnproxy не заведён"}
+	} else {
+		s.Upstreams = make([]osc.UpstreamAxis, 0, len(chain.Upstreams))
+		for _, up := range chain.Upstreams {
+			s.Upstreams = append(s.Upstreams, osc.UpstreamAxis{ID: up.ID, State: up.State})
+		}
+		if chain.DnsIn.Mode == "absent" {
+			s.DNSIn = osc.Axis{OK: true, Detail: fmt.Sprintf("dns-in: absent (детур не заведён), state=%s", state)}
+		} else {
+			ok := chain.DnsIn.Answers == "yes" && chain.Stale == "ok"
+			s.DNSIn = osc.Axis{OK: ok, Detail: fmt.Sprintf("dns-in %s: answers=%s, tick=%s, state=%s",
+				chain.DnsIn.Addr, chain.DnsIn.Answers, chain.Stale, state)}
+		}
+		ndnOK := chain.Ndn.State == "healthy" && chain.Stale == "ok"
+		s.NdnProxy = osc.Axis{OK: ndnOK, Detail: fmt.Sprintf("ndnproxy canary: %s (p50=%dms, fails=%d, tick=%s)",
+			chain.Ndn.State, chain.Ndn.P50Ms, chain.Ndn.Fails, chain.Stale)}
+	}
+
+	// биндинги живые: захват ride-through (тот же набор чтений, что у окна
+	// рестарта — единый формат источника отката). Ошибка чтения честно в
+	// BindingsError: consumer pre-flight решает отказ/эскейп (TL §8.4).
+	hosts, binds, segBinds, err := d.rideThroughLive()
+	if err != nil {
+		s.BindingsError = err.Error()
+	} else {
+		s.Bindings = policy.CaptureRideThrough(hosts, binds, segBinds)
+	}
+
+	// intent: файл может отсутствовать (deploy-intent up) — "" честен.
+	if b, err := os.ReadFile(d.intentFile()); err == nil {
+		s.Intent = strings.TrimSpace(string(b))
+	}
+
+	// sha256 живого config.json: "" = не посчитан (не «совпадает»).
+	if sha, err := fileSHA256(d.cfg.Daemon.SingBoxConfig); err == nil {
+		s.ConfigSHA256 = sha
+	}
+
+	// route_guard: apply-маркер (F1) — зелёным не заметается.
+	s.RouteGuard = d.routeGuardStatus()
+	s.ApplyMarker = strings.Contains(s.RouteGuard, " apply=")
+	return s
+}
+
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
 // dns.upstreams пуста = unmanaged (легаси — честно, а не «healthy»).
 func (d *Daemon) dnsStatusField() string {
@@ -2581,6 +2666,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → цепь .1/.2 (v1.19.0 leg-4; поле 16.12)
 	d.memGuardTick(logger)    // anti-thrash guard: HeapInuse против лимита (п.4a, memguard.go)
 	d.conntrackTick(logger)   // conntrack-observability: read-only count/max + пороги (v1.19.0 п.2, conntrack_obs.go)
+	d.gcOscStateTick(logger)  // OSC: GC просроченных osc-state-артефактов (TL §8.7 — ручного osc gc нет)
 	// коалесинг reconfig-рестартов (v1.19.0 leg-1, п.3c): ДО tunTick —
 	// флуш закрывает накопленное окно, тик ниже может заявить новый pending.
 	d.reconfigRecycleTick(logger)
@@ -2862,6 +2948,31 @@ func postOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// HealthSnapshotResponse — ответ GET /api/v1/health-snapshot (OSC срез К1):
+// версия схемы + снапшот §1.1. Порядок полей — часть контракта.
+type HealthSnapshotResponse struct {
+	Schema   string       `json:"schema"`
+	Snapshot osc.Snapshot `json:"snapshot"`
+}
+
+// healthSnapshotHandler is the /api/v1/health-snapshot endpoint (extracted
+// for tests, паттерн toggleHandler). Read-only: гвард только методный —
+// не-GET получает 405 + Allow (прецедент postOnly); снапшот держит дисциплину
+// status() — кэш мониторов, ноль живых DNS-проб.
+func (d *Daemon) healthSnapshotHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "метод "+r.Method+" запрещён: endpoint read-only — используй GET", http.StatusMethodNotAllowed)
+			return
+		}
+		json.NewEncoder(w).Encode(HealthSnapshotResponse{
+			Schema:   osc.SnapshotSchema,
+			Snapshot: d.snapshotHealth("api", time.Now()),
+		})
+	}
+}
+
 // ---- mTLS API ----
 
 func (d *Daemon) serveAPI(logger func(string)) error {
@@ -2886,6 +2997,9 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(d.status())
 	})
+	// OSC фаза-1 (срез К1): health-снапшот §1.1 — read-only, без мутаций и
+	// без артефакта (cmd="api" отличает снапшоты наблюдения от командных).
+	mux.HandleFunc("/api/v1/health-snapshot", d.healthSnapshotHandler())
 	mux.Handle("/api/v1/toggle", postOnly(d.toggleHandler()))
 	mux.HandleFunc("/api/v1/ru", func(w http.ResponseWriter, r *http.Request) {
 		d.handleRU(w, r, logger)
