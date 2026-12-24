@@ -6,7 +6,7 @@ package daemon
 //
 // Разбор причины (пинен этими тестами):
 //  1. версия-гейт sbcaps.go (dest_ip) гейтит ТОЛЬКО guard-правила — dns-секция
-//     rebuildDNSBlock на NoDestIP-профиле рендерится как прежде (тест 1:
+//     rebuildDNSBlock рендерится как прежде (тест 1:
 //     ОБА сервера в кандидате на обоих профилях, dns-блок профиль-независим).
 //     Полевой канал смерти был другой: check-reject ЦЕЛОГО конфига под 1.14.10
 //     держал apply-канал мёртвым (легаси-рендер К5-core его открыл);
@@ -91,15 +91,15 @@ func dohDotUps() []model.DNSUpstream {
 }
 
 // TestConfigGen_DohDot_NoDestIPProfile_BothServers — регресс поля: декларация
-// dot+doh рендерится NoDestIP-профилем (ядро 1.14.10) с ОБЕИМИ серверами;
-// dns-блок профиль-независим (байт-в-байт одинаков на guarded и легаси).
-func TestConfigGen_DohDot_NoDestIPProfile_BothServers(t *testing.T) {
+// dot+doh рендерится с ОБЕИМИ серверами (после К6 профиль один — ip_cidr-гварды на всех ядрах);
+// dns-блок единым профилем (К6: NoDestIP-ветки нет — поле dest_ip не существует upstream, пробы 24.12 на трёх ядрах).
+func TestConfigGen_DohDot_BothServers(t *testing.T) {
 	skel := skelWithTunnelFinal(t)
 	segs := []tunSegmentInput{baseSeg()}
 	legacy, err := buildTunSingBoxConfigGuarded(skel, segs, dohDotUps(), tunMTU, testBridgeHost,
-		tunGuardInput{NoDestIP: true})
+		tunGuardInput{})
 	if err != nil {
-		t.Fatalf("NoDestIP-рендер dot+doh отказал: %v", err)
+		t.Fatalf("рендер dot+doh отказал: %v", err)
 	}
 	v := unmarshalDohDot(t, legacy)
 	if len(v.DNS.Servers) != 2 {
@@ -237,18 +237,18 @@ func TestTunTick_FirstGenAppliesDnsDeclaration_NoDefer(t *testing.T) {
 
 // TestGoldenConfig_DohDot_NoDestIP_RealSingBoxCheck — real-check золотая
 // проба (env-gate KGATE_SINGBOX_BIN, паттерн
-// TestGoldenConfig_DriftCleanup_RealSingBoxCheck): кандидат NoDestIP-профиля
+// TestGoldenConfig_DriftCleanup_RealSingBoxCheck): кандидат единого профиля (см. К6)
 // с декларацией dot+doh (detour tunnel) обязан проходить check 1.14.10 —
 // тип https поддерживается ядром из коробки.
-func TestGoldenConfig_DohDot_NoDestIP_RealSingBoxCheck(t *testing.T) {
+func TestGoldenConfig_DohDot_RealSingBoxCheck(t *testing.T) {
 	bin := os.Getenv("KGATE_SINGBOX_BIN")
 	if bin == "" {
 		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
 	}
 	legacy, err := buildTunSingBoxConfigGuarded(skelWithTunnelFinal(t), []tunSegmentInput{baseSeg()},
-		dohDotUps(), tunMTU, testBridgeHost, tunGuardInput{NoDestIP: true})
+		dohDotUps(), tunMTU, testBridgeHost, tunGuardInput{})
 	if err != nil {
-		t.Fatalf("NoDestIP-рендер dot+doh отказал: %v", err)
+		t.Fatalf("рендер dot+doh отказал: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "doh-dot-legacy.json")
 	if err := os.WriteFile(path, legacy, 0600); err != nil {
