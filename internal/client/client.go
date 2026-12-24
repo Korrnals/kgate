@@ -533,28 +533,55 @@ func yesno(b bool) string {
 }
 
 // PolicySet: привязка устройства/сегмента к VPN/NO-VPN или снятие (none).
-func PolicySet(c *model.Config, kind, target, pol string) {
+// OSC-круг (К3): ответ несёт osc/osc_report вербатимом; rc = ExitCode
+// конверта (OSC-4: 0 только у зелёного; демон без osc-поля — прежняя
+// семантика, rc 0).
+func PolicySet(c *model.Config, kind, target, pol string) int {
 	path := "/api/v1/policy/set-" + kind
 	body, _ := json.Marshal(map[string]string{"target": target, "policy": pol})
 	b, code := api(c, "POST", path, bytes.NewReader(body))
 	b = apiAssertOK(code, b)
 	fmt.Printf("=== policy set %s %s → %s ===\n", kind, target, pol)
 	fmt.Println(pretty(b))
+	return oscExitCode(b)
 }
 
-// PolicyAllVPN / PolicyAllDirect: массовые режимы (все активные в VPN / снять все привязки).
-func PolicyAllVPN(c *model.Config) {
+// PolicyAllVPN / PolicyAllDirect: массовые режимы (все активные в VPN / снять
+// все привязки). OSC фаза-1: не-зелёный конверт = rc≠0 (OSC-4).
+func PolicyAllVPN(c *model.Config) int {
 	b, code := api(c, "POST", "/api/v1/policy/all-vpn", nil)
 	b = apiAssertOK(code, b)
 	fmt.Println("=== policy all-vpn ===")
 	fmt.Println(pretty(b))
+	return oscExitCode(b)
 }
 
-func PolicyAllDirect(c *model.Config) {
+func PolicyAllDirect(c *model.Config) int {
 	b, code := api(c, "POST", "/api/v1/policy/all-direct", nil)
 	b = apiAssertOK(code, b)
 	fmt.Println("=== policy all-direct ===")
 	fmt.Println(pretty(b))
+	return oscExitCode(b)
+}
+
+// oscExitCode — rc из osc-полей ответа (зеркало toggleReply-логики Toggle):
+// зелёный = 0, словарный не-зелёный = 1 (рендер конверта печатается следом),
+// поле отсутствует (старый демон) = 0 — прежнее поведение.
+func oscExitCode(b []byte) int {
+	var rep struct {
+		Osc       string `json:"osc"`
+		OscReport string `json:"osc_report"`
+	}
+	if json.Unmarshal(b, &rep) != nil || rep.Osc == "" {
+		return 0
+	}
+	if rep.OscReport != "" {
+		fmt.Println(rep.OscReport)
+	}
+	if rep.Osc == "green" {
+		return 0
+	}
+	return 1
 }
 
 // RUStatus печатает режим российского выхода. URI не запрашивается и не печатается.

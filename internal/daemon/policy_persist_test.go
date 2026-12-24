@@ -89,7 +89,7 @@ func TestPersistAlreadyBranchFixesAndStaysQuiet(t *testing.T) {
 	if out["already"] != true {
 		t.Fatalf("ожидалась already-ветка: %v", out)
 	}
-	assertCmds(t, fake, []string{
+	assertCmds(t, fake.cmds, []string{
 		"show ip hotspot", "show running-config", "show ip policy",
 	}, "already: ни bind-верба, ни save")
 	bp := fixtureBaselinePath(t, d)

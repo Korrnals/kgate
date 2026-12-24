@@ -265,17 +265,24 @@ func TestPanel_Policies(t *testing.T) {
 		// VPN пришёл из running-config overlay (binding source of truth)
 		t.Fatalf("hosts = %+v", out.Hosts)
 	}
-	// смена политики устройства: unbind = prefix no-форма
+	// смена политики устройства: unbind = prefix no-форма. running-config —
+	// ДИНАМИЧЕСКИЙ (К3 PV-перечитка обязана видеть эффект верба: статическая
+	// фикстура делала бы успешный unbind «разошедшимся» → sync-откат).
 	saw := ""
+	rc := "host aa:bb:cc:dd:ee:01 policy VPN\n"
 	d.ndmcFn = func(cmd string) string {
 		if strings.HasPrefix(cmd, "no ip hotspot host") || strings.HasPrefix(cmd, "ip hotspot host") {
 			saw = cmd
+			if strings.HasPrefix(cmd, "no ip hotspot host aa:bb:cc:dd:ee:01") {
+				rc = "" // живой ndm применяет верб синхронно
+			}
+			return "Ok"
 		}
 		switch cmd {
 		case policy.ShowHotspotCmd:
 			return "\n                hostname: \"phone\"\n                     mac: aa:bb:cc:dd:ee:01\n                      ip: 192.168.1.52\n                  policy:\n                   active: yes\n"
 		case policy.ShowRunningConfigCmd:
-			return "host aa:bb:cc:dd:ee:01 policy VPN\n"
+			return rc
 		case policy.ShowPolicies:
 			return "policy: VPN\npolicy: NO-VPN\n"
 		default:

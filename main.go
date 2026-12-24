@@ -493,36 +493,73 @@ MAC надёжнее hostname: имена могут повторяться. П�
 	setDev := &cobra.Command{
 		Use:   "device <MAC|hostname> <VPN|NO-VPN|none>",
 		Args:  cobra.ExactArgs(2),
-		Short: "привязать устройство (MAC надёжнее) или снять привязку (none)",
+		Short: "привязать устройство (MAC надёжнее) или снять привязку (none) — OSC-круг: PV + sync-откат",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validPol(args[1]); err != nil {
 				return err
 			}
-			client.PolicySet(load(), "device", args[0], args[1])
+			if rc := client.PolicySet(load(), "device", args[0], args[1]); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный конверт (ROLLED BACK/keep) = rc≠0
+			}
 			return nil
 		},
 	}
 	setSeg := &cobra.Command{
 		Use:   "segment <Bridge|имя> <VPN|NO-VPN|none>",
 		Args:  cobra.ExactArgs(2),
-		Short: "привязать весь сегмент (Bridge0/Home) или снять (none)",
+		Short: "привязать весь сегмент (Bridge0/Home) или снять (none) — OSC-круг",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validPol(args[1]); err != nil {
 				return err
 			}
-			client.PolicySet(load(), "segment", args[0], args[1])
+			if rc := client.PolicySet(load(), "segment", args[0], args[1]); rc != 0 {
+				os.Exit(rc)
+			}
 			return nil
 		},
 	}
 	set.AddCommand(setDev, setSeg)
 
 	allVpn := &cobra.Command{Use: "all-vpn", Short: "ВСЕ активные устройства → VPN (offline не трогаем)",
-		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyAllVPN(load()); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.PolicyAllVPN(load()); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный конверт фазы-1 (список прежних значений) = rc≠0
+			}
+			return nil
+		}}
 	allDirect := &cobra.Command{Use: "all-direct", Short: "снять ВСЕ привязки (дефолт = напрямую)",
-		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyAllDirect(load()); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.PolicyAllDirect(load()); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 
 	policy.AddCommand(list, devices, segments, set, allVpn, allDirect, drift)
 	return policy
+}
+
+// runCerts — исполнение kgate certs с guard'ом инцидента x509 (спека OSC §2
+// строка certs + TL §8.4): pre-flight ДО любых записей — генерация при пустом
+// локальном каталоге отминтила бы корень; если у живого роутера есть СВОЙ
+// /opt/etc/kgate/ca.crt — отказ; без роутера и без каталога — только явный
+// --offline. Guard-by-refusal: отката не нужно, CA откатом не восстанавливается.
+// probe — сеам «роутер доступен и несёт свой корень» (прод — ssh-проба).
+func runCerts(dir, routerIP string, offline bool, probe func() (present, reachable bool)) error {
+	guard, why := certs.PreFlight(dir, offline, probe)
+	if guard != certs.Proceed {
+		return fmt.Errorf("certs: %s", why)
+	}
+	created, err := certs.Ensure(dir, routerIP)
+	if err != nil {
+		return err
+	}
+	if created {
+		fmt.Printf("certs: корень СОЗДАН: %s/ca.crt (+ ca.key, server/client пары) — доверие демону появится только после deploy\n", dir)
+	} else {
+		fmt.Printf("certs: корень ПЕРЕИСПОЛЬЗОВАН: %s/ca.crt — генерация не требовалась\n", dir)
+	}
+	return nil
 }
 
 func main() {
@@ -1204,17 +1241,16 @@ Read-only диагностика: показывает, что реально в
 
 	certsCmd := &cobra.Command{
 		Use:   "certs",
-		Short: "генерация mTLS-сертификатов локально (обычно не нужна — deploy делает сам)",
+		Short: "генерация mTLS-сертификатов локально (обычно не нужна — deploy делает сам; guard инцидента x509)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
-			created, err := certs.Ensure(filepath.Dir(c.API.CA), c.Host)
-			if err != nil {
-				return err
-			}
-			fmt.Println("certs:", map[bool]string{true: "generated", false: "already exist"}[created])
-			return nil
+			offline, _ := cmd.Flags().GetBool("offline")
+			return runCerts(filepath.Dir(c.API.CA), c.Host, offline, func() (bool, bool) {
+				return deploy.New(c, false).ProbeRouterCA()
+			})
 		},
 	}
+	certsCmd.Flags().Bool("offline", false, "осознанный обход guard'а: генерация без опроса роутера (окружение без деплоя)")
 	root.AddCommand(certsCmd)
 
 	root.AddCommand(&cobra.Command{Use: "status", Short: "статус стека через демона",

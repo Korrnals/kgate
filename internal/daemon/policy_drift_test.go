@@ -58,7 +58,7 @@ func TestPolicyDriftSnapshot_ThreeShots(t *testing.T) {
 		t.Fatalf("policyDriftSnapshot: %v", err)
 	}
 	// ровно одно ndmc-чтение (running-config) — снапшот дешевле policy/list
-	assertCmds(t, fake, []string{"show running-config"}, "drift-snapshot")
+	assertCmds(t, fake.cmds, []string{"show running-config"}, "drift-snapshot")
 	live, ok := out["live"].(bindings.Snapshot)
 	if !ok {
 		t.Fatalf("live: не Snapshot: %T", out["live"])
