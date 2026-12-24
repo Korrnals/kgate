@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -80,9 +81,10 @@ type Runner struct {
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
 	// поверхности честно пропускаются громко (TL §8.4).
-	osc       oscState
-	oscAxesFn OscAxesFn
-	lastOSC   *osc.Envelope
+	osc             oscState
+	oscAxesFn       OscAxesFn
+	oscEgressProbeF func() bool // повторная проба egress (самоверификация отката, D-5)
+	lastOSC         *osc.Envelope
 }
 
 func New(c *model.Config, dry bool) *Runner {
@@ -631,48 +633,74 @@ func (r *Runner) managedRenderTags() map[string]bool {
 	return managed
 }
 
+// yamlReadScript — чтение роутерного yaml с РАЗЛИЧЕНИЕМ причин отказа
+// (каскад D-4, полевой деплой №1: единый WARN «не прочитан (новая
+// установка?)» маскировал и отсутствие файла, и отказ чтения по правам).
+const yamlReadScript = `if [ -f /opt/etc/kgate/kgate.yaml ]; then cat /opt/etc/kgate/kgate.yaml || echo "KGATE_YAML_RC=$?"; else echo "KGATE_YAML_ABSENT"; fi`
+
 // routerConfig — текущий yaml роутера (deploy merge ru_exit; с v1.19.2 и
 // merge policies — тот же читатель). Кэш на прогон: ru_exit-merge,
 // policies-merge и стадия Policies ходят в один cat (между стадиями деплоя
 // yaml не пересобирается). Пусто/ошибка = «нечего мерджить» (новая
 // установка): деплоится локальный конфиг как прежде.
+//
+// Каскад D-4: три причины отказа различимы и обрабатываются по-своему —
+//   - файла нет (KGATE_YAML_ABSENT) → честная «новая установка»;
+//   - файл есть, не читается (KGATE_YAML_RC=N) → «права?» — громко;
+//   - файл читается, но не разбирается ЦЕЛИКОМ (строгость секции policies:
+//     неизвестное подполе/ось × NO-VPN от чужого или битого yaml) →
+//     lenient-извлечение СЕКЦИЙ (ru_exit + policies) — merge-критичные
+//     секции доезжают, ядовитые оси санитизируются (дисциплина писателя
+//     демона: NO-VPN/none осей не несёт); битые ключи пропускаются.
 func (r *Runner) routerConfig() (*model.Config, error) {
 	if r.routerCfgRead {
 		return r.routerCfg, r.routerCfgErr
 	}
 	r.routerCfgRead = true
-	out, err := r.ssh.run(`cat /opt/etc/kgate/kgate.yaml 2>/dev/null`)
+	out, err := r.ssh.run(yamlReadScript)
 	if err != nil {
 		r.routerCfgErr = err
 		return nil, err
 	}
-	if strings.TrimSpace(out) == "" {
-		r.routerCfgErr = fmt.Errorf("роутерный yaml пуст или отсутствует")
+	out = policy.StripANSI(out)
+	if strings.Contains(out, "KGATE_YAML_ABSENT") {
+		r.routerCfgErr = fmt.Errorf("роутерный yaml отсутствует (новая установка)")
+		return nil, r.routerCfgErr
+	}
+	if strings.Contains(out, "KGATE_YAML_RC=") {
+		line := firstLine(strings.TrimPrefix(out, ""))
+		r.routerCfgErr = fmt.Errorf("роутерный yaml не читается (%s) — проверь права на /opt/etc/kgate/kgate.yaml", strings.TrimSpace(line))
 		return nil, r.routerCfgErr
 	}
 	cfg, err := model.Parse([]byte(out))
 	if err != nil {
-		r.routerCfgErr = err
-		return nil, err
+		fmt.Printf("  %s deploy: роутерный yaml не разобран целиком (%v) — merge идёт по секциям (ru_exit/policies), остальное берётся из локального конфига\n", r.warnMark(), firstLine(err.Error()))
+		cfg, err = lenientRouterSections([]byte(out))
+		if err != nil {
+			r.routerCfgErr = err
+			return nil, err
+		}
 	}
 	r.routerCfg = cfg
 	return cfg, nil
 }
 
-// mergeRouterPolicies — policies-merge по образцу ru_exit-merge
-// (binding-persist v1.19.2, D1): демон `policy set-*` усыновляет строку в
-// секцию policies роутерного kgate.yaml — она источник истины для
-// утилитных привязок (v1.19.2). Локальный конфиг БЕЗ секции policies не
-// должен стирать её ни при рендере (ConfigAndCerts — поле «deploy теряет
-// поля», прецедент ru_exit 23.12), ни при классификации дрейфа (стадия
-// Policies иначе не увидела бы снос как U4: D=Ø → строка вне таблицы).
-// Локальная секция есть — локальная побеждает ЦЕЛИКОМ: удаление строки из
-// декларации ноутбука — осознанный unbind-интент, и роутерный остаток не
-// должен его воскрешать. Возвращает true, если merge что-то дал.
+// mergeRouterPolicies — policies-merge (binding-persist v1.19.2, D1;
+// каскад-ревью P1-3: per-key UNION вместо wholesale). Демон `policy set-*`
+// усыновляет строку в секцию policies роутерного kgate.yaml — она источник
+// истины для утилитных привязок. Локальный конфиг БЕЗ секции не должен
+// стирать её ни при рендере (ConfigAndCerts — поле «deploy теряет поля»,
+// прецедент ru_exit 23.12), ни при классификации дрейфа. Локальная секция
+// ЕСТЬ — слияние ПО КЛЮЧАМ (TL-решение каскада P1-3): ключ, отсутствующий
+// в локальной секции, приезжает из роутерной фиксации (иначе D1-фиксация
+// умирала при первом деплое с ноутбука: рендер стирал adopted-строку,
+// стадия Policies классифицировала C1 — тихий unbind); локальная побеждает
+// ПО КЛЮЧУ: удаление строки из декларации ноутбука при живой утилитной
+// фиксации — это уже не unbind-интент, а расхождение слоёв; снимать
+// утилитную привязку следует командой (kgate policy set <объект> none),
+// которая обновляет и роутерную фиксацию. Список adopted-ключей — ГРОМКО
+// (имена/MAC, без секретов). Возвращает true, если merge что-то дал.
 func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
-	if policiesDeclared(*dst) {
-		return false
-	}
 	cur, err := r.routerConfig()
 	if err != nil {
 		fmt.Printf("  %s deploy: роутерный yaml не прочитан (%v) — merge policies пропущен (новая установка?)\n", r.warnMark(), err)
@@ -681,9 +709,55 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 	if !policiesDeclared(cur.Policies) {
 		return false
 	}
-	*dst = bindings.ClonePolicies(cur.Policies)
-	fmt.Printf("  %s deploy: policies сохранены из роутерного yaml (сегментов %d, устройств %d) — в локальном блоке секции нет; локальная секция побеждает целиком\n",
-		r.mark(true), len(cur.Policies.Segments), len(cur.Policies.Devices))
+	if !policiesDeclared(*dst) {
+		*dst = bindings.ClonePolicies(cur.Policies)
+		fmt.Printf("  %s deploy: policies сохранены из роутерной фиксации (сегментов %d, устройств %d) — в локальном блоке секции нет\n",
+			r.mark(true), len(cur.Policies.Segments), len(cur.Policies.Devices))
+		return true
+	}
+	// per-key union: ключи локальной секции неприкосновенны, роутерная
+	// фиксация докатывает СВОИ ключи в рендер/классификацию
+	adopted := []string{}
+	for seg, pol := range cur.Policies.Segments {
+		if _, ok := dst.Segments[seg]; ok {
+			continue // локальная побеждает по ключу
+		}
+		if dst.Segments == nil {
+			dst.Segments = map[string]string{}
+		}
+		dst.Segments[seg] = pol
+		adopted = append(adopted, "сегмент "+seg)
+	}
+	for seg, sp := range cur.Policies.SegmentBindings {
+		if _, ok := dst.Segments[seg]; ok {
+			continue // скалярная/объектная форма того же ключа уже локальная
+		}
+		if dst.SegmentBindings == nil {
+			dst.SegmentBindings = map[string]model.SegmentPolicy{}
+		}
+		dst.SegmentBindings[seg] = sp
+	}
+	for _, dev := range cur.Policies.Devices {
+		mac := strings.ToLower(strings.TrimSpace(dev.MAC))
+		found := false
+		for _, local := range dst.Devices {
+			if strings.ToLower(strings.TrimSpace(local.MAC)) == mac {
+				found = true
+				break
+			}
+		}
+		if found {
+			continue // локальная побеждает по ключу
+		}
+		dst.Devices = append(dst.Devices, dev)
+		adopted = append(adopted, "устройство "+mac)
+	}
+	if len(adopted) == 0 {
+		return false
+	}
+	sort.Strings(adopted)
+	fmt.Printf("  %s deploy: adopted из роутерной фиксации: %s — локальная секция побеждает по своим ключам (утилитную привязку снимает kgate policy set <объект> none, не удаление из ноутбука)\n",
+		r.mark(true), strings.Join(adopted, ", "))
 	return true
 }
 

@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"kgate/internal/model"
 	"kgate/internal/osc"
@@ -270,8 +271,10 @@ func TestPostDeployGate_OSCNoBackup_KeepLoud(t *testing.T) {
 	}
 }
 
-// Красная база (egress был мёртв ДО деплоя) + красный гейт → red→red keep
-// (OSC-6): ноль вербов отката, rc≠0 с диагнозом.
+// Красная база (egress был мёртв ДО деплоя) + гейт не подтвердил туннель →
+// red→red keep по оси egress (OSC-6): ноль вербов отката, rc≠0 с диагнозом;
+// keep РЕНДЕРИТ конверт (каскад D-1: прежде красная база уходила в ошибку
+// с lastOSC=nil — единый блок OSC-4 обязан быть всегда).
 func TestPostDeployGate_OSCRedBase_KeepNoRollback(t *testing.T) {
 	rt := &oscTestRouter{bakRestore: "restored\n"}
 	tr := &fakeTransport{respond: rt.respond}
@@ -279,16 +282,24 @@ func TestPostDeployGate_OSCRedBase_KeepNoRollback(t *testing.T) {
 	r.ssh = tr
 	r.osc.taken = true
 	r.SetOscPreAlive(false) // egress ДО деплоя мёртв
-	r.SetOscAxesFn(func() (osc.Snapshot, error) {
-		return osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no"}}, nil
-	})
 
-	err := r.PostDeployGate(seamUp, seamUp, seamUp)
+	err := r.OscPostGateVerdict("туннель НЕ подтверждён и после автотоггла (proxy0/egress красные)", false, osc.VerifyResult{})
 	if err == nil || !strings.Contains(err.Error(), "OSC-6") {
 		t.Fatalf("red→red keep обязан нести диагноз OSC-6: %v", err)
 	}
-	if r.lastOSC != nil {
-		t.Fatalf("keep не рождает конверт отката: %+v", r.lastOSC)
+	// D-1: keep обязан родить громкий конверт с честным шагом «откат НЕ
+	// выполнялся» (единый блок не-зелёного, OSC-4) — не пустой lastOSC
+	if r.lastOSC == nil {
+		t.Fatal("keep обязан рендерить конверт (D-1): lastOSC = nil")
+	}
+	if r.lastOSC.Verdict != osc.VerdictRollbackFailed {
+		t.Fatalf("конверт keep = %v, хочу ROLLBACK FAILED-форму (носитель keep-диагноза)", r.lastOSC.Verdict)
+	}
+	out := r.lastOSC.Render()
+	for _, want := range []string{"откат НЕ выполнялся", "OSC-6", "red→red"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("конверт keep обязан нести %q:\n%s", want, out)
+		}
 	}
 	for _, s := range tr.scripts {
 		if strings.Contains(s, "config.json.bak") || strings.Contains(s, "S99kgate stop") {
@@ -297,12 +308,70 @@ func TestPostDeployGate_OSCRedBase_KeepNoRollback(t *testing.T) {
 	}
 }
 
+// D-1 per-axis матрица: pre красный (оси сняты captureOscPreAxes) + post
+// красный при зелёном туннеле = keep-loud (OSC-5/6), откат НЕ выполнялся;
+// pre зелёный + post красный = регрессия → откат по стадиям.
+func TestOscMatrix_RedToRedVsRegression(t *testing.T) {
+	redSnap := osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no (red на pre)"}} // preAxesKnown=true
+
+	// red→red при зелёном туннеле → keep (ноль вербов отката)
+	rt := &oscTestRouter{bakRestore: "restored\n"}
+	tr := &fakeTransport{respond: rt.respond}
+	r := gateTestRunner(t, rt.respond)
+	r.ssh = tr
+	r.osc.taken = true
+	r.SetOscPreAlive(true)
+	r.osc.preAxes, r.osc.preAxesKnown = redSnap, true
+	post := osc.VerifyResult{Axes: []osc.AxisResult{
+		{Name: osc.AxisDNSIn, OK: false, Detail: "dns-in: answers=no (red на pre)"},
+	}}
+	err := r.OscPostGateVerdict("оси OSC красные при зелёном туннеле", true, post)
+	if err == nil || !strings.Contains(err.Error(), "OSC-6") {
+		t.Fatalf("red→red обязан дать keep с OSC-6: %v", err)
+	}
+	if r.lastOSC == nil || !strings.Contains(r.lastOSC.Render(), "откат НЕ выполнялся") {
+		t.Fatalf("keep обязан рендерить конверт с честным шагом: %+v", r.lastOSC)
+	}
+	for _, s := range tr.scripts {
+		if strings.Contains(s, "config.json.bak") || strings.Contains(s, "S99kgate stop") {
+			t.Fatalf("red→red не должен откатывать: %v", tr.scripts)
+		}
+	}
+
+	// тот же post при ЗЕЛЁНОМ pre → регрессия → откат по стадиям (§2)
+	rt2 := &oscTestRouter{bakRestore: "restored\n"}
+	tr2 := &fakeTransport{respond: rt2.respond}
+	r2 := gateTestRunner(t, rt2.respond)
+	r2.ssh = tr2
+	r2.osc.taken = true
+	r2.SetOscPreAlive(true)
+	greenPre := redSnap
+	greenPre.DNSIn = osc.Axis{OK: true, Detail: "answers=yes"}
+	r2.osc.preAxes, r2.osc.preAxesKnown = greenPre, true
+	err = r2.OscPostGateVerdict("оси OSC красные при зелёном туннеле", true, post)
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("регрессия обязана уронить гейт: %v", err)
+	}
+	if r2.lastOSC == nil || r2.lastOSC.Verdict != osc.VerdictRolledBack {
+		t.Fatalf("регрессия обязана откатить (ROLLED BACK): %+v", r2.lastOSC)
+	}
+	if !strings.Contains(r2.lastOSC.Render(), "config.json.bak") {
+		t.Fatalf("конверт отката обязан нести возврат конфига:\n%s", r2.lastOSC.Render())
+	}
+}
+
 // Boot-окно осей без ложных красных (урок 7219a991): API демона не отвечает
 // первые пробы — ретрай в окне гейта, оси дозрели → зелёный.
 func TestOscGateAxes_BootWindowNoFalseRed(t *testing.T) {
 	old := gateProbePause
 	gateProbePause = 0 // нулевая пауза между попытками (паттерн gateTestRunner)
-	t.Cleanup(func() { gateProbePause = old })
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {} // settling — no-op
+	t.Cleanup(func() {
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
 	tr := &fakeTransport{} // rt-окно absent
 	r := ndmTestRunner(t, tr)
 	r.osc.taken = true
@@ -400,5 +469,208 @@ func TestOscFinally_ClearsArtifact(t *testing.T) {
 	}
 	if r.LastOSC() == nil {
 		t.Fatal("LastOSC обязан возвращать конверт для FINALLY-печати")
+	}
+}
+
+// ---- фикс P1-2: ось биндингов финального PV ----
+
+// extra>0 при нулевом сносе = декларационная дельта деплоя (легально):
+// ось ЗЕЛЁНАЯ с информационной строкой — прежде ось красилась против pre-HS
+// и деплой, ДОБАВЛЯЮЩИЙ привязку, откатывался целиком (полуоткат: привязка
+// выживала в ndm). Гейт зелёный → конверт «✓ PV».
+func TestOscGateAxes_BindingsExtra_IsInfoNotRed(t *testing.T) {
+	old := gateProbePause
+	gateProbePause = 0
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
+	t.Cleanup(func() {
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{} // pre-HS: привязок не было
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{"aa:bb:cc:dd:ee:09": policy.PolicyVPN}, // +1 по декларации
+		}, nil
+	})
+	ok, res := r.oscGateAxes()
+	if !ok || !res.Green {
+		t.Fatalf("декларационная дельта не должна красить ось биндингов (P1-2): %v %+v", ok, res)
+	}
+	ax := res.Axis(osc.AxisBindings)
+	if !ax.OK || !strings.Contains(ax.Detail, "декларационная дельта") {
+		t.Fatalf("ось биндингов обязана нести информационную строку дельты: %+v", ax)
+	}
+}
+
+// Деградировавший pre-HS (bindErr) при нулевом сносе = ось «НЕДОКАЗУЕМА»:
+// громкая warn-строка (не красная, не зелёная), гейт не красит, rollback
+// не зовётся (NO-BACKUP-семантика громкости).
+func TestOscGateAxes_BindingsDegradedHS_IsUnprovableWarn(t *testing.T) {
+	old := gateProbePause
+	gateProbePause = 0
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
+	t.Cleanup(func() {
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	r.osc.taken = true
+	r.osc.bindErr = "рендер hotspot — текст ошибки ndmc: захват сужен до host-биндингов (сегментно-наследованные невидимы)"
+	r.osc.bindings = map[string]string{}
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{"aa:bb:cc:dd:ee:55": policy.PolicyNoVPN}, // сегментно-наследованный жив
+		}, nil
+	})
+	ok, res := r.oscGateAxes()
+	if !ok {
+		t.Fatalf("недоказуемая ось не должна красить гейт (P1-2): %+v", res)
+	}
+	ax := res.Axis(osc.AxisBindings)
+	if !ax.OK || !strings.Contains(ax.Detail, "НЕДОКАЗУЕМА") || !strings.Contains(ax.Detail, "pre-HS деградировал") {
+		t.Fatalf("ось обязана быть честно недоказуемой: %+v", ax)
+	}
+}
+
+// wiped>0 против pre-HS остаётся КРАСНЫМ (реальное доказательство сноса —
+// rollback остаётся; зеркало межстадийной сверки).
+func TestOscGateAxes_BindingsWiped_StillRed(t *testing.T) {
+	old := gateProbePause
+	gateProbePause = 0
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
+	t.Cleanup(func() {
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{"aa:bb:cc:dd:ee:01": policy.PolicyVPN}
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{
+			Schema: osc.SnapshotSchema, NDM: osc.Axis{OK: true},
+			DNSIn: osc.Axis{OK: true}, NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{}, // снос
+		}, nil
+	})
+	ok, res := r.oscGateAxes()
+	if ok || res.Green {
+		t.Fatalf("снос против pre-HS обязан красить ось: %v %+v", ok, res)
+	}
+	if !strings.Contains(res.Axis(osc.AxisBindings).Detail, "снесено") {
+		t.Fatalf("ось обязана назвать снос: %+v", res.Axis(osc.AxisBindings))
+	}
+}
+
+// ---- каскад D-2: settling-период ----
+
+// Перед ФИНАЛЬНОЙ пробой осей — settling-пауза (сеам; прод 50s), повторная
+// проба после паузы может дозреть до зелёного: ось ожила к финальной пробе
+// → гейт зелёный (бут-окно при этом НЕ расширено: попыток как было).
+func TestOscGateAxes_SettlingBeforeFinalAttempt(t *testing.T) {
+	old := gateProbePause
+	gateProbePause = 0
+	var settled []time.Duration
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod = 50 * time.Second
+	oscSettleSleep = func(d time.Duration) { settled = append(settled, d) }
+	t.Cleanup(func() {
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	calls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		calls++
+		if calls < gateProbeAttempts {
+			return osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no (не дозрела)"}}, nil
+		}
+		return osc.Snapshot{Schema: osc.SnapshotSchema, NDM: osc.Axis{OK: true}, DNSIn: osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true}, Bindings: map[string]string{}}, nil
+	})
+	ok, res := r.oscGateAxes()
+	if !ok || !res.Green {
+		t.Fatalf("оси, дозревшие к финальной пробе после settling, обязаны быть зелёными: %v %+v", ok, res)
+	}
+	if len(settled) != 1 || settled[0] != 50*time.Second {
+		t.Fatalf("settling-пауза обязана случиться ровно один раз перед финальной пробой: %v", settled)
+	}
+	if calls != gateProbeAttempts {
+		t.Fatalf("бут-окно не должно расширяться (попыток %d, хочу %d)", calls, gateProbeAttempts)
+	}
+}
+
+// ---- каскад D-5: самоверификация отката ----
+
+// Откат исполнен, повторные оси сошлись с PRE (в т.ч. оба красные) →
+// ROLLED BACK с шагом самоверификации; оси после отката ХУЖЕ pre →
+// ROLLBACK FAILED + manual.
+func TestOscRollbackSelfVerify(t *testing.T) {
+	// post==pre: pre dns-in красный, post красный → успех отката
+	old := gateProbePause
+	gateProbePause = 0
+	t.Cleanup(func() { gateProbePause = old })
+	r := ndmTestRunner(t, &fakeTransport{})
+	r.osc.taken = true
+	r.osc.preAxes = osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no (red на pre)"}}
+	r.osc.preAxesKnown = true
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no (red после отката)"},
+			NDM: osc.Axis{OK: true}, NdnProxy: osc.Axis{OK: true}, Proxy0: osc.Axis{OK: false, Detail: "state: down"},
+			Bindings: map[string]string{}}, nil
+	})
+	steps, worse, svManual := r.oscRollbackSelfVerify()
+	if worse {
+		t.Fatalf("post==pre (оба красные) не является «хуже pre» (D-5): %+v %v", steps, svManual)
+	}
+	if len(steps) == 0 || !strings.Contains(steps[0].Desc, "вернулся в pre") {
+		t.Fatalf("шаг самоверификации обязан констатировать возврат в pre: %+v", steps)
+	}
+
+	// post хуже pre: pre dns-in зелёный, post красный → ROLLBACK FAILED-нога
+	r2 := ndmTestRunner(t, &fakeTransport{})
+	r2.osc.taken = true
+	r2.osc.preAxes = osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{OK: true, Detail: "answers=yes"}}
+	r2.osc.preAxesKnown = true
+	r2.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{Schema: osc.SnapshotSchema, DNSIn: osc.Axis{Detail: "answers=no (после отката не ожил)"},
+			NDM: osc.Axis{OK: true}, NdnProxy: osc.Axis{OK: true}}, nil
+	})
+	_, worse2, svManual2 := r2.oscRollbackSelfVerify()
+	if !worse2 || len(svManual2) == 0 || !strings.Contains(svManual2[0], "dns-in") {
+		t.Fatalf("post хуже pre обязан дать worse + manual с осью: %v %v", worse2, svManual2)
+	}
+
+	// оси не ожили в окне → шаг «не доказано», worse=false (вердикт держат
+	// стадии), manual несёт диагностику
+	r3 := ndmTestRunner(t, &fakeTransport{})
+	r3.osc.taken = true
+	r3.SetOscAxesFn(func() (osc.Snapshot, error) {
+		return osc.Snapshot{}, fmt.Errorf("connection refused")
+	})
+	steps3, worse3, svManual3 := r3.oscRollbackSelfVerify()
+	if worse3 {
+		t.Fatalf("недоказанные оси — не «хуже pre»: %v", worse3)
+	}
+	if len(steps3) == 0 || !strings.Contains(steps3[0].Desc, "НЕ доказана") || len(svManual3) == 0 {
+		t.Fatalf("недоказанная самоверификация обязана быть честной: %+v %v", steps3, svManual3)
 	}
 }

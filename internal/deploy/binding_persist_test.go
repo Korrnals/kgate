@@ -205,7 +205,7 @@ subscription:
 		return "", nil
 	}
 	out := captureStdout(t, func() { r.ConfigAndCerts(r.c) })
-	if !strings.Contains(out, "policies сохранены из роутерного yaml") {
+	if !strings.Contains(out, "policies сохранены из роутерной фиксации") {
 		t.Fatalf("нет громкой merge-строки:\n%s", out)
 	}
 	if len(tr.uploads) == 0 {
@@ -239,9 +239,12 @@ subscription:
 	}
 }
 
-// Локальная секция есть — локальная побеждает ЦЕЛИКОМ (осознанный
-// удаление-интент), роутерный yaml не читается вовсе.
-func TestConfigAndCerts_LocalPoliciesWinsNoRead(t *testing.T) {
+// Локальная секция есть — слияние ПО КЛЮЧАМ (каскад P1-3, TL-решение):
+// локальные ключи неприкосновенны (Home остаётся NO-VPN из ноутбука),
+// ключи роутерной фиксации, которых локально нет (device 54:ae:…), доезжают
+// в рендер с громкой adopted-строкой — прежний wholesale «локальная
+// побеждает целиком» умирал D1-фиксацией при первом деплое с ноутбука.
+func TestConfigAndCerts_LocalPoliciesPerKeyUnion(t *testing.T) {
 	laptop := `host: 192.0.2.1
 server_ip: 192.0.2.10
 api:
@@ -255,14 +258,47 @@ subscription:
     uri: hysteria2://local:not-a-secret@laptop.example:443/
 `
 	r, tr := deployRunner(t, laptop)
-	captureStdout(t, func() { r.ConfigAndCerts(r.c) })
-	for _, s := range tr.scripts {
-		if strings.Contains(s, "cat /opt/etc/kgate/kgate.yaml") {
-			t.Fatalf("роутерный yaml прочитан при локальной секции — merge не нужен: %v", tr.scripts)
+	tr.respond = func(script string) (string, error) {
+		if strings.Contains(script, "cat /opt/etc/kgate/kgate.yaml") {
+			return routerYamlWithPolicies, nil
+		}
+		if strings.Contains(script, "sha256sum") {
+			return "KGATE_CA=absent", nil
+		}
+		return "", nil
+	}
+	out := captureStdout(t, func() { r.ConfigAndCerts(r.c) })
+	if !strings.Contains(out, "adopted из роутерной фиксации") || !strings.Contains(out, "устройство 54:ae:bc:9c:de:bf") {
+		t.Fatalf("нет громкой adopted-строки с ключом:\n%s", out)
+	}
+	if len(tr.uploads) == 0 {
+		t.Fatal("yaml не загружен на роутер")
+	}
+	dir := t.TempDir()
+	rendered := filepath.Join(dir, "rendered.yaml")
+	if err := os.WriteFile(rendered, tr.uploads[0], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := model.Load(rendered)
+	if err != nil {
+		t.Fatalf("model.Load отрендеренного yaml: %v", err)
+	}
+	if merged.Policies.Segments["Home"] != "NO-VPN" {
+		t.Fatalf("локальный ключ перетёрт роутерным (локальная побеждает по ключу): %v", merged.Policies.Segments)
+	}
+	found := false
+	for _, dv := range merged.Policies.Devices {
+		if dv.MAC == "54:ae:bc:9c:de:bf" && dv.Policy == "NO-VPN" {
+			found = true
 		}
 	}
-	if len(tr.uploads) == 0 || !strings.Contains(string(tr.uploads[0]), "NO-VPN") {
-		t.Fatalf("локальная секция не доехала до рендера: %s", tr.uploads[0])
+	if !found {
+		t.Fatalf("роутерная утилитная фиксация (device) не доехала до рендера: %v", merged.Policies.Devices)
+	}
+	// shallow-копия не алиасит ноутбучную память: локальная секция (Home) не
+	// разрослась adopted-ключами (merge — в рендер, не в ноутбучный конфиг)
+	if len(r.c.Policies.Devices) != 0 {
+		t.Fatalf("merge протёк в локальную память (devices): %v", r.c.Policies.Devices)
 	}
 }
 
@@ -282,7 +318,7 @@ func TestPoliciesStage_MergedRouterSectionRestoresU4(t *testing.T) {
 	if r.failures != 0 {
 		t.Fatalf("стадия с отказами:\n%s", out)
 	}
-	if !strings.Contains(out, "policies сохранены из роутерного yaml") {
+	if !strings.Contains(out, "policies сохранены из роутерной фиксации") {
 		t.Fatalf("merge не сработал в стадии:\n%s", out)
 	}
 	if !strings.Contains(out, "U4") || !strings.Contains(out, "восстановлено: снесено не владельцем") {
@@ -300,17 +336,50 @@ func TestPoliciesStage_MergedRouterSectionRestoresU4(t *testing.T) {
 	}
 }
 
-// Стадия с локальной секцией не трогает транспорт merge'а (ноль чтений
-// роутерного yaml) — прежние тесты стадии инертны к D1b.
-func TestPoliciesStage_LocalSectionNoRouterRead(t *testing.T) {
-	cfg := driftConfig()
+// routerYamlUnionExtra — роутерная фиксация set-* с ключами, которых
+// в ЛОКАЛЬНОЙ декларации нет (union-нога каскада P1-3).
+const routerYamlUnionExtra = `host: 192.0.2.1
+server_ip: 192.0.2.10
+policies:
+  segments:
+    Guest: NO-VPN
+  devices:
+    - mac: aa:bb:cc:dd:ee:55
+      policy: NO-VPN
+`
+
+// Стадия с НЕПУСТОЙ локальной секцией + роутерная фиксация set-* (регресс
+// каскада P1-3 end-to-end): union-merge читает роутерный yaml ОДИН раз
+// (кэш), докатывает утилитные ключи, которых локально нет — прежде
+// рендер стирал adopted-строку, стадия классифицировала C1 и ТИХО
+// unbind'ила утилитную привязку + переписывала baseline. Теперь: adopted
+// ключи в декларации (L==D → C0), привязка жива (ноль вербов по ней),
+// baseline цел, громкая adopted-строка была.
+func TestPoliciesStage_LocalSectionPerKeyUnion(t *testing.T) {
+	cfg := driftConfig() // локальная секция непуста (device 54:AE…)
 	m := newPolicyMock()
+	m.routerYaml = routerYamlUnionExtra
+	// daemon set-* зафиксировал оба ключа и в baseline, и применил живьём
+	m.baseline = `{"devices":{"aa:bb:cc:dd:ee:55":"NO-VPN"},"segments":{"Guest":"NO-VPN"}}`
+	m.runCfg = "ip hotspot\n    policy Guest NO-VPN\n    host aa:bb:cc:dd:ee:55 policy NO-VPN\n"
 	r := New(cfg, false)
 	r.ssh = m
 	r.SetPolicyStdin(strings.NewReader(""), false)
-	captureStdout(t, func() { r.Policies() })
-	if m.routerReads != 0 {
-		t.Fatalf("локальная секция — роутерный yaml читан %d раз(а), не нужно", m.routerReads)
+	out := captureStdout(t, func() { r.Policies() })
+	if m.routerReads != 1 {
+		t.Fatalf("union-merge обязан прочитать роутерный yaml ровно один раз (кэш), читал %d", m.routerReads)
+	}
+	if !strings.Contains(out, "adopted из роутерной фиксации") ||
+		!strings.Contains(out, "aa:bb:cc:dd:ee:55") || !strings.Contains(out, "сегмент Guest") {
+		t.Fatalf("нет громкой adopted-строки с ключами в стадии Policies:\n%s", out)
+	}
+	for _, v := range m.verbCalls {
+		if strings.Contains(v, "aa:bb:cc:dd:ee:55") || strings.Contains(v, "Guest") {
+			t.Fatalf("adopted-ключи живы (L==D) — вербы по ним = тихий unbind-регресс P1-3: %v", m.verbCalls)
+		}
+	}
+	if !strings.Contains(m.baseline, `"aa:bb:cc:dd:ee:55":"NO-VPN"`) || !strings.Contains(m.baseline, `"Guest":"NO-VPN"`) {
+		t.Fatalf("baseline обязан остаться цел (фиксация set-*): %s", m.baseline)
 	}
 }
 

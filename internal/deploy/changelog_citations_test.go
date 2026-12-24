@@ -87,11 +87,6 @@ var changelogCitePin = map[string]map[int]string{
 		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
 		143: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
 	},
-	"autogate.go": {
-		95:  "func gateReadQuality",            // качество чтения отдельно от состояния [pty-robust-v119x]
-		120: "func (r *Runner) gateProxy0Read", // proxy0-проба через ssh PTY + bounded-ретрай [pty-robust-v119x]
-		287: "НЕ «proxy0 down»",                // accurate-атрибуция FAIL-вердикта [pty-robust-v119x] (259→287: OSC-вставка осей финального PV, фаза-1 К2)
-	},
 	"pty.go": {
 		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
 	},
@@ -113,6 +108,13 @@ var changelogCitePin = map[string]map[int]string{
 // цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
+	// ---- срез К5-core (фиксы каскад-ревью, import osc в autogate.go для
+	// матрицы было/стало D-1 + самоверификации отката D-5, +1 строка):
+	// цитаты [1.19.1] autogate.go :95/:120/:287 — токены живы на диске на
+	// :96/:121/:288, номера информационные, с диска не резолвятся ----
+	"autogate.go:95":  "цитата [1.19.1] (gateReadQuality; строку сместила нога К5-core import osc D-1/D-5 -> 96)",
+	"autogate.go:120": "цитата [1.19.1] (gateProxy0Read; строку сместила та же нога -> 121)",
+	"autogate.go:287": "цитата [1.19.1] (accurate-атрибуция FAIL «НЕ «proxy0 down»», была 259->287 ногой К2; К5-core import osc -> 288)",
 	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12;
 	// дрейф-ноты в комментарии над changelogCitePin): токены живы на диске,
 	// номера информационные, с диска не резолвятся ----

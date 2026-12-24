@@ -104,24 +104,33 @@ func TestGoldenPolicyDriftOutput_Empty(t *testing.T) {
 	}
 }
 
-// WARN presence: панельные привязки вне декларации → громкий блок в stderr
-// с count-плюрализацией, MAC/сегментом, live-политикой и adopt-подсказкой.
+// WARN presence: живое вне декларации → громкие блоки в stderr, РАСЩЕПЛЁННЫЕ
+// по авторству (каскад P1-3): aa:bb (baseline знает) — утилитная фиксация со
+// своей формулировкой; Bridge2 (вне всего) — панель ndm с прежним
+// предупреждением о тихом сносе.
 func TestPanelDriftWarn_Present(t *testing.T) {
 	var buf bytes.Buffer
 	writePanelDriftWarn(&buf, driftGoldenRows())
 	got := buf.String()
-	if !strings.HasPrefix(got, "[WARN] 2 панельные привязки вне декларации") {
-		t.Fatalf("WARN-заголовок не громкий/не тот:\n%q", got)
+	if !strings.Contains(got, "[WARN] 1 панельная привязка вне декларации — панель ndm не фиксируется утилитой") {
+		t.Fatalf("панельный WARN-заголовок не громкий/не тот:\n%q", got)
+	}
+	if !strings.Contains(got, "[WARN] 1 панельная привязка вне декларации, но в baseline — утилитная фиксация") {
+		t.Fatalf("утилитная фиксация обязана иметь СВОЙ заголовок (P1-3: «ни kgate.yaml, ни baseline» для ключа из baseline лжёт):\n%q", got)
 	}
 	for _, want := range []string{
 		"• устройство aa:bb:cc:dd:ee:ff — live VPN (класс C1",
 		"• сегмент Bridge2 — live NO-VPN (класс U3",
 		"kgate deploy --adopt-user",
 		"kgate policy drift",
+		"kgate policy set <объект> none",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("в WARN нет %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "aa:bb:cc:dd:ee:ff — live VPN (класс C1") && strings.Contains(got, "и молча сносится") && strings.Index(got, "aa:bb:cc:dd:ee:ff") < strings.Index(got, "и молча сносится") && strings.Count(got, "[WARN]") != 2 {
+		t.Errorf("расщепление по авторству сломано:\n%s", got)
 	}
 	// WARN НЕ должен попадать в stdout-канал данных: писатель передаётся
 	// явным образом, проверяем что вызов с C0-строками пишет ноль байт.

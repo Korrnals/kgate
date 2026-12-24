@@ -18,10 +18,15 @@ func gateTestRunner(t *testing.T, respond func(script string) (string, error)) *
 	t.Helper()
 	old := gateProbePause
 	gateProbePause = 0
+	// settling-пауза осей (каскад D-2) в тестах — no-op (паттерн gateProbePause)
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
 	oldPause, oldDeadline := gateBootPause, gateBootDeadline
 	gateBootPause, gateBootDeadline = 0, 10*time.Millisecond
 	t.Cleanup(func() {
-		gateProbePause, gateBootPause, gateBootDeadline = old, oldPause, oldDeadline
+		gateProbePause = old
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+		gateBootPause, gateBootDeadline = oldPause, oldDeadline
 	})
 	tr := &fakeTransport{respond: respond}
 	r := ndmTestRunner(t, tr)

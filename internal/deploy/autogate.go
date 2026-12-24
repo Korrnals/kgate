@@ -42,6 +42,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/osc"
 	"kgate/internal/policy"
 )
 
@@ -239,7 +240,7 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 			} else {
 				// оси красные при зелёном proxy0+egress: автотоггл dns/биндинги
 				// не чинит — сразу OSC-вердикт (откат по стадиям / keep)
-				return r.OscPostGateVerdict("proxy0 up и egress жив, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)")
+				return r.OscPostGateVerdict("proxy0 up и egress жив, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
 			}
 		}
 		if first.state == "unknown" {
@@ -253,7 +254,7 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	fmt.Printf("  %s автогейт: туннель не подтверждён — авто-toggle on (ретрай 1/1)\n", r.warnMark())
 	if err := r.gateToggleOn(); err != nil {
 		if r.osc.taken {
-			return r.OscPostGateVerdict(fmt.Sprintf("туннель не подтверждён, автотоггл не удался (%v)", err))
+			return r.OscPostGateVerdict(fmt.Sprintf("туннель не подтверждён, автотоггл не удался (%v)", err), false, osc.VerifyResult{})
 		}
 		return &DeployGateFailure{fmt.Errorf("proxy0 не подтвердился, автотоггл не удался: %w; диагностика: kgate status, kgate verify, kgate logs; если супервизор не поднял — kgate toggle on вручную", err)}
 	}
@@ -263,7 +264,7 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 			if ok, res := r.oscGateAxes(); ok {
 				r.markOSCGreen(res)
 			} else {
-				return r.OscPostGateVerdict("proxy0 up и egress жив после автотоггла, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)")
+				return r.OscPostGateVerdict("proxy0 up и egress жив после автотоггла, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
 			}
 		}
 		if second.state == "unknown" {
@@ -276,7 +277,7 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	// OSC-вердикт при снятом HS: зелёная база → откат по стадиям §2, красная
 	// база → громкий keep (OSC-6). Без HS (эскейп) — прежние громкие тексты.
 	if r.osc.taken {
-		return r.OscPostGateVerdict("туннель НЕ подтверждён и после автотоггла (proxy0/egress красные)")
+		return r.OscPostGateVerdict("туннель НЕ подтверждён и после автотоггла (proxy0/egress красные)", false, osc.VerifyResult{})
 	}
 	// ГРОМКИЙ FAIL с честной атрибуцией причины (task:pty-robust-v119x):
 	// «неубедительное чтение» больше не подписывается как «proxy0 down» —

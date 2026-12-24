@@ -114,20 +114,48 @@ func ruPluralPanelBindings(n int) string {
 	return fmt.Sprintf("%d %s", n, word)
 }
 
-// writePanelDriftWarn — громкий WARN «панельные привязки вне декларации»
-// (кейс 24.12 №1). Вызывается ПОСЛЕ таблиц policy list; пустых строк не
-// пишет (чистое соответствие = ноль вывода — тесты закрепляют обе ветки).
+// writePanelDriftWarn — громкий WARN «живое вне декларации» (кейс 24.12 №1).
+// Вызывается ПОСЛЕ таблиц policy list; пустых строк не пишет (чистое
+// соответствие = ноль вывода — тесты закрепляют обе ветки).
+// Каскад-ревью P1-3: блок расщеплён по авторству — ключ, известный в
+// baseline, это УТИЛИТНАЯ фиксация (kgate policy set): формулировка «ни
+// kgate.yaml, ни baseline» для него ЛЖЁТ, и deploy его не снесёт (per-key
+// union merge); ключ вне всего — панель ndm с прежним предупреждением о
+// тихом сносе; UB (baseline неизвестен) — авторство неотличимо.
 func writePanelDriftWarn(w io.Writer, rows []bindings.Row) {
 	hits := panelOutsideDeclRows(rows)
 	if len(hits) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "[WARN] %s вне декларации — панель ndm не фиксируется утилитой (ни kgate.yaml, ни baseline) и молча сносится toggle/ndm-событиями:\n", ruPluralPanelBindings(len(hits)))
+	var util, panel, ub []bindings.Row
 	for _, r := range hits {
-		fmt.Fprintf(w, "    • %s %s — live %s (класс %s: %s)\n",
-			r.Key.Type(), r.Key.Raw(), dash(r.L), r.Class.String(), r.Class.Human())
+		switch {
+		case r.B != "":
+			util = append(util, r)
+		case r.Class == bindings.ClassUB:
+			ub = append(ub, r)
+		default:
+			panel = append(panel, r)
+		}
 	}
-	fmt.Fprintln(w, "    разбор: kgate policy drift · усыновить в декларацию: kgate deploy --adopt-user (построчно: kgate deploy)")
+	for _, group := range []struct {
+		rows   []bindings.Row
+		header string
+	}{
+		{util, "вне декларации, но в baseline — утилитная фиксация (kgate policy set): deploy её сохраняет (per-key merge роутерной фиксации), тихий снос ей не грозит"},
+		{ub, "вне декларации, baseline неизвестен — авторство неотличимо (чинит kgate deploy)"},
+		{panel, "вне декларации — панель ndm не фиксируется утилитой (ни kgate.yaml, ни baseline) и молча сносится toggle/ndm-событиями"},
+	} {
+		if len(group.rows) == 0 {
+			continue
+		}
+		fmt.Fprintf(w, "[WARN] %s %s:\n", ruPluralPanelBindings(len(group.rows)), group.header)
+		for _, r := range group.rows {
+			fmt.Fprintf(w, "    • %s %s — live %s (класс %s: %s)\n",
+				r.Key.Type(), r.Key.Raw(), dash(r.L), r.Class.String(), r.Class.Human())
+		}
+	}
+	fmt.Fprintln(w, "    разбор: kgate policy drift · усыновить в декларацию: kgate deploy --adopt-user (построчно: kgate deploy) · снять утилитную фиксацию: kgate policy set <объект> none")
 }
 
 // renderPolicyDrift — таблица дрейфа (та же дисциплина tabwriter, что у

@@ -183,9 +183,10 @@ subscription:
 }
 
 // Полная локальная декларация (ru_exit со своим uri + своя секция policies)
-// не читает роутерный yaml: ни один merge не нужен, ssh-чтение не тратится.
-// (v1.19.2: policies-merge добавил второй повод для чтения — отсутствие
-// локальной секции; инвариант «нет поводов — нет чтения» жив.)
+// читает роутерный yaml РОВНО ОДИН раз — и только union-merge policies
+// (каскад P1-3: ключи роутерной фиксации доезжают даже при полной локальной
+// декларации); ru_exit-merge НЕ читает (локальный блок полон). Кэш на прогон:
+// второй merge (стадия Policies) в транспорт не ходит.
 func TestConfigAndCerts_DeclaredWithURI_NoRouterRead(t *testing.T) {
 	laptop := `host: 192.0.2.1
 server_ip: 192.0.2.10
@@ -201,10 +202,14 @@ subscription:
 `
 	r, tr := deployRunner(t, laptop)
 	captureStdout(t, func() { r.ConfigAndCerts(r.c) })
+	reads := 0
 	for _, s := range tr.scripts {
 		if strings.Contains(s, "cat /opt/etc/kgate/kgate.yaml") {
-			t.Fatal("роутерный yaml прочитан при полной локальной декларации — merge не нужен")
+			reads++
 		}
+	}
+	if reads != 1 {
+		t.Fatalf("роутерный yaml при полной локальной декларации читается ровно один раз (union policies), прочитан %d", reads)
 	}
 }
 

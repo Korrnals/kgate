@@ -142,7 +142,15 @@ func (e Envelope) Render() string {
 
 	b.WriteString("вручную (если откат неполный):\n")
 	if len(e.Manual) == 0 {
-		b.WriteString("  - (что вернуть руками НЕ УКАЗАНО — контракт OSC-4 нарушен; см. docs/recovery-manual.md)\n")
+		// D-3 (каскад-ревью, полевой случай с пустым блоком): секция «вручную»
+		// всегда рендерится — у ROLLED BACK пустота ЛЕГАЛЬНА (откат полный,
+		// ручных шагов нет) и означает ЯВНЫМ маркером отсутствия; у ROLLBACK
+		// FAILED пустота = нарушение контракта (manual обязателен и конкретен).
+		if e.Verdict == VerdictRolledBack {
+			b.WriteString("  - (ручных шагов не требуется — откат полный; при расхождении живого состояния см. docs/recovery-manual.md)\n")
+		} else {
+			b.WriteString("  - (что вернуть руками НЕ УКАЗАНО — контракт OSC-4 нарушен; см. docs/recovery-manual.md)\n")
+		}
 	}
 	for _, m := range e.Manual {
 		b.WriteString("  - " + m + "\n")

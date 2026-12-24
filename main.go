@@ -713,6 +713,20 @@ Read-only диагностика: показывает, что реально в
 			r.SetPolicyResolution(res)
 			r.SetAutoYes(deployYes)
 			r.Preflight()
+			// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
+			// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
+			// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
+			// демона — база per-axis матрицы было/стало красного гейта.
+			r.SetOscAxesFn(func() (osc.Snapshot, error) {
+				b, code, err := client.HealthSnapshotRaw(c)
+				if err != nil {
+					return osc.Snapshot{}, err
+				}
+				if code >= 400 {
+					return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+				}
+				return osc.ParseSnapshot(b)
+			})
 			// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
 			// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
 			// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
@@ -730,18 +744,6 @@ Read-only диагностика: показывает, что реально в
 				fmt.Printf("      osc: baseline egress ДО деплоя: exit-IP %s (зелёная база — регрессия будет откатана)\n", strings.TrimSpace(ip))
 				return true
 			}())
-			// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
-			// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит)
-			r.SetOscAxesFn(func() (osc.Snapshot, error) {
-				b, code, err := client.HealthSnapshotRaw(c)
-				if err != nil {
-					return osc.Snapshot{}, err
-				}
-				if code >= 400 {
-					return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
-				}
-				return osc.ParseSnapshot(b)
-			})
 			only := func(s string) bool { return onlyStage == "all" || onlyStage == s }
 			if only("files") {
 				r.Files()
@@ -785,6 +787,9 @@ Read-only диагностика: показывает, что реально в
 				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
 				return true
 			}
+			// повторная проба egress для самоверификации отката (каскад D-5,
+			// OSC-3): тот же socks-пробник, что у гейта
+			r.SetOscEgressProbe(probe)
 			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
 			// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
 			// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается

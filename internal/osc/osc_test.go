@@ -217,6 +217,18 @@ func TestEnvelopeRollbackFailed_ManualContract(t *testing.T) {
 	if !strings.Contains(outEmpty, "что вернуть руками НЕ УКАЗАНО — контракт OSC-4 нарушен") {
 		t.Fatalf("пустой manual обязан громко нарушать контракт:\n%s", outEmpty)
 	}
+	// D-3 (каскад): пустая секция «вручную» у ROLLED BACK ЛЕГАЛЬНА — рендер
+	// несёт явный маркер отсутствия (не «нарушение контракта», полевой
+	// случай с пустым блоком), единый блок сохраняется; шаги есть (секция
+	// «что сделано» заполнена — нарушен только manual-маркер запрещён)
+	rbEmpty := RolledBack("откат сошёлся с pre", []RollStep{{Desc: "стадии подтверждены", Confirmed: true}})
+	outRB := rbEmpty.Render()
+	if !strings.Contains(outRB, "ручных шагов не требуется — откат полный") {
+		t.Fatalf("ROLLED BACK с пустым manual обязан нести маркер отсутствия:\n%s", outRB)
+	}
+	if strings.Contains(outRB, "контракт OSC-4 нарушен") {
+		t.Fatalf("полный откат не должен рендерить нарушение контракта:\n%s", outRB)
+	}
 	// зелёный с дефолтом «проверить»: конструктор не задан — ROLLED BACK с
 	// пустым Check получает дефолтную строку
 	rb := RolledBack("x", nil)
