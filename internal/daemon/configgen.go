@@ -1170,7 +1170,20 @@ func summarizeTunGuard(gen []byte) string {
 	if iface == "" {
 		iface = "none"
 	}
-	s := "throw=" + strconv.Itoa(throw) + " pin=" + strconv.Itoa(pin) + " iface=" + iface
+	// F1 (карточка bc5e68c3, поле 24.12): голый «pin=0» двузначен и лжёт.
+	// Различение причин:
+	//   throw=N pin=n/a iface=X         — «нечего pinить»: приватных
+	//     литералов в фиде нет вовсе (ни непинутых pending, ни уже
+	//     связанных) — pin неприменим, ЧЕСТНОЕ состояние, не дефект;
+	//   throw=N pin=0 iface=X pending=K — «пин потребован, но не лег»:
+	//     литералы есть, живой iface не разрешён — деградация, pending
+	//     шумит;
+	//   throw=N pin=M iface=X           — pin лег (M литералов).
+	pinWord := strconv.Itoa(pin)
+	if pin == 0 && pending == 0 {
+		pinWord = "n/a"
+	}
+	s := "throw=" + strconv.Itoa(throw) + " pin=" + pinWord + " iface=" + iface
 	if pending > 0 {
 		s += " pending=" + strconv.Itoa(pending)
 	}

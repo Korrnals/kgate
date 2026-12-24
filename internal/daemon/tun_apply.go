@@ -397,19 +397,28 @@ func (d *Daemon) ksClearWarnPrefix(prefix string) {
 //     — Go-литерал, а не shell; "$(…)" и backticks в нём исполняются).
 func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
+	// F1 (карточка bc5e68c3, поле 24.12): apply-отказ — отдельная причина
+	// «нечем применить» в route_guard: статус различает «guard отрендерен,
+	// но инфраструктура применить отказала» (маркер apply=*) от честного
+	// «guard выключен/неприменим». Маркер перезаписывается следующим
+	// успешным рендером (Store в тике идёт до apply) — живёт ровно до
+	// первого apply без отказа.
 	if err := os.WriteFile(tmp, gen, 0600); err != nil {
 		logger("tun: запись " + tmp + " не удалась: " + err.Error())
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=write-failed")
 		return
 	}
 	check := d.shRun(shQuote(d.cfg.Daemon.SingBoxBin) + " check -c " + shQuote(tmp))
 	if strings.HasPrefix(check, "ERR(") {
 		os.Remove(tmp)
 		logger("tun: sing-box check отверг пересобранный конфиг: " + check + " — живой конфиг не тронут")
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=check-rejected")
 		return
 	}
 	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
 		os.Remove(tmp)
 		logger("tun: подмена конфига не удалась: " + err.Error())
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=swap-failed")
 		return
 	}
 	// Коалесинг (v1.19.0 leg-1, архком п.3c): swap исполняется сразу, recycle

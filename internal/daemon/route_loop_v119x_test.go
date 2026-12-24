@@ -13,8 +13,12 @@ package daemon
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"kgate/internal/model"
 )
 
 // skelWithServer — меняет server outbound'а с тегом tag (мутация фикстуры
@@ -218,8 +222,8 @@ func TestRouteLoopGuard_MeshPoolsNotReinjected(t *testing.T) {
 	if n, n0 := len(rulesWithSource(v, relayLoopbackCIDR)), len(rulesWithSource(unmarshalGen(t, base), relayLoopbackCIDR)); n != n0 {
 		t.Errorf("relay-гранул %d, в baseline без guard %d — матрица сдвинулась", n, n0)
 	}
-	if s := summarizeTunGuard(out); s != "throw=4 pin=0 iface=none" {
-		t.Errorf("loud-счётчик = %q", s)
+	if s := summarizeTunGuard(out); s != "throw=4 pin=n/a iface=none" {
+		t.Errorf("loud-счётчик = %q, хочу честную форму pin=n/a (литералов нет — pin неприменим)", s)
 	}
 }
 
@@ -336,6 +340,82 @@ func TestRouteLoopGuard_BadCIDRFailClosed(t *testing.T) {
 func TestSummarizeTunGuard_OffOnGarbage(t *testing.T) {
 	if s := summarizeTunGuard([]byte("{не json")); s != "off" {
 		t.Errorf("битый вход: %q, хочу off", s)
+	}
+}
+
+// F1 (карточка bc5e68c3): формулировка обязана различать причины pin=0 —
+// «нечего pinить» (pin=n/a, честное состояние) vs «пин потребован, но не
+// лег» (pending-форма, деградация).
+func TestSummarizeTunGuard_PinCauseForms(t *testing.T) {
+	segs := []tunSegmentInput{baseSeg()}
+	// (1) нет приватных литералов, throws по декларации → pin=n/a
+	out, err := buildTunSingBoxConfigGuarded(testSkeleton(t), segs, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.4.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out); s != "throw=3 pin=n/a iface=none" {
+		t.Errorf("без литералов: %q, хочу throw=3 pin=n/a iface=none (пул + 2 utkg-ноги)", s)
+	}
+	// (2) литерал есть, iface не разрешён → pending-форма (pin=0 не n/a)
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	out2, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", tunGuardInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out2); s != "throw=0 pin=0 iface=none pending=1" {
+		t.Errorf("литерал без iface: %q, хочу pending-форму", s)
+	}
+	// (3) литерал + живой iface → pin лег, числовая форма
+	out3, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{UplinkIface: "eth3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out3); s != "throw=2 pin=1 iface=eth3" {
+		t.Errorf("литерал + iface: %q, хочу throw=2 pin=1 iface=eth3", s)
+	}
+}
+
+// F1 (карточка bc5e68c3): apply-отказ — причина «нечем применить» — обязан
+// гореть в route_guard маркером apply=*, а не молча-старым счётчиком
+// рендера. Три класса отказа: write / check / swap.
+func TestApplyGeneratedConfig_StoresApplyCause(t *testing.T) {
+	gen := []byte("{\"outbounds\":[],\"route\":{\"rules\":[]}}\n")
+	want := summarizeTunGuard(gen) // «off» — счётчик рендера как база маркера
+
+	newDaemon := func(configPath string) *Daemon {
+		d := &Daemon{cfg: &model.Config{}}
+		d.cfg.Daemon.SingBoxConfig = configPath
+		d.cfg.Daemon.SingBoxBin = "/opt/sbin/sing-box"
+		return d
+	}
+	// (1) check отверг (класс инцидента 24.12: unknown field)
+	dir := t.TempDir()
+	d := newDaemon(filepath.Join(dir, "config.json"))
+	d.shRunFn = func(string) string { return "ERR(exit status 1): FATAL decode: unknown field \"dest_ip\"" }
+	d.applyGeneratedConfig(gen, func(string) {})
+	if got := d.routeGuardStatus(); got != want+" apply=check-rejected" {
+		t.Errorf("check-reject: %q, хочу %q", got, want+" apply=check-rejected")
+	}
+	// (2) запись не удалась
+	d2 := newDaemon(filepath.Join(dir, "no-such-dir", "config.json"))
+	d2.shRunFn = func(string) string { return "ok" }
+	d2.applyGeneratedConfig(gen, func(string) {})
+	if got := d2.routeGuardStatus(); got != want+" apply=write-failed" {
+		t.Errorf("write-fail: %q, хочу %q", got, want+" apply=write-failed")
+	}
+	// (3) подмена не удалась (цель rename — каталог: write .new проходит,
+	// swap падает)
+	dirPath := filepath.Join(dir, "as-dir")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d3 := newDaemon(dirPath)
+	d3.shRunFn = func(string) string { return "ok" }
+	d3.applyGeneratedConfig(gen, func(string) {})
+	if got := d3.routeGuardStatus(); got != want+" apply=swap-failed" {
+		t.Errorf("swap-fail: %q, хочу %q", got, want+" apply=swap-failed")
 	}
 }
 

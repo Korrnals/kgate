@@ -225,8 +225,12 @@ hev-socks5-tunnel → relay :1090 → sing-box — ре-инъекция с об
   живого интерфейса — пин снимается целиком (устаревший bind к мёртвому
   iface хуже отсутствия пина), guard горит в `route_guard` полем
   `pending=N`.
-- Наблюдаемость: `kgate status` → `route_guard` («throw=N pin=M iface=X»,
-  «off» — guard спит); sing-box пишет каждый reject в свой лог; приёмка —
+- Наблюдаемость: `kgate status` → `route_guard` («throw=N pin=M iface=X»;
+  `pin=n/a` — приватных литералов в фиде нет, pin неприменим — честное
+  состояние, не поломка; `pin=0 … pending=N` — литералы есть, живой
+  интерфейс не разрешён; маркер `apply=write-failed | check-rejected |
+  swap-failed` — конфиг отрендерен, но применить отказало; «off» — guard
+  спит); sing-box пишет каждый reject в свой лог; приёмка —
   спад conntrack/fd против базы 866b7a56.
 - Идемпотентность: артефакты guard'а помечены `source_ip_cidr` (маркер
   генератора) — пересборка по собственному выходу байт-в-байт.
