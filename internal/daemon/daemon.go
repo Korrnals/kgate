@@ -281,6 +281,14 @@ type Daemon struct {
 	// route-rule поле dest_ip (P1 24.12: 1.14.10 не знает — легаси-рендер).
 	// atomic.Value(bool), пишется один раз при первом зонде.
 	sbDestIP atomic.Value // bool
+	// tunGenSeen — успешная генерация конфига tunTick уже была (К5-hardening
+	// п.1, поле 24.12: doh-декларация не доезжала до живого конфига). На
+	// ПЕРВОЙ генерации жизни процесса dns-only-дефер запрещён (см. tunTick):
+	// конфиг на диске мог остаться от OSC-отката/прошлого демона ДО смены
+	// декларации, и дефер глотал декларационную дельту dns-блока навсегда.
+	// Пишется только под tickMu (тело tunTick) — atomic ради честного
+	// happens-before с тестами, тикающими мимо мьютекса.
+	tunGenSeen atomic.Bool
 	// sbVersionFn — тест-сеам зонда версии ядра (nil = прод shRun
 	// `sing-box version`), паттерн shRunFn/restartFn.
 	sbVersionFn func() string
