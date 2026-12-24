@@ -476,3 +476,43 @@ func TestTogglePreflight_Breaker_ZeroMutations(t *testing.T) {
 		t.Fatalf("ноль ndm-спавнов при sentinel-отказе: cmds=%v verbs=%v", f.inner.cmds, f.verbs)
 	}
 }
+
+// К5-hardening п.11 (design F8): MAC из HS-захвата, отсутствующий в живой
+// таблице hotspot, вербе не подлежит (ndm отверг бы перевод отсутствующего
+// host'а) — skip с громкой строкой; остальные ключи возвращаются как прежде.
+// Пин на ожившую known-мапу (прежде строилась впустую).
+func TestRebindFromCapture_SkipsMacMissingFromHotspot(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
+	d, _ := oscToggleDaemon(t, f)
+	// живое состояние = открытое окно: ee:01 временно NO-VPN — возврат VPN
+	f.inner.responses[policy.ShowRunningConfigCmd] = rtRunCfgWindowed
+	var logs []string
+	rb := d.rebindFromCapture(map[string]string{
+		"aa:bb:cc:dd:ee:01": policy.PolicyVPN, // в живой таблице есть — временная NO-VPN возвращается
+		"aa:bb:cc:dd:ee:99": policy.PolicyVPN, // исчез из таблицы — вербы нет
+	}, func(s string) { logs = append(logs, s) })
+
+	// пропущенный ключ — легитимный исход (вернуть нечем): restore остального
+	// подтверждён
+	if !rb.confirmed {
+		t.Fatalf("restore без провалов обязан быть подтверждён: %+v", rb)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "aa:bb:cc:dd:ee:99 отсутствует в живой таблице hotspot") {
+		t.Fatalf("исчезнувший MAC обязан быть пропущен с громкой строкой: %v", logs)
+	}
+	for _, c := range f.inner.cmds {
+		if strings.Contains(c, "ee:99") {
+			t.Fatalf("MAC вне живой таблицы не вербуется: %v", f.inner.cmds)
+		}
+	}
+	if strings.Contains(joined, "ee:01 отсутствует") {
+		t.Fatalf("присутствующий MAC не должен ловить skip-строку: %v", logs)
+	}
+	if n := rtVerbCount(f.inner, "aa:bb:cc:dd:ee:01 policy VPN"); n != 1 {
+		t.Fatalf("присутствующий MAC обязан вернуться ровно одним вербом: %v", f.inner.cmds)
+	}
+	if !strings.Contains(rb.desc, "возвращено 1") || !strings.Contains(rb.desc, "пропущено 1") {
+		t.Fatalf("desc обязан отчитать restored=1/skipped=1: %s", rb.desc)
+	}
+}

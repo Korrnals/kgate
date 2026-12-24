@@ -656,13 +656,21 @@ func (d *Daemon) rebindFromCapture(captured map[string]string, logger func(strin
 		want := captured[mac]
 		cur := binds[mac]
 		switch {
+		case cur == want:
+			home++ // уже дома — верба не нужно
+			continue
+		case !known[mac]:
+			// К5-hardening п.11 (design F8, оживление known-мапы): MAC из
+			// HS-захвата отсутствует в ЖИВОЙ таблице hotspot (offline/отключён) —
+			// верба нет: ndm отверг бы перевод отсутствующего host'а; класс
+			// вернёт стадия Policies/тик, когда устройство появится в таблице.
+			skipped++
+			logger("osc: откат: " + mac + " отсутствует в живой таблице hotspot — верба нет (появится — класс вернёт тик/стадия Policies)")
+			continue
 		case cur == policy.PolicyNoVPN:
 			// отпечаток окна/временной привязки — возвращаем класс
 		case cur == "" && want == policy.PolicyVPN:
 			// легаси-окно/снятый unbind — возврат rebind
-		case cur == want:
-			home++ // уже дома — верба не нужно
-			continue
 		case cur == "" && want == policy.PolicyNone:
 			home++ // наследование сегмента уже вернулось
 			continue
@@ -683,7 +691,7 @@ func (d *Daemon) rebindFromCapture(captured map[string]string, logger func(strin
 		restored++
 	}
 	rb := rebindResult{
-		desc:      fmt.Sprintf("re-bind из HS-захвата: возвращено %d, уже дома %d, воля оператора %d, провалено %d (из %d)", restored, home, skipped, failed, len(captured)),
+		desc:      fmt.Sprintf("re-bind из HS-захвата: возвращено %d, уже дома %d, пропущено %d (воля оператора/отсутствует в таблице), провалено %d (из %d)", restored, home, skipped, failed, len(captured)),
 		confirmed: failed == 0,
 	}
 	logger("osc: откат: " + rb.desc)
