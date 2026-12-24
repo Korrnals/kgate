@@ -13,6 +13,10 @@ package daemon
 // и вычищаются перед пересборкой — скелетом может быть и сгенерированный
 // ранее конфиг. Все source-constrained правила маршрутизации принадлежат
 // генератору; рукописные source_ip_cidr-правила в скелете не поддерживаются.
+// OSC K4 (поле 24.12, single-control-plane): то же для dest-семантики —
+// посторонние dest-only правила (ip_cidr/dest_ip без source_ip_cidr:
+// рукописная правка живого конфига, напр. map Яндекс-подсетей → ru-exit)
+// сносятся с ГРОМКОЙ строкой сноса (rebuildRouteRules).
 //
 // Route-матрица — 5-осевая (ADR-0002 п.14): policy×ipv6×protocols×split×ru.
 // Ядро заводит подсеть VPN-сегмента в tun целиком (route-engine kgate-008),
@@ -286,12 +290,14 @@ func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []
 	augmentUplinkPins(cfg, pinIface, uplinks, hasPrivateCatchAll(cfg))
 	throws := guardThrowPools(throwsIn, uplinks, pinIface)
 
+	var drift []string // громкие строки сноса посторонних dest-only правил
 	if len(segs) > 0 {
 		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"], mtu)
-		rules, err := rebuildRouteRules(route, segs, tunnelTag)
+		rules, d, err := rebuildRouteRules(route, segs, tunnelTag)
 		if err != nil {
 			return nil, err
 		}
+		drift = d
 		// guard-блок вставляется строго перед catch-all ip_is_private (он в
 		// ДО-гео базе, раньше матрицы — first match wins; иначе правило
 		// мертво). Артефакты прошлого рендера помечены source_ip_cidr —
@@ -312,6 +318,13 @@ func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("рендер конфига: %w", err)
+	}
+	// громкие строки сноса — ТОЛЬКО после сборки кандидата (строка = факт
+	// сноса в рендере; паттерн громких строк finishRenderedConfig: stderr
+	// демона — S99 редиректит в kgate.log, CLI apply/deploy видят в своём
+	// выводе)
+	for _, l := range drift {
+		fmt.Fprintf(os.Stderr, "kgate: %s\n", l)
 	}
 	return finishRenderedConfig(append(out, '\n'))
 }
@@ -693,12 +706,22 @@ func overlapsCIDR(a, b string) bool {
 // не-завёрнутого протокола (udp→direct) должны бить глобальные гео-правила по
 // всем осям (TCP-only сегмент не должен заворачивать UDP-медиа в tun).
 // Пересборка идемпотентна: прошлые правила-матрицы (source_ip_cidr) вычищены.
-func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag string) ([]any, error) {
+// OSC K4 (поле 24.12): посторонние dest-only правила (ip_cidr/dest_ip БЕЗ
+// source_ip_cidr) тоже вычищены — генератор dest-семантику без source-маркера
+// не рендерит (guard-формы несут source_ip_cidr 0.0.0.0/0, матрица
+// source-only; проверено тестом-инвариантом), значит dest-only в базе — не
+// его: ручная правка живого конфига, не декларация. Снос громкий (строки в
+// возврате, печатает вызывающий после успешной сборки кандидата) и
+// идемпотентный: после свопа скелет чист — строка замолкает сама. Ручные
+// правила владельцу не запрещены, но жить должны в yaml-декларации
+// (single-control-plane), не в живом конфиге.
+func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag string) ([]any, []string, error) {
 	var base []any
 	if route != nil {
 		base, _ = route["rules"].([]any)
 	}
-	// артефакты прошлой генерации: только правила с source_ip_cidr
+	// артефакты прошлой генерации: только правила с source_ip_cidr (снос
+	// молча — чистка СВОИХ артефактов прошлого рендера, часть идемпотентности)
 	var cleaned []any
 	for _, r := range base {
 		m, _ := r.(map[string]any)
@@ -707,6 +730,22 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 		}
 		cleaned = append(cleaned, r)
 	}
+	// посторонние dest-only правила: ip_cidr/dest_ip без source_ip_cidr
+	var drift []string
+	var kept []any
+	for _, r := range cleaned {
+		m, _ := r.(map[string]any)
+		_, hasDest := m["ip_cidr"]
+		if !hasDest {
+			_, hasDest = m["dest_ip"]
+		}
+		if hasDest {
+			drift = append(drift, driftStripLine(m))
+			continue
+		}
+		kept = append(kept, r)
+	}
+	cleaned = kept
 	// split: до первого гео-правила скелета (rule_set-правила — суффикс)
 	split := len(cleaned)
 	for i, r := range cleaned {
@@ -722,7 +761,33 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 		rules = append(rules, r)
 	}
 	rules = append(rules, cleaned[split:]...)
-	return rules, nil
+	return rules, drift, nil
+}
+
+// driftStripLine — громкая строка сноса постороннего dest-only правила:
+// dest-список и цель (outbound; без тега — action; нет обоих — «—»).
+func driftStripLine(m map[string]any) string {
+	cidrs := func(key string) string {
+		v, _ := m[key].([]any)
+		parts := make([]string, 0, len(v))
+		for _, c := range v {
+			parts = append(parts, fmt.Sprint(c))
+		}
+		return strings.Join(parts, ",")
+	}
+	d := cidrs("ip_cidr")
+	if d == "" {
+		d = cidrs("dest_ip")
+	}
+	tag, _ := m["outbound"].(string)
+	if tag == "" {
+		if a, _ := m["action"].(string); a != "" {
+			tag = a
+		} else {
+			tag = "—"
+		}
+	}
+	return "config drift: снято постороннее правило (dest " + d + " → " + tag + ") — конфиг теперь только из декларации"
 }
 
 // tunMatrixRules — правила матрицы. ГОЛОВОЙ стоит ВЫДЕЛЕННАЯ relay-гранула
