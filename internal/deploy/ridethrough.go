@@ -37,6 +37,7 @@ package deploy
 // internal/policy/ridethrough.go).
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -126,7 +127,15 @@ func (r *Runner) RideThroughOpen() {
 	}
 	// стейт-файл ДО вербов (crash-safety): провал передачи = отмена открытия
 	// ДО любых ndmc-записей (окна нет — устройства в VPN как прежде).
-	if err := r.uploadErr(b, `mkdir -p /opt/etc/kgate && cat > `+rtStatePath,
+	// ПЕРЕДАЧА ЧЕРЕЗ tmp+mv НА РОУТЕРЕ (К5-hardening п.7, quality F6):
+	// прежний `cat > файл` = truncate-then-write на ЖИВОМ имени — читатель
+	// (тик демона rideThroughClose / fetch-state) ловил обрезанное-но-
+	// непустое тело. sha256-гвард: cat на раннем EOF канала выходит 0 с
+	// частичным телом — mv исполняется только при сходящейся сумме, иначе
+	// tmp снимается и живой файл не тронут.
+	sum := fmt.Sprintf("%x", sha256.Sum256(b))
+	if err := r.uploadErr(b,
+		`mkdir -p /opt/etc/kgate && cat > `+rtStatePath+`.tmp && echo "`+sum+`  `+rtStatePath+`.tmp" | sha256sum -c - >/dev/null 2>&1 && mv -f `+rtStatePath+`.tmp `+rtStatePath+` || { rm -f `+rtStatePath+`.tmp; exit 1; }`,
 		fmt.Sprintf("ride-through: стейт окна (%d устройств) на роутер", len(captured))); err != nil {
 		fmt.Printf("  %s ride-through: стейт не передан (%v) — окно НЕ открыто\n", r.warnMark(), err)
 		return

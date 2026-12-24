@@ -62,8 +62,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"kgate/internal/policy"
+)
+
+// rideThroughRetryPause — пауза ретрая чтения стейта окна (К5-hardening п.7):
+// обрезанное-но-непустое тело читается повторно ОДИН раз после паузы —
+// писатель (старый демон/CLI truncate-then-write) успевает дописать.
+// сеам-функция (паттерн PVSleep: тесты подменяют — в паузе «дописывают»).
+var (
+	rideThroughRetryPauseValue = 200 * time.Millisecond
+	rideThroughRetryPause      = func(d time.Duration) { time.Sleep(d) }
 )
 
 // rideThroughPath — файл окна рядом с intent-файлом (тот же каталог, что и
@@ -126,8 +136,27 @@ func (d *Daemon) rideThroughOpen(logger func(string)) error {
 	}
 	// ФАЙЛ ПЕРЕД ВЕРБАМИ (crash-safety): крах после файла и до/посреди вербов
 	// оставляет восстановимый след — тик вернёт привязки при Proxy0 up.
-	if err := os.WriteFile(path, b, 0644); err != nil {
-		return fmt.Errorf("стейт-файл окна не записан (%s): %w — окно НЕ открыто, вербы не делаю", path, err)
+	// ЗАПИСЬ ЧЕРЕЗ tmp+rename (К5-hardening п.7, quality F6): прежний
+	// os.WriteFile = truncate-then-write — читатель (rideThroughClose) ловил
+	// обрезанное-но-непустое тело и ронял громкий FAIL с «удали вручную»
+	// (потеря захвата, класс 24.12).
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("стейт-файл окна: tmp в %s не создан: %w — окно НЕ открыто, вербы не делаю", filepath.Dir(path), err)
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("стейт-файл окна не записан (%s): %w — окно НЕ открыто, вербы не делаю", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("стейт-файл окна не закрыт (%s): %w — окно НЕ открыто, вербы не делаю", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("стейт-файл окна не переименован (%s → %s): %w — окно НЕ открыто, вербы не делаю", tmp, path, err)
 	}
 	macs := make([]string, 0, len(captured))
 	for mac := range captured {
@@ -190,6 +219,19 @@ func (d *Daemon) rideThroughClose(logger func(string)) error {
 		return nil
 	}
 	state, err := policy.ParseRideThroughState(raw)
+	if err != nil {
+		// К5-hardening п.7 (quality F6): обрезанное-но-непустое тело — это
+		// «поймали окно записи» (писатель старого демона/CLI ещё в пути),
+		// не битый стейт: громкий FAIL с «удали вручную» терял захваченные
+		// привязки (класс 24.12). РЕТРАЙ-ОДНО-ЧТЕНИЕ с короткой паузой;
+		// не сошлось — тогда уже громко (настоящая порча, файл оставлен).
+		rideThroughRetryPause(rideThroughRetryPauseValue)
+		if raw2, rerr := os.ReadFile(path); rerr == nil {
+			if s2, perr := policy.ParseRideThroughState(raw2); perr == nil {
+				state, err = s2, nil
+			}
+		}
+	}
 	if err != nil {
 		// битый стейт молча удалять НЕЛЬЗЯ (потеря захваченных привязок):
 		// громко каждый раз, пока оператор не разберётся
