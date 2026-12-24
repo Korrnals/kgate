@@ -139,7 +139,8 @@ func TestConfigLint_PrivateThrowsCoverage(t *testing.T) {
 			catch = i
 		}
 		if a, _ := m["action"].(string); a == "reject" {
-			dst, _ := m["dest_ip"].([]any)
+			// K6: throw-форма генератора несёт назначение в ip_cidr
+			dst, _ := m["ip_cidr"].([]any)
 			for _, d := range dst {
 				if s, _ := d.(string); s == "192.168.4.0/24" && throw < 0 {
 					throw = i

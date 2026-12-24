@@ -14,9 +14,11 @@ package daemon
 //   - генератор dest-only форм не рендерит вовсе (guard-формы несут
 //     source_ip_cidr 0.0.0.0/0, матрица source-only) — снос не задевает
 //     свою продукцию;
-//   - re-render ПОСЛЕ ручного правила применяем реальным check 1.14.10
-//     (env-gate KGATE_SINGBOX_BIN): кандидат после чистки не содержит ни
-//     dest_ip (гейт P1), ни посторонних dest-only (K4).
+//   - re-render ПОСЛЕ ручного правила применяем реальным check
+//     (env-gate KGATE_SINGBOX_BIN): кандидат после чистки несёт guard
+//     ip_cidr-формы (K6 — dest_ip не существует upstream, гейт P1 снят),
+//     не содержит ни dest_ip, ни посторонних dest-only (K4) — check
+//     обязан пропускать на ЛЮБОМ ядре.
 
 import (
 	"bytes"
@@ -60,10 +62,18 @@ func skelWithManualRules(t *testing.T) []byte {
 		out = append(out, r)
 	}
 	out = append(out, rules...)
-	// source-артефакт прошлого guarded-рендера: снимается молча (легаси-нога)
+	// source-артефакты прошлого guarded-рендера: снимаются МОЛЧА (легаси-нога
+	// чистки по source_ip_cidr — чистка своих, не дрейф). Две формы: dest_ip
+	// (рендеры до K6 — поле ещё живёт на роутере до первого K6-рендера) и
+	// ip_cidr (рендеры K6+)
 	out = append(out, map[string]any{
 		"source_ip_cidr": []string{guardAnySource},
 		"dest_ip":        []string{"192.168.67.178/32"},
+		"outbound":       uplinkDirectTag,
+	})
+	out = append(out, map[string]any{
+		"source_ip_cidr": []string{guardAnySource},
+		"ip_cidr":        []string{"192.168.67.178/32"},
 		"outbound":       uplinkDirectTag,
 	})
 	route["rules"] = out
@@ -151,8 +161,11 @@ func TestRebuildRouteRules_DriftIdempotentReapply(t *testing.T) {
 }
 
 // Инвариант-основание чистки: генератор НЕ рендерит dest-only правила —
-// каждая его dest-форма (guard pin/throw) несёт source-маркер 0.0.0.0/0.
-// Снять dest-only в базе поэтому безопасно: там только чужое.
+// dest-семантика всегда несёт source-маркер 0.0.0.0/0. K6 24.12: guard
+// pin/throw ездят через ip_cidr (dest_ip не существует upstream и не
+// эмитится вовсе), ip_cidr у генератора бывает ТОЛЬКО в этой связке;
+// матрица source-only. Снять dest-only в базе поэтому безопасно: там
+// только чужое.
 func TestRebuildRouteRules_GeneratorNeverEmitsDestOnly(t *testing.T) {
 	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
 	segs := []tunSegmentInput{baseSeg()}
@@ -165,30 +178,30 @@ func TestRebuildRouteRules_GeneratorNeverEmitsDestOnly(t *testing.T) {
 		t.Fatalf("генерация guarded: %v", err)
 	}
 	v := unmarshalGen(t, out)
-	destForms, marked := 0, 0
+	ipCidrForms, marked := 0, 0
 	for i, r := range v.Route.Rules {
-		if len(r.IPCIDR) > 0 {
-			t.Errorf("правило %d несёт ip_cidr — генератор dest-only ip_cidr-форм не рендерит: %+v", i, r)
-		}
 		if len(r.DestIP) > 0 {
-			destForms++
+			t.Errorf("правило %d несёт dest_ip — поле не существует upstream, генератор его не эмитит (K6): %+v", i, r)
+		}
+		if len(r.IPCIDR) > 0 {
+			ipCidrForms++
 			if len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == guardAnySource {
 				marked++
 			} else {
-				t.Errorf("dest_ip без source-маркера 0.0.0.0/0 (чистка K4 сняла бы своё): правило %d %+v", i, r)
+				t.Errorf("ip_cidr без source-маркера 0.0.0.0/0 (чистка K4 снесла бы своё): правило %d %+v", i, r)
 			}
 		}
 	}
-	if destForms == 0 || destForms != marked {
-		t.Errorf("dest-формы генератора: %d, помечены source-маркером: %d — фиксация сломана", destForms, marked)
+	if ipCidrForms == 0 || ipCidrForms != marked {
+		t.Errorf("ip_cidr-формы генератора: %d, помечены source-маркером: %d — фиксация сломана", ipCidrForms, marked)
 	}
 }
 
 // Real-check golden (env-gate KGATE_SINGBOX_BIN, паттерн
-// TestGoldenConfig_DestIPGate_RealSingBoxCheck): re-render ПОСЛЕ ручного
-// правила применяем реальным движком. Кандидат (NoDestIP-гейт старого ядра
-// + чистка K4) не содержит ни dest_ip, ни посторонних dest-only — check
-// обязан пропускать на ЛЮБОМ ядре (легаси-класс кандидата).
+// TestGoldenConfig_GuardIPCIDR_RealSingBoxCheck): re-render ПОСЛЕ ручного
+// правила применяем реальным движком. Кандидат (чистка K4 + guard K6 в
+// ip_cidr-форме) не содержит ни dest_ip, ни посторонних dest-only — check
+// обязан пропускать на ЛЮБОМ ядре.
 func TestGoldenConfig_DriftCleanup_RealSingBoxCheck(t *testing.T) {
 	bin := os.Getenv("KGATE_SINGBOX_BIN")
 	if bin == "" {
@@ -196,19 +209,22 @@ func TestGoldenConfig_DriftCleanup_RealSingBoxCheck(t *testing.T) {
 	}
 	skel := skelWithManualRules(t)
 	segs := []tunSegmentInput{baseSeg()}
-	legacy, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
-		tunGuardInput{PrivateThrows: []string{"192.168.4.0/24"}, UplinkIface: "eth3", NoDestIP: true})
+	candidate, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.4.0/24"}, UplinkIface: "eth3"})
 	if err != nil {
-		t.Fatalf("легаси-рендер скелета с ручными правилами отказал: %v", err)
+		t.Fatalf("рендер скелета с ручными правилами отказал: %v", err)
 	}
-	v := unmarshalGen(t, legacy)
+	v := unmarshalGen(t, candidate)
 	for i, r := range v.Route.Rules {
-		if len(r.IPCIDR) > 0 || len(r.DestIP) > 0 {
-			t.Fatalf("кандидат несёт dest-семантику (правило %d) — чистка K4 не сработала: %+v", i, r)
+		if len(r.DestIP) > 0 {
+			t.Fatalf("кандидат несёт dest_ip (правило %d) — поле не существует upstream (K6): %+v", i, r)
+		}
+		if len(r.IPCIDR) > 0 && !(len(r.SourceIPCIDR) == 1 && r.SourceIPCIDR[0] == guardAnySource) {
+			t.Fatalf("dest-only ip_cidr проехал в кандидат (правило %d) — чистка K4 не сработала: %+v", i, r)
 		}
 	}
 	path := filepath.Join(t.TempDir(), "drift-cleaned.json")
-	if err := os.WriteFile(path, legacy, 0600); err != nil {
+	if err := os.WriteFile(path, candidate, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if check := sh(shQuote(bin) + " check -c " + shQuote(path)); strings.HasPrefix(check, "ERR(") {
