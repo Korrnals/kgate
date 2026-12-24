@@ -579,19 +579,20 @@ func TestOscGateAxes_BindingsWiped_StillRed(t *testing.T) {
 
 // ---- каскад D-2: settling-период ----
 
-// Перед ФИНАЛЬНОЙ пробой осей — settling-пауза (сеам; прод 50s), повторная
-// проба после паузы может дозреть до зелёного: ось ожила к финальной пробе
-// → гейт зелёный (бут-окно при этом НЕ расширено: попыток как было).
+// Перед ФИНАЛЬНОЙ пробой осей — settling-пауза (прод 90s, К5-hardening п.3:
+// dns-монитор с backoff до 15×60s за 50s не дозревал), повторная проба после
+// паузы может дозреть до зелёного: ось ожила к финальной пробе → гейт
+// зелёный (бут-окно при этом НЕ расширено: попыток как было). Проба идёт на
+// прод-значении константы — пин 90s осознанной смене мешает молча.
 func TestOscGateAxes_SettlingBeforeFinalAttempt(t *testing.T) {
 	old := gateProbePause
 	gateProbePause = 0
 	var settled []time.Duration
-	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
-	oscSettlePeriod = 50 * time.Second
+	oldSleep := oscSettleSleep
 	oscSettleSleep = func(d time.Duration) { settled = append(settled, d) }
 	t.Cleanup(func() {
 		gateProbePause = old
-		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+		oscSettleSleep = oldSleep
 	})
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
@@ -610,8 +611,8 @@ func TestOscGateAxes_SettlingBeforeFinalAttempt(t *testing.T) {
 	if !ok || !res.Green {
 		t.Fatalf("оси, дозревшие к финальной пробе после settling, обязаны быть зелёными: %v %+v", ok, res)
 	}
-	if len(settled) != 1 || settled[0] != 50*time.Second {
-		t.Fatalf("settling-пауза обязана случиться ровно один раз перед финальной пробой: %v", settled)
+	if len(settled) != 1 || settled[0] != 90*time.Second {
+		t.Fatalf("settling-пауза обязана случиться ровно один раз перед финальной пробой (прод 90s): %v", settled)
 	}
 	if calls != gateProbeAttempts {
 		t.Fatalf("бут-окно не должно расширяться (попыток %d, хочу %d)", calls, gateProbeAttempts)
