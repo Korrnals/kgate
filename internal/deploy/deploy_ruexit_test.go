@@ -51,6 +51,11 @@ func deployRunner(t *testing.T, laptopYaml string) (*Runner, *fakeTransport) {
 		if strings.Contains(script, "cat /opt/etc/kgate/kgate.yaml") {
 			return routerYamlWithRUExit, nil
 		}
+		// OSC CA-preflight (фаза-1 К2): фейковый роутер тестов — чистая
+		// установка (роутерного ca.crt нет) — preflight проходит без конфликта
+		if strings.Contains(script, "sha256sum") {
+			return "KGATE_CA=absent", nil
+		}
 		return "", nil
 	}}
 	r.ssh = tr

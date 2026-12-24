@@ -18,6 +18,7 @@ import (
 	"kgate/internal/daemon"
 	"kgate/internal/deploy"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 	"kgate/internal/subscribe"
 	"kgate/internal/update"
 
@@ -670,6 +671,35 @@ Read-only диагностика: показывает, что реально в
 			r.SetPolicyResolution(res)
 			r.SetAutoYes(deployYes)
 			r.Preflight()
+			// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
+			// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
+			// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
+			if err := r.OscPreSnapshot(c, deployYes); err != nil {
+				return err
+			}
+			// база матрицы было/стало: egress ДО деплоя (прецедент preAlive
+			// ApplyConfigWithGate); красная база = red→red keep (OSC-6)
+			r.SetOscPreAlive(func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      osc: baseline egress ДО деплоя: %v (красная база — регрессий egress не откатываем)\n", err)
+					return false
+				}
+				fmt.Printf("      osc: baseline egress ДО деплоя: exit-IP %s (зелёная база — регрессия будет откатана)\n", strings.TrimSpace(ip))
+				return true
+			}())
+			// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
+			// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит)
+			r.SetOscAxesFn(func() (osc.Snapshot, error) {
+				b, code, err := client.HealthSnapshotRaw(c)
+				if err != nil {
+					return osc.Snapshot{}, err
+				}
+				if code >= 400 {
+					return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+				}
+				return osc.ParseSnapshot(b)
+			})
 			only := func(s string) bool { return onlyStage == "all" || onlyStage == s }
 			if only("files") {
 				r.Files()
@@ -682,9 +712,10 @@ Read-only диагностика: показывает, что реально в
 			}
 			if only("ndm") {
 				r.NDM()
-				r.Policies()     // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
-				r.DNSHosts()     // декларативные dns-записи (после policies: тот же структурный близнец)
-				r.DNSUpstreams() // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
+				r.OscInterStageBindings() // сверка биндингов=HS сразу после NDM (§4: auto-RESTORE громко)
+				r.Policies()              // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
+				r.DNSHosts()              // декларативные dns-записи (после policies: тот же структурный близнец)
+				r.DNSUpstreams()          // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
 			}
 			if only("services") {
 				// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
@@ -721,6 +752,10 @@ Read-only диагностика: показывает, что реально в
 			// crash-fallback), вердикт не меняет.
 			r.ClearDeployEpoch()
 			r.RideThroughClose()
+			// OSC FINALLY (фаза-1 К2): снятие артефакта osc-state + громкий
+			// конверт вердикта (зелёный = ровно один «✓ PV», не-зелёный =
+			// блок; rc≠0 несут существующие пути failures/gateErr ниже)
+			r.OscFinally()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
 				os.Exit(1)
@@ -1184,8 +1219,13 @@ Read-only диагностика: показывает, что реально в
 	root.AddCommand(&cobra.Command{Use: "doctor", Short: "самодиагностика на роутере: версия/туннель/серт/дрейф/панель (read-only)",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Doctor(load()); return nil }})
 	toggle := &cobra.Command{Use: "toggle <on|off>", Args: cobra.ExactArgs(1),
-		Short: "тумблер HYST VPN",
-		RunE:  func(cmd *cobra.Command, args []string) error { client.Toggle(load(), args[0]); return nil }}
+		Short: "тумблер HYST VPN (OSC-круг: PV + авто-откат, rc≠0 у не-зелёного вердикта)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), args[0]); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный вердикт/непроверенный исход = rc≠0
+			}
+			return nil
+		}}
 	root.AddCommand(toggle)
 	ruNode := ""
 	ruFrom := ""
@@ -1310,9 +1350,19 @@ Read-only диагностика: показывает, что реально в
 		RunE:  func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil },
 	}
 	tunnelOn := &cobra.Command{Use: "on", Short: "поднять туннель",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "on"); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), "on"); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 	tunnelOff := &cobra.Command{Use: "off", Short: "опустить туннель",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "off"); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), "off"); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 	tunnelStatus := &cobra.Command{Use: "status", Short: "состояние туннеля и стека",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }}
 	tunnelCmd.AddCommand(tunnelOn, tunnelOff, tunnelStatus)

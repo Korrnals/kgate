@@ -98,6 +98,12 @@ func testDaemon(t *testing.T, serverIP string, outbounds ...string) (*Daemon, *f
 	}}
 	d.ndmcFn = fake.run
 	d.resolveFn = func(host string) ([]net.IP, error) { return net.LookupIP(host) }
+	// OSC PV (фаза-1 К2): egress-проба в тестах — детерминированный fast-fail
+	// (504 dead, ноль HTTP): осцилляции PV в юнит-тестах не ходят в сеть;
+	// тесты оси egress подменяют сеам сами (oscEgressSeam в osc_toggle_test.go).
+	d.entryProbeGet = func(string, time.Duration) (int, []byte, error) {
+		return 504, []byte(`{"message":"test-dead"}`), nil
+	}
 	return d, fake
 }
 
@@ -572,12 +578,21 @@ func TestToggleHandler_Off_IntentVocabulary_AndOrder(t *testing.T) {
 	}
 }
 
-// wave-1 C4: ndmc rejected the toggle → 500 with the ndmc surface (intent
-// stays persisted so the off-switch still holds).
+// wave-1 C4 (OSC фаза-1 К2 ревизия): ndmc ОТКЛОНИЛ ВЕРБ при живом ndm
+// (show-чтения отвечают) → 500 с поверхностью ndmc, intent ПЕРЕЖИВАЕТ отказ
+// (off-switch держится — мутация вербом началась). Полный мёртвый ndm —
+// это OSC-1 pre-flight отказ («toggle отложен», ноль мутаций, intent НЕ
+// пишется — см. TestTogglePreflight_Breaker_ZeroMutations): тумблер, который
+// не случился, не имеет права оставлять intent, рулящий self-heal.
 func TestToggleHandler_NdmcFailed_500(t *testing.T) {
 	d, _ := testDaemon(t, "1.1.1.1", "hysteria2/cdn.example")
 	d.intentPath = filepath.Join(t.TempDir(), "intent")
-	d.ndmcFn = func(string) string { return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" }
+	d.ndmcFn = func(cmd string) string {
+		if strings.HasPrefix(cmd, "interface Proxy0 ") {
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" // верб отклонён
+		}
+		return "state: down\n" // show-чтения живы (pre-flight проходит)
+	}
 	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"off"}`))
 	rec := httptest.NewRecorder()
 	d.toggleHandler()(rec, req)
@@ -586,16 +601,20 @@ func TestToggleHandler_NdmcFailed_500(t *testing.T) {
 	}
 	b, _ := os.ReadFile(d.intentPath)
 	if string(b) != "down\n" {
-		t.Fatalf("intent должен пережить ndmc-отказ: %q", string(b))
+		t.Fatalf("intent должен пережить отказ верба: %q", string(b))
 	}
 }
 
-// wave-2 F4: провал записи intent — 500 и ПОЛНЫЙ abort: ndmc-мутации не было.
-// Off-switch контракт: intent обязан приземлиться ДО мутации, иначе «down»
-// перебьёт flapSelfHeal, а клиент увидит 200.
+// wave-2 F4 (OSC фаза-1 К2 ревизия): провал записи intent — 500 и ПОЛНЫЙ
+// abort: МУТАЦИЙ НЕТ. OSC-пре-полёт (snapshotHealth) идёт ДО intent и делает
+// show-чтения (read-only) — контракт «ноль мутаций» остаётся: ни одного
+// interface Proxy0-верба; артефакт osc-state снят (круг прерван до мутации).
+// Off-switch контракт прежний: intent обязан приземлиться ДО мутации, иначе
+// «down» перебьёт flapSelfHeal, а клиент увидит 200.
 func TestToggleHandler_IntentWriteFailed_Aborts500_NoNdmc(t *testing.T) {
 	d, fake := testDaemon(t, "1.1.1.1", "hysteria2/cdn.example")
-	d.intentPath = filepath.Join(t.TempDir(), "no-such-dir", "intent") // недоступный путь
+	dir := t.TempDir()
+	d.intentPath = filepath.Join(dir, "no-such-dir", "intent") // недоступный путь
 	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"off"}`))
 	rec := httptest.NewRecorder()
 	d.toggleHandler()(rec, req)
@@ -607,8 +626,8 @@ func TestToggleHandler_IntentWriteFailed_Aborts500_NoNdmc(t *testing.T) {
 			t.Fatalf("toggle выполнен вопреки провалу записи intent: %v", fake.cmds)
 		}
 	}
-	if len(fake.cmds) != 0 {
-		t.Fatalf("ожидались только show-команды после abort, было: %v", fake.cmds)
+	if _, err := os.Stat(filepath.Join(dir, "osc-state-toggle.json")); !os.IsNotExist(err) {
+		t.Fatalf("артефакт osc-state при abort до мутации обязан быть снят: %v", err)
 	}
 }
 
@@ -925,7 +944,7 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	// ноги obs-cli-v119x, route_guard «off» (route-loop v1.19.x: до первого
 	// рендера guard не заявлял ног) — порядок хвоста по canonical-гармонизации
 	// поезда
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off"}`
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":""}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

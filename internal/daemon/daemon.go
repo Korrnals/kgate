@@ -261,6 +261,11 @@ type Daemon struct {
 	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
 	// новой блокировки (паттерн memHeapMB).
 	routeGuard atomic.Value // string
+	// lastOscVerdict — вердикт последнего завершённого OSC-круга toggle
+	// (osc_toggle.go): строка словаря osc.Verdict ("green"|…), "" = кругов не
+	// было. Пишет HTTP-горутина toggleHandler, читает status() — atomic
+	// (паттерн routeGuard).
+	lastOscVerdict atomic.Value // string
 	// sbDestIP — capability-кэш зонда sbcaps.go: ядро sing-box знает
 	// route-rule поле dest_ip (P1 24.12: 1.14.10 не знает — легаси-рендер).
 	// atomic.Value(bool), пишется один раз при первом зонде.
@@ -2054,6 +2059,13 @@ type Status struct {
 	// 866b7a56 + reject-строки sing-box. ТОЛЬКО в конце структуры (как
 	// RelayStats выше; панель поле не рендерит — /api/v1/status JSON).
 	RouteGuard string `json:"route_guard"`
+	// Osc — вердикт последнего завершённого OSC-круга toggle (фаза-1 К2,
+	// TL §8.1 «вердикт асинхронным полем»): green | rolled_back |
+	// rollback_failed (словарь osc.Verdict); "" = кругов ещё не было
+	// (отклонённый вербом toggle поле не выставляет — 500 несёт причину).
+	// Полный рендер конверта — в логе демона и osc_report ответа toggle.
+	// ТОЛЬКО в конце структуры (совместимость, как RouteGuard выше).
+	Osc string `json:"osc"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2173,6 +2185,7 @@ func (d *Daemon) status() Status {
 			CloseUDPEOF:     d.relayUDPCloseEOF.Load(),
 		},
 		RouteGuard: d.routeGuardStatus(),
+		Osc:        d.lastOscStatus(),
 	}
 }
 
@@ -2184,6 +2197,17 @@ func (d *Daemon) routeGuardStatus() string {
 		return v
 	}
 	return "off"
+}
+
+// setLastOsc — запись вердикта завершённого OSC-круга (toggleHandler);
+// lastOscStatus — чтение для Status.Osc (atomic, паттерн routeGuard).
+func (d *Daemon) setLastOsc(v osc.Verdict) { d.lastOscVerdict.Store(v.String()) }
+
+func (d *Daemon) lastOscStatus() string {
+	if v, ok := d.lastOscVerdict.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // snapshotHealth — health-снапшот OSC по осям §1.1 спеки docs/spec-osc-v1.md
@@ -2866,6 +2890,11 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 }
 
 // toggleHandler is the /api/v1/toggle endpoint (extracted for tests, wave-1 A3).
+// OSC полный круг (фаза-1 К2, osc_toggle.go): PRE (HS + ndm-предполёт, OSC-1)
+// → MUT (intent → ride-through → верб) → POST-PV (оси §2, boot-tolerant окно)
+// с авто-откатом при регрессии (OSC-3) и громким конвертом (OSC-4). Ответ
+// несёт osc (вердикт-строка) + osc_report (рендер конверта; CLI маппит
+// ExitCode в rc, TL §8.1 «вердикт асинхронным полем»).
 func (d *Daemon) toggleHandler() http.HandlerFunc {
 	return postOnly(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -2877,6 +2906,20 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			return
 		}
 		verb := map[string]string{"on": "up", "off": "down"}[in.State]
+		oscLog := func(s string) { fmt.Println("kgate: " + s) }
+		// OSC PRE (OSC-1): HS + ndm-предполёт ДО любой записи окна (intent —
+		// тоже запись). Отказ = «toggle отложен», ноль мутаций.
+		pre, preEgress, perr := d.togglePreflight(oscLog)
+		if perr != nil {
+			http.Error(w, perr.Error(), http.StatusInternalServerError)
+			return
+		}
+		// артефакт osc-state — источник отката: пишется ДО мутации
+		// (crash-safety, паттерн rideThroughOpen); отказ = отмена до изменений
+		if err := d.writeOscState(pre, oscLog); err != nil {
+			http.Error(w, "toggle отложен: osc-state не записан ("+err.Error()+") — откат-источника нет, вслепую не мутациирую (OSC-1)", http.StatusInternalServerError)
+			return
+		}
 		// operator intent file: the ONLY off-switch the self-heal respects
 		// (kgate-1.4.6). /opt/etc/kgate survives reboots without ndm save.
 		// Written BEFORE d.toggle: flapSelfHeal (15s tick) reads this file —
@@ -2889,6 +2932,7 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			// BEFORE the mutation — a failed write must abort the toggle
 			// entirely (no ndmc call, no 200): an unrecorded "down" would be
 			// re-raised by flapSelfHeal while the client saw success.
+			d.clearOscState("toggle", oscLog)
 			fmt.Printf("kgate: intent write FAILED (%s): %v — toggle прерван\n", d.intentFile(), err)
 			http.Error(w, fmt.Sprintf("запись intent (%s) не удалась: %v — toggle НЕ выполнен (off-switch не удержится)", d.intentFile(), err), http.StatusInternalServerError)
 			return
@@ -2914,7 +2958,10 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		d.markSelfToggle()
 		if ndmcFailed(out) {
 			// intent is already persisted (the off-switch holds); the response
-			// must surface the ndmc rejection, not fake success (wave-1 C4)
+			// must surface the ndmc rejection, not fake success (wave-1 C4).
+			// Круг завершён без PV (верб отклонён — состояние не тронуто):
+			// артефакт снят, вердикт osc не выставляется (500 несёт причину).
+			d.clearOscState("toggle", oscLog)
 			http.Error(w, "ndmc отклонил toggle: "+strings.TrimSpace(out), http.StatusInternalServerError)
 			return
 		}
@@ -2926,11 +2973,24 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 				fmt.Printf("kgate: ride-through закрытие не завершено (%v) — тик повторит при Proxy0 up\n", err)
 			}
 		}
-		// keep the sc view/dashboard switch truthful for on-toggles
-		time.Sleep(1 * time.Second)
-		_ = d.ndm("system configuration save")
-		time.Sleep(5 * time.Second)
-		json.NewEncoder(w).Encode(map[string]string{"ndmc": out, "proxy0": d.proxyState()})
+		// OSC POST-PV (оси §2) вместо «sleep 1 + save + sleep 5 + proxyState»:
+		// save теперь только после подтверждённой стабильности (урок 24.12),
+		// proxy0-поле ответа — из PV-чтения (когерентно с вердиктом).
+		env, res := d.togglePostVerify(in.State, verb == "up", pre, preEgress, oscLog)
+		d.setLastOsc(env.Verdict)
+		d.clearOscState("toggle", oscLog)
+		proxyField := d.proxyState()
+		for _, ax := range res.Axes {
+			if ax.Name == osc.AxisProxy0 {
+				proxyField = ax.Detail
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]string{
+			"ndmc":       out,
+			"proxy0":     proxyField,
+			"osc":        env.Verdict.String(),
+			"osc_report": env.Render(),
+		})
 	})
 }
 

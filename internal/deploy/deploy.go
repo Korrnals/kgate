@@ -19,6 +19,7 @@ import (
 	"kgate/internal/bindings"
 	"kgate/internal/certs"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 	"kgate/internal/policy"
 	"kgate/internal/subscribe"
 
@@ -75,6 +76,13 @@ type Runner struct {
 	routerCfg     *model.Config
 	routerCfgErr  error
 	routerCfgRead bool
+
+	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
+	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
+	// поверхности честно пропускаются громко (TL §8.4).
+	osc       oscState
+	oscAxesFn OscAxesFn
+	lastOSC   *osc.Envelope
 }
 
 func New(c *model.Config, dry bool) *Runner {
@@ -572,6 +580,12 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	// каталог сертов = каталог api.ca из конфига (уже развёрнут expandHomes;
 	// имена файлов фиксированы генерацией certs.Ensure)
 	certDir := filepath.Dir(cfg.API.CA)
+	// OSC CA-preflight (фаза-1 К2, osc_deploy.go): отпечаток локального ca.crt
+	// vs роутерного — расхождение/нечитаемость = ОТКАЗ до upload и до
+	// генерации (guard инцидента x509: генерация отминтила бы чужой корень).
+	if err := r.OscCAPreflight(certDir + "/ca.crt"); err != nil {
+		r.fatal(err.Error())
+	}
 	created, err := certs.Ensure(certDir, cfg.Host)
 	if err != nil {
 		r.fatal("генерация mTLS-сертификатов: " + err.Error())

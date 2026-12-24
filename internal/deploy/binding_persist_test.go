@@ -197,6 +197,11 @@ subscription:
 		if strings.Contains(script, "cat /opt/etc/kgate/kgate.yaml") {
 			return routerYamlWithPolicies, nil
 		}
+		// OSC CA-preflight (фаза-1 К2): фейковый роутер — чистая установка
+		// (роутерного ca.crt нет) — preflight проходит без конфликта
+		if strings.Contains(script, "sha256sum") {
+			return "KGATE_CA=absent", nil
+		}
 		return "", nil
 	}
 	out := captureStdout(t, func() { r.ConfigAndCerts(r.c) })

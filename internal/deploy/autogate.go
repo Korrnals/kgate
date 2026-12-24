@@ -227,8 +227,21 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	if !raised {
 		fmt.Printf("  %s демон не подтвердил подъём за %v (API недоступен или движок не поднялся) — решают пробы автогейта\n", r.warnMark(), GateWaitUpTimeout)
 	}
+	// OSC PV-оси (фаза-1 К2, osc_deploy.go): при снятом HS финальный вердикт
+	// = proxy0+egress И оси dns-in/ndnproxy/биндинги-vs-HS/ndm (boot-tolerant
+	// то же окно). osc.taken=false (dry/--yes-эскейп) — прежняя механика
+	// байт-в-байт (защита ослаблена честно, TL §8.4).
 	first := r.gateAttempt(probe)
 	if first.pass {
+		if r.osc.taken {
+			if ok, res := r.oscGateAxes(); ok {
+				r.markOSCGreen(res)
+			} else {
+				// оси красные при зелёном proxy0+egress: автотоггл dns/биндинги
+				// не чинит — сразу OSC-вердикт (откат по стадиям / keep)
+				return r.OscPostGateVerdict("proxy0 up и egress жив, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)")
+			}
+		}
 		if first.state == "unknown" {
 			fmt.Printf("  %s автогейт ПРОЙДЕН по финальной сверке с egress: собственное чтение Proxy0 недостоверно (класс %s) — класс ndm-PTY-флака, зафиксирован в вердикте\n", r.warnMark(), first.quality)
 		}
@@ -239,16 +252,31 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	// теперь автоматом, ровно один раз — шторм toggles недопустим)
 	fmt.Printf("  %s автогейт: туннель не подтверждён — авто-toggle on (ретрай 1/1)\n", r.warnMark())
 	if err := r.gateToggleOn(); err != nil {
+		if r.osc.taken {
+			return r.OscPostGateVerdict(fmt.Sprintf("туннель не подтверждён, автотоггл не удался (%v)", err))
+		}
 		return &DeployGateFailure{fmt.Errorf("proxy0 не подтвердился, автотоггл не удался: %w; диагностика: kgate status, kgate verify, kgate logs; если супервизор не поднял — kgate toggle on вручную", err)}
 	}
 	second := r.gateAttempt(probe)
 	if second.pass {
+		if r.osc.taken {
+			if ok, res := r.oscGateAxes(); ok {
+				r.markOSCGreen(res)
+			} else {
+				return r.OscPostGateVerdict("proxy0 up и egress жив после автотоггла, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)")
+			}
+		}
 		if second.state == "unknown" {
 			fmt.Printf("  %s автогейт пройден после авто-toggle по сверке с egress: чтение Proxy0 по-прежнему недостоверно (класс %s)\n", r.warnMark(), second.quality)
 		} else {
 			fmt.Println("  ✓ автогейт пройден после авто-toggle (ретрай 1/1): proxy0 up, egress жив")
 		}
 		return nil
+	}
+	// OSC-вердикт при снятом HS: зелёная база → откат по стадиям §2, красная
+	// база → громкий keep (OSC-6). Без HS (эскейп) — прежние громкие тексты.
+	if r.osc.taken {
+		return r.OscPostGateVerdict("туннель НЕ подтверждён и после автотоггла (proxy0/egress красные)")
 	}
 	// ГРОМКИЙ FAIL с честной атрибуцией причины (task:pty-robust-v119x):
 	// «неубедительное чтение» больше не подписывается как «proxy0 down» —

@@ -49,18 +49,34 @@ func fatal(f string, a ...any) {
 }
 
 func api(c *model.Config, method, path string, body io.Reader) ([]byte, int) {
+	b, code, err := apiRaw(c, method, path, body, 0)
+	if err != nil {
+		fatal("daemon %s:%d недоступен: %v — на роутере жив ли `S99kgate status`?", c.Host, c.API.Port, err)
+	}
+	return b, code
+}
+
+// apiRaw — api с настраиваемым таймаутом (0 = прод-дефолт httpc 30s).
+// Возвращает ошибку вызывающему: toggle ждёт OSC-круг дольше дефолта
+// (TL §8.1 «CLI ждёт окно») и на таймауте обязан напечатать подсказку про
+// асинхронный вердикт, а не generic-фатал.
+func apiRaw(c *model.Config, method, path string, body io.Reader, timeout time.Duration) ([]byte, int, error) {
 	req, err := http.NewRequest(method, fmt.Sprintf("https://%s:%d%s", c.Host, c.API.Port, path), body)
 	if err != nil {
 		fatal("request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpc(c).Do(req)
+	hc := httpc(c)
+	if timeout > 0 {
+		hc.Timeout = timeout
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
-		fatal("daemon %s:%d недоступен: %v — на роутере жив ли `S99kgate status`?", c.Host, c.API.Port, err)
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
-	return out, resp.StatusCode
+	return out, resp.StatusCode, nil
 }
 
 // apiAssertOK fails loud on daemon rejections (wave-1 C3): the client used
@@ -347,12 +363,62 @@ func socksFetchIP(c *model.Config) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func Toggle(c *model.Config, state string) {
-	b, code := api(c, "POST", "/api/v1/toggle",
-		strings.NewReader(`{"state":"`+state+`"}`))
+// HealthSnapshotRaw — GET /api/v1/health-snapshot без fatal-обёртки (деплой
+// дергает его сеамом осей финального PV; ошибка = бут-окно/API недоступен,
+// решает вызывающий, паттерн apiRaw).
+func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
+	return apiRaw(c, "GET", "/api/v1/health-snapshot", nil, 0)
+}
+
+// ToggleOscWait — окно ожидания OSC-круга toggle (фаза-1 К2, TL §8.1):
+// PV до 60s + возможный откат с повторным PV + вербы ≈ бюджет демона
+// ToggleOSCBudget с запасом. var — сеам тестов.
+var ToggleOscWait = 4 * time.Minute
+
+// toggleReply — ответ /api/v1/toggle с OSC-полями (фаза-1 К2): osc — вердикт
+// («green» | «rolled_back» | «rollback_failed»), osc_report — рендер конверта
+// §1.3 (печатается в stdout как есть; rc = ExitCode конверта). Демон старой
+// версии полей не несёт — оба optional.
+type toggleReply struct {
+	Ndmc      string `json:"ndmc"`
+	Proxy0    string `json:"proxy0"`
+	Osc       string `json:"osc"`
+	OscReport string `json:"osc_report"`
+}
+
+// Toggle выполняет полный круг toggle: печатает ndmc/proxy0 как прежде,
+// затем конверт OSC (зелёный = ровно одна строка «✓ PV», не-зелёный = блок
+// ROLLED BACK / ROLLBACK FAILED) и возвращает rc (OSC-4: rc≠0 у любого
+// не-зелёного). Таймаут ожидания: вердикт неизвестен ≠ успех — rc≠0 + строка
+// «вердикт: см. kgate status поле osc» (вердикт доезжает в статус асинхронно).
+func Toggle(c *model.Config, state string) int {
+	b, code, err := apiRaw(c, "POST", "/api/v1/toggle",
+		strings.NewReader(`{"state":"`+state+`"}`), ToggleOscWait)
+	if err != nil {
+		// окно круга исчерпано (или демон недоступен): круг мог продолжаться —
+		// вердикт смотрят в статусе, rc≠0 (непроверенный исход ≠ успех, OSC-4)
+		fmt.Println("=== toggle", state, "===")
+		fmt.Printf("вердикт: см. kgate status поле osc (ожидание круга не уложилось: %v)\n", err)
+		return 1
+	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
 	fmt.Println("=== toggle", state, "===")
-	fmt.Println(pretty(b))
+	var rep toggleReply
+	if json.Unmarshal(b, &rep) != nil || (rep.Osc == "" && rep.OscReport == "") {
+		// демон без OSC-полей (старая версия) — прежний вывод байт-в-байт
+		fmt.Println(pretty(b))
+		return 0
+	}
+	fmt.Printf("%-9s %v\n", "ndmc:", rep.Ndmc)
+	fmt.Printf("%-9s %v\n", "proxy0:", rep.Proxy0)
+	fmt.Printf("%-9s %s\n", "osc:", rep.Osc)
+	if rep.OscReport != "" {
+		fmt.Println(rep.OscReport)
+	}
+	if rep.Osc == "green" {
+		return 0 // ExitCode зелёного конверта (OSC-4: 0 только у доказанного «не сломано»)
+	}
+	return 1
 }
 
 // ---- policy-v2 (kgate policy …) ----

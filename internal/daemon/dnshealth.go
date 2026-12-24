@@ -625,6 +625,17 @@ func ndmSyntaxRejected(out string) bool {
 	return strings.Contains(o, "parse error") || strings.Contains(o, "system failed") || strings.Contains(o, "invalid")
 }
 
+// remedyNow — разовая синхронная remediation ВНЕ раунда монитора (OSC-откат
+// toggle, срез К2: re-assert моста ndnproxy→dns-in по §2). Тот же
+// remediateLocked под mu (идемпотентность + replace-before-remove +
+// verify-сходимость — инварианты шапки файла); расхождение, не сошедшееся
+// за вызов, повторит штатный раунд монитора (warnOnce-дисциплина та же).
+func (m *dnsHealthMonitor) remedyNow() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.remediateLocked()
+}
+
 // remediateLocked — идемпотентная remediation (spec п. 2d, инварианты в
 // шапке файла). Вызывается под m.mu в конце раунда.
 func (m *dnsHealthMonitor) remediateLocked() {

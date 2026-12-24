@@ -86,7 +86,7 @@ var changelogCitePin = map[string]map[int]string{
 	"autogate.go": {
 		95:  "func gateReadQuality",            // качество чтения отдельно от состояния [pty-robust-v119x]
 		120: "func (r *Runner) gateProxy0Read", // proxy0-проба через ssh PTY + bounded-ретрай [pty-robust-v119x]
-		259: "НЕ «proxy0 down»",                // accurate-атрибуция FAIL-вердикта [pty-robust-v119x]
+		287: "НЕ «proxy0 down»",                // accurate-атрибуция FAIL-вердикта [pty-robust-v119x] (259→287: OSC-вставка осей финального PV, фаза-1 К2)
 	},
 	"pty.go": {
 		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
