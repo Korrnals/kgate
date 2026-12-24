@@ -401,10 +401,26 @@ func (r *Runner) OscInterStageBindings() {
 	}
 	// §4: снос при известном захвате = класс U4 → авто-RESTORE громко
 	fmt.Printf("  %s osc: NDM СНЕС привязки (%d) — auto-RESTORE из HS-захвата: %s\n", r.warnMark(), len(wiped), strings.Join(wiped, ", "))
-	if err := r.oscRestoreBindings(r.osc.bindings, cur); err != nil {
+	restored, err := r.oscRestoreBindings(r.osc.bindings, cur)
+	if err != nil {
 		r.fatal(fmt.Sprintf("osc: restore биндингов не подтвердился (%v) — деплой прерван на полуприменённом ndm (fail-loud); верни руками: kgate policy set device <mac> VPN|NO-VPN по списку выше", err))
 	}
-	fmt.Printf("  %s osc: restored: wiped not by the owner — привязки возвращены из HS-захвата и сохранены\n", r.mark(true))
+	r.oscLogRestoredU4(restored)
+	fmt.Printf("  %s osc: restored: wiped not by the owner — привязки возвращены из HS-захвата и сохранены (%d)\n", r.mark(true), len(restored))
+}
+
+// oscLogRestoredU4 — построчный аудит U4-реставрации в stdout (К5-hardening
+// п.8, security F4): счётчик для разбора инцидента недостаточен — владелец
+// обязан видеть КАЖДЫЙ возвращённый ключ, и строку семантики: панельный снос
+// отличим от инцидентного не будет — реставрируем декларацию; несогласен —
+// kgate policy set device <mac> none.
+func (r *Runner) oscLogRestoredU4(restored []string) {
+	for _, mac := range restored {
+		fmt.Printf("      osc: U4: %s → %s — восстановлен из HS-захвата\n", mac, oscDash(r.osc.bindings[mac]))
+	}
+	if len(restored) > 0 {
+		fmt.Printf("  %s osc: U4-семантика для владельца: панельный снос отличим от инцидентного не будет — реставрируем декларацию; несогласен — kgate policy set device <mac> none\n", r.warnMark())
+	}
 }
 
 // oscLiveBindings — живой захват + факт окна ride-through одной инвокацией
@@ -477,14 +493,16 @@ func sortedOscStrings(s []string) {
 
 // oscRestoreBindings — вербы возврата по классам HS (guard оператора =
 // зеркало RideThroughClose: «уже дома»/«воля оператора» не перевязываются) +
-// save. Ошибка = хотя бы один нужный верб не подтвердился (stepErr-механика:
-// счётчик failures честен).
-func (r *Runner) oscRestoreBindings(hs, cur map[string]string) error {
+// save. Возвращает список ВОССТАНОВЛЕННЫХ ключей (построчный аудит U4,
+// К5-hardening п.8); ошибка = хотя бы один нужный верб не подтвердился
+// (stepErr-механика: счётчик failures честен).
+func (r *Runner) oscRestoreBindings(hs, cur map[string]string) ([]string, error) {
 	var sb strings.Builder
 	n := 0
+	var restored []string
 	for mac, want := range hs {
 		if !policy.ValidMAC(mac) || !policy.ValidPolicyName(want) {
-			return fmt.Errorf("ключ HS вне ndm-барьера: %q/%q", mac, want)
+			return nil, fmt.Errorf("ключ HS вне ndm-барьера: %q/%q", mac, want)
 		}
 		c := cur[mac]
 		switch {
@@ -500,16 +518,18 @@ func (r *Runner) oscRestoreBindings(hs, cur map[string]string) error {
 		}
 		cmd, err := policy.RideThroughRestoreCmd(mac, want)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		fmt.Fprintf(&sb, "ndmc -c '%s'\n", cmd)
+		restored = append(restored, mac)
 		n++
 	}
 	if n == 0 {
-		return nil
+		return nil, nil
 	}
+	sortedOscStrings(restored)
 	sb.WriteString(`ndmc -c "system configuration save"` + "\necho osc-rebind-ok\n")
-	return r.stepErr(fmt.Sprintf("osc: restore %d привязок из HS-захвата (+save)", n), sb.String())
+	return restored, r.stepErr(fmt.Sprintf("osc: restore %d привязок из HS-захвата (+save)", n), sb.String())
 }
 
 // oscGateAxes — OSC-оси финального PV (§1.2: dns-in, ndnproxy, биндинги-vs-HS,
@@ -694,7 +714,7 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 		manual = append(manual, "биндинги не защищены (HS не снят) — сверь kgate policy list с декларацией (kgate policy drift)")
 	default:
 		if cur, _, ok := r.oscLiveBindings(); ok {
-			if err := r.oscRestoreBindings(r.osc.bindings, cur); err != nil {
+			if restored, err := r.oscRestoreBindings(r.osc.bindings, cur); err != nil {
 				keys := make([]string, 0, len(r.osc.bindings))
 				for mac, class := range r.osc.bindings {
 					keys = append(keys, mac+" → "+class)
@@ -703,6 +723,7 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 				steps = append(steps, osc.RollStep{Desc: "restore биндингов из HS-захвата: НЕ подтверждён", Confirmed: false})
 				manual = append(manual, "биндинги из HS не вернулись — восстанови руками: kgate policy set device <mac> VPN|NO-VPN по списку: "+strings.Join(keys, "; "))
 			} else {
+				r.oscLogRestoredU4(restored) // построчный аудит U4 (К5-hardening п.8)
 				steps = append(steps, osc.RollStep{Desc: "биндинги возвращены из HS-захвата (U4-restore + save)", Confirmed: true})
 			}
 		} else {
