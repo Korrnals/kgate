@@ -54,26 +54,30 @@ var changelogCitePin = map[string]map[int]string{
 	// финального дерева accept/v119x-train; переход цикла: v1.19.0-набор ->
 	// changelogHistoricalCites, дедуп независимых переводов — прецедент
 	// quad de17032) ----
+	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12,
+	// живой инцидент «check отвергает пересобранный конфиг на 1.14.10»):
+	// [Unreleased] цитат .go:N не несёт (буллеты binding-persist/F1 — без
+	// цитат), скан остаётся на младшей релизной секции [1.19.1]; строки,
+	// сдвинутые ногами F1 (причинные формы summarizeTunGuard, apply-маркеры
+	// applyGeneratedConfig) и P1 (capability-зонд sbcaps.go, NoDestIP
+	// легаси-рендер, поля Daemon sbDestIP/sbVersionFn), переведены в
+	// historical — токены живы на диске, номера информационные. Drift-ноты
+	// с дерева 57283b8+P1: configgen.go 879->889 (NoDestIP-даунгрейд после
+	// легаси-раннего возврата, +10), 911->927 (поле NoDestIP в
+	// tunGuardInput, ещё +6), 1080->1096, 1123->1139 (суммарно +16);
+	// configgen.go:203 не сдвинут (даунгрейд внутри тела) — остаётся
+	// активным; tun_apply.go 185->190 (NoDestIP-вайринг тика +5);
+	// daemon.go 1684->1691, 2034->2041, 2042->2049, 2138->2145 (+7, поля
+	// sbDestIP/sbVersionFn в структуре) ----
 	"config.go": {
 		341: "PrivateThrows []string `yaml:\"private_throws,omitempty\"`", // tun.private_throws — декларация throw-пулов [route-loop-v119x]
 		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
 	},
 	"configgen.go": {
-		203:  "func buildTunSingBoxConfigGuarded(",                                             // генерация с anti-loop guard'ом; нулевой guard инертен (golden байт-в-байт) [route-loop-v119x]
-		879:  `uplinkDirectTag = "uplink-direct"`,                                              // тег синтетической прямой ноги uplink (bind_interface) [route-loop-v119x]
-		911:  "func privateLiteralUplinks(cfg map[string]any) []string {",                      // uplink-множество = литеральные private IP фида (вся фид-нода, не только активная) [route-loop-v119x]
-		1080: "func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string)", // throw/pin-блоки строго перед catch-all ip_is_private [route-loop-v119x]
-		1123: "func summarizeTunGuard(gen []byte) string {",                                    // loud-счётчик по отрендеренному конфигу (off/counts/pending) [route-loop-v119x]
+		203: "func buildTunSingBoxConfigGuarded(", // генерация с anti-loop guard'ом; нулевой guard инертен (golden байт-в-байт) [route-loop-v119x]
 	},
 	"tun_apply.go": {
 		170: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x]
-		185: "sum := summarizeTunGuard(gen)",                                                                   // log-once по состоянию guard'а + в Status [route-loop-v119x]
-	},
-	"daemon.go": {
-		1684: "func (d *Daemon) proxyState",              // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
-		2042: "RouteGuard string `json:\"route_guard\"`", // статус-поле в хвосте структуры (совместимость) [route-loop-v119x]
-		2034: "RelayStats RelayStatus",                   // udp-поля аддитивно в конец relay_stats (board 81a8ce16) [obs-cli-v119x]
-		2138: "d.debugStatusField(debugRaw",              // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
 	},
 	"ndmread.go": {
 		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
@@ -105,6 +109,18 @@ var changelogCitePin = map[string]map[int]string{
 // цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
+	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12;
+	// дрейф-ноты в комментарии над changelogCitePin): токены живы на диске,
+	// номера информационные, с диска не резолвятся ----
+	"configgen.go:879":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; uplinkDirectTag uplink-нога; строку сместила нога P1 NoDestIP-даунгрейд -> 889)",
+	"configgen.go:911":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; privateLiteralUplinks; строку сместила нога P1 -> 927)",
+	"configgen.go:1080": "цитата цикла v1.19.x-train (frozen в [1.19.1]; guardPrivateCatchAll; строку сместила нога P1 -> 1096)",
+	"configgen.go:1123": "цитата цикла v1.19.x-train (frozen в [1.19.1]; summarizeTunGuard; строку сместила нога P1 -> 1139)",
+	"tun_apply.go:185":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; sum-Store guard'а в тике; строку сместила нога P1 NoDestIP-вайринг -> 190)",
+	"daemon.go:1684":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; proxyState; строку сместила нога P1 поля Daemon -> 1691)",
+	"daemon.go:2034":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RelayStats; строку сместила нога P1 -> 2041)",
+	"daemon.go:2042":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RouteGuard статус-поле; строку сместила нога P1 -> 2049)",
+	"daemon.go:2138":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; debugStatusField; строку сместила нога P1 -> 2145)",
 	// ---- цикл v1.19.0-batch (семь кодовых ног, union-пины пересверены с
 	// финального дерева accept/v1190-train при фризе): заморожены в [1.19.0],
 	// переведены в historical ногами цикла независимо (переход цикла v1.19.x —

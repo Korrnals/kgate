@@ -328,6 +328,118 @@ func TestRouteLoopGuard_ThrowSegmentCollisionFailClosed(t *testing.T) {
 	}
 }
 
+// P1 (поле 24.12: sing-box 1.14.10 не знает route-rule поле dest_ip —
+// check отвергал каждый пересбор, apply конфиг-части мёртв): NoDestIP
+// обязан дать ЛЕГАСИ-РЕНДЕР «нулевой guard» БАЙТ-В-БАЙТ (ADR-0002 п.17
+// golden) — ни dest_ip-правил, ни пинов, ни синтетики, артефакты прошлого
+// guarded-рендера сняты; даже кривая декларация не должна мертвить
+// легаси-рендер старого ядра (ноль применяется до fail-closed-разбора).
+func TestRouteLoopGuard_NoDestIPLegacyGolden(t *testing.T) {
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	segs := []tunSegmentInput{baseSeg()}
+	base, err := buildTunSingBoxConfigFull(skel, segs, nil, tunMTU, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := tunGuardInput{
+		PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"},
+		UplinkIface:   "eth3",
+		NoDestIP:      true,
+	}
+	out, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", guard)
+	if err != nil {
+		t.Fatalf("легаси-рендер старого ядра отказал: %v", err)
+	}
+	if !bytes.Equal(out, base) {
+		t.Errorf("легаси-рендер НЕ байт-в-байт нулевой guard (%d vs %d байт) — контракт ADR-0002 п.17 golden нарушен", len(out), len(base))
+	}
+	v := unmarshalGen(t, out)
+	pin, throw, _ := guardRuleIndexes(v)
+	if pin >= 0 || throw >= 0 {
+		t.Errorf("guard-артефакты при NoDestIP: pin=%d throw=%d, хочу -1/-1", pin, throw)
+	}
+	if n := countTag(v, uplinkDirectTag); n != 0 {
+		t.Errorf("синтетика при NoDestIP: %d шт", n)
+	}
+	if got := boundOf(v, "hy2-out"); got != "" {
+		t.Errorf("bind пережил NoDestIP: %q (артефакты прошлого guarded-рендера обязаны сниматься)", got)
+	}
+	// summary легаси-рендера честно кричит pending: приватный литерал в
+	// фиде есть, а пин его невозможен (старое ядро) — деградация шумит,
+	// не маскируется «off» (форма F1 «пин потребован, но не лег»)
+	if s := summarizeTunGuard(out); s != "throw=0 pin=0 iface=none pending=1" {
+		t.Errorf("summary легаси-рендера: %q, хочу pending-форму (литерал без пина обязан шуметь)", s)
+	}
+	for _, r := range v.Route.Rules {
+		if len(r.DestIP) > 0 {
+			t.Errorf("поле dest_ip в легаси-рендере: правило %+v", r)
+		}
+	}
+	// кривая декларация не мертвит легаси-рендер старого ядра
+	out2, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"не-CIDR"}, NoDestIP: true})
+	if err != nil {
+		t.Errorf("fail-closed-валидация throws пробила легаси-рендер старого ядра: %v", err)
+	} else if !bytes.Equal(out2, base) {
+		t.Errorf("легаси-рендер с кривой декларацией уехал от golden")
+	}
+}
+
+// Real-check golden (env-gate KGATE_SINGBOX_BIN, паттерн
+// TestGoldenConfig_RealSingBoxCheck): оба рендера против реального движка —
+// легаси-рендер обязан проходить check на ЛЮБОМ ядре; guarded-рендер —
+// на ядре с dest_ip и ОБЯЗАН отвергаться на старом (воспроизведение
+// инцидента 24.12: unknown field «dest_ip», check-reject каждые ~15с).
+func TestGoldenConfig_DestIPGate_RealSingBoxCheck(t *testing.T) {
+	bin := os.Getenv("KGATE_SINGBOX_BIN")
+	if bin == "" {
+		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
+	}
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	segs := []tunSegmentInput{baseSeg()}
+	guard := tunGuardInput{
+		PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"},
+		UplinkIface:   "eth3",
+	}
+	guarded, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", guard)
+	if err != nil {
+		t.Fatalf("генерация guarded: %v", err)
+	}
+	legacyG := guard
+	legacyG.NoDestIP = true
+	legacy, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", legacyG)
+	if err != nil {
+		t.Fatalf("генерация легаси: %v", err)
+	}
+	writeCheck := func(b []byte, name string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return sh(shQuote(bin) + " check -c " + shQuote(path))
+	}
+	// (1) легаси-рендер: check обязан пропускать на любом ядре (golden)
+	if check := writeCheck(legacy, "legacy.json"); strings.HasPrefix(check, "ERR(") {
+		t.Fatalf("легаси-рендер отвергнут реальным check: %s", check)
+	}
+	// (2) guarded-рендер: по версии бинаря — ожидаем pass/reject (инцидент)
+	ver := semverToken(sh(shQuote(bin) + " version"))
+	supported := destIPSupportedVerdict(ver)
+	check := writeCheck(guarded, "guarded.json")
+	if supported {
+		if strings.HasPrefix(check, "ERR(") {
+			t.Fatalf("ядро %s поддерживает dest_ip, но guarded-рендер отвергнут: %s", ver, check)
+		}
+	} else if !strings.HasPrefix(check, "ERR(") {
+		t.Fatalf("ядро %s НЕ поддерживает dest_ip, но guarded-рендер прошёл check — инцидент 24.12 не воспроизводится, гейт слеп", ver)
+	}
+}
+
+// destIPSupportedVerdict — вердикт порога (sbcaps.go), используется здесь
+// без Daemon-состояния: golden-тест различает ожидание pass/reject по
+// версии проверяемого бинаря.
+
 // Кривая форма, дожившая до рендера (мимо Validate) — тоже fail-closed.
 func TestRouteLoopGuard_BadCIDRFailClosed(t *testing.T) {
 	_, err := buildTunSingBoxConfigGuarded(testSkeleton(t), []tunSegmentInput{baseSeg()}, nil, tunMTU, "",

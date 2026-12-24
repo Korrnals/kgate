@@ -206,6 +206,16 @@ func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []
 		// скелета (санитайзер no-op); poison-скелет санитизируется инвариантом
 		return finishRenderedConfig(skel)
 	}
+	if guard.NoDestIP {
+		// P1 (поле 24.12: sing-box 1.14.10 роутера не знает route-rule поле
+		// dest_ip — check отвергал каждый пересобранный конфиг, apply
+		// конфиг-части мёртв fail-closed): легаси-рендер «нулевой guard»
+		// байт-в-байт (ADR-0002 п.17 golden). Ноль применяется ДО разбора
+		// декларации: fail-closed-валидация private_throws не должна
+		// мертвить легаси-рендер старого ядра. Артефакты guard'а прошлого
+		// рендера (bind/синтетика/правила) нулевой путь снимает сам.
+		guard = tunGuardInput{}
+	}
 	// fail-closed по гранулам: конфиг с пустой подсетью/мостом сегмента
 	// маршрутизировал бы молча — отказ до записи
 	for _, s := range segs {
@@ -898,6 +908,12 @@ type tunGuardInput struct {
 	// (без iface привязка убила бы туннель сильнее петли; громкая строка
 	// в тике, summary «iface:none»).
 	UplinkIface string
+	// NoDestIP — ядро sing-box не знает route-rule поле dest_ip (capability
+	// зонд sbcaps.go; P1 24.12: 1.14.10 отвергал каждый пересбор). Guard
+	// не рендерится вовсе — ЛЕГАСИ-РЕНДЕР «нулевой guard» байт-в-байт
+	// (ADR-0002 п.17 golden): применить конфиг важнее, чем честно выключить
+	// guard; обратный переход — при смене бинаря с рестартом демона.
+	NoDestIP bool
 }
 
 // privateLiteralUplinks — литеральные private-IP в поле server outbounds'ов

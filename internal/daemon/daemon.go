@@ -256,6 +256,13 @@ type Daemon struct {
 	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
 	// новой блокировки (паттерн memHeapMB).
 	routeGuard atomic.Value // string
+	// sbDestIP — capability-кэш зонда sbcaps.go: ядро sing-box знает
+	// route-rule поле dest_ip (P1 24.12: 1.14.10 не знает — легаси-рендер).
+	// atomic.Value(bool), пишется один раз при первом зонде.
+	sbDestIP atomic.Value // bool
+	// sbVersionFn — тест-сеам зонда версии ядра (nil = прод shRun
+	// `sing-box version`), паттерн shRunFn/restartFn.
+	sbVersionFn func() string
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
