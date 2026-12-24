@@ -9,6 +9,7 @@ package osc
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -211,6 +212,16 @@ func ClassifyTransition(pre, post Axis) Transition {
 	default:
 		return TransitionStableRed
 	}
+}
+
+// AxisSentinel — деталь оси несёт sentinel-поверхность ndm (каскад
+// PV×БЮДЖЕТ): breaker открыт / budget исчерпан. Такой вызов НЕ выполнялся —
+// ось «недоказуема», а не «сломано» (OSC-2): голоса регрессии она не даёт
+// (исполнители — toggle/deploy/PV — решают keep), ложного авто-отката в
+// бут-окне нет (PV-пробы делят ndm-бюджет 32/тик с супервизором).
+func AxisSentinel(detail string) bool {
+	return strings.Contains(detail, "circuit-breaker открыт") ||
+		strings.Contains(detail, "budget исчерпан")
 }
 
 // Decision — решение матрицы было/стало: keep-or-rollback + правило

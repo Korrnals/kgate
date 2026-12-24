@@ -1,11 +1,20 @@
 package daemon
 
-// Тесты OSC полного круга toggle (фаза-1, срез К2; спека §6): green-круг
-// (ровно один «✓ PV», артефакт снят, save после PV), dns-red → ROLLED BACK
-// ровно одним обратным вербом + повторный PV зелёный, ndm ERR mid-way →
-// ROLLBACK FAILED громко, red→red keep (OSC-6: ноль обратных вербов),
-// breaker pre-flight отказ = ноль мутаций. Хаос = последовательности ответов
-// ndm-сеанса + сеамов проб (osc.PVProbes через d.*, osc.PVSleep/PVWindow).
+// Тесты OSC полного круга toggle (фаза-1, срез К2 + фиксы каскад-ревью
+// P1-1 и PV×БЮДЖЕТ; спека §6). oscFakeNDM несёт ПРОД-ФИЗИКУ: верб toggle
+// меняет proxy0 на КАЖДОМ вербе (обратный верб отката реально возвращает
+// состояние) — прежний фейк «замирал» в запрошенном состоянии (afterVerb
+// съедался первым вербом), и инвертированный вердикт отката (P1-1) не
+// ловился. Сценарии: green-круг (ровно один «✓ PV», save после PV); ndn-
+// регрессия toggle on из down → ROLLED BACK ровно одним обратным вербом
+// (честная физика базы: dns-in красный на pre — туннель был опущен);
+// отклонённый обратный верб → ROLLBACK FAILED; «on при уже поднятом» +
+// ndn-регрессия → обратный верб НЕ опускает туннель, поднятый ДО команды
+// (направление из pre-снапшота); red→red keep (OSC-6: ноль обратных вербов);
+// sentinel ndm (breaker/budget) → оси недоказуемы, keep без отката
+// (PV×БЮДЖЕТ); breaker pre-flight отказ = ноль мутаций. Хаос =
+// последовательности ответов ndm-сеанса + сеамов проб (osc.PVProbes через
+// d.*, osc.PVSleep/PVWindow).
 
 import (
 	"encoding/json"
@@ -46,11 +55,14 @@ func oscEgressSeam(d *Daemon, alive bool) {
 	}
 }
 
-// oscRedDNSMonitor — detour-монитор с управляемой осью dns-in: dnsInOK
-// переключается тестом (зелёная база → красный post), ndn-плечо живо,
-// rounds=1 и lastRound/dnsInAt = сейчас (stale=ok на реальных часах —
-// фиксированный now oscClockMonitor давал бы «stale» на PV-пробах).
-func oscRedDNSMonitor(t *testing.T) *dnsHealthMonitor {
+// oscDNSMonitor — detour-монитор с управляемыми осями: dnsInOK/ndnOK
+// переключаются тестом (хаос = последовательность состояний; ndn-плечо —
+// через ndnBadSince — источник chainView «degraded»), rounds=1 и
+// lastRound/*At = сейчас (stale=ok на реальных часах — фиксированный now
+// oscClockMonitor давал бы «stale» на PV-пробах). ЧЕСТНАЯ ФИЗИКА БАЗЫ:
+// dnsInOK=false при опущенном туннеле — детур-апстримы через туннель мертвы
+// (прежде база была зелёной при down-туннеле — нефизично).
+func oscDNSMonitor(t *testing.T, dnsInOK, ndnOK bool) *dnsHealthMonitor {
 	t.Helper()
 	m, _ := oscClockMonitor(t)
 	m.detourMode = true
@@ -59,20 +71,38 @@ func oscRedDNSMonitor(t *testing.T) *dnsHealthMonitor {
 	m.nowFn = func() time.Time { return time.Now() }
 	m.lastRound = time.Now()
 	m.dnsInSeen = true
-	m.dnsInOK = true
+	m.dnsInOK = dnsInOK
 	m.dnsInAt = time.Now()
+	if ndnOK {
+		m.ndnBadSince = time.Time{}
+	} else {
+		m.ndnBadSince = time.Now()
+	}
 	m.mu.Unlock()
 	return m
 }
 
-// oscFakeNDM — динамический ndm-сеанс: proxy0 меняет состояние после верба
-// toggle; хуки (onVerb) — точки хаоса (переключить dnsInOK, сломать ndm).
+// oscNdnSet — хаос ndn-плеча монитора (alive: canary healthy; dead:
+// ndnBadSince → chainView «degraded»).
+func oscNdnSet(m *dnsHealthMonitor, alive bool) {
+	m.mu.Lock()
+	if alive {
+		m.ndnBadSince = time.Time{}
+	} else {
+		m.ndnBadSince = time.Now()
+	}
+	m.mu.Unlock()
+}
+
+// oscFakeNDM — динамический ndm-сеанс с прод-физикой: верб `interface
+// Proxy0 up|down` МЕНЯЕТ состояние на каждом вызове (отклонённый верб —
+// nowBroken — состояние не трогает). onVerb — точка хаоса ПОСЛЕ смены
+// состояния (переключить оси монитора, сломать ndm следующим вызовам).
 type oscFakeNDM struct {
 	inner     *fakeNDM
-	proxy0    string // состояние ДО верба
-	afterVerb string // состояние ПОСЛЕ верба ("" = не менять)
+	proxy0    string // текущее состояние ("state: up|down")
 	verbs     []string
-	nowBroken bool // после срабатывания: всё отвечает ERR-поверхностью
+	nowBroken bool // всё отвечает ERR-поверхностью (вызовы не выполняются)
 	onVerb    func()
 }
 
@@ -84,12 +114,9 @@ func (f *oscFakeNDM) run(cmd string) string {
 		if f.nowBroken {
 			return "ERR(ndm core недоступен: test-хаос — вызов не выполнялся)"
 		}
+		f.proxy0 = "state: " + strings.TrimPrefix(cmd, "interface Proxy0 ")
 		if f.onVerb != nil {
 			f.onVerb()
-		}
-		if f.afterVerb != "" {
-			f.proxy0 = f.afterVerb
-			f.afterVerb = ""
 		}
 		return "interface Proxy0: ok"
 	}
@@ -134,25 +161,41 @@ func oscToggleDaemon(t *testing.T, f *oscFakeNDM) (*Daemon, string) {
 	return d, dir
 }
 
-// Green-круг: ровно один «✓ PV», артефакт снят по завершении, intent
-// приземлён, save после PV (замена «sleep 1 + save + sleep 5»), статус-поле
-// osc=green, JSON несёт osc + osc_report (golden-форма CLI-рендера §6).
-func TestToggleCircle_Green(t *testing.T) {
-	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down", afterVerb: "state: up"}
-	d, dir := oscToggleDaemon(t, f)
-
+// oscToggleOn — POST /api/v1/toggle {"state": state}, разбор JSON-ответа.
+func oscToggleOn(t *testing.T, d *Daemon, state string) (int, map[string]string) {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"on"}`))
+	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"`+state+`"}`))
 	d.toggleHandler()(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("green круг обязан 200: %d %s", rec.Code, rec.Body.String())
-	}
 	var rep map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil && rec.Code == 200 {
 		t.Fatalf("ответ не JSON: %v", err)
 	}
+	return rec.Code, rep
+}
+
+// Green-круг toggle on из down: ровно один «✓ PV», артефакт снят по
+// завершении, intent приземлён, save после PV (замена «sleep 1 + save +
+// sleep 5»), статус-поле osc=green, обратных вербов нет. База честная:
+// dns-in красный на pre (туннель опущен) и оживает с туннелем.
+func TestToggleCircle_Green(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
+	d, dir := oscToggleDaemon(t, f)
+	m := oscDNSMonitor(t, false, true) // dns-in красный на pre (туннель down), ndn жив
+	d.dnsH = m
+	f.onVerb = func() { // туннель поднялся — детур ожил (кэш монитора подтянулся)
+		m.mu.Lock()
+		m.dnsInOK = true
+		m.dnsInAt = time.Now()
+		m.mu.Unlock()
+	}
+
+	code, rep := oscToggleOn(t, d, "on")
+	if code != 200 {
+		t.Fatalf("green круг обязан 200: %d %s", code, rep)
+	}
 	if rep["osc"] != "green" {
-		t.Fatalf("osc = %q, хочу green: %v", rep["osc"], rep)
+		t.Fatalf("osc = %q, хочу green: %v", rep["osc"], rep["osc_report"])
 	}
 	if n := strings.Count(rep["osc_report"], "✓ PV"); n != 1 {
 		t.Fatalf("«✓ PV» в зелёном отчёте = %d, хочу ровно 1:\n%s", n, rep["osc_report"])
@@ -184,37 +227,29 @@ func TestToggleCircle_Green(t *testing.T) {
 	}
 }
 
-// dns-red при зелёном pre → ROLLED BACK ровно ОДНИМ обратным вербом +
-// повторный PV зелёный + save только после подтверждённой стабильности
-// (урок 24.12).
-func TestToggleCircle_DnsRed_RolledBack_OneReverseVerb(t *testing.T) {
-	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down", afterVerb: "state: up"}
+// ndn-регрессия при toggle on ИЗ DOWN (честная физика: dns-in красный на
+// pre — туннель опущен, поэтому red→red по dns-in не голосует) → ROLLED
+// BACK ровно ОДНИМ обратным вербом + повторный PV против PRE-осей зелёный +
+// save только после подтверждённой стабильности (урок 24.12).
+func TestToggleCircle_NdnRed_RolledBack_OneReverseVerb(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
 	d, dir := oscToggleDaemon(t, f)
-	m := oscRedDNSMonitor(t)
+	oscEgressSeam(d, false) // egress мёртв на pre (туннель down) — red→red, не голосует
+	m := oscDNSMonitor(t, false, true)
 	d.dnsH = m
-	// хаос: верб toggle on гасит dns-in (цепь не поднялась); ОБРАТНЫЙ верб
-	// возвращает (повторный PV обязан позеленеть — откат верифицируется)
+	// хаос: верб toggle on убивает ndnproxy (LAN-DNS canary); ОБРАТНЫЙ верб
+	// возвращает — повторный PV обязан сойтись с PRE (откат верифицируется)
 	f.onVerb = func() {
 		if len(f.verbs) == 1 { // первый (прямой) верб
-			m.mu.Lock()
-			m.dnsInOK = false
-			m.mu.Unlock()
-			return
+			oscNdnSet(m, false)
+		} else { // обратный верб отката — canary ожил
+			oscNdnSet(m, true)
 		}
-		m.mu.Lock() // обратный верб отката — ось ожила
-		m.dnsInOK = true
-		m.mu.Unlock()
 	}
 
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"on"}`))
-	d.toggleHandler()(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("круг с откатом обязан 200 (вердикт в поле osc): %d %s", rec.Code, rec.Body.String())
-	}
-	var rep map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
-		t.Fatal(err)
+	code, rep := oscToggleOn(t, d, "on")
+	if code != 200 {
+		t.Fatalf("круг с откатом обязан 200 (вердикт в поле osc): %d %s", code, rep)
 	}
 	if rep["osc"] != "rolled_back" {
 		t.Fatalf("osc = %q, хочу rolled_back:\n%s", rep["osc"], rep["osc_report"])
@@ -228,6 +263,10 @@ func TestToggleCircle_DnsRed_RolledBack_OneReverseVerb(t *testing.T) {
 	if got := f.count("interface Proxy0 down"); got != 1 {
 		t.Fatalf("обратных вербов = %d, хочу РОВНО 1 (OSC-3): %v", got, f.verbs)
 	}
+	// мир вернулся в pre: intent снят (до команды файла не было)
+	if _, err := os.Stat(filepath.Join(dir, "intent")); !os.IsNotExist(err) {
+		t.Fatalf("intent обязан вернуться к pre (файла не было): %v", err)
+	}
 	// артефакт снят, статус-поле несёт вердикт
 	if _, err := os.Stat(filepath.Join(dir, "osc-state-toggle.json")); !os.IsNotExist(err) {
 		t.Fatalf("артефакт обязан быть снят после круга с откатом: %v", err)
@@ -237,22 +276,29 @@ func TestToggleCircle_DnsRed_RolledBack_OneReverseVerb(t *testing.T) {
 	}
 }
 
-// ndm ERR mid-way (клин посреди круга) → откат сделанного, ROLLBACK FAILED
-// громко: manual несёт ключи HS-захвата, обратный верб попытан РОВНО ОДИН.
-func TestToggleCircle_NdmErrMidway_RollbackFailed(t *testing.T) {
-	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down", afterVerb: "state: up"}
+// Отклонённый обратный верб (ndm клин после мутации) → ROLLBACK FAILED
+// громко: manual несёт ключи HS-захвата, обратный верб попытан РОВНО ОДИН,
+// верб-отказ доказывает провал отката на шаге (шаг-уровень).
+func TestToggleCircle_ReverseVerbRejected_RollbackFailed(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
 	d, _ := oscToggleDaemon(t, f)
-	f.onVerb = func() { f.nowBroken = true } // клин сразу после мутации
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"on"}`))
-	d.toggleHandler()(rec, req)
-	var rep map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
-		t.Fatal(err)
+	oscEgressSeam(d, false)
+	m := oscDNSMonitor(t, false, true)
+	d.dnsH = m
+	f.onVerb = func() { // первый верб: ndn-регрессия + ndm клин сразу после
+		if len(f.verbs) == 1 {
+			oscNdnSet(m, false)
+			f.nowBroken = true
+		}
 	}
-	if rec.Code != 200 || rep["osc"] != "rollback_failed" {
-		t.Fatalf("osc = %q (code %d), хочу rollback_failed:\n%s", rep["osc"], rec.Code, rep["osc_report"])
+
+	code, rep := oscToggleOn(t, d, "on")
+	var ok bool
+	if code == 200 {
+		_, ok = rep["osc"]
+	}
+	if code != 200 || !ok || rep["osc"] != "rollback_failed" {
+		t.Fatalf("osc = %q (code %d), хочу rollback_failed:\n%v", rep["osc"], code, rep["osc_report"])
 	}
 	if !strings.Contains(rep["osc_report"], "=== OSC: ROLLBACK FAILED ===") {
 		t.Fatalf("нет блока ROLLBACK FAILED:\n%s", rep["osc_report"])
@@ -262,28 +308,64 @@ func TestToggleCircle_NdmErrMidway_RollbackFailed(t *testing.T) {
 			t.Fatalf("manual обязан нести ключи из HS-захвата (%s):\n%s", mac, rep["osc_report"])
 		}
 	}
+	if !strings.Contains(rep["osc_report"], "обратный toggle-верб не подтверждён") {
+		t.Fatalf("manual обязан назвать отклонённый обратный верб:\n%s", rep["osc_report"])
+	}
 	if got := f.count("interface Proxy0 down"); got != 1 {
 		t.Fatalf("обратных вербов = %d, хочу ровно 1 и без шторма: %v", got, f.verbs)
 	}
 }
 
-// red→red keep (OSC-6): ось была красной ДО toggle → откат не выполняется,
-// ноль обратных вербов, громкий диагноз в конверте, rc-семантика не-зелёного.
-func TestToggleCircle_RedPre_IsLoudKeep_NoRollback(t *testing.T) {
-	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down", afterVerb: "state: up"}
+// «toggle on при уже поднятом туннеле» + ndn-регрессия (каскад P1-1,
+// полевой кейс): направление обратного верба выводится из pre-снапшота —
+// туннель, поднятый ДО команды, откатом НЕ опускается (верб up
+// переутверждает pre-направление), PV2 с pre-ожиданиями верифицирует
+// успех → ROLLED BACK при туннеле, оставшемся поднятым.
+func TestToggleCircle_OnWhenUp_DnsRegression_TunnelStaysUp(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: up"} // туннель поднят ДО команды
 	d, _ := oscToggleDaemon(t, f)
-	m := oscRedDNSMonitor(t)
-	m.mu.Lock()
-	m.dnsInOK = false // красная база: dns-in не отвечал и до toggle
-	m.mu.Unlock()
+	m := oscDNSMonitor(t, true, true) // dns-in зелёный на pre (туннель поднят)
 	d.dnsH = m
+	f.onVerb = func() {
+		if len(f.verbs) == 1 {
+			oscNdnSet(m, false) // регрессия canary
+		} else {
+			oscNdnSet(m, true)
+		}
+	}
 
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"on"}`))
-	d.toggleHandler()(rec, req)
-	var rep map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
-		t.Fatal(err)
+	code, rep := oscToggleOn(t, d, "on")
+	if code != 200 || rep["osc"] != "rolled_back" {
+		t.Fatalf("osc = %q (code %d), хочу rolled_back:\n%s", rep["osc"], code, rep["osc_report"])
+	}
+	// обратный верб — pre-направление (up), опускания нет: up-вербов два
+	// (команда + переутверждение pre при откате), down-вербов ноль
+	for _, v := range f.verbs {
+		if v == "interface Proxy0 down" {
+			t.Fatalf("откат опустил туннель, поднятый ДО команды (P1-1): %v", f.verbs)
+		}
+	}
+	if got := f.count("interface Proxy0 up"); got != 2 {
+		t.Fatalf("вербов up = %d, хочу 2 (команда + переутверждение pre): %v", got, f.verbs)
+	}
+	if f.proxy0 != "state: up" {
+		t.Fatalf("туннель обязан остаться поднятым, состояние %q", f.proxy0)
+	}
+	if !strings.Contains(rep["osc_report"], "ROLLED BACK") {
+		t.Fatalf("успешный откат обязан быть ROLLED BACK:\n%s", rep["osc_report"])
+	}
+}
+
+// red→red keep (OSC-6): ось была красной ДО toggle и осталась красной →
+// откат не выполняется, ноль обратных вербов, громкий диагноз в конверте.
+func TestToggleCircle_RedPre_IsLoudKeep_NoRollback(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
+	d, _ := oscToggleDaemon(t, f)
+	d.dnsH = oscDNSMonitor(t, false, true) // dns-in красный на pre и после верба
+
+	code, rep := oscToggleOn(t, d, "on")
+	if code != 200 {
+		t.Fatalf("keep-круг обязан 200 (вердикт в поле osc): %d %s", code, rep)
 	}
 	if rep["osc"] != "rollback_failed" {
 		t.Fatalf("red→red keep обязан дать не-зелёный вердикт: %q\n%s", rep["osc"], rep["osc_report"])
@@ -296,23 +378,46 @@ func TestToggleCircle_RedPre_IsLoudKeep_NoRollback(t *testing.T) {
 	}
 }
 
+// Каскад PV×БЮДЖЕТ: sentinel ndm (breaker открыт посреди круга) → оси
+// НЕДОКАЗУЕМЫ (вызов не выполнялся), голосов регрессии нет → громкий keep,
+// НОЛЬ обратных вербов (ложный авто-откат работающего мира недопустим).
+func TestToggleCircle_NdmSentinel_KeepNoRollback(t *testing.T) {
+	f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: down"}
+	d, _ := oscToggleDaemon(t, f)
+	f.onVerb = func() { // посреди круга breaker открылся (бюджет/клин)
+		d.ndmBr = ndmBreaker{armed: true, left: 0, openUntil: time.Now().Add(time.Hour), nowFn: time.Now}
+	}
+
+	code, rep := oscToggleOn(t, d, "on")
+	if code != 200 {
+		t.Fatalf("keep-круг обязан 200: %d %s", code, rep)
+	}
+	if rep["osc"] != "rollback_failed" {
+		t.Fatalf("keep по недоказуемым осям обязан дать не-зелёный вердикт: %q\n%s", rep["osc"], rep["osc_report"])
+	}
+	if !strings.Contains(rep["osc_report"], "НЕДОКАЗУЕМЫ") || !strings.Contains(rep["osc_report"], "sentinel") {
+		t.Fatalf("конверт обязан честно назвать недоказуемые оси:\n%s", rep["osc_report"])
+	}
+	if got := f.count("interface Proxy0 down"); got != 0 {
+		t.Fatalf("sentinel-оси не дают голоса регрессии — откат недопустим: %v", f.verbs)
+	}
+	if len(f.verbs) != 1 {
+		t.Fatalf("после мутации не должно быть ни одного верба: %v", f.verbs)
+	}
+}
+
 // toggle off: egress-инверсия (§1.2 ось 4). Ожидаемо красный (туннель
 // опустился) — зелёный круг; туннель НЕ опустился (egress жив при ожидании
-// красного) — регрессия: ROLLED BACK обратным вербом (OSC-3).
+// красного) — регрессия: ROLLED BACK обратным вербом (OSC-3, pre-направление
+// up — верб возвращает туннель).
 func TestToggleCircle_Off_EgressInversion(t *testing.T) {
 	{
-		f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: up", afterVerb: "state: down"}
+		f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: up"}
 		d, _ := oscToggleDaemon(t, f)
 		oscEgressSeam(d, false) // туннель опустился — egress мёртв, как ожидалось
 
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"off"}`))
-		d.toggleHandler()(rec, req)
-		var rep map[string]string
-		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
-			t.Fatal(err)
-		}
-		if rec.Code != 200 || rep["osc"] != "green" {
+		code, rep := oscToggleOn(t, d, "off")
+		if code != 200 || rep["osc"] != "green" {
 			t.Fatalf("toggle off с ожидаемо-красным egress обязан быть зелёным: %q\n%s", rep["osc"], rep["osc_report"])
 		}
 		if f.count("interface Proxy0 up") != 0 {
@@ -320,24 +425,17 @@ func TestToggleCircle_Off_EgressInversion(t *testing.T) {
 		}
 	}
 	{
-		f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: up", afterVerb: "state: down"}
+		f := &oscFakeNDM{inner: &fakeNDM{}, proxy0: "state: up"}
 		d, _ := oscToggleDaemon(t, f)
-		oscEgressSeam(d, true) // ndm сказал down, но egress ЖИВ — опускание не доказано
-		// обратный верб возвращает туннель (egress ожил) — повторный PV зелёный
-		f.onVerb = func() {
-			if len(f.verbs) > 1 {
-				oscEgressSeam(d, false)
-			}
-		}
+		// ndm сказал down, но egress ЖИВ и оставался жив на pre — опускание
+		// не доказано. Честная физика (фикс P1-1): обратный верб возвращает
+		// pre-направление (up), и PV2 с pre-ожиданиями (egress жив на pre)
+		// верифицирует успех — прежний хаос гасил seam под инвертированное
+		// ожидание команды, маскируя замёрзший мир фейка.
+		oscEgressSeam(d, true)
 
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/v1/toggle", strings.NewReader(`{"state":"off"}`))
-		d.toggleHandler()(rec, req)
-		var rep map[string]string
-		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
-			t.Fatal(err)
-		}
-		if rep["osc"] != "rolled_back" {
+		code, rep := oscToggleOn(t, d, "off")
+		if code != 200 || rep["osc"] != "rolled_back" {
 			t.Fatalf("живой egress при toggle off — регрессия оси, хочу rolled_back: %q\n%s", rep["osc"], rep["osc_report"])
 		}
 		if got := f.count("interface Proxy0 up"); got != 1 {

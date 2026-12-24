@@ -12,15 +12,33 @@
 //	        (НЕ одиночные пробы — урок гонки 23.12, board 7219a991: без
 //	        ложных красных в бут-окне);
 //	ROLL  — PV красный при зелёном pre → откат СТРОГО в порядке §2:
-//	        (а) intent к pre-значению + обратный toggle-верб РОВНО ОДИН;
+//	        (а) intent к pre-значению + обратный toggle-верб РОВНО ОДИН,
+//	        направление — из pre-снапшота (фикс каскада P1-1: направление
+//	        ИСХОДНОЙ команды выводило «обратный» верб наизнанку — после
+//	        успешного отката мир в pre, PV2 с ожиданиями команды оставался
+//	        красным (ROLLBACK FAILED на успехе), несработавший откат —
+//	        зелёным (ROLLED BACK на провале); кейс «toggle on при уже
+//	        поднятом туннеле» регрессией dns опускал туннель, поднятый ДО
+//	        команды);
 //	        (б) re-assert моста ndnproxy→dns-in (remediation монитора,
 //	        dnshealth.go remediateDetourLocked);
 //	        (в) re-bind биндингов из HS-захвата (формат ride-through-стейта);
-//	        повторный PV; system configuration save — ТОЛЬКО после
-//	        подтверждённой стабильности (КРИТИЧЕСКИЙ УРОК 24.12: при сносе
-//	        биндингов не сохранять flash до re-bind). Red→red (pre красный) =
-//	        громкий keep с диагнозом, откатывать причину запрещено (OSC-6,
-//	        osc.Decide классифицирует).
+//	        повторный PV с ожиданиями pre-направления и per-axis сверкой
+//	        против PRE-осей через osc.Decide (post красный при pre красном =
+//	        успех отката, не регрессия — образец верификации: policy set,
+//	        policy_osc.go preExplicitWant); system configuration save —
+//	        ТОЛЬКО после подтверждённой стабильности (КРИТИЧЕСКИЙ УРОК
+//	        24.12: при сносе биндингов не сохранять flash до re-bind).
+//	        Red→red (pre красный) = громкий keep с диагнозом, откатывать
+//	        причину запрещено (OSC-6, osc.Decide классифицирует).
+//
+//	БЮДЖЕТ (каскад PV×БЮДЖЕТ, выбор А из двух — отдельная бюджетная полоса
+//	для PV-проб отвергнута: инвазивно в breaker, а честное «не доказано»
+//	уже есть в словаре осей): PV-пробы делят ndm-бюджет 32/тик с
+//	супервизором; sentinel-поверхности («circuit-breaker открыт», «budget
+//	исчерпан») означают «вызов НЕ выполнялся» = ось НЕДОКАЗУЕМА, а не
+//	сломано: голоса регрессии такая ось не даёт → громкий keep без отката
+//	(не зелёный, не красный-регрессия).
 //
 // Вердикт круга: JSON-ответ несёт поле osc (строка словаря green |
 // rolled_back | rollback_failed — Verdict.MarshalJSON) + osc_report (рендер
@@ -194,20 +212,23 @@ func (d *Daemon) togglePreflight(logger func(string)) (osc.Snapshot, osc.Axis, e
 	return pre, preEgress, nil
 }
 
-// toggleProbes — сеамы PV по осям §2. wantUp — запрошенное направление
-// (инверсия egress/dns-in для off кодируется здесь, не в решении);
-// pre — HS (pre-значения осей для сравнения биндингов); preEgress — база
-// оси egress; tag — тег delay-пробы.
-func (d *Daemon) toggleProbes(wantUp bool, pre osc.Snapshot, preEgress osc.Axis, tag string) osc.PVProbes {
+// toggleProbes — сеамы PV по осям §2. proxyUp — ожидаемое направление
+// Proxy0 (инверсия egress/dns-in для опущенного туннеля кодируется здесь,
+// не в решении); egressAlive — ожидание оси egress (PV1: направление
+// команды; PV2: pre-наблюдение — фикс каскада P1-1); pre — HS (pre-значения
+// осей для сравнения биндингов); preEgress — база оси egress; tag — тег
+// delay-пробы.
+func (d *Daemon) toggleProbes(proxyUp, egressAlive bool, pre osc.Snapshot, preEgress osc.Axis, tag string) osc.PVProbes {
 	now := func() time.Time { return time.Now() }
 	return osc.PVProbes{
-		// dns-in: tunnel-down убивает детур-апстримы легитимно → для off ось
-		// инвертируется (ожидаемо красный; ndnproxy при этом обязан остаться
-		// зелёным — LAN не теряет DNS ни при каком исходе, инцидент 24.12).
+		// dns-in: tunnel-down убивает детур-апстримы легитимно → при ожидании
+		// опущенного туннеля ось инвертируется (ожидаемо красный; ndnproxy при
+		// этом обязан остаться зелёным — LAN не теряет DNS ни при каком исходе,
+		// инцидент 24.12).
 		DNSIn: func() osc.Axis {
 			ax := d.oscDNSAxes(now()).DNSIn
-			if !wantUp {
-				ax = invertExpected(ax, "dns-in (детур через туннель) при toggle off")
+			if !proxyUp {
+				ax = invertExpected(ax, "dns-in (детур через туннель) при опущенном туннеле")
 			}
 			return ax
 		},
@@ -241,9 +262,10 @@ func (d *Daemon) toggleProbes(wantUp bool, pre osc.Snapshot, preEgress osc.Axis,
 			return osc.Axis{Detail: fmt.Sprintf("биндинги ≠ HS: снесено/изменено %d (%s), появилось %d (%s)",
 				len(wiped), strings.Join(wiped, ", "), len(extra), strings.Join(extra, ", "))}
 		},
-		// egress: on→зелёный, off→инверсия ожидаемо-красного (оси §2).
+		// egress: ожидание подано сеамом (PV1 — направление команды, PV2 —
+		// pre-наблюдение preEgress.OK).
 		Egress: func() osc.Axis {
-			return d.oscEgressAxis(tag, wantUp)
+			return d.oscEgressAxis(tag, egressAlive)
 		},
 		// ndm: sentinel breaker'а из того же строгого чтения Proxy0 (красный с
 		// причиной; доп. ndm-вызовов нет).
@@ -254,11 +276,12 @@ func (d *Daemon) toggleProbes(wantUp bool, pre osc.Snapshot, preEgress osc.Axis,
 			}
 			return osc.Axis{OK: true, Detail: fmt.Sprintf("ndm отвечает (sentinel: show interface Proxy0, read=%s, attempts=%d)", read.Class, read.Attempts)}
 		},
-		// proxy0 = ЗАПРОШЕННОМУ состоянию (ось §2 — ожидание кодируется сеамом).
+		// proxy0 = ожидаемому направлению (ось §2 — ожидание кодируется сеамом:
+		// PV1 — команда, PV2 — pre-состояние).
 		Proxy0: func() osc.Axis {
 			read := d.ndmInterfaceRead("Proxy0")
 			want := "down"
-			if wantUp {
+			if proxyUp {
 				want = "up"
 			}
 			if read.Class == readExecErr {
@@ -301,6 +324,36 @@ func oscAxisNA(detail string) bool {
 	return strings.HasPrefix(detail, "unmanaged:") || strings.HasPrefix(detail, "dns-in: absent")
 }
 
+// preProxy0Up — направление МИРА до команды (источник обратного верба и
+// ожиданий PV2, фикс каскада P1-1): наблюдение pre-снапшота, а не направление
+// команды — «toggle on при уже поднятом туннеле» не должен откатом опускать
+// туннель, поднятый ДО команды. Порядок источников: валидное чтение pre.Proxy0
+// («state: up|down» — голова детали оси, proxyLine-контракт) → intent-файл
+// (последняя операторская команда) → down (missing/неизвестно = туннеля не
+// было — «обратный» верб не должен его поднимать).
+func preProxy0Up(pre osc.Snapshot) bool {
+	switch {
+	case strings.HasPrefix(pre.Proxy0.Detail, "state: up"):
+		return true
+	case strings.HasPrefix(pre.Proxy0.Detail, "state: down"):
+		return false
+	}
+	switch pre.Intent {
+	case "up":
+		return true
+	case "down":
+		return false
+	}
+	return false
+}
+
+// oscAxisSentinel — деталь оси несёт sentinel-поверхность ndm (каскад
+// PV×БЮДЖЕТ); словарь маркеров живёт в osc.AxisSentinel (deploy-нога
+// матрицы deploy-гейта проверяет тем же предикатом).
+func oscAxisSentinel(detail string) bool {
+	return osc.AxisSentinel(detail)
+}
+
 // diffBindings — расхождение живого захвата с HS: wiped — ключи HS, которых
 // нет/другой класс в живом (снос/перевязка), extra — новые живые ключи.
 func diffBindings(hs, cur map[string]string) (wiped, extra []string) {
@@ -330,11 +383,12 @@ func osdNonEmpty(s, def string) string {
 // Возвращает конверт круга (§1.3) и результат PV (для JSON/логов).
 func (d *Daemon) togglePostVerify(state string, wantUp bool, pre osc.Snapshot, preEgress osc.Axis, logger func(string)) (osc.Envelope, osc.VerifyResult) {
 	tag := d.oscEgressTag()
-	res := osc.RunPV(toggleOSCAxes, d.toggleProbes(wantUp, pre, preEgress, tag), nil)
+	res := osc.RunPV(toggleOSCAxes, d.toggleProbes(wantUp, wantUp, pre, preEgress, tag), nil)
 
-	// решение по осям (OSC-5/6): матрица было/стало per-axis
+	// решение по осям (OSC-5/6): матрица было/стало per-axis; sentinel-оси
+	// (каскад PV×БЮДЖЕТ) голоса регрессии не дают — «недоказуема» ≠ «сломано»
 	rollback := false
-	var rules []string
+	var rules, unprov []string
 	preAxes := map[string]osc.Axis{
 		osc.AxisProxy0:   pre.Proxy0,
 		osc.AxisDNSIn:    pre.DNSIn,
@@ -345,20 +399,26 @@ func (d *Daemon) togglePostVerify(state string, wantUp bool, pre osc.Snapshot, p
 		osc.AxisNDM:    pre.NDM,
 	}
 	for _, name := range res.Axes {
+		logger("osc: PV " + name.Name + ": " + map[bool]string{true: "ok", false: "КРАСНАЯ"}[name.OK] +
+			" (" + intPlural(name.Attempts, "попытка", "попытки", "попыток") + ") — " + name.Detail)
+		if oscAxisSentinel(name.Detail) {
+			unprov = append(unprov, name.Name)
+			logger("osc: PV " + name.Name + ": НЕДОКАЗУЕМО (sentinel ndm, вызов не выполнялся) — голоса регрессии нет, откат по ней не зовётся (PV×БЮДЖЕТ)")
+			continue
+		}
 		dec := osc.Decide(name.Name, preAxes[name.Name], osc.Axis{OK: name.OK, Detail: name.Detail})
 		if dec.Rollback {
 			rollback = true
 			rules = append(rules, fmt.Sprintf("ось %s: %s", name.Name, name.Detail))
 		}
-		logger("osc: PV " + name.Name + ": " + map[bool]string{true: "ok", false: "КРАСНАЯ"}[name.OK] +
-			" (" + intPlural(name.Attempts, "попытка", "попытки", "попыток") + ") — " + name.Detail)
 	}
 
 	if !rollback {
 		if !res.Green {
-			// PV красный, но ни одна ось не регрессия (red→red / не сравнивается)
-			// → громкий keep с диагнозом, откатывать причину запрещено (OSC-6).
-			return d.toggleKeepEnvelope(state, res, pre, logger), res
+			// PV красный, но ни одна ось не регрессия (red→red / sentinel /
+			// не сравнивается) → громкий keep с диагнозом, откатывать причину
+			// запрещено (OSC-6).
+			return d.toggleKeepEnvelope(state, res, pre, unprov, logger), res
 		}
 		// зелёный круг: подтверждённая стабильность → flash (замена
 		// «sleep 1 + save + sleep 5» прежнего хвоста)
@@ -373,13 +433,31 @@ func (d *Daemon) togglePostVerify(state string, wantUp bool, pre osc.Snapshot, p
 	// регрессия (зелёный pre → красный post): авто-откат по порядку §2
 	reason := fmt.Sprintf("после toggle %s погасла %s при зелёном pre — регрессия мутации, авто-откат (OSC-3)",
 		state, strings.Join(rules, "; "))
-	env := d.toggleRollback(state, wantUp, pre, preEgress, tag, reason, logger)
+	env := d.toggleRollback(state, pre, preEgress, tag, reason, logger)
 	return env, res
 }
 
 // toggleRollback — откат (а)→(б)→(в) → повторный PV → save только после
-// подтверждённой стабильности. Возвращает ROLLED BACK или ROLLBACK FAILED.
-func (d *Daemon) toggleRollback(state string, wantUp bool, pre osc.Snapshot, preEgress osc.Axis, tag, reason string, logger func(string)) osc.Envelope {
+// подтверждённой стабильности. Направление обратного верба и ожидания PV2
+// выводятся из pre-снапшота (фикс каскада P1-1: направление ИСХОДНОЙ команды
+// инвертировало вердикт — успех отката рендерился ROLLBACK FAILED и
+// наоборот; «toggle on при поднятом» регрессией опускал туннель, поднятый
+// ДО команды). PV2 верифицируется per-axis против PRE-осей через osc.Decide:
+// post красный при pre красном = успех отката, не регрессия (образец —
+// policy set, policy_osc.go preExplicitWant). Возвращает ROLLED BACK или
+// ROLLBACK FAILED.
+func (d *Daemon) toggleRollback(state string, pre osc.Snapshot, preEgress osc.Axis, tag, reason string, logger func(string)) osc.Envelope {
+	preUp := preProxy0Up(pre)
+	// PRE-оси для per-axis сверки PV2 (та же таблица, что в решении PV1)
+	preAxes := map[string]osc.Axis{
+		osc.AxisProxy0:   pre.Proxy0,
+		osc.AxisDNSIn:    pre.DNSIn,
+		osc.AxisNdnProxy: pre.NdnProxy,
+		osc.AxisBindings: {OK: pre.BindingsError == "" && pre.Bindings != nil,
+			Detail: osdNonEmpty(pre.BindingsError, "HS-захват пуст")},
+		osc.AxisEgress: preEgress,
+		osc.AxisNDM:    pre.NDM,
+	}
 	var steps []osc.RollStep
 
 	// (а0) intent к pre-значению ДО обратного верба (дисциплина
@@ -405,9 +483,11 @@ func (d *Daemon) toggleRollback(state string, wantUp bool, pre osc.Snapshot, pre
 		logger("osc: откат: " + intentStep)
 	}
 
-	// (а) обратный toggle-верб — РОВНО ОДИН (шторм toggles недопустим)
+	// (а) обратный toggle-верб — РОВНО ОДИН (шторм toggles недопустим);
+	// направление = pre-состояние мира, не команда: при preUp==wantUp верб
+	// переутверждает pre-направление (no-op для туннеля, поднятого ДО команды)
 	reverseVerb := "down"
-	if !wantUp {
+	if preUp {
 		reverseVerb = "up"
 	}
 	out := d.toggle(reverseVerb)
@@ -438,22 +518,48 @@ func (d *Daemon) toggleRollback(state string, wantUp bool, pre osc.Snapshot, pre
 	rb := d.rebindFromCapture(pre.Bindings, logger)
 	steps = append(steps, osc.RollStep{Desc: rb.desc, Confirmed: rb.confirmed})
 
-	// повторный PV: откат сам верифицируется тем же PV (OSC-3); база оси
-	// egress — та же pre-мутация (наблюдение не зависит от первого PV)
-	res2 := osc.RunPV(toggleOSCAxes, d.toggleProbes(wantUp, pre, preEgress, tag), nil)
+	// повторный PV: откат сам верифицируется тем же PV (OSC-3); ожидания —
+	// pre-направление мира (фикс P1-1), база оси egress — pre-наблюдение.
+	res2 := osc.RunPV(toggleOSCAxes, d.toggleProbes(preUp, preEgress.OK, pre, preEgress, tag), nil)
+	// вердикт отката — per-axis сверка против PRE-осей (OSC-5/6): оси
+	// направления (proxy0/egress) обязаны вернуться в pre-состояние; оси
+	// здоровья сверяются osc.Decide — post красный при pre красном = успех
+	// отката, не регрессия; sentinel-оси «недоказуемы» и не голосуют
+	// (каскад PV×БЮДЖЕТ). Отклонённый обратный верб = откат не состоялся
+	// уже на шаге (шаг-уровень доказательства).
+	rollbackFailed := !verbOK
+	var failedAxes []string
 	for _, ax := range res2.Axes {
 		logger("osc: повторный PV " + ax.Name + ": " + map[bool]string{true: "ok", false: "КРАСНАЯ"}[ax.OK] + " — " + ax.Detail)
+		if oscAxisSentinel(ax.Detail) {
+			logger("osc: повторный PV " + ax.Name + ": НЕДОКАЗУЕМО (sentinel ndm) — голоса нет")
+			continue
+		}
+		switch ax.Name {
+		case osc.AxisProxy0, osc.AxisEgress:
+			if !ax.OK {
+				rollbackFailed = true
+				failedAxes = append(failedAxes, fmt.Sprintf("ось %s: %s", ax.Name, ax.Detail))
+			}
+		default:
+			dec := osc.Decide(ax.Name, preAxes[ax.Name], osc.Axis{OK: ax.OK, Detail: ax.Detail})
+			if dec.Rollback {
+				rollbackFailed = true
+				failedAxes = append(failedAxes, fmt.Sprintf("ось %s: %s", ax.Name, ax.Detail))
+			}
+		}
 	}
-	if res2.Green {
+	if !rollbackFailed {
 		// подтверждённая стабильность — ТОЛЬКО теперь flash (урок 24.12:
 		// не сохранять до re-bind из захвата)
 		if out := d.policySave(); ndmcFailed(out) {
 			logger("osc: system configuration save НЕ подтвердился (" + firstLine(out) + ") — живые вербы отката не зафиксированы во flash")
 		}
-		steps = append(steps, osc.RollStep{Desc: "повторный PV зелёный — стабильность подтверждена", Confirmed: true})
+		steps = append(steps, osc.RollStep{Desc: "повторный PV: мир вернулся в pre-состояние по всем осям (сверка против PRE, OSC-5/6)", Confirmed: true})
 		return osc.RolledBack(reason, steps)
 	}
 
+	steps = append(steps, osc.RollStep{Desc: "повторный PV: мир НЕ вернулся в pre: " + strings.Join(failedAxes, "; "), Confirmed: false})
 	manual := []string{"kgate status / kgate verify — диагностика осей"}
 	if !rb.confirmed && len(pre.Bindings) > 0 {
 		keys := make([]string, 0, len(pre.Bindings))
@@ -466,18 +572,25 @@ func (d *Daemon) toggleRollback(state string, wantUp bool, pre osc.Snapshot, pre
 	if !verbOK {
 		manual = append(manual, "обратный toggle-верб не подтверждён — проверь ndm (kgate status поле ndm/breaker); при зависшем ndm жди окно breaker'а или S99kgate restart")
 	}
-	steps = append(steps, osc.RollStep{Desc: "повторный PV КРАСНЫЙ: " + redAxesSummary(res2), Confirmed: false})
 	return osc.RollbackFailed(reason, steps, manual)
 }
 
-// toggleKeepEnvelope — громкий keep red→red (OSC-6): откат не выполнялся
-// (вернул бы причину), диагноз в причине; rc≠0 (OSC-4) через
-// RollbackFailed-конверт с честным шагом «откат не выполнялся».
-func (d *Daemon) toggleKeepEnvelope(state string, res osc.VerifyResult, pre osc.Snapshot, logger func(string)) osc.Envelope {
-	reason := "PV красный, но pre был красный по тем же осям — регрессии нет (OSC-6): откат не выполнялся, откат вернул бы причину; " + redAxesSummary(res)
+// toggleKeepEnvelope — громкий keep red→red / недоказуемо (OSC-6): откат не
+// выполнялся (вернул бы причину), диагноз в причине; rc≠0 (OSC-4) через
+// RollbackFailed-конверт с честным шагом «откат не выполнялся». unprov —
+// sentinel-оси (каскад PV×БЮДЖЕТ): недоказанность названа честно и не
+// смешана с регрессией.
+func (d *Daemon) toggleKeepEnvelope(state string, res osc.VerifyResult, pre osc.Snapshot, unprov []string, logger func(string)) osc.Envelope {
+	reason := "PV красный, но регрессии нет (OSC-6): откат не выполнялся, откат вернул бы причину; " + redAxesSummary(res)
+	if len(unprov) > 0 {
+		reason += "; оси НЕДОКАЗУЕМЫ (sentinel ndm — вызов не выполнялся, бюджет 32/тик делится с супервизором): " + strings.Join(unprov, ", ")
+	}
 	steps := []osc.RollStep{{Desc: "откат НЕ выполнялся: громкий keep (не откатывать причину, OSC-6)", Confirmed: true}}
 	manual := []string{
 		"kgate status / kgate verify — ось была красной ДО toggle: чини причину, не toggle",
+	}
+	if len(unprov) > 0 {
+		manual = append(manual, "оси не доказаны из-за ndm budget/breaker — повтори проверку, когда breaker закроется (kgate status поле ndm); живой мир откатом не тронут")
 	}
 	if pre.BindingsError != "" {
 		manual = append(manual, "HS-захват биндингов был недоступен ("+pre.BindingsError+") — сверка биндингов не доказана; проверь kgate policy list")
