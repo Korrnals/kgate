@@ -19,6 +19,7 @@ import (
 
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/yamlx"
 )
 
 // lenientRUExit — теневая форма subscription.ru_exit (тип анонимный в
@@ -48,8 +49,8 @@ func lenientRouterSections(raw []byte) (*model.Config, error) {
 	cfg := &model.Config{}
 
 	// subscription.ru_exit
-	if sub := mapValueNode(top, "subscription"); sub != nil && sub.Kind == yaml.MappingNode {
-		if rx := mapValueNode(sub, "ru_exit"); rx != nil && rx.Kind == yaml.MappingNode {
+	if sub := yamlx.MapValue(top, "subscription"); sub != nil && sub.Kind == yaml.MappingNode {
+		if rx := yamlx.MapValue(sub, "ru_exit"); rx != nil && rx.Kind == yaml.MappingNode {
 			var rxL lenientRUExit
 			if err := rx.Decode(&rxL); err == nil {
 				cfg.Subscription.RUExit.URI = rxL.URI
@@ -63,7 +64,7 @@ func lenientRouterSections(raw []byte) (*model.Config, error) {
 	}
 
 	// policies (per-device ноги матрицы входят: mac/policy/оси)
-	if pol := mapValueNode(top, "policies"); pol != nil && pol.Kind == yaml.MappingNode {
+	if pol := yamlx.MapValue(top, "policies"); pol != nil && pol.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(pol.Content); i += 2 {
 			switch pol.Content[i].Value {
 			case "segments":
@@ -103,8 +104,8 @@ func lenientRouterSections(raw []byte) (*model.Config, error) {
 						if item.Kind != yaml.MappingNode {
 							continue // строковая форма невалидна — не трогаем
 						}
-						macNode := mapValueNode(item, "mac")
-						polNode := mapValueNode(item, "policy")
+						macNode := yamlx.MapValue(item, "mac")
+						polNode := yamlx.MapValue(item, "policy")
 						if macNode == nil || polNode == nil || polNode.Kind != yaml.ScalarNode {
 							continue
 						}
@@ -113,13 +114,13 @@ func lenientRouterSections(raw []byte) (*model.Config, error) {
 							continue // битый ключ — пропускаем честно
 						}
 						dp := model.DevicePolicy{MAC: mac, Policy: polNode.Value}
-						if v := mapValueNode(item, "protocols"); v != nil && v.Kind == yaml.ScalarNode {
+						if v := yamlx.MapValue(item, "protocols"); v != nil && v.Kind == yaml.ScalarNode {
 							dp.Protocols = v.Value
 						}
-						if v := mapValueNode(item, "split"); v != nil && v.Kind == yaml.ScalarNode {
+						if v := yamlx.MapValue(item, "split"); v != nil && v.Kind == yaml.ScalarNode {
 							dp.Split = v.Value
 						}
-						if v := mapValueNode(item, "ru"); v != nil && v.Kind == yaml.ScalarNode {
+						if v := yamlx.MapValue(item, "ru"); v != nil && v.Kind == yaml.ScalarNode {
 							dp.RU = v.Value
 						}
 						sanitizeDeviceAxes(&dp)
@@ -137,21 +138,21 @@ func lenientRouterSections(raw []byte) (*model.Config, error) {
 // не оставляет).
 func lenientSegmentPolicy(val *yaml.Node) *model.SegmentPolicy {
 	sp := &model.SegmentPolicy{}
-	if v := mapValueNode(val, "policy"); v != nil && v.Kind == yaml.ScalarNode {
+	if v := yamlx.MapValue(val, "policy"); v != nil && v.Kind == yaml.ScalarNode {
 		sp.Policy = v.Value
 	} else {
 		return nil // без policy объект не интерпретируем
 	}
-	if v := mapValueNode(val, "ipv6"); v != nil && v.Kind == yaml.ScalarNode {
+	if v := yamlx.MapValue(val, "ipv6"); v != nil && v.Kind == yaml.ScalarNode {
 		sp.IPv6 = v.Value
 	}
-	if v := mapValueNode(val, "protocols"); v != nil && v.Kind == yaml.ScalarNode {
+	if v := yamlx.MapValue(val, "protocols"); v != nil && v.Kind == yaml.ScalarNode {
 		sp.Protocols = v.Value
 	}
-	if v := mapValueNode(val, "split"); v != nil && v.Kind == yaml.ScalarNode {
+	if v := yamlx.MapValue(val, "split"); v != nil && v.Kind == yaml.ScalarNode {
 		sp.Split = v.Value
 	}
-	if v := mapValueNode(val, "ru"); v != nil && v.Kind == yaml.ScalarNode {
+	if v := yamlx.MapValue(val, "ru"); v != nil && v.Kind == yaml.ScalarNode {
 		sp.RU = v.Value
 	}
 	if sp.Policy == policy.PolicyNoVPN || sp.Policy == policy.PolicyNone {
@@ -169,15 +170,3 @@ func sanitizeDeviceAxes(dp *model.DevicePolicy) {
 
 // mapValueNode — значение-по-ключу yaml-отображения (локальное зеркало
 // yamlMapValue: своя пара в каждом пакете — кросс-пакетный экспорт не
-// окупается).
-func mapValueNode(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}

@@ -41,6 +41,7 @@ import (
 	"kgate/internal/bindings"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/yamlx"
 )
 
 // policyBaselineFilePath — путь baseline-файла: каталог исходника конфига
@@ -245,12 +246,12 @@ func removePolicyLine(path string, k bindings.Key) (bool, error) {
 		return false, err
 	}
 	changed, err := func() (bool, error) {
-		polNode := yamlMapValue(root.Content[0], "policies")
+		polNode := yamlx.MapValue(root.Content[0], "policies")
 		if polNode == nil {
 			return false, nil
 		}
 		if k.IsDevice() {
-			seq := yamlMapValue(polNode, "devices")
+			seq := yamlx.MapValue(polNode, "devices")
 			if seq == nil {
 				return false, nil
 			}
@@ -259,7 +260,7 @@ func removePolicyLine(path string, k bindings.Key) (bool, error) {
 				if item.Kind != yaml.MappingNode {
 					continue
 				}
-				macNode := yamlMapValue(item, "mac")
+				macNode := yamlx.MapValue(item, "mac")
 				if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
 					continue
 				}
@@ -267,16 +268,16 @@ func removePolicyLine(path string, k bindings.Key) (bool, error) {
 				if len(seq.Content) == 0 {
 					// опустевшая секция снимается (файл возвращается к
 					// pre-виду, если команда создала её с нуля)
-					yamlRemoveField(polNode, "devices")
+					yamlx.RemoveField(polNode, "devices")
 				}
 				if len(polNode.Content) == 0 {
-					yamlRemoveField(root.Content[0], "policies")
+					yamlx.RemoveField(root.Content[0], "policies")
 				}
 				return true, nil
 			}
 			return false, nil
 		}
-		segs := yamlMapValue(polNode, "segments")
+		segs := yamlx.MapValue(polNode, "segments")
 		if segs == nil {
 			return false, nil
 		}
@@ -287,10 +288,10 @@ func removePolicyLine(path string, k bindings.Key) (bool, error) {
 			}
 			segs.Content = append(segs.Content[:i], segs.Content[i+2:]...)
 			if len(segs.Content) == 0 {
-				yamlRemoveField(polNode, "segments")
+				yamlx.RemoveField(polNode, "segments")
 			}
 			if len(polNode.Content) == 0 {
-				yamlRemoveField(root.Content[0], "policies")
+				yamlx.RemoveField(root.Content[0], "policies")
 			}
 			return true, nil
 		}
@@ -311,14 +312,14 @@ func restorePolicyNode(path string, k bindings.Key, captured *yaml.Node) (bool, 
 		return false, err
 	}
 	if k.IsDevice() {
-		polNode := ensureMappingNode(root.Content[0], "policies")
-		seq := ensureSequenceNode(polNode, "devices")
+		polNode := yamlx.EnsureMapping(root.Content[0], "policies")
+		seq := yamlx.EnsureSequence(polNode, "devices")
 		mac := k.Raw()
 		for _, item := range seq.Content {
 			if item.Kind != yaml.MappingNode {
 				continue
 			}
-			macNode := yamlMapValue(item, "mac")
+			macNode := yamlx.MapValue(item, "mac")
 			if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
 				continue
 			}
@@ -329,8 +330,8 @@ func restorePolicyNode(path string, k bindings.Key, captured *yaml.Node) (bool, 
 		seq.Content = append(seq.Content, captured)
 		return true, writeYamlRoot(path, root)
 	}
-	polNode := ensureMappingNode(root.Content[0], "policies")
-	segs := ensureMappingNode(polNode, "segments")
+	polNode := yamlx.EnsureMapping(root.Content[0], "policies")
+	segs := yamlx.EnsureMapping(polNode, "segments")
 	seg := k.Raw()
 	for i := 0; i+1 < len(segs.Content); i += 2 {
 		if segs.Content[i].Value != seg {
@@ -347,12 +348,12 @@ func restorePolicyNode(path string, k bindings.Key, captured *yaml.Node) (bool, 
 // findDeclNode — поддерево записи цели в декларации (device item / segment
 // value); nil = записи нет. Только чтение — узлы не создаёт.
 func findDeclNode(root *yaml.Node, k bindings.Key) *yaml.Node {
-	polNode := yamlMapValue(root, "policies")
+	polNode := yamlx.MapValue(root, "policies")
 	if polNode == nil {
 		return nil
 	}
 	if k.IsDevice() {
-		seq := yamlMapValue(polNode, "devices")
+		seq := yamlx.MapValue(polNode, "devices")
 		if seq == nil {
 			return nil
 		}
@@ -361,14 +362,14 @@ func findDeclNode(root *yaml.Node, k bindings.Key) *yaml.Node {
 			if item.Kind != yaml.MappingNode {
 				continue
 			}
-			macNode := yamlMapValue(item, "mac")
+			macNode := yamlx.MapValue(item, "mac")
 			if macNode != nil && strings.ToLower(strings.TrimSpace(macNode.Value)) == mac {
 				return item
 			}
 		}
 		return nil
 	}
-	segs := yamlMapValue(polNode, "segments")
+	segs := yamlx.MapValue(polNode, "segments")
 	if segs == nil {
 		return nil
 	}
@@ -470,27 +471,27 @@ func adoptDeviceLine(root *yaml.Node, k bindings.Key, pol string) (bool, error) 
 	if !policy.ValidMAC(mac) {
 		return false, fmt.Errorf("mac %q вне ndm-барьера формы", mac)
 	}
-	polNode := ensureMappingNode(root, "policies")
-	seq := ensureSequenceNode(polNode, "devices")
+	polNode := yamlx.EnsureMapping(root, "policies")
+	seq := yamlx.EnsureSequence(polNode, "devices")
 	for _, item := range seq.Content {
 		if item.Kind != yaml.MappingNode {
 			continue // строковая форма невалидна — не трогаем
 		}
-		macNode := yamlMapValue(item, "mac")
+		macNode := yamlx.MapValue(item, "mac")
 		if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
 			continue
 		}
-		if cur := yamlMapValue(item, "policy"); cur != nil && cur.Kind == yaml.ScalarNode && cur.Value == pol {
+		if cur := yamlx.MapValue(item, "policy"); cur != nil && cur.Kind == yaml.ScalarNode && cur.Value == pol {
 			axesCleared := pol != policy.PolicyNoVPN && pol != policy.PolicyNone ||
-				!hasAnyField(item, "protocols", "split", "ru")
+				!yamlx.HasAnyField(item, "protocols", "split", "ru")
 			if axesCleared {
 				return false, nil
 			}
 		}
-		yamlSetScalar(item, "policy", pol)
+		yamlx.SetScalar(item, "policy", pol)
 		if pol == policy.PolicyNoVPN || pol == policy.PolicyNone {
 			for _, axis := range []string{"protocols", "split", "ru"} {
-				yamlRemoveField(item, axis)
+				yamlx.RemoveField(item, axis)
 			}
 		}
 		return true, nil
@@ -514,8 +515,8 @@ func adoptSegmentLine(root *yaml.Node, k bindings.Key, pol string) (bool, error)
 	if !policy.ValidPolicyName(seg) {
 		return false, fmt.Errorf("сегмент %q вне ndm-токен-барьера", seg)
 	}
-	polNode := ensureMappingNode(root, "policies")
-	segs := ensureMappingNode(polNode, "segments")
+	polNode := yamlx.EnsureMapping(root, "policies")
+	segs := yamlx.EnsureMapping(polNode, "segments")
 	for i := 0; i+1 < len(segs.Content); i += 2 {
 		if segs.Content[i].Value != seg {
 			continue
@@ -530,16 +531,16 @@ func adoptSegmentLine(root *yaml.Node, k bindings.Key, pol string) (bool, error)
 			val.Tag = "!!str"
 			return true, nil
 		case val.Kind == yaml.MappingNode:
-			pcur := yamlMapValue(val, "policy")
+			pcur := yamlx.MapValue(val, "policy")
 			if pcur != nil && pcur.Kind == yaml.ScalarNode && pcur.Value == pol &&
 				(pol != policy.PolicyNoVPN && pol != policy.PolicyNone ||
-					!hasAnyField(val, "ipv6", "protocols", "split", "ru")) {
+					!yamlx.HasAnyField(val, "ipv6", "protocols", "split", "ru")) {
 				return false, nil
 			}
-			yamlSetScalar(val, "policy", pol)
+			yamlx.SetScalar(val, "policy", pol)
 			if pol == policy.PolicyNoVPN || pol == policy.PolicyNone {
 				for _, axis := range []string{"ipv6", "protocols", "split", "ru"} {
-					yamlRemoveField(val, axis)
+					yamlx.RemoveField(val, axis)
 				}
 			}
 			return true, nil
@@ -551,79 +552,4 @@ func adoptSegmentLine(root *yaml.Node, k bindings.Key, pol string) (bool, error)
 		&yaml.Node{Kind: yaml.ScalarNode, Value: seg, Tag: "!!str"},
 		&yaml.Node{Kind: yaml.ScalarNode, Value: pol, Tag: "!!str"})
 	return true, nil
-}
-
-// ---- yaml.Node-хелперы (компактное зеркало deploy/policies_drift.go и
-// ruexit/yaml.go: в своих пакетах они неэкспортируемы, кросс-пакетный
-// generalization в v1.19.2 не окупается расстановкой экспортов) ----
-
-func yamlMapValue(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}
-
-func hasAnyField(m *yaml.Node, keys ...string) bool {
-	for _, k := range keys {
-		if yamlMapValue(m, k) != nil {
-			return true
-		}
-	}
-	return false
-}
-
-// ensureMappingNode — значение key как mapping; узла нет/не mapping —
-// создаётся и вставляется в parent.
-func ensureMappingNode(parent *yaml.Node, key string) *yaml.Node {
-	if v := yamlMapValue(parent, key); v != nil && v.Kind == yaml.MappingNode {
-		return v
-	}
-	v := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	parent.Content = append(parent.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"}, v)
-	return v
-}
-
-func ensureSequenceNode(parent *yaml.Node, key string) *yaml.Node {
-	if v := yamlMapValue(parent, key); v != nil && v.Kind == yaml.SequenceNode {
-		return v
-	}
-	v := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	parent.Content = append(parent.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"}, v)
-	return v
-}
-
-func yamlSetScalar(m *yaml.Node, key, val string) {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			v := m.Content[i+1]
-			if v.Kind == yaml.ScalarNode {
-				v.Value = val
-				v.Tag = "!!str"
-				return
-			}
-			m.Content[i+1] = &yaml.Node{Kind: yaml.ScalarNode, Value: val, Tag: "!!str"}
-			return
-		}
-	}
-	m.Content = append(m.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"},
-		&yaml.Node{Kind: yaml.ScalarNode, Value: val, Tag: "!!str"})
-}
-
-func yamlRemoveField(m *yaml.Node, key string) {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value != key {
-			continue
-		}
-		m.Content = append(m.Content[:i], m.Content[i+2:]...)
-		return
-	}
 }
