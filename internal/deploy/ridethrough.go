@@ -185,6 +185,15 @@ func (r *Runner) RideThroughClose() {
 		fmt.Printf("  %s ride-through: окна нет (не открывалось или закрыто демоном) — восстанавливать нечего\n", r.mark(true))
 		return
 	}
+	if strings.TrimSpace(body) == "" {
+		// P3 v1.18.11 (гонка окна close): файл есть, тело ещё пишется
+		// (truncate-before-write демона/cli-upload) — это НЕ битый стейт и не
+		// провал: ложный [FAIL] здесь звал бы «проверь на роутере» на ровном
+		// месте. Скромная строка, файл остаётся — тик демона закроет окно
+		// при Proxy0 up (crash-safety-путь).
+		fmt.Printf("  %s ride-through: стейт окна пуст (чтение попало в окно записи) — возврат отложен тику демона (Proxy0 up → close)\n", r.warnMark())
+		return
+	}
 	st, err := policy.ParseRideThroughState([]byte(body))
 	if err != nil {
 		r.failures++

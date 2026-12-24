@@ -179,6 +179,16 @@ func (d *Daemon) rideThroughClose(logger func(string)) error {
 	if err != nil {
 		return nil // окна нет — идемпотентное закрытие (no-op)
 	}
+	if strings.TrimSpace(string(raw)) == "" {
+		// P3 v1.18.11 (гонка окна close): пустое чтение = truncate-before-write
+		// (os.WriteFile НЕ атомарен; тик/.toggle-on поймал файл в момент,
+		// когда open/cli-upload обрезал его, но ещё не записал тело). Это НЕ
+		// битый стейт: громкий FAIL здесь ложен, а совет «удали вручную»
+		// потерял бы захваченные привязки. Скромная строка, файл остаётся
+		// писателю — следующий тик/close прочитает полное тело.
+		logger("ride-through: стейт окна пуст (чтение попало в окно записи) — закрытие отложено до следующего тика")
+		return nil
+	}
 	state, err := policy.ParseRideThroughState(raw)
 	if err != nil {
 		// битый стейт молча удалять НЕЛЬЗЯ (потеря захваченных привязок):
