@@ -457,6 +457,7 @@ NO-VPN — напрямую через провайдера (ISP). Устрой�
 (ndm show ip hotspot); политики VPN/NO-VPN создаёт deploy (ndm-commands.sh v2).
 
   kgate policy list                                        — устройства + сегменты + политики (live)
+  kgate policy drift                                       — дрейф живых привязок vs декларации (read-only, rc=0)
   kgate policy devices                                     — только устройства
   kgate policy segments                                    — только сегменты (и число устройств)
   kgate policy set device <MAC|hostname> <VPN|NO-VPN|none> — none = снять привязку
@@ -471,6 +472,10 @@ MAC надёжнее hostname: имена могут повторяться. П�
 
 	list := &cobra.Command{Use: "list", Short: "таблица: hostname/ip/mac/сегмент/политика + сегменты",
 		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyList(load()); return nil }}
+	// drift (area-6, Т-1Б): read-only таблица дрейфа — ничего не чинит; rc=0
+	// при любом дрейфе, ненулевой только на сломанном транспорте/демоне.
+	drift := &cobra.Command{Use: "drift", Short: "дрейф живых привязок vs декларации + baseline (read-only, rc=0)",
+		RunE: func(cmd *cobra.Command, args []string) error { return client.PolicyDrift(load()) }}
 	devices := &cobra.Command{Use: "devices", Short: "только устройства",
 		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyDevices(load()); return nil }}
 	segments := &cobra.Command{Use: "segments", Short: "сегменты с их политиками и числом устройств",
@@ -515,7 +520,7 @@ MAC надёжнее hostname: имена могут повторяться. П�
 	allDirect := &cobra.Command{Use: "all-direct", Short: "снять ВСЕ привязки (дефолт = напрямую)",
 		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyAllDirect(load()); return nil }}
 
-	policy.AddCommand(list, devices, segments, set, allVpn, allDirect)
+	policy.AddCommand(list, devices, segments, set, allVpn, allDirect, drift)
 	return policy
 }
 

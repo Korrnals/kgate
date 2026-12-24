@@ -400,6 +400,8 @@ func policyFetchList(c *model.Config) (policyListReply, bool) {
 }
 
 // PolicyList: устройства + сегменты + политики одним экраном (kgate policy list).
+// После таблиц — WARN панельных привязок вне декларации (area-6, Т-1Б) в
+// stderr: stdout остаётся машинным, rc не меняется (read-only справка).
 func PolicyList(c *model.Config) {
 	rep, ok := policyFetchList(c)
 	if !ok {
@@ -408,6 +410,7 @@ func PolicyList(c *model.Config) {
 	fmt.Println("политики:", strings.Join(rep.Policies, ", "))
 	policyPrintHosts(rep.Hosts)
 	policyPrintSegments(rep.Segments)
+	policyWarnDrift(c)
 }
 
 // PolicyDevices: только устройства (kgate policy devices).
