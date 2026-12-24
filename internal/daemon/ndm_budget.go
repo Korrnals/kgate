@@ -235,6 +235,15 @@ func ndmFailClass(out string) ndmFailKind {
 	case strings.Contains(l, "не завершился за"), strings.Contains(l, "sh timeout"):
 		return ndmFailCore
 	case strings.Contains(l, "exit status"), strings.Contains(l, "signal: "):
+		// К5-hardening п.10 (quality F8): exit/сигнал с ПУСТЫМ payload =
+		// мгновенная смерть спавна — crash-loopящий ndmc умер, не сказав ни
+		// одного байта («валидного разговора не было»). unknown-класс: серия
+		// растит, окно открывается на K=3 — прежний verb-класс СБРАСЫВАЛ
+		// серию (полный круг-трип доказан только РАЗГОВОРОМ) и crash-loop
+		// окна не получал вовсе.
+		if ndmErrPayload(out) == "" {
+			return ndmFailUnknown
+		}
 		return ndmFailVerb
 	case strings.Contains(l, "fork/exec"), strings.Contains(l, "too many open files"),
 		strings.Contains(l, "resource temporarily unavailable"), strings.Contains(l, "pipe2"),
@@ -243,6 +252,18 @@ func ndmFailClass(out string) ndmFailKind {
 	default:
 		return ndmFailUnknown
 	}
+}
+
+// ndmErrPayload — payload ERR-поверхности («ERR(<err>): <out>»): текст после
+// первого «): », обрезанный; разделителя/текста нет = пусто (звонок не
+// произвёл вывода).
+func ndmErrPayload(out string) string {
+	const sep = "): "
+	i := strings.Index(out, sep)
+	if i < 0 {
+		return ""
+	}
+	return strings.TrimSpace(out[i+len(sep):])
 }
 
 // ndmFailHead — компактная первая строка поверхности для громких логов.

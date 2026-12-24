@@ -210,9 +210,10 @@ func TestNDMFailKind_Table(t *testing.T) {
 		{"state: up", ndmFailNone},
 		{"[C] ndm: Cli::Main: system failed [0x7405602]", ndmFailNone},
 		{"ERR(exit status 123): [E] x", ndmFailVerb}, // argparse/отказ верба — клин 24.12
-		{"ERR(exit status 1): x", ndmFailVerb},       // любой exit-статус = core ответил
+		{"ERR(exit status 1): x", ndmFailVerb},       // exit-статус С выводом = разговор был, core ответил
 		{`ERR(ndmc: cmd rejected, '$'/backtick not allowed: "x")`, ndmFailVerb},
-		{"ERR(signal: killed): ", ndmFailVerb}, // круг-трип завершён — не спавн-отказ
+		{"ERR(exit status 1): ", ndmFailUnknown},  // К5-hardening п.10: мгновенная смерть спавна (ни байта вывода)
+		{"ERR(signal: killed): ", ndmFailUnknown}, // killed без вывода = разговор НЕ был — crash-loop
 		{"ERR(fork/exec /bin/ndmc: too many open files): ", ndmFailResource},
 		{"ERR(fork/exec /bin/ndmc: resource temporarily unavailable): ", ndmFailResource},
 		{"ERR(pty nonblock: too many open files): ", ndmFailResource},
@@ -488,5 +489,23 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 			t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// К5-hardening п.10 (quality F8): crash-loop ndmc (мгновенная смерть спавна
+// без вывода — «exit status N» с пустым payload) РАСТИТ серию и открывает
+// окно на K=3 — прежний verb-класс сбрасывал серию, окно не открывалось
+// никогда, спавн-смерть штормила без молчания breaker'а.
+func TestNDMBreaker_InstantExitCrashLoop_OpensWindow(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return "ERR(exit status 1): " }
+	for i := 0; i < ndmFailSeriesLimit; i++ {
+		_ = d.ndm("show clock")
+	}
+	d.ndmBr.mu.Lock()
+	defer d.ndmBr.mu.Unlock()
+	if d.ndmBr.openUntil.IsZero() || d.ndmBr.series != 0 {
+		t.Fatalf("crash-loop мгновенных смертей обязан открыть окно на K=%d: openUntil=%v series=%d",
+			ndmFailSeriesLimit, d.ndmBr.openUntil, d.ndmBr.series)
 	}
 }
