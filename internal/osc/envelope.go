@@ -18,6 +18,7 @@ const (
 	VerdictGreen          Verdict = iota // доказано «не сломано» (OSC-2)
 	VerdictRolledBack                    // PV красный при зелёном pre → откат (OSC-3)
 	VerdictRollbackFailed                // откат не подтвердился — громкий провал
+	VerdictKept                          // громкий keep (OSC-6): причина не в мутации (К5-hardening п.5)
 )
 
 // String — строковая форма вердикта (JSON-поле osc ответов toggle/deploy в
@@ -30,13 +31,15 @@ func (v Verdict) String() string {
 		return "rolled_back"
 	case VerdictRollbackFailed:
 		return "rollback_failed"
+	case VerdictKept:
+		return "kept"
 	}
 	return "unknown"
 }
 
 // MarshalJSON/UnmarshalJSON — вердикт в JSON живёт строкой ("green" |
-// "rolled_back" | "rollback_failed"), не числом: читаемость логов/status
-// важнее байтов.
+// "rolled_back" | "rollback_failed" | "kept"), не числом: читаемость
+// логов/status важнее байтов.
 func (v Verdict) MarshalJSON() ([]byte, error) { return []byte(`"` + v.String() + `"`), nil }
 
 func (v *Verdict) UnmarshalJSON(b []byte) error {
@@ -48,8 +51,10 @@ func (v *Verdict) UnmarshalJSON(b []byte) error {
 		*v = VerdictRolledBack
 	case "rollback_failed":
 		*v = VerdictRollbackFailed
+	case "kept":
+		*v = VerdictKept
 	default:
-		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed", s)
+		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed|kept", s)
 	}
 	return nil
 }
@@ -98,6 +103,15 @@ func RollbackFailed(reason string, steps []RollStep, manual []string) Envelope {
 	return Envelope{Verdict: VerdictRollbackFailed, Reason: reason, Steps: steps, Manual: manual}
 }
 
+// Kept — конверт громкого keep (OSC-6, К5-hardening п.5): красное было
+// красным ДО мутации / оси недоказуемы — откат НЕ выполнялся (вернул бы
+// причину). rc≠0 как у любого не-зелёного (OSC-4), но отдельное значение
+// словаря и заголовок «KEPT»: мониторинг по osc!=green больше не путает
+// осознанный keep (мир не тронут) с провалом отката (мир требовал рук).
+func Kept(reason string, steps []RollStep, manual []string) Envelope {
+	return Envelope{Verdict: VerdictKept, Reason: reason, Steps: steps, Manual: manual}
+}
+
 // defaultCheck — дефолтная строка «проверить».
 const defaultCheck = "kgate verify / kgate status"
 
@@ -122,6 +136,9 @@ func (e Envelope) Render() string {
 	if e.Verdict == VerdictRollbackFailed {
 		head = "=== OSC: ROLLBACK FAILED ==="
 	}
+	if e.Verdict == VerdictKept {
+		head = "=== OSC: KEPT (причина не в мутации) ==="
+	}
 	var b strings.Builder
 	b.WriteString(head + "\n")
 	b.WriteString("причина: " + nonEmpty(e.Reason, "(причина не записана — контракт OSC-4 нарушен)") + "\n")
@@ -145,10 +162,14 @@ func (e Envelope) Render() string {
 		// D-3 (каскад-ревью, полевой случай с пустым блоком): секция «вручную»
 		// всегда рендерится — у ROLLED BACK пустота ЛЕГАЛЬНА (откат полный,
 		// ручных шагов нет) и означает ЯВНЫМ маркером отсутствия; у ROLLBACK
-		// FAILED пустота = нарушение контракта (manual обязателен и конкретен).
-		if e.Verdict == VerdictRolledBack {
+		// FAILED пустота = нарушение контракта (manual обязателен и конкретен);
+		// у KEPT пустота легальна (отката не было — чинить причину, не мир).
+		switch {
+		case e.Verdict == VerdictRolledBack:
 			b.WriteString("  - (ручных шагов не требуется — откат полный; при расхождении живого состояния см. docs/recovery-manual.md)\n")
-		} else {
+		case e.Verdict == VerdictKept:
+			b.WriteString("  - (отката не было — ручных шагов отката нет; чини ПРИЧИНУ: kgate status / kgate verify)\n")
+		default:
 			b.WriteString("  - (что вернуть руками НЕ УКАЗАНО — контракт OSC-4 нарушен; см. docs/recovery-manual.md)\n")
 		}
 	}

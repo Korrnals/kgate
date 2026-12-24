@@ -653,7 +653,7 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 		if len(unprov) > 0 {
 			manual = append(manual, "оси не доказаны из-за ndm budget/breaker — повтори проверку, когда breaker закроется (kgate status поле ndm)")
 		}
-		env := osc.RollbackFailed(reason, steps, manual)
+		env := osc.Kept(reason, steps, manual) // К5-hardening п.5: keep = kept, не RollbackFailed-форма
 		r.lastOSC = &env
 		fmt.Printf("  %s osc: красное было красным и ДО деплоя (red→red) — откат НЕ выполнялся, конверт в FINALLY (OSC-6)\n", r.warnMark())
 		return &DeployGateFailure{fmt.Errorf("%s; регрессии нет (OSC-6: red→red по всем красным осям) — откат не выполнялся, новый стек ОСТАВЛЕН громко; диагностика: kgate status, kgate verify, kgate logs", why)}

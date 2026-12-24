@@ -239,7 +239,7 @@ func TestEnvelopeRollbackFailed_ManualContract(t *testing.T) {
 
 // Verdict: JSON живёт строкой словаря; чужая строка = ошибка.
 func TestVerdictJSONRoundtrip(t *testing.T) {
-	cases := map[Verdict]string{VerdictGreen: "green", VerdictRolledBack: "rolled_back", VerdictRollbackFailed: "rollback_failed"}
+	cases := map[Verdict]string{VerdictGreen: "green", VerdictRolledBack: "rolled_back", VerdictRollbackFailed: "rollback_failed", VerdictKept: "kept"}
 	for v, s := range cases {
 		b, err := json.Marshal(v)
 		if err != nil || string(b) != `"`+s+`"` {

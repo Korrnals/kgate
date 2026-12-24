@@ -49,10 +49,11 @@
 // прерванный круг восстанавливает прежнее значение — TL §8.1 «вердикт
 // асинхронным полем».
 //
-// Словарь вердиктов osc (К1) не имеет отдельного «kept»: громкий keep
-// red→red рендерится RollbackFailed-конвертом с честной причиной (откат НЕ
-// выполнялся — pre был красный) — rc≠0 и диагноз сохранены, ложного
-// «откат не удался» в шагах нет (шаг «откат не выполнялся» подтверждён).
+// Словарь вердиктов osc (К1 + К5-hardening п.5): громкий keep red→red /
+// недоказуемо несёт ОТДЕЛЬНОЕ значение kept (KEPT-конверт с честной
+// причиной «откат НЕ выполнялся — pre был красный») — rc≠0 и диагноз
+// сохранены; прежде keep рендерился RollbackFailed-формой и мониторинг по
+// osc!=green давал ложные тревоги «провал отката» на осознанном keep.
 
 package daemon
 
@@ -581,9 +582,10 @@ func (d *Daemon) toggleRollback(state string, pre osc.Snapshot, preEgress osc.Ax
 
 // toggleKeepEnvelope — громкий keep red→red / недоказуемо (OSC-6): откат не
 // выполнялся (вернул бы причину), диагноз в причине; rc≠0 (OSC-4) через
-// RollbackFailed-конверт с честным шагом «откат не выполнялся». unprov —
-// sentinel-оси (каскад PV×БЮДЖЕТ): недоказанность названа честно и не
-// смешана с регрессией.
+// KEPT-конверт (К5-hardening п.5: отдельный вердикт словаря — мониторинг по
+// osc!=green больше не путает осознанный keep с провалом отката) с честным
+// шагом «откат не выполнялся». unprov — sentinel-оси (каскад PV×БЮДЖЕТ):
+// недоказанность названа честно и не смешана с регрессией.
 func (d *Daemon) toggleKeepEnvelope(state string, res osc.VerifyResult, pre osc.Snapshot, unprov []string, logger func(string)) osc.Envelope {
 	reason := "PV красный, но регрессии нет (OSC-6): откат не выполнялся, откат вернул бы причину; " + redAxesSummary(res)
 	if len(unprov) > 0 {
@@ -600,7 +602,7 @@ func (d *Daemon) toggleKeepEnvelope(state string, res osc.VerifyResult, pre osc.
 		manual = append(manual, "HS-захват биндингов был недоступен ("+pre.BindingsError+") — сверка биндингов не доказана; проверь kgate policy list")
 	}
 	logger("osc: " + reason)
-	return osc.RollbackFailed(reason, steps, manual)
+	return osc.Kept(reason, steps, manual)
 }
 
 // redAxesSummary — компактный перечень красных осей вердикта.

@@ -7,6 +7,7 @@ package osc
 // и живые поверхности проб — инвариант-тесты daemon/deploy).
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,52 @@ func TestEnsureDetail(t *testing.T) {
 	// съесть — «недоказуемо» и «причина потеряна» — разные классы)
 	if AxisSentinel(EnsureDetail(false, "")) {
 		t.Fatal("маркер OSC-2 распознан как sentinel ndm — классы смешаны")
+	}
+}
+
+// TestKeptEnvelope — громкий keep (К5-hardening п.5, design/quality F7):
+// красное было красным ДО мутации = осознанный keep. Отдельный вердикт
+// словаря (kept) + KEPT-заголовок рендера: мониторинг по osc!=green больше
+// не путает keep с провалом отката (поле: red→red рендерился
+// RollbackFailed-формой → ложные тревоги). rc≠0 сохранён (OSC-4).
+func TestKeptEnvelope(t *testing.T) {
+	env := Kept("PV красный, но регрессии нет (OSC-6): red→red по оси dns-in",
+		[]RollStep{{Desc: "откат НЕ выполнялся: громкий keep", Confirmed: true}},
+		[]string{"kgate status / kgate verify — чини причину, не toggle"})
+	if env.Verdict.String() != "kept" {
+		t.Fatalf("String() = %q, хочу kept", env.Verdict.String())
+	}
+	if env.ExitCode() != 1 {
+		t.Fatalf("keep обязан rc≠0 (OSC-4): %d", env.ExitCode())
+	}
+	out := env.Render()
+	for _, want := range []string{
+		"=== OSC: KEPT (причина не в мутации) ===",
+		"причина: PV красный",
+		"откат НЕ выполнялся",
+		"проверить:",
+		"kgate status",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("KEPT-конверт обязан нести %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "ROLLBACK FAILED") {
+		t.Fatalf("keep не должен рендерить ROLLBACK FAILED-заголовок:\n%s", out)
+	}
+	// пустой manual у keep легален (отката не было) — честный маркер, не
+	// «нарушение контракта» (в отличие от ROLLBACK FAILED)
+	empty := Kept("red→red", []RollStep{{Desc: "откат НЕ выполнялся", Confirmed: true}}, nil).Render()
+	if !strings.Contains(empty, "отката не было — ручных шагов отката нет") {
+		t.Fatalf("KEPT с пустым manual обязан нести честный маркер:\n%s", empty)
+	}
+	if strings.Contains(empty, "контракт OSC-4 нарушен") {
+		t.Fatalf("пустой manual keep не является нарушением контракта:\n%s", empty)
+	}
+	// roundtrip в словаре (парный к TestVerdictJSONRoundtrip)
+	var back Verdict
+	if err := json.Unmarshal([]byte(`"kept"`), &back); err != nil || back != VerdictKept {
+		t.Fatalf("unmarshal kept: %v, %v", back, err)
 	}
 }
 

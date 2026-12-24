@@ -367,8 +367,11 @@ func TestToggleCircle_RedPre_IsLoudKeep_NoRollback(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("keep-круг обязан 200 (вердикт в поле osc): %d %s", code, rep)
 	}
-	if rep["osc"] != "rollback_failed" {
-		t.Fatalf("red→red keep обязан дать не-зелёный вердикт: %q\n%s", rep["osc"], rep["osc_report"])
+	if rep["osc"] != "kept" {
+		t.Fatalf("red→red keep обязан дать kept (К5-hardening п.5): %q\n%s", rep["osc"], rep["osc_report"])
+	}
+	if !strings.Contains(rep["osc_report"], "KEPT") {
+		t.Fatalf("конверт keep обязан нести KEPT-заголовок:\n%s", rep["osc_report"])
 	}
 	if !strings.Contains(rep["osc_report"], "OSC-6") {
 		t.Fatalf("конверт keep обязан нести диагноз OSC-6:\n%s", rep["osc_report"])
@@ -392,8 +395,8 @@ func TestToggleCircle_NdmSentinel_KeepNoRollback(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("keep-круг обязан 200: %d %s", code, rep)
 	}
-	if rep["osc"] != "rollback_failed" {
-		t.Fatalf("keep по недоказуемым осям обязан дать не-зелёный вердикт: %q\n%s", rep["osc"], rep["osc_report"])
+	if rep["osc"] != "kept" {
+		t.Fatalf("keep по недоказуемым осям обязан дать kept: %q\n%s", rep["osc"], rep["osc_report"])
 	}
 	if !strings.Contains(rep["osc_report"], "НЕДОКАЗУЕМЫ") || !strings.Contains(rep["osc_report"], "sentinel") {
 		t.Fatalf("конверт обязан честно назвать недоказуемые оси:\n%s", rep["osc_report"])

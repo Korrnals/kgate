@@ -297,11 +297,11 @@ func TestPostDeployGate_OSCRedBase_KeepNoRollback(t *testing.T) {
 	if r.lastOSC == nil {
 		t.Fatal("keep обязан рендерить конверт (D-1): lastOSC = nil")
 	}
-	if r.lastOSC.Verdict != osc.VerdictRollbackFailed {
-		t.Fatalf("конверт keep = %v, хочу ROLLBACK FAILED-форму (носитель keep-диагноза)", r.lastOSC.Verdict)
+	if r.lastOSC.Verdict != osc.VerdictKept {
+		t.Fatalf("конверт keep = %v, хочу KEPT-форму (К5-hardening п.5: keep = kept)", r.lastOSC.Verdict)
 	}
 	out := r.lastOSC.Render()
-	for _, want := range []string{"откат НЕ выполнялся", "OSC-6", "red→red"} {
+	for _, want := range []string{"откат НЕ выполнялся", "OSC-6", "red→red", "KEPT (причина не в мутации)"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("конверт keep обязан нести %q:\n%s", want, out)
 		}
