@@ -6,9 +6,21 @@
 // Дисциплина артефакта:
 //   - ротация на ПОСЛЕДНИЙ снапшот: один файл на команду, tmp+rename —
 //     краш посреди записи не оставляет битого «было»;
+//   - ГИГИЕНА (К5-hardening п.6, security F1/F2): файл и tmp 0600
+//     (health-снапшот не мирово-читаем), tmp через os.CreateTemp в том же
+//     каталоге (O_EXCL-создание уникального имени — предпосаженный симлинк
+//     на фиксированном .tmp-имени больше не пишется насквозь, класс CWE-59);
 //   - TTL = deployInFlightWindow (270s, daemon.go — то же окно мутации):
 //     просроченный снапшот откат-источником быть не может (SnapshotFresh
 //     fail-closed по taken_at);
+//   - GC vs ЖИВОЙ КРУГ (К5-hardening п.6, security F3/QA P2-5): ВЫБРАН
+//     вариант «in-flight skip» (не арифметика TTL ≥ worst-case): круг
+//     мутации уже штампует deploy.epoch (GUARD К5-core — begin/endMutationCircle
+//     у демона, деплой-CLI тот же штамп), gcOscStateTick просто НЕ РАБОТАЕТ,
+//     пока штамп свеж. Эффективный TTL считается от КОНЦА круга (штамп снят
+//     → возраст taken_at > TTL → снос), а худший круг (toggle до ~12 мин,
+//     deploy-гейт с settling 90s + самоверификация) покрыт пропуском, а не
+//     пином констант: изменение таймингов круга не требует пересчёта TTL;
 //   - GC — тиком демона (gcOscStateTick); РУЧНОГО `osc gc` НЕ ЗАВОДИМ
 //     (TL §8.7): краш CLI закрывается тиком после рестарта.
 package daemon
@@ -45,6 +57,10 @@ func (d *Daemon) oscStatePath(cmd string) (string, error) {
 // osc-state-<cmd>.json (атомарно: читатель видит всегда валидный JSON).
 // Файл ПЕРЕД мутацией (crash-safety, паттерн rideThroughOpen: краш после
 // записи и посреди вербов оставляет восстановимое «было»).
+// ГИГИЕНА (К5-hardening п.6): tmp — os.CreateTemp в том же каталоге
+// (уникальное имя, O_EXCL 0600 — предпосаженный симлинк на старом
+// фиксированном имени path+".tmp" больше не пишется насквозь, CWE-59-класс),
+// итоговый файл 0600 (security F1).
 func (d *Daemon) writeOscState(s osc.Snapshot, logger func(string)) error {
 	path, err := d.oscStatePath(s.Cmd)
 	if err != nil {
@@ -54,9 +70,19 @@ func (d *Daemon) writeOscState(s osc.Snapshot, logger func(string)) error {
 	if err != nil {
 		return fmt.Errorf("osc: снапшот не сериализуется: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("osc: tmp в %s не создан: %w", filepath.Dir(path), err)
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return fmt.Errorf("osc: %s не записан: %w", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("osc: %s не закрыт: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
@@ -68,10 +94,17 @@ func (d *Daemon) writeOscState(s osc.Snapshot, logger func(string)) error {
 
 // gcOscStateTick — GC тиком демона: osc-state-*.json старше TTL удаляются.
 // TTL = deployInFlightWindow (TL §8.7: окно мутации и TTL артефакта — одна
-// константа). Битый/чужой JSON удалить ЛОКАЛЬНО громко (он никогда не станет
-// свежим — молча копиться не должен; rollback-источник такого файла быть не
-// может: ParseSnapshot отказал бы до использования).
+// константа). КРУГ В ПОЛЁТЕ (К5-hardening п.6): штамп deploy.epoch свеж
+// (GUARD К5-core: круг демона / CLI-деплой) — GC НЕ РАБОТАЕТ вовсе:
+// артефакт живого круга сносу не подлежит, эффективный TTL считается от
+// конца круга (штамп снят → обычный возраст taken_at > TTL). Битый/чужой
+// JSON удалить ЛОКАЛЬНО громко (он никогда не станет свежим — молча
+// копиться не должен; rollback-источник такого файла быть не может:
+// ParseSnapshot отказал бы до использования).
 func (d *Daemon) gcOscStateTick(logger func(string)) {
+	if d.deployInFlight() {
+		return // круг мутации идёт — артефакт живого круга не сносится
+	}
 	dir := filepath.Dir(d.intentFile())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
