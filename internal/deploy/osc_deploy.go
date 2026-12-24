@@ -122,9 +122,12 @@ func (r *Runner) markOSCGreen(res osc.VerifyResult) {
 }
 
 // OscPreSnapshot — OSC-1 pre-HS деплоя: SSH-снапшот до ПЕРВОЙ мутации +
-// артефакт osc-state на роутер. Ошибка без --yes = отказ ДО изменений
-// (роутер не тронут); с --yes — громкий «защита ослаблена» и продолжение без
-// HS (сверка/restore биндингов и база отката недоступны — TL §8.4).
+// артефакт osc-state на роутер. Перед снятием — ожидание ПОЛНОТЫ host-
+// таблицы (oscPreStableRead: два равных чтения подряд; К5-hardening, поле
+// №1.7 — неполный HS «2 из 6» после серии рестартов недоказуем как откат-
+// источник). Ошибка без --yes = отказ ДО изменений (роутер не тронут);
+// с --yes — громкий «защита ослаблена» и продолжение без HS (сверка/restore
+// биндингов и база отката недоступны — TL §8.4).
 func (r *Runner) OscPreSnapshot(c *model.Config, yes bool) error {
 	if r.dry {
 		fmt.Printf("  %s osc: pre-HS деплоя (dry-run: ssh-снапшот и артефакт пропущены)\n", r.mark(true))
@@ -135,11 +138,19 @@ func (r *Runner) OscPreSnapshot(c *model.Config, yes bool) error {
 			r.osc.bridgeID = model.DNSInboundID(h)
 		}
 	}
-	out, ok := r.readState(oscPreScript)
+	// ПОЛНОТА host-таблицы ДО снятия HS (К5-hardening, поле №1.7): ждём
+	// стабилизации числа ключей захвата — HS «2 из 6» после серии рестартов
+	// недоказуем как откат-источник. Не сошлось = отказ ДО мутаций (pre-flight
+	// отказ, не красная ось): «демон ещё поднимается, повтори позже».
+	out, unstableWhy, ok := r.oscPreStableRead()
 	if !ok {
-		return r.oscPreRefuse("живое состояние не прочитано за 3 попытки (транспорт/ndmc)", yes)
+		return r.oscPreRefuse("host-таблица демона не стабилизировалась ("+unstableWhy+") — HS неполный недоказуем как откат-источник; демон ещё поднимается? повтори позже или подтверждай --yes осознанно", yes)
 	}
 	runCfg, hotspot, tail, err := splitOscPre(out)
+	if err != nil {
+		// defense-in-depth: стабилизация уже разбирала этот образец
+		return r.oscPreRefuse(err.Error(), yes)
+	}
 	if err != nil {
 		return r.oscPreRefuse(err.Error(), yes)
 	}
@@ -253,6 +264,75 @@ var oscSettlePeriod = 90 * time.Second
 // oscSettleSleep — сеам паузы settling (паттерн gateProbePause: тесты —
 // no-op, прод — time.Sleep).
 var oscSettleSleep = time.Sleep
+
+// oscPreStabilizeWindow/Pause + clock/sleep сеамы — bounded-ожидание ПОЛНОТЫ
+// host-таблицы перед снятием pre-HS (К5-hardening, поле деплоя №1.7): после
+// серии рестартов демона pre-HS снял НЕПОЛНУЮ таблицу («биндингов 2» из 6) —
+// bindings-ось отказала обоснованно, но деплой обязан был ОТКАЗАТЬСЯ до
+// мутаций: откат-источник «2 из 6» — недоказуемый HS (класс U4-restore по
+// неполным данным). Готовность = два последовательных ЧИСТЫХ чтения pre-
+// образца с одинаковым числом ключей захвата (стабилизация); не сошлось за
+// окно = отказ pre-flight «демон ещё поднимается, повтори позже» (не красная
+// ось — мутации ещё не начинались). 90s — то же окно, что settling (п.3).
+var (
+	oscPreStabilizeWindow = 90 * time.Second
+	oscPreStabilizePause  = 3 * time.Second
+	oscPreClock           = func() time.Time { return time.Now() }
+	oscPreStabilizeSleep  = time.Sleep
+)
+
+// oscPreStableRead — чтение pre-образца до стабилизации числа ключей
+// захвата. Чистое чтение = маркеры разобрались, running-config не клин
+// (hotspot-клин легален — деградировавший захват честен в BindingsError).
+// Возвращает (образец, почему-нестабильно, ok); timeout-ветка громкую
+// строку печатает сама.
+//
+// ГРАНИЦА МЕХАНИЗМА: два РАВНЫХ чтения с неполным числом ключей = легитимный
+// стабильный HS — клиентского оракула полноты нет (ndm сам знает полную
+// таблицу, нам доступен только её рендер). Ловится дребезг/дозревание
+// rebuild'а; стойко стабильный неполный рендер — нет (лечение — daemon-side
+// маркер генерации таблицы, отдельный слайс).
+func (r *Runner) oscPreStableRead() (string, string, bool) {
+	deadline := oscPreClock().Add(oscPreStabilizeWindow)
+	prev, prevClean := -1, false
+	why := "живое состояние не прочитано (транспорт/ndmc)"
+	for attempt := 1; ; attempt++ {
+		clean, keys := false, -1
+		out, ok := r.readState(oscPreScript)
+		switch {
+		case !ok:
+			why = "живое состояние не прочитано (транспорт/ndmc)"
+		default:
+			runCfg, hotspot, _, err := splitOscPre(out)
+			switch {
+			case err != nil:
+				why = err.Error()
+			case rtSectionWedge(runCfg):
+				why = "running-config — текст ошибки ndmc (клин/деградация)"
+			default:
+				hosts := []policy.Host(nil)
+				if !rtSectionWedge(hotspot) {
+					hosts = policy.ParseHotspot(hotspot).Hosts
+				}
+				keys = len(policy.CaptureRideThrough(hosts, policy.ParseHotspotBindings(runCfg), policy.ParseSegmentBindings(runCfg)))
+				why, clean = "", true
+			}
+		}
+		if clean && prevClean && keys == prev {
+			return out, "", true
+		}
+		prev, prevClean = keys, clean
+		if !oscPreClock().Before(deadline) {
+			if why == "" {
+				why = fmt.Sprintf("захват не стабилизировался за %v (последнее чтение: %d ключей)", oscPreStabilizeWindow, keys)
+			}
+			fmt.Printf("  %s osc: host-таблица демона не стабилизировалась за %v (%s) — демон ещё поднимается? повтори позже\n",
+				r.warnMark(), oscPreStabilizeWindow, why)
+			return "", why, false
+		}
+		oscPreStabilizeSleep(oscPreStabilizePause)
+	}
+}
 
 // splitOscPre — разбор снапшота: маркер | running-config | hotspot | хвост
 // (bak/rt). Отсутствие любого маркера = сбой транспорта (fail-closed,

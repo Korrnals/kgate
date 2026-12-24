@@ -74,6 +74,7 @@ func oscDetourConfig() *model.Config {
 // OscPreSnapshot: снапшот снят (биндинги=захват ride-through, bak/rt/мост),
 // артефакт osc-state-deploy.json выгружен (cmd=deploy, схема К1).
 func TestOscPreSnapshot_TakesAndUploadsArtifact(t *testing.T) {
+	oscPreStableSeams(t) // ожидание полноты (п.1.7) — сжатые сеансы
 	bridgeCfg := "ip name-server 192.0.2.1:5354\n" + depRTCfg
 	rt := &oscTestRouter{pre: oscPreOutput(bridgeCfg, depRTHotspot, true, false)}
 	tr := &fakeTransport{respond: rt.respond}
@@ -116,7 +117,11 @@ func TestOscPreSnapshot_TakesAndUploadsArtifact(t *testing.T) {
 // (ноль uploads/вербов), С --yes громкий эскейп «защита ослаблена» и
 // продолжение без HS (osc.taken=false, TL §8.4).
 func TestOscPreSnapshot_RefuseAndYesEscape(t *testing.T) {
-	rt := &oscTestRouter{} // pre без маркера = сбой транспорта
+	oscPreStableSeams(t) // окно стабилизации — на тик-часах (90s окна не тянутся реально)
+	// pre с маркером, но без тела: readState видит НЕпустой вывод (мгновенно,
+	// без внутренних 2s/4s-ретраев пустого вывода), splitOscPre честно падает
+	// «без разделителя» — модель сбоя транспорта для стабилизации
+	rt := &oscTestRouter{pre: oscPreMarker + "\n"}
 	tr := &fakeTransport{respond: rt.respond}
 	r := ndmTestRunner(t, tr)
 
