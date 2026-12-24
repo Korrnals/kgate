@@ -261,11 +261,11 @@ type Daemon struct {
 	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
 	// новой блокировки (паттерн memHeapMB).
 	routeGuard atomic.Value // string
-	// lastOscVerdict — вердикт последнего завершённого OSC-круга toggle
-	// (osc_toggle.go): строка словаря osc.Verdict ("green"|…), "" = кругов не
-	// было. Пишет HTTP-горутина toggleHandler, читает status() — atomic
-	// (паттерн routeGuard).
-	lastOscVerdict atomic.Value // string
+	// lastOscVerdict — состояние OSC-поля статуса (oscRoundMark): "running"
+	// (круг идёт, К5-hardening п.4) или вердикт последнего завершённого круга
+	// toggle (osc_toggle.go), "" = кругов не было. Пишет HTTP-горутина
+	// toggleHandler, читает status() — atomic (паттерн routeGuard).
+	lastOscVerdict atomic.Value // oscRoundMark
 	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
 	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
 	// сериализуются им; вторая мутация при открытом круге (или при
@@ -2120,13 +2120,22 @@ type Status struct {
 	// 866b7a56 + reject-строки sing-box. ТОЛЬКО в конце структуры (как
 	// RelayStats выше; панель поле не рендерит — /api/v1/status JSON).
 	RouteGuard string `json:"route_guard"`
-	// Osc — вердикт последнего завершённого OSC-круга toggle (фаза-1 К2,
-	// TL §8.1 «вердикт асинхронным полем»): green | rolled_back |
-	// rollback_failed (словарь osc.Verdict); "" = кругов ещё не было
-	// (отклонённый вербом toggle поле не выставляет — 500 несёт причину).
-	// Полный рендер конверта — в логе демона и osc_report ответа toggle.
+	// Osc — состояние последнего OSC-круга toggle (фаза-1 К2, TL §8.1
+	// «вердикт асинхронным полем»; К5-hardening п.4 design F4): "running" —
+	// круг ИДЁТ (от guard'а мутации до замены вердиктом; оператор с
+	// CLI-таймаутом видит именно это, а не предыдущий вердикт — весь круг
+	// длится до ~12 мин); green | rolled_back | rollback_failed — вердикт
+	// последнего ЗАВЕРШЁННОГО круга (словарь osc.Verdict); "" = кругов не
+	// было. Прерванный круг (pre-flight отказ / ndmc отклонил / файл-ошибки)
+	// восстанавливает прежнее значение — «running» не залипает. Полный рендер
+	// конверта — в логе демона и osc_report ответа toggle.
 	// ТОЛЬКО в конце структуры (совместимость, как RouteGuard выше).
 	Osc string `json:"osc"`
+	// OscTakenAt — момент последней смены Osc (RFC3339 UTC): для "running" —
+	// когда круг начался (оператор отличает свежий круг от залипшего), для
+	// вердикта — когда круг завершился; "" = Osc пуст.
+	// ТОЛЬКО в конце структуры.
+	OscTakenAt string `json:"osc_taken_at"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2210,7 +2219,7 @@ func (d *Daemon) status() Status {
 	// выше (класс b83f0d40; счёт shFn/ndmcFn в status() не меняется — пинен
 	// тестом TestStatus_DNSChain_NoLiveProbes).
 	dnsState, dnsChain := d.dnsStateAndChain(time.Now())
-	return Status{
+	st := Status{
 		Version:     build.Version,
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
 		Relay:       boolStr(d.relayAlive()),
@@ -2246,8 +2255,9 @@ func (d *Daemon) status() Status {
 			CloseUDPEOF:     d.relayUDPCloseEOF.Load(),
 		},
 		RouteGuard: d.routeGuardStatus(),
-		Osc:        d.lastOscStatus(),
 	}
+	st.Osc, st.OscTakenAt = d.lastOscStatus()
+	return st
 }
 
 // routeGuardStatus — поле Status.RouteGuard: summary anti-loop guard'а
@@ -2260,15 +2270,48 @@ func (d *Daemon) routeGuardStatus() string {
 	return "off"
 }
 
-// setLastOsc — запись вердикта завершённого OSC-круга (toggleHandler);
-// lastOscStatus — чтение для Status.Osc (atomic, паттерн routeGuard).
-func (d *Daemon) setLastOsc(v osc.Verdict) { d.lastOscVerdict.Store(v.String()) }
+// oscRoundMark — маркер OSC-поля статуса (К5-hardening п.4): состояние
+// ("running" или вердикт словаря osc.Verdict) + момент смены; prev —
+// прежнее (последний ЗАВЕРШЁННЫЙ) значение для восстановления при
+// прерванном круге.
+type oscRoundMark struct {
+	osc     string
+	takenAt string
+	prev    string
+	prevAt  string
+}
 
-func (d *Daemon) lastOscStatus() string {
-	if v, ok := d.lastOscVerdict.Load().(string); ok {
-		return v
+// setOscRunning — «круг идёт»: ставится ПОСЛЕ guard'а мутации (до pre-flight
+// и любых записей) — оператор с CLI-таймаутом видит running, а не предыдущий
+// вердикт (design F4: весь круг до ~12 мин). Прежнее значение запоминается.
+func (d *Daemon) setOscRunning() {
+	m := oscRoundMark{osc: "running", takenAt: time.Now().UTC().Format(time.RFC3339)}
+	if cur, ok := d.lastOscVerdict.Load().(oscRoundMark); ok && cur.osc != "running" {
+		m.prev, m.prevAt = cur.osc, cur.takenAt
 	}
-	return ""
+	d.lastOscVerdict.Store(m)
+}
+
+// setLastOsc — запись вердикта завершённого OSC-круга (toggleHandler);
+// restoreLastOsc — возврат прежнего значения при ПРЕРВАННОМ круге (pre-flight
+// отказ / ndmc отклонил / файл-ошибки): «running» не залипает, поле честно
+// возвращается к последнему завершённому вердикту (или "" — его не было).
+// Чтение — lastOscStatus для Status.Osc/OscTakenAt (atomic, паттерн routeGuard).
+func (d *Daemon) setLastOsc(v osc.Verdict) {
+	d.lastOscVerdict.Store(oscRoundMark{osc: v.String(), takenAt: time.Now().UTC().Format(time.RFC3339)})
+}
+
+func (d *Daemon) restoreLastOsc() {
+	if m, ok := d.lastOscVerdict.Load().(oscRoundMark); ok && m.osc == "running" {
+		d.lastOscVerdict.Store(oscRoundMark{osc: m.prev, takenAt: m.prevAt})
+	}
+}
+
+func (d *Daemon) lastOscStatus() (string, string) {
+	if m, ok := d.lastOscVerdict.Load().(oscRoundMark); ok {
+		return m.osc, m.takenAt
+	}
+	return "", ""
 }
 
 // snapshotHealth — health-снапшот OSC по осям §1.1 спеки docs/spec-osc-v1.md
@@ -2978,16 +3021,22 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			return
 		}
 		defer d.endMutationCircle()
+		// RUNNING-МАРКЕР (К5-hardening п.4, design F4): круг идёт — ставится
+		// сразу после guard'а, ДО pre-flight/мутаций; CLI-таймаут оператора
+		// видит osc="running", а не предыдущий вердикт.
+		d.setOscRunning()
 		// OSC PRE (OSC-1): HS + ndm-предполёт ДО любой записи окна (intent —
 		// тоже запись). Отказ = «toggle отложен», ноль мутаций.
 		pre, preEgress, perr := d.togglePreflight(oscLog)
 		if perr != nil {
+			d.restoreLastOsc()
 			http.Error(w, perr.Error(), http.StatusInternalServerError)
 			return
 		}
 		// артефакт osc-state — источник отката: пишется ДО мутации
 		// (crash-safety, паттерн rideThroughOpen); отказ = отмена до изменений
 		if err := d.writeOscState(pre, oscLog); err != nil {
+			d.restoreLastOsc()
 			http.Error(w, "toggle отложен: osc-state не записан ("+err.Error()+") — откат-источника нет, вслепую не мутациирую (OSC-1)", http.StatusInternalServerError)
 			return
 		}
@@ -3004,6 +3053,7 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			// entirely (no ndmc call, no 200): an unrecorded "down" would be
 			// re-raised by flapSelfHeal while the client saw success.
 			d.clearOscState("toggle", oscLog)
+			d.restoreLastOsc()
 			fmt.Printf("kgate: intent write FAILED (%s): %v — toggle прерван\n", d.intentFile(), err)
 			http.Error(w, fmt.Sprintf("запись intent (%s) не удалась: %v — toggle НЕ выполнен (off-switch не удержится)", d.intentFile(), err), http.StatusInternalServerError)
 			return
@@ -3033,6 +3083,7 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			// Круг завершён без PV (верб отклонён — состояние не тронуто):
 			// артефакт снят, вердикт osc не выставляется (500 несёт причину).
 			d.clearOscState("toggle", oscLog)
+			d.restoreLastOsc()
 			http.Error(w, "ndmc отклонил toggle: "+strings.TrimSpace(out), http.StatusInternalServerError)
 			return
 		}

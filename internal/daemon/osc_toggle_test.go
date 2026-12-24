@@ -218,8 +218,8 @@ func TestToggleCircle_Green(t *testing.T) {
 	if n := len(f.inner.cmds); n == 0 || f.inner.cmds[n-1] != policy.SaveCmd {
 		t.Fatalf("последний ndm-вызов = %q, хочу save после PV: %v", f.inner.cmds[n-1:], f.inner.cmds)
 	}
-	if d.lastOscStatus() != "green" {
-		t.Fatalf("статус-поле osc = %q, хочу green", d.lastOscStatus())
+	if osc, _ := d.lastOscStatus(); osc != "green" {
+		t.Fatalf("статус-поле osc = %q, хочу green", osc)
 	}
 	// обратных вербов не было (откат не нужен)
 	if f.count("interface Proxy0 down") != 0 {
@@ -271,8 +271,8 @@ func TestToggleCircle_NdnRed_RolledBack_OneReverseVerb(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "osc-state-toggle.json")); !os.IsNotExist(err) {
 		t.Fatalf("артефакт обязан быть снят после круга с откатом: %v", err)
 	}
-	if d.lastOscStatus() != "rolled_back" {
-		t.Fatalf("статус-поле osc = %q, хочу rolled_back", d.lastOscStatus())
+	if osc, _ := d.lastOscStatus(); osc != "rolled_back" {
+		t.Fatalf("статус-поле osc = %q, хочу rolled_back", osc)
 	}
 }
 
