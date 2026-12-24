@@ -158,10 +158,27 @@ func runAxis(name string, probe func() Axis, clock func() time.Time) AxisResult 
 			return AxisResult{Name: name, OK: true, Detail: ax.Detail, Attempts: attempt}
 		}
 		if attempt >= pvMaxAttempts || !clock().Before(deadline) {
-			return AxisResult{Name: name, OK: false, Detail: ax.Detail, Attempts: attempt}
+			return AxisResult{Name: name, OK: false, Detail: EnsureDetail(false, ax.Detail), Attempts: attempt}
 		}
 		PVSleep(PVAttemptGap)
 	}
+}
+
+// EnsureDetail — контракт OSC-2 на границе исполнителя: красная ось ОБЯЗАНА
+// нести человеческую причину. Пустая/пробельная деталь красной оси заменяется
+// громким маркером нарушения контракта (не молчаливым пропуском): исполнитель
+// (RunPV/runAxis и deploy-нога oscGateAxes) не может выдать [FAIL] без
+// причины, даже если поверхность пробы потеряла текст — поле 24.12 (деплой
+// №1.5): оси OSC падали с [FAIL] и ПУСТОЙ причиной ×3 (ndmc-таймауты под
+// load 14–21), мониторинг не мог различить «что именно погасло». Зелёной оси
+// деталь не навязывается (пустая деталь зелёной оси легальна — рендер
+// конверта идёт по именам осей). Маркер НЕ содержит sentinel-поверхностей
+// ndm и не читается предикатами решений.
+func EnsureDetail(ok bool, detail string) string {
+	if ok || strings.TrimSpace(detail) != "" {
+		return detail
+	}
+	return "причина потеряна поверхностью пробы (контракт OSC-2 нарушен) — вероятен ndmc-таймаут/транспорт-сбой под load"
 }
 
 // isKnownAxis — имя из словаря осей.

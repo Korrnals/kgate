@@ -484,6 +484,7 @@ func (r *Runner) oscGateAxes() (bool, osc.VerifyResult) {
 	}
 	for _, w := range probed {
 		mark := r.mark(true)
+		det := osc.EnsureDetail(w.ok, w.det) // OSC-2 на границе исполнителя: красная ось без причины невозможна (К5-hardening п.2)
 		switch {
 		case !w.ok:
 			mark = r.mark(false)
@@ -491,8 +492,8 @@ func (r *Runner) oscGateAxes() (bool, osc.VerifyResult) {
 		case w.warn:
 			mark = r.warnMark() // «не красная, не зелёная» — громко, гейт не красит
 		}
-		fmt.Printf("      osc-ось %s %s — %s\n", w.name, mark, w.det)
-		res.Axes = append(res.Axes, osc.AxisResult{Name: w.name, OK: w.ok, Detail: w.det})
+		fmt.Printf("      osc-ось %s %s — %s\n", w.name, mark, det)
+		res.Axes = append(res.Axes, osc.AxisResult{Name: w.name, OK: w.ok, Detail: det})
 	}
 	return res.Green, res
 }
