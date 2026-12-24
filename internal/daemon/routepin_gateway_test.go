@@ -210,3 +210,45 @@ func TestSyncPin_VerbFailure_InvalidatesGatewayCache(t *testing.T) {
 		t.Fatal("кэш next-hop жив после отказа верба — инвалидация не сработала")
 	}
 }
+
+// К5-hardening п.9 (security F5): HIT основного TTL-кэша старше
+// routePinVerifyTTL перепроверяется живым show ip route — смена шлюза
+// (DHCP-renew) между кэш-попаданиями больше не уводит пин-вербы в мёртвый
+// next-hop дольше verify-окна (1 мин); повтор внутри verify-окна не перечитывает.
+func TestRoutePinGateway_VerifyLayer_CatchesGatewayChange(t *testing.T) {
+	d, fake := testDaemon(t, "1.1.1.1", "hysteria2/cdn.example")
+	clock := time.Unix(1700000000, 0)
+	d.entryNowFn = func() time.Time { return clock }
+	fake.responses["show ip route"] = "0.0.0.0/0 10.0.4.1 UsbLte0\n"
+
+	gw, _, ok := d.routePinTarget()
+	if !ok || gw != "10.0.4.1" {
+		t.Fatalf("база кэша: (%q,%v), хочу 10.0.4.1/true", gw, ok)
+	}
+
+	// +2 мин: основной TTL (10м) жив, verify-слой (1м) истёк, шлюз сменился
+	clock = clock.Add(2 * time.Minute)
+	fake.responses["show ip route"] = "0.0.0.0/0 10.0.9.1 Eth3\n"
+	gw, iface, ok := d.routePinTarget()
+	if !ok || gw != "10.0.9.1" || iface != "Eth3" {
+		t.Fatalf("verify-слой обязан поймать смену шлюза: (%q,%q,%v), хочу 10.0.9.1/Eth3/true", gw, iface, ok)
+	}
+
+	// повтор внутри verify-окна — без перечитки (цена: 1 show/мин, не 1/тик)
+	n := 0
+	for _, c := range fake.cmds {
+		if c == "show ip route" {
+			n++
+		}
+	}
+	d.routePinTarget()
+	m := 0
+	for _, c := range fake.cmds {
+		if c == "show ip route" {
+			m++
+		}
+	}
+	if m != n {
+		t.Fatalf("повтор внутри verify-окна перечитал таблицу (%d → %d)", n, m)
+	}
+}

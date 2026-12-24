@@ -21,9 +21,19 @@
 // поднялся), а miss-path и так безвербный. Инвалидация при отказе верба
 // пина (ndmcFailed) — шлюз сменился под нами (DHCP-renew) → следующая
 // свёртка перечитает таблицу.
+//
+// СВЕЖЕСТЬ ШЛЮЗА НА HIT (К5-hardening п.9, security F5): 10-минутный TTL
+// при DHCP-renew уводил пин-вербы в мёртвый next-hop до 10 минут. Второй
+// КОРОТКИЙ слой (выбран по цене вызова, против «TTL ≤ 60s»): HIT старше
+// routePinVerifyTTL перепроверяется ОДНИМ свежим show ip route и обновляет
+// кэш — 1 чтение/минуту вместо 1/тик (routePinTarget зовётся на каждую
+// свёртку пинов; чтения делят бюджет 32/тик с мутациями). Смена шлюза под
+// кэшем логируется громко: старые пины на мёртвом next-hop пересоберёт
+// следующая свёртка.
 package daemon
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -33,6 +43,10 @@ import (
 // routePinCacheTTL — срок жизни кэша next-hop. var — test seam (тесты
 // двигают окно детерминированно).
 var routePinCacheTTL = 10 * time.Minute
+
+// routePinVerifyTTL — окно второго слоя свежести: HIT старше него
+// перепроверяется живым show ip route (К5-hardening п.9). var — test seam.
+var routePinVerifyTTL = time.Minute
 
 // rpGWCache — TTL-кэш результата routePinNextHop. Нулевое значение —
 // кэш пуст (at.IsZero) → первый вызов читает таблицу.
@@ -78,7 +92,8 @@ func routePinNextHop(table string) (gw, iface string, ok bool) {
 }
 
 // routePinTarget — шлюз для route-pin вербов из TTL-кэша (miss — один
-// живой show ip route). ok=false: валидного физического next-hop нет —
+// живой show ip route; HIT старше routePinVerifyTTL — перепроверка живой
+// таблицей, К5-hardening п.9). ok=false: валидного физического next-hop нет —
 // вызывающий пропускает вербы (warn-once), повтор на следующем тике.
 func (d *Daemon) routePinTarget() (gw string, iface string, ok bool) {
 	c := &d.rpGW
@@ -86,6 +101,20 @@ func (d *Daemon) routePinTarget() (gw string, iface string, ok bool) {
 	defer c.mu.Unlock()
 	now := d.entryNow()
 	if c.ok && !c.at.IsZero() && now.Sub(c.at) < routePinCacheTTL {
+		if now.Sub(c.at) >= routePinVerifyTTL {
+			// второй слой свежести: HIT старше минуты — сверка с живой таблицей
+			g, i, okv := routePinNextHop(d.ndm("show ip route"))
+			if okv {
+				if g != c.gw {
+					fmt.Println("kgate: route-pin: шлюз сменился под кэшем (" + c.gw + " → " + g + ") — пины на старом next-hop пересоберёт следующая свёртка (DHCP-renew)")
+				}
+				c.gw, c.iface, c.at = g, i, now
+				return g, i, true
+			}
+			// валидного next-hop больше нет — кэш инвалидируется честно
+			c.ok, c.at = false, time.Time{}
+			return "", "", false
+		}
 		return c.gw, c.iface, true
 	}
 	g, i, okv := routePinNextHop(d.ndm("show ip route"))
