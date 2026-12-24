@@ -428,7 +428,9 @@ func (d *Daemon) togglePostVerify(state string, wantUp bool, pre osc.Snapshot, p
 		// зелёный круг: подтверждённая стабильность → flash (замена
 		// «sleep 1 + save + sleep 5» прежнего хвоста)
 		if out := d.policySave(); ndmcFailed(out) {
-			logger("osc: system configuration save НЕ подтвердился (" + firstLine(out) + ") — running-config не зафиксирован, тик/следующий круг повторят")
+			// К5-hardening п.13 (quality F11): честный текст — save-ретрая на
+			// тике НЕ существует; прежняя строка обещала «тик повторят».
+			logger("osc: system configuration save НЕ подтвердился (" + firstLine(out) + ") — вербы не зафиксированы во flash; intent держит состояние, flash догонит следующей мутацией")
 		}
 		env := osc.GreenEnvelope(res)
 		logger("osc: " + strings.ReplaceAll(env.Render(), "\n", "; "))
@@ -558,7 +560,7 @@ func (d *Daemon) toggleRollback(state string, pre osc.Snapshot, preEgress osc.Ax
 		// подтверждённая стабильность — ТОЛЬКО теперь flash (урок 24.12:
 		// не сохранять до re-bind из захвата)
 		if out := d.policySave(); ndmcFailed(out) {
-			logger("osc: system configuration save НЕ подтвердился (" + firstLine(out) + ") — живые вербы отката не зафиксированы во flash")
+			logger("osc: system configuration save НЕ подтвердился (" + firstLine(out) + ") — живые вербы отката не зафиксированы во flash; intent держит состояние, flash догонит следующей мутацией (save-ретрая на тике нет)")
 		}
 		steps = append(steps, osc.RollStep{Desc: "повторный PV: мир вернулся в pre-состояние по всем осям (сверка против PRE, OSC-5/6)", Confirmed: true})
 		return osc.RolledBack(reason, steps)
