@@ -44,7 +44,9 @@ func (f *fakeNDM) adds() []string { return f.filter("ip route ", true) }
 func (f *fakeNDM) dels() []string { return f.filter("no ip route ", true) }
 
 // filter collects recorded commands by prefix; strip removes the
-// "ip route "/"no ip route " prefix and the " ISP" suffix, leaving bare IPs.
+// "ip route "/"no ip route " prefix and the gateway suffix, leaving bare IPs.
+// (P0-1: цель верба — переменный next-hop из show ip route, не константа
+// "ISP"; первыйsuffix — голый IP.)
 func (f *fakeNDM) filter(prefix string, strip bool) []string {
 	var out []string
 	for _, c := range f.cmds {
@@ -52,9 +54,13 @@ func (f *fakeNDM) filter(prefix string, strip bool) []string {
 			continue
 		}
 		if strip {
-			out = append(out, strings.TrimSuffix(strings.TrimPrefix(c, prefix), " ISP"))
+			rest := strings.TrimPrefix(c, prefix)
+			if i := strings.IndexByte(rest, ' '); i >= 0 {
+				rest = rest[:i]
+			}
+			out = append(out, rest)
 		} else {
-			out = append(out, strings.TrimSuffix(c, " ISP"))
+			out = append(out, c)
 		}
 	}
 	sort.Strings(out)
@@ -84,7 +90,12 @@ func testDaemon(t *testing.T, serverIP string, outbounds ...string) (*Daemon, *f
 	cfg.ServerIP = serverIP
 	cfg.Daemon.SingBoxConfig = cfgPath
 	d := &Daemon{cfg: cfg}
-	fake := &fakeNDM{}
+	fake := &fakeNDM{responses: map[string]string{
+		// Форма 24.12: on-link-плечо туннеля ПЕРВЫМ (раньше его и брал парсер —
+		// кривой верб `ip route <ip> 0.0.0.0`), физический дефолт вторым —
+		// парсер P0-1 обязан взять второй (UsbLte0).
+		"show ip route": "0.0.0.0/0 0.0.0.0 Proxy0\n0.0.0.0/0 10.0.4.1 UsbLte0\n",
+	}}
 	d.ndmcFn = fake.run
 	d.resolveFn = func(host string) ([]net.IP, error) { return net.LookupIP(host) }
 	return d, fake
@@ -139,7 +150,7 @@ func TestSyncPin_NdmcFailure_KeepsStateRetries(t *testing.T) {
 	var logs []string
 	log := func(s string) { logs = append(logs, s) }
 
-	fake.failOn = map[string]bool{"ip route 2.2.2.2 ISP": true}
+	fake.failOn = map[string]bool{"ip route 2.2.2.2 10.0.4.1": true}
 	d.syncServerPin(log)
 	if _, ok := d.pins["2.2.2.2"]; ok {
 		t.Fatal("pin state updated despite ndmc failure")
@@ -341,7 +352,10 @@ func TestSyncPin_ProvenanceGate_OwnerGoneFlushed_UnhealthyOwnerKept(t *testing.T
 	cfg.ServerIP = "1.1.1.1"
 	cfg.Daemon.SingBoxConfig = cfgPath
 	d := &Daemon{cfg: cfg}
-	fake := &fakeNDM{}
+	fake := &fakeNDM{responses: map[string]string{
+		// физический дефолт: парсер P0-1 без него не строит вербы пинов
+		"show ip route": "0.0.0.0/0 0.0.0.0 Proxy0\n0.0.0.0/0 10.0.4.1 UsbLte0\n",
+	}}
 	d.ndmcFn = fake.run
 
 	write(`{"outbounds":[

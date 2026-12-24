@@ -78,6 +78,10 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
+	// rpGW — TTL-кэш next-hop дефолтного маршрута для route-pin вербов
+	// (routepin_gateway.go, P0-1+P1-3): один show ip route на окно TTL
+	// вместо вызова на каждый верб; miss и инвалидация не кэшируются.
+	rpGW rpGWCache
 	// waitPortFn — seam для тестов: ожидание порта движка (nil = прод-диал;
 	// рестарт-цикл bootAutoup тестируется без реального :1080).
 	waitPortFn func(addr string, timeout time.Duration) bool
@@ -998,24 +1002,9 @@ func (m *procManager) ensure() []string {
 // time.LoadLocation, но на Keenetic zoneinfo-базы нет).
 var tzOffsetRE = regexp.MustCompile(`^([A-Za-z]{2,5})([+-])([0-9]{1,2})(:[0-9]{2})?$`)
 
-// routePinTarget — цель для статических /32 route-pin'ов. НАТ-дома
-// (EAEU-норма: DHCP-аплинк за верхним роутером) ломают on-link форму
-// `ip route <ip> ISP` — трафик к цели ARP'ится в интерфейс вместо шлюза и
-// .destination становится недостижим (поле 2026-12-05: запиненная нода
-// перестала отвечать из-за собственного же пина). Рабочая форма —
-// `ip route <ip> <gateway>`; шлюз берётся из дефолтного маршрута.
-func (d *Daemon) routePinTarget() string {
-	out := d.ndm("show ip route")
-	for _, l := range strings.Split(out, "\n") {
-		f := strings.Fields(strings.TrimSpace(l))
-		if len(f) >= 4 && f[0] == "0.0.0.0/0" {
-			if net.ParseIP(f[1]) != nil {
-				return f[1] // gateway next-hop дефолтного маршрута
-			}
-		}
-	}
-	return "ISP" // фолбэк: старое поведение (on-link)
-}
+// routePinTarget переехал в routepin_gateway.go (P0-1+P1-3): шлюз дефолта
+// через физический интерфейс, TTL-кэш, skip без валидного next-hop
+// (on-link "0.0.0.0" и туннельные плечи больше не становятся целью верба).
 
 // wanDNS — легаси-цель SBREDIRECT, оставлена как фолбэк: ТСПУ-провайдеры
 // блокируют внешние UDP:53 (поле 2026-12-05: 77.88.8.8 неотвечаем с роутера),
@@ -1298,6 +1287,21 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 	clearWarn("noendpoints")
 	dnsUnhealthy := resolveFailed || nov4Seen // W4-3: seed-гейт видит полное DNS-здоровье тика
 
+	// Целевой шлюз пинов — ОДНА развёртка на тик (TTL-кэш внутри, P1-3;
+	// прежний код звал show ip route на каждый верб — жёг per-tick бюджет).
+	// ok=false (P0-1, клин 24.12): валидного физического next-hop нет —
+	// дефолт только on-link (0.0.0.0) или туннельный (Proxy0/utkg*). Верб
+	// НЕ строим вовсе: `ip route <ip> 0.0.0.0` ndm отклоняет (exit 123 —
+	// шторм отказов 24.12), а on-link форма `ip route <ip> ISP` ломает
+	// НАТ-дома. Stale-пин = прямой маршрут — безопасно; повтор на следующем
+	// тике (физический дефолт может вернуться).
+	gw, _, gwOK := d.routePinTarget()
+	if !gwOK {
+		warn("routegw", "route-pin: валидного физического next-hop в show ip route нет (дефолт on-link/туннельный?) — вербы пинов не строю в этом тике (stale-пин = прямой маршрут, безопасно)")
+		return
+	}
+	clearWarn("routegw")
+
 	// Adds first, then stale removes; every ndmc result is checked — on
 	// failure the pin state stays untouched and the next tick retries.
 	// Removals are gated on ALL adds being confirmed: otherwise a failed add
@@ -1308,8 +1312,9 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 		if _, ok := d.pins[ip]; ok {
 			continue
 		}
-		out := d.ndm("ip route " + ip + " " + d.routePinTarget())
+		out := d.ndm("ip route " + ip + " " + gw)
 		if ndmcFailed(out) {
+			d.rpGWInvalidate() // шлюз мог смениться под нами — перечитать на следующем тике
 			logger("route-pin: НЕ удалось запинить " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			pendingAdds++
 			continue
@@ -1344,8 +1349,9 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 			removedDeferred = true
 			continue
 		}
-		out := d.ndm("no ip route " + ip + " " + d.routePinTarget())
+		out := d.ndm("no ip route " + ip + " " + gw)
 		if ndmcFailed(out) {
+			d.rpGWInvalidate() // симметрично add: шлюз мог смениться — перечитать
 			logger("route-pin: НЕ удалось снять устаревший пин " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			continue
 		}
