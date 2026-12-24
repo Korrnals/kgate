@@ -29,6 +29,13 @@ import (
 // пути = два несходящихся baseline, хуже отсутствия файла.
 const BaselinePath = "/opt/etc/kgate/policy-baseline.json"
 
+// DeployResultPath — путь deploy.result на роутере (отказы ndm последнего
+// деплоя, класс K1). Единая константа читателей (deploy-стадия Policies и
+// read-only снапшот дрейфа демона /api/v1/policy/drift, area-6): та же
+// дисциплина, что BaselinePath выше, — разъезд пути = два разных множества
+// «отказов последнего деплоя», K1-класс перестаёт быть фактом.
+const DeployResultPath = "/opt/etc/kgate/deploy.result"
+
 // Baseline — содержимое policy-baseline.json. Значения — ТОЛЬКО фактические
 // привязки VPN|NO-VPN (unbound-ключи в файл не попадают: B=Ø кодируется
 // отсутствием ключа — «kgate последним успешным apply записал отсутствие

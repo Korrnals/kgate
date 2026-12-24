@@ -453,6 +453,16 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 		}
 		json.NewEncoder(w).Encode(out)
 	})
+	// read-only снапшот дрейфа (area-6, Т-1Б): сырые снимки live/baseline/
+	// rejected для клиентской классификации — см. policy_drift.go.
+	mux.HandleFunc("/api/v1/policy/drift", func(w http.ResponseWriter, r *http.Request) {
+		out, err := d.policyDriftSnapshot()
+		if err != nil {
+			writeErr(w, err, http.StatusInternalServerError) // ndmc down = 500, не пустой снимок (wave-1 C1)
+			return
+		}
+		json.NewEncoder(w).Encode(out)
+	})
 	mux.HandleFunc("/api/v1/policy/segments", func(w http.ResponseWriter, r *http.Request) {
 		tbl, err := d.hotspotTable()
 		if err != nil {

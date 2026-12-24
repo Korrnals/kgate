@@ -211,8 +211,11 @@ const (
 const (
 	// baselinePath — единая константа с писателем демона (v1.19.2 D1):
 	// разъезд пути = два несходящихся baseline, хуже отсутствия файла.
+	// resultPath — та же дисциплина для читателей deploy.result
+	// (bindings.DeployResultPath): путь вынесен в bindings для read-only
+	// снапшота дрейфа демона (area-6), alias сохранён для policyStateScript.
 	baselinePath = bindings.BaselinePath
-	resultPath   = "/opt/etc/kgate/deploy.result"
+	resultPath   = bindings.DeployResultPath
 )
 
 // policyStateScript — один заход: running-config, show ip policy, baseline,
