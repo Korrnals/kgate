@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"kgate/internal/model"
+	"kgate/internal/osc"
 )
 
 // wedgeOut — ERR-поверхность клина: ровно то, что ndmc-вызов возвращает при
@@ -375,6 +376,61 @@ func TestNDMBreaker_ConcurrentBudgetSmoke(t *testing.T) {
 	d.ndmBr.mu.Unlock()
 	if left < 0 {
 		t.Fatalf("left = %d — бюджет ушёл в минус (дисциплина gate() сломана)", left)
+	}
+}
+
+// TestBreakerSentinelLiterals_MatchedByAxisSentinel — кросс-пин C-3: литералы
+// sentinel'ов ndm_budget.go (gate()) и матчер osc.AxisSentinel (Contains)
+// связаны НЕЯВНО — ни один тест прежде связку не пинил. Переформулировка
+// любой стороны (текст sentinel'а ИЛИ словарь матчера) = ложный откат
+// каскада PV×БЮДЖЕТ: sentinel-ось классифицировалась бы регрессией/красной
+// вместо «недоказуема». Пин: РЕАЛЬНЫЕ sentinel'ы gate() (через d.ndm, не
+// копии строк) матчатся словарём osc; timeout/verb-поверхности — НЕ
+// матчатся (классы не смешиваются).
+func TestBreakerSentinelLiterals_MatchedByAxisSentinel(t *testing.T) {
+	d := New(&model.Config{})
+	spawns := 0
+	d.ndmcFn = func(string) string { spawns++; return "ok" }
+
+	// budget-sentinel: сверх лимита тика (gate(), ndm_budget.go)
+	d.ndmBr.left = 0
+	budget := d.ndm("show clock")
+	if !strings.HasPrefix(budget, budgetPrefix) {
+		t.Fatalf("ожидаюсь budget-sentinel gate(), got %q", budget)
+	}
+	if !strings.Contains(budget, "budget исчерпан") {
+		t.Fatalf("литерал «budget исчерпан» пропал из sentinel'а — osc.AxisSentinel его не увидит: %q", budget)
+	}
+
+	// breaker-sentinel: открытое окно backoff (gate(), ndm_budget.go)
+	d.ndmBr.left = ndmBudgetPerTick
+	d.ndmBr.openUntil = time.Now().Add(time.Hour)
+	open := d.ndm("show clock")
+	if !strings.HasPrefix(open, breakerOpenPrefix) {
+		t.Fatalf("ожидаюсь breaker-sentinel gate(), got %q", open)
+	}
+	if !strings.Contains(open, "circuit-breaker открыт") {
+		t.Fatalf("литерал «circuit-breaker открыт» пропал из sentinel'а — osc.AxisSentinel его не увидит: %q", open)
+	}
+	if spawns != 0 {
+		t.Fatalf("sentinel'ы обязаны выходить из gate() до спавна, спавнов = %d", spawns)
+	}
+
+	// связка: словарь матчера деплоя/toggle узнаёт ОБА реальных sentinel'а
+	for name, s := range map[string]string{"budget": budget, "breaker-open": open} {
+		if !osc.AxisSentinel(s) {
+			t.Fatalf("osc.AxisSentinel не узнал %s-sentinel %q — переформулировка = ложный откат (C-3)", name, s)
+		}
+	}
+	// негатив: другие классы поверхностей НЕ sentinel (недоказуемо ≠ сломано)
+	for name, s := range map[string]string{
+		"pty-таймаут (core)": wedgeOut,
+		"отказ верба":        "[C] ndm: Cli::Main: system failed [0x7405602]",
+		"ресурсный отказ":    "ERR(fork/exec /bin/ndmc: too many open files): ",
+	} {
+		if osc.AxisSentinel(s) {
+			t.Fatalf("osc.AxisSentinel съел %s-поверхность %q — классы смешаны", name, s)
+		}
 	}
 }
 
