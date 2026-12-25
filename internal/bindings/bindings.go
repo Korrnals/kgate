@@ -353,6 +353,50 @@ func hasKey(m map[Key]string, k Key) bool {
 	return ok
 }
 
+// Resolution — авто-решение по одной дрейф-строке БЕЗ оператора (единая
+// матрица для deploy resolveDrift и boot-drift демона: одна семантика на
+// всех поверхностях, K7-B).
+type Resolution int
+
+const (
+	// ResKeep — живое не трогать (U1/U2/U3/UB/K1: руки, конфликт, «B
+	// неизвестен», отказ ndm — без явного решения не переписываются).
+	ResKeep Resolution = iota
+	// ResRestore — вернуть декларацию (U4: привязка была записана kgate,
+	// живое исчезло без ведома утилиты — ndm-снос/реаквация компонента,
+	// не воля владельца).
+	ResRestore
+)
+
+// String — короткий код для логов (boot-drift демона).
+func (r Resolution) String() string {
+	if r == ResRestore {
+		return "restore"
+	}
+	return "keep"
+}
+
+// DefaultResolutions — матрица АВТОРАЗРЕШЕНИЯ дрейфа без оператора
+// (v1.19.2 D3 + доктрина владельца 25.12, карточка e3cf2421): U4 —
+// реставрация из декларации (цепочка восстановления: device-явная →
+// сегментная → дефолтная; значение U4-строки — device-явная декларация),
+// остальные строки — keep. СНОС ПО ВОЛЕ владельца (kgate policy set
+// <объект> none) в эту матрицу не попадает ВООБЩЕ: после set+adopt
+// декларация несёт sentinel none → D=Ø, и ключ либо не даёт строки
+// (D=B=L=Ø), либо сходится (C0) — снесённое по воле наследует сегмент/
+// дефолт автоматически, деплой его НЕ возвращает.
+func DefaultResolutions(rows []Row) map[Key]Resolution {
+	out := make(map[Key]Resolution, len(rows))
+	for _, r := range rows {
+		if r.Class == ClassU4 {
+			out[r.Key] = ResRestore
+			continue
+		}
+		out[r.Key] = ResKeep
+	}
+	return out
+}
+
 // DecisionRows — только строки, требующие решения оператора (дифф-таблица
 // деплой-стадии). Порядок сохранён (детерминизм консоли).
 func DecisionRows(rows []Row) []Row {

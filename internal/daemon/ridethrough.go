@@ -64,6 +64,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/bindings"
 	"kgate/internal/policy"
 )
 
@@ -75,6 +76,98 @@ var (
 	rideThroughRetryPauseValue = 200 * time.Millisecond
 	rideThroughRetryPause      = func(d time.Duration) { time.Sleep(d) }
 )
+
+// ---- Полнота HS-захвата (K7-B, улика Т-3: pre-HS после ребута видел 2/6
+// биндингов — ndm дочитывал таблицу hotspot, захват ушёл неполным) ----
+
+// hsCaptureAttempts — потолок попыток захвата при неполной таблице. Полное
+// окно — только там, где сон допустим (открытие окна рестарта, boot-drift);
+// snapshotHealth ходит БЕЗ ретраев (per-API сон = latency статуса).
+const hsCaptureAttempts = 3
+
+// hsCaptureGap — пауза между попытками захвата (ndm дочитывает таблицу
+// hotspot). var — тестовый шов (паттерн PVSleep, как policySetPVGap: тесты
+// обнуляют и считают попытки по чтениям running-config).
+var hsCaptureGap = 2 * time.Second
+
+// expectedExplicitBindings — ожидание ЯВНЫХ биндингов для гейта полноты:
+// декларация (ключи с фактической ndm-политикой; sentinel none = Ø — явного
+// биндинга не ждём) ∪ baseline («что kgate сам записал»; нечитаемый baseline
+// честно сужает ожидание до декларации — гейт не выдумывает).
+func (d *Daemon) expectedExplicitBindings() map[bindings.Key]bool {
+	expected := map[bindings.Key]bool{}
+	if d.cfg != nil {
+		for k, v := range bindings.DeclaredSnapshot(d.cfg.Policies) {
+			if v != "" {
+				expected[k] = true
+			}
+		}
+	}
+	raw, err := os.ReadFile(d.policyBaselineFilePath())
+	if err != nil {
+		return expected
+	}
+	if b, perr := bindings.ParseBaseline(raw); perr == nil {
+		for k := range b.Snapshot() {
+			expected[k] = true
+		}
+	}
+	return expected
+}
+
+// hsCapturePresent — сколько ожидаемых явных биндингов видно в захвате
+// (running-config: host-биндинги ∪ сегментные).
+func hsCapturePresent(binds, segBinds map[string]string, expected map[bindings.Key]bool) int {
+	n := 0
+	for k := range expected {
+		if k.IsDevice() {
+			if _, ok := binds[k.Raw()]; ok {
+				n++
+			}
+			continue
+		}
+		if _, ok := segBinds[k.Raw()]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// rideThroughLiveChecked — rideThroughLive + ГЕЙТ ПОЛНОТЫ (K7-B): захват
+// сравнивается с ожиданием явных биндингов (декларация ∪ baseline); неполный
+// захват при retries>1 доулавливается паузами (ndm дочитывает таблицу после
+// ребута), не доползли — ГРОМКИЙ WARN в лог + note в ответе (потребители
+// показывают честно, вместо немого 2/6). retries=0 — одна попытка без сна
+// (snapshotHealth). Нулевое ожидание (нет декларации/baseline) — гейт мёртв,
+// поведение легаси.
+func (d *Daemon) rideThroughLiveChecked(logger func(string), retries int) (hosts []policy.Host, binds, segBinds map[string]string, note string, err error) {
+	expected := d.expectedExplicitBindings()
+	total := len(expected)
+	attempts := retries + 1
+	for attempt := 1; ; attempt++ {
+		hosts, binds, segBinds, err = d.rideThroughLive()
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		got := hsCapturePresent(binds, segBinds, expected)
+		if total == 0 || got == total {
+			if attempt > 1 && logger != nil {
+				logger(fmt.Sprintf("HS-захват: полнота восстановлена на попытке %d — %d/%d явных биндингов", attempt, got, total))
+			}
+			return hosts, binds, segBinds, "", nil
+		}
+		if attempt >= attempts {
+			note = fmt.Sprintf("HS-захват неполный: %d/%d явных биндингов захвачено", got, total)
+			if logger != nil {
+				logger(fmt.Sprintf("[WARN] %s (ожидание из декларации/baseline) — ndm, возможно, ещё не дочитал таблицу (улика Т-3: pre-HS после ребута видел 2/6); сверка биндингов будет неполной", note))
+			}
+			return hosts, binds, segBinds, note, nil
+		}
+		if hsCaptureGap > 0 {
+			time.Sleep(hsCaptureGap)
+		}
+	}
+}
 
 // rideThroughPath — файл окна рядом с intent-файлом (тот же каталог, что и
 // deploy.epoch): /opt/etc/kgate/ridethrough.json в проде; intentPath-сеам
@@ -115,7 +208,7 @@ func (d *Daemon) rideThroughOpen(logger func(string)) error {
 		logger("ride-through: окно уже открыто — повторный захват не делаю (идемпотентность)")
 		return nil
 	}
-	hosts, bindings, segBinds, err := d.rideThroughLive()
+	hosts, bindings, segBinds, _, err := d.rideThroughLiveChecked(logger, hsCaptureAttempts-1)
 	if err != nil {
 		return fmt.Errorf("живое состояние политик недоступно: %w", err)
 	}

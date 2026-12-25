@@ -557,6 +557,10 @@ func PolicySet(c *model.Config, kind, target, pol string) int {
 	b = apiAssertOK(code, b)
 	fmt.Printf("=== policy set %s %s → %s ===\n", kind, target, pol)
 	fmt.Println(pretty(b))
+	// K7-B (единый авторитет декларации): то же значение — в декларацию
+	// НОУТБУКА через единый дом decl, чтобы drift читал то, что set написал
+	// (полевой факт Т-4). Отказ — громкий WARN, rc не меняет.
+	setDeclAdopt(c, kind, b, os.Stderr)
 	return oscExitCode(b)
 }
 

@@ -8,19 +8,16 @@ package deploy
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
 
-	"gopkg.in/yaml.v3"
-
 	"kgate/internal/bindings"
+	"kgate/internal/decl"
 	"kgate/internal/model"
 	"kgate/internal/policy"
-	"kgate/internal/yamlx"
 )
 
 // PolicyResolution — bulk-решение по ВСЕМ дрейф-строкам сразу (спека:
@@ -152,10 +149,14 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 		// явный --keep-user перекрывает реставрацию (воля оператора —
 		// старше), bulk-флаги работают как прежде. В tty-диалоге дефолт
 		// Enter=keep не меняется: там решение принимает человек построчно.
+		// K7-B: сама матрица — bindings.DefaultResolutions (единый источник
+		// с boot-drift демона; снос по воле владельца в неё не попадает —
+		// доктрина e3cf2421).
+		autoMatrix := bindings.DefaultResolutions(drift)
 		autoU4 := def == decisionKeep && r.resolution == ResolveInteractive
 		u4Restored := 0
 		for _, row := range drift {
-			if autoU4 && row.Class == bindings.ClassU4 {
+			if autoU4 && autoMatrix[row.Key] == bindings.ResRestore {
 				decisions[row.Key] = decisionRevert
 				u4Restored++
 				continue
@@ -301,140 +302,17 @@ func applyAdoptToPolicies(p *model.Policies, e adoptEdit) {
 	}
 }
 
-// adoptIntoYaml — точечная правка kgate.yaml через yaml.Node: обход узлов
-// сохраняет структуру и комментарии файла, меняется ТОЛЬКО поле policy
-// существующей записи (или добавляется запись {mac|ключ, policy} для U3).
-// При усыновлении исключающей политики (NO-VPN/none) оси записи удаляются —
-// зеркало applyAdoptToPolicies (комментарий там).
+// adoptIntoYaml — точечная правка kgate.yaml. Тело — в ЕДИНОМ ДОМЕ
+// декларации internal/decl (K7-B): до К7-B это была зеркальная копия
+// adopt-правки демона с расползающейся семантикой; теперь set-* (демон и
+// клиент) и deploy --adopt-user ходят в один API — поверхности декларации
+// перестают расходиться (полевой факт Т-4). applyAdoptToPolicies остаётся
+// ин-мемори зеркалом (тот же файл, та же семантика).
 func adoptIntoYaml(path string, edits []adoptEdit) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var root yaml.Node
-	if err := yaml.Unmarshal(raw, &root); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("%s: корень yaml — не отображение", path)
-	}
-	polNode := yamlx.MapValue(root.Content[0], "policies")
-	if polNode == nil || polNode.Kind != yaml.MappingNode {
-		return fmt.Errorf("%s: секция policies не найдена или не отображение — adopt нечему править", path)
-	}
 	for _, e := range edits {
-		if e.Key.IsDevice() {
-			if err := adoptDeviceNode(polNode, e); err != nil {
-				return fmt.Errorf("%s: устройство %s: %w", path, e.Key.Raw(), err)
-			}
-			continue
-		}
-		if err := adoptSegmentNode(polNode, e); err != nil {
-			return fmt.Errorf("%s: сегмент %s: %w", path, e.Key.Raw(), err)
+		if _, err := decl.AdoptPolicyLine(path, e.Key, e.DeclValue); err != nil {
+			return err
 		}
 	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2) // формат рендера kgate.yaml (yamlMarshal, пример конфига)
-	if err := enc.Encode(&root); err != nil {
-		return fmt.Errorf("%s: рендер: %w", path, err)
-	}
-	if err := enc.Close(); err != nil {
-		return fmt.Errorf("%s: закрытие рендера: %w", path, err)
-	}
-	// атомарная замена в том же каталоге: обрыв посреди записи не оставляет
-	// полуконфига (тот же паттерн, что PushConfig на роутере)
-	tmp := path + ".adopt-tmp"
-	mode := os.FileMode(0o600)
-	if st, serr := os.Stat(path); serr == nil {
-		mode = st.Mode().Perm()
-	}
-	if err := os.WriteFile(tmp, buf.Bytes(), mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// adoptDeviceNode — правка/добавление записи устройства в policies.devices
-// (последовательность отображений; строковая форма без mac невалидна и
-// валидацию не проходит — по ней искать нечего).
-func adoptDeviceNode(polNode *yaml.Node, e adoptEdit) error {
-	seq := yamlx.MapValue(polNode, "devices")
-	if seq == nil || seq.Kind != yaml.SequenceNode {
-		return fmt.Errorf("секция policies.devices не найдена или не список")
-	}
-	mac := strings.ToLower(strings.TrimSpace(e.Key.Raw()))
-	for _, item := range seq.Content {
-		if item.Kind != yaml.MappingNode {
-			continue // строковая форма невалидна — пропускаем
-		}
-		macNode := yamlx.MapValue(item, "mac")
-		if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
-			continue
-		}
-		setDevicePolicyFields(item, e)
-		return nil
-	}
-	// U3: записи нет — добавляем {mac, policy} (оси не задаются = дефолты)
-	item := &yaml.Node{Kind: yaml.MappingNode}
-	macPair := &yaml.Node{Kind: yaml.ScalarNode, Value: "mac", Tag: "!!str"}
-	macVal := &yaml.Node{Kind: yaml.ScalarNode, Value: mac, Tag: "!!str"}
-	polPair := &yaml.Node{Kind: yaml.ScalarNode, Value: "policy", Tag: "!!str"}
-	polVal := &yaml.Node{Kind: yaml.ScalarNode, Value: e.DeclValue, Tag: "!!str"}
-	item.Content = []*yaml.Node{macPair, macVal, polPair, polVal}
-	seq.Content = append(seq.Content, item)
 	return nil
 }
-
-// setDevicePolicyFields — замена policy (и осей при исключающей политике)
-// у существующей записи устройства; узлы мутируются НА МЕСТЕ — комментарии
-// строки и соседние поля сохраняются.
-func setDevicePolicyFields(item *yaml.Node, e adoptEdit) {
-	yamlx.SetScalar(item, "policy", e.DeclValue)
-	if e.DeclValue != policy.PolicyNoVPN && e.DeclValue != policy.PolicyNone {
-		return
-	}
-	for _, axis := range []string{"protocols", "split", "ru"} {
-		yamlx.RemoveField(item, axis)
-	}
-}
-
-// adoptSegmentNode — правка/добавление сегмента в policies.segments
-// (отображение имя → политика/объект-матрица).
-func adoptSegmentNode(polNode *yaml.Node, e adoptEdit) error {
-	segs := yamlx.MapValue(polNode, "segments")
-	if segs == nil || segs.Kind != yaml.MappingNode {
-		return fmt.Errorf("секция policies.segments не найдена или не отображение")
-	}
-	for i := 0; i+1 < len(segs.Content); i += 2 {
-		if segs.Content[i].Value != e.Key.Raw() {
-			continue
-		}
-		val := segs.Content[i+1]
-		switch {
-		case val.Kind == yaml.ScalarNode:
-			// строковая форма: значение и есть политика
-			val.Value = e.DeclValue
-			val.Tag = "!!str"
-		case val.Kind == yaml.MappingNode:
-			yamlx.SetScalar(val, "policy", e.DeclValue)
-			if e.DeclValue == policy.PolicyNoVPN || e.DeclValue == policy.PolicyNone {
-				for _, axis := range []string{"ipv6", "protocols", "split", "ru"} {
-					yamlx.RemoveField(val, axis)
-				}
-			}
-		default:
-			return fmt.Errorf("значение сегмента — не строка и не отображение (%s)", val.Tag)
-		}
-		return nil
-	}
-	// U3: ключа нет — добавляем скалярную запись «имя: политика»
-	key := &yaml.Node{Kind: yaml.ScalarNode, Value: e.Key.Raw(), Tag: "!!str"}
-	val := &yaml.Node{Kind: yaml.ScalarNode, Value: e.DeclValue, Tag: "!!str"}
-	segs.Content = append(segs.Content, key, val)
-	return nil
-}
-
-// mapValue — значение ключа в mapping-узле (nil, если узел не mapping или
-// setScalarField — замена значения поля в mapping-узле на месте; поля нет —
-// removeField — удаление пары ключ-значение из mapping-узла (оси при
