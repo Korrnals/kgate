@@ -1920,6 +1920,16 @@ const bootAutoupAttempts = 3
 // bootAutoupRetryPause — пауза между попытками верба; var — сеам тестов.
 var bootAutoupRetryPause = 10 * time.Second
 
+// autoupReasonEngineDown — причина громкого FAIL окна «рестарт → туннель
+// ≤60с» (k8-план v1.19.4 P1-1): движок не поднялся в окне ожидания. Пишется
+// и в маркер autoup-failed, и в статус-поле autoup.
+const autoupReasonEngineDown = "engine-down-60s"
+
+// engineWaitWindow — окно ожидания движка (стартовый reconcile + каждый шаг
+// лестницы дожития). var — сеам тестов (waitPortFn перекрывает целиком,
+// значение важно только прод-диалу).
+var engineWaitWindow = 60 * time.Second
+
 // bootAutoup — стартовый reconcile туннеля (v1.18.10, AUTOUP-ГЭП):
 // INTENT-драйвен, а не flag-драйвен. Поле: boot_autoup не сработал дважды
 // за историю (2026-11-11 холодный деплой; 23.12 деплой 3 — гейт пропустил
@@ -1956,6 +1966,13 @@ var bootAutoupRetryPause = 10 * time.Second
 // реальный веб-down, щёлкнутый в never-up окне, будет принят супервизором
 // только после исчерпания лестницы — лаг до ~38 мин; kgate toggle off
 // (intent=down) уважается мгновенно на любом шаге.
+//
+// v1.19.4 P1-1 (k8-план, поле 25.12 ×2): движок, не поднявшийся в окне
+// ожидания, — больше НЕ тихий терминал. Граница «рестарт → туннель ≤60с»
+// завершается громким FAIL (маркер autoup-failed + статус failed), за ним
+// идёт лестница дожития движка (engineDownSurvivalLadder): движок ожил —
+// туннель поднимается дисциплиной bootAutoup; исчерпана — тишина (протокол
+// п.6 без изменений), remedy: kgate toggle on.
 func (d *Daemon) bootAutoup(logger func(string)) {
 	// Явный opt-out из задекларированного конфига (nil после fillDefaults не
 	// бывает; nil-проверка — прямые сборки в тестах).
@@ -1974,11 +1991,22 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		return
 	}
 	d.setAutoupPending() // п.6-г: попытка идёт — поле autoup виден с первого решения
-	if !d.waitPort("127.0.0.1:1080", 60*time.Second) {
-		// движок мёртв — это путь крэш-heal супервизора, не приговор
-		// autoup-вербу: маркер НЕ пишется, но статус честный.
-		d.setAutoupFailed("engine-down-60s", time.Now())
-		logger("autoup: sing-box не поднялся за 60с — Proxy0 не трогаю")
+	if !d.waitPort("127.0.0.1:1080", engineWaitWindow) {
+		// ГРОМКИЙ FAIL границы «рестарт → туннель ≤60с» (k8-план v1.19.4 P1-1;
+		// поле 25.12 ×2 — 13:00 и 14:12: autoup не поднял Proxy0 после
+		// деплой-рестарта, потребовался ручной toggle on). Прежний путь умирал
+		// ТИХО: статус failed без маркера, ноль ретраев — движок оживает позже
+		// (crash-heal супервизора), а туннель никто не поднимает до ручного
+		// toggle. Теперь: маркер autoup-failed (виден в status) + лестница
+		// дожития движка: на каждом шаге движок ДОЖИДАЕТСЯ заново, верб —
+		// только живому движку; intent off-клик уважается мгновенно.
+		ts := d.writeAutoupMarker(logger, autoupReasonEngineDown)
+		d.setAutoupFailed(autoupReasonEngineDown, ts)
+		logger("autoup: ГРОМКИЙ FAIL: sing-box не поднялся за 60с после рестарта — туннель НЕ подтверждён " +
+			"(маркер autoup-failed, status failed(" + autoupReasonEngineDown + ")); remedy сейчас: kgate toggle on; " +
+			"запускаю лестницу дожития движка (" + strconv.Itoa(len(autoupLadder)) +
+			" шагов) — подниму Proxy0, как только движок оживёт")
+		d.engineDownSurvivalLadder(logger)
 		return
 	}
 	if d.stopping.Load() {
@@ -2041,6 +2069,67 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	logger("autoup: " + reject + "; лестница ретраев из " + strconv.Itoa(len(autoupLadder)) +
 		" шагов (≤38 мин) исчерпана — туннель не поднят; статус autoup: failed(" +
 		autoupReasonRejected + ", ts маркера); дальше тишина (intent не тронут), remedy: kgate toggle on")
+}
+
+// engineDownSurvivalLadder — лестница дожития движка после громкого FAIL
+// окна «рестарт → туннель ≤60с» (k8-план v1.19.4 P1-1; поле 25.12 ×2 —
+// после деплой-рестарта autoup умирал тихо, туннель поднимали руками).
+// Движок может ожить ПОСЛЕ окна ожидания (crash-heal супервизора на тиках,
+// медленный бут, чужой/подменённый движок на подъёме) — тогда туннель
+// обязан подняться дисциплиной bootAutoup, а не ждать ручного toggle.
+// Шаг = waitPort(engineWaitWindow): движок жив → штатный подъём
+// (intent re-check мгновенно уважает off-клик — паттерн 42f51a52; intent=up
+// ДО верба; markSelfToggle ПОСЛЕ; markProxyUp при успехе снимает маркер);
+// движок мёртв → верба НЕТ (шторм против мёртвого движка недопустим), пауза
+// шага. Потолок — len(autoupLadder) шагов (1/2/5/10/20м), затем тишина:
+// ни вербов, ни переворота intent (протокол v1.19.0 п.6), статус остаётся
+// failed(engine-down-60s), remedy: kgate toggle on.
+func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
+	for i, wait := range autoupLadder {
+		if d.stopping.Load() {
+			return
+		}
+		if d.waitPort("127.0.0.1:1080", engineWaitWindow) {
+			if d.stopping.Load() {
+				return // сигнал в окне дожития — мутаций нет (Code-F3)
+			}
+			// off-клик владельца в окне дожития уважается мгновенно.
+			if d.intentDown() {
+				logger("autoup: лестница дожития остановлена — intent=down (off-клик владельца уважён, маркер снят)")
+				d.autoupOperatorOff(logger)
+				return
+			}
+			if strings.Contains(d.proxyState(), "state: up") {
+				logger("autoup: Proxy0 поднят внешним действием в окне дожития — лестница остановлена на шаге " +
+					strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)))
+				d.markProxyUp(logger)
+				return
+			}
+			// toggleHandler-дисциплина: intent=up ДО верба (adoption читает
+			// файл, «intent записан, верб в полёте» не гонится).
+			if err := d.writeIntent("up"); err != nil {
+				logger("autoup: intent=up НЕ записан в окне дожития (" + err.Error() + ") — подъём отменён (off-switch контракт)")
+				return
+			}
+			out := d.toggle("up")
+			d.markSelfToggle()
+			if !ndmcFailed(out) {
+				logger("autoup: Proxy0 поднят в окне дожития (шаг " + strconv.Itoa(i+1) + "/" +
+					strconv.Itoa(len(autoupLadder)) + ", движок ожил) — autoup ok, маркер снят")
+				d.markProxyUp(logger)
+				return
+			}
+			logger("autoup: подъём в окне дожития отклонён ndm (шаг " + strconv.Itoa(i+1) + "/" +
+				strconv.Itoa(len(autoupLadder)) + "): " + strings.TrimSpace(out))
+		} else {
+			logger("autoup: шаг дожития " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
+				": движок всё ещё мёртв — верб не шлю, пауза " + wait.String())
+		}
+		time.Sleep(wait)
+	}
+	logger("autoup: лестница дожития исчерпана (" + strconv.Itoa(len(autoupLadder)) + " шагов) — туннель не поднят; " +
+		"дальше тишина (intent не тронут), статус autoup: failed(" + autoupReasonEngineDown +
+		"), remedy: kgate toggle on")
 }
 
 // autoupLadder — лестница ограниченных ретраев после отказа autoup ndm-ом

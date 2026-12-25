@@ -128,6 +128,115 @@ func TestBootAutoup_EngineDead_NoTouch(t *testing.T) {
 	}
 }
 
+// P1-1 (k8-план v1.19.4): движок, не поднявшийся в окне «рестарт → туннель
+// ≤60с», — ГРОМКИЙ FAIL, не тихий терминал: маркер autoup-failed записан,
+// статус failed(engine-down-60s), лестница дожития запущена (поле 25.12 ×2:
+// прежний путь умирал молча, туннель поднимали руками toggle on).
+func TestBootAutoup_EngineDead_LoudFail_Marker(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return false }
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if _, err := os.Stat(d.autoupMarkerFile()); err != nil {
+		t.Fatalf("маркер autoup-failed не записан при громком FAIL: %v", err)
+	}
+	if st := d.autoupStatusField(); !strings.Contains(st, "failed(engine-down-60s") {
+		t.Fatalf("статус autoup не отражает громкий FAIL: %q", st)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ГРОМКИЙ FAIL", "лестницу дожития движка", "kgate toggle on"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
+
+// P1-1: лестница дожития — движок ожил ПОСЛЕ окна ожидания (crash-heal
+// супервизора) → туннель поднимается дисциплиной bootAutoup без ручного
+// toggle: intent=up ДО верба, ровно один верб живому движку, маркер снят,
+// статус ok (успешный up любым путём).
+func TestBootAutoup_EngineDown_LadderRaisesWhenAlive(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool { calls++; return calls > 2 }
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if got := upVerbs(fake); got != 1 {
+		t.Fatalf("вербов %d, want 1 (верб только живому движку, bounded)", got)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "up" {
+		t.Fatalf("intent=up обязан быть записан ДО верба в окне дожития: %q (%v)", b, err)
+	}
+	if st := d.autoupStatusField(); !strings.Contains(st, "ok") {
+		t.Fatalf("успешный подъём в окне дожития обязан дать статус ok: %q", st)
+	}
+	if _, err := os.Stat(d.autoupMarkerFile()); !os.IsNotExist(err) {
+		t.Fatalf("маркер autoup-failed обязан быть снят после подъёма: %v", err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "движок ожил") {
+		t.Fatalf("нет констатации подъёма в окне дожития: %v", lines)
+	}
+}
+
+// P1-1: off-клик владельца в окне дожития уважается мгновенно — вербов нет,
+// маркер снят, история autoup погашена (autoupOperatorOff). Детерминизм:
+// off-клик материализуется в первый шаг лестницы (waitPort-сеам пишет
+// intent=down ровно перед ожившим движком).
+func TestBootAutoup_EngineDown_LadderOffClickStops(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool {
+		calls++
+		if calls == 1 {
+			return false // окно бута: движок мёртв — путь к лестнице дожития
+		}
+		// off-клик владельца пришёл в окне дожития (до ожившего движка)
+		if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+			t.Errorf("intent записать не удалось: %v", err)
+		}
+		return true // движок ожил
+	}
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if upVerbs(fake) != 0 {
+		t.Fatal("off-клик в окне дожития — вербы недопустимы")
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "off-клик владельца уважён") {
+		t.Fatalf("нет громкой строки уважения off-клика в окне дожития: %v", lines)
+	}
+}
+
+// P1-1: лестница дожития исчерпана (движок так и не ожил) — тишина: ни
+// вербов, ни переворота intent (протокол v1.19.0 п.6), статус остаётся
+// failed(engine-down-60s), remedy kgate toggle on в финальной строке.
+func TestBootAutoup_EngineDown_LadderExhausted_TerminalSilence(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return false }
+	var lines []string
+	d.bootAutoup(func(s string) { lines = append(lines, s) })
+	if got := upVerbs(fake); got != 0 {
+		t.Fatalf("вербов %d, want 0 (движок ни разу не ожил — вербы недопустимы)", got)
+	}
+	if b, err := os.ReadFile(d.intentPath); err == nil && strings.TrimSpace(string(b)) == "up" {
+		t.Fatalf("intent не должен быть перевёрнут лестницей дожития: %q", b)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"лестница дожития исчерпана", "failed(engine-down-60s)", "kgate toggle on"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+	if _, err := os.Stat(d.autoupMarkerFile()); err != nil {
+		t.Fatalf("маркер autoup-failed обязан остаться после исчерпания лестницы: %v", err)
+	}
+}
+
 // Рестарт-цикл: отказ ndm-core в окне бута — транзиент. Bounded-ретрай ровно
 // bootAutoupAttempts вербов (шторм недопустим), финальная строка с remedy.
 // П.6 (v1.19.0) поверх цикла — маркер autoup-failed + лестница ровно

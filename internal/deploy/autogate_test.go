@@ -355,3 +355,47 @@ func TestStackRunnable_TransportFailIsFailClosed(t *testing.T) {
 		t.Fatal("сбой транспорта = fail-closed (гейт не скипается молча)")
 	}
 }
+
+// P1-1 (k8-план v1.19.4, приёмка код-уровня «рестарт с подавленным autoup →
+// туннель ≤60с или FAIL»): симуляция деплой-рестарта (стадия services) на
+// стеке, где autoup демона подавлен — waitUp никогда не зелёный (демон
+// туннель не поднимает: boot_autoup=false или движок не дожил до верба).
+// Гейт ОБЯЗАН довести рестарт до подтверждённого туннеля РОВНО ОДНИМ
+// автотогглом (kgate toggle on-дисциплина: intent=up ДО верба Proxy0 up).
+// Поле 25.12 ×2 (13:00/14:12): рестарт с не-поднявшимся autoup требовал
+// ручного toggle on — контракт: либо гейт, либо ГРОМКИЙ FAIL, никогда не
+// тихий rc=0 при мёртвом туннеле.
+func TestPostDeployGate_RestartAutoupSuppressed_ToggleRaises(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: down", "state: up")))
+	err := r.PostDeployGate(seamUp, seamDown /*autoup подавлен*/, seamUp /*egress ожил после автотоггла*/)
+	if err != nil {
+		t.Fatalf("рестарт с подавленным autoup обязан закончиться подтверждённым туннелем (один автотоггл): %v", err)
+	}
+	if toggleCount(r) != 1 {
+		t.Fatalf("автотогглов %d, want ровно 1 (шторм toggles недопустим)", toggleCount(r))
+	}
+	// toggleHandler-дисциплина в скрипте автотоггла: intent=up ДО верба.
+	joined := strings.Join(r.ssh.(*fakeTransport).scripts, "\n")
+	intentIdx := strings.Index(joined, "echo up > /opt/etc/kgate/intent")
+	verbIdx := strings.Index(joined, "interface Proxy0 up")
+	if intentIdx < 0 || verbIdx < 0 || intentIdx > verbIdx {
+		t.Fatalf("автотоггл обязан писать intent=up ДО верба: intent@%d verb@%d", intentIdx, verbIdx)
+	}
+}
+
+func TestPostDeployGate_RestartAutoupSuppressed_ToggleDead_LoudFail(t *testing.T) {
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: down", "state: down")))
+	err := r.PostDeployGate(seamUp, seamDown /*autoup подавлен*/, seamDown /*egress мёртв*/)
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("не подтверждённый автотогглом рестарт = ГРОМКИЙ DeployGateFailure: %v", err)
+	}
+	if !strings.Contains(err.Error(), "kgate toggle on") {
+		t.Fatalf("FAIL обязан нести remedy (kgate toggle on): %v", err)
+	}
+	if toggleCount(r) != 1 {
+		t.Fatalf("автотогглов %d, want ровно 1 — ретраев нет даже в FAIL", toggleCount(r))
+	}
+}
