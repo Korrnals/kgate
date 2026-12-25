@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"kgate/internal/model"
+	"kgate/internal/osc"
 )
 
 // wedgeOut — ERR-поверхность клина: ровно то, что ndmc-вызов возвращает при
@@ -378,6 +379,61 @@ func TestNDMBreaker_ConcurrentBudgetSmoke(t *testing.T) {
 	}
 }
 
+// TestBreakerSentinelLiterals_MatchedByAxisSentinel — кросс-пин C-3: литералы
+// sentinel'ов ndm_budget.go (gate()) и матчер osc.AxisSentinel (Contains)
+// связаны НЕЯВНО — ни один тест прежде связку не пинил. Переформулировка
+// любой стороны (текст sentinel'а ИЛИ словарь матчера) = ложный откат
+// каскада PV×БЮДЖЕТ: sentinel-ось классифицировалась бы регрессией/красной
+// вместо «недоказуема». Пин: РЕАЛЬНЫЕ sentinel'ы gate() (через d.ndm, не
+// копии строк) матчатся словарём osc; timeout/verb-поверхности — НЕ
+// матчатся (классы не смешиваются).
+func TestBreakerSentinelLiterals_MatchedByAxisSentinel(t *testing.T) {
+	d := New(&model.Config{})
+	spawns := 0
+	d.ndmcFn = func(string) string { spawns++; return "ok" }
+
+	// budget-sentinel: сверх лимита тика (gate(), ndm_budget.go)
+	d.ndmBr.left = 0
+	budget := d.ndm("show clock")
+	if !strings.HasPrefix(budget, budgetPrefix) {
+		t.Fatalf("ожидаюсь budget-sentinel gate(), got %q", budget)
+	}
+	if !strings.Contains(budget, "budget исчерпан") {
+		t.Fatalf("литерал «budget исчерпан» пропал из sentinel'а — osc.AxisSentinel его не увидит: %q", budget)
+	}
+
+	// breaker-sentinel: открытое окно backoff (gate(), ndm_budget.go)
+	d.ndmBr.left = ndmBudgetPerTick
+	d.ndmBr.openUntil = time.Now().Add(time.Hour)
+	open := d.ndm("show clock")
+	if !strings.HasPrefix(open, breakerOpenPrefix) {
+		t.Fatalf("ожидаюсь breaker-sentinel gate(), got %q", open)
+	}
+	if !strings.Contains(open, "circuit-breaker открыт") {
+		t.Fatalf("литерал «circuit-breaker открыт» пропал из sentinel'а — osc.AxisSentinel его не увидит: %q", open)
+	}
+	if spawns != 0 {
+		t.Fatalf("sentinel'ы обязаны выходить из gate() до спавна, спавнов = %d", spawns)
+	}
+
+	// связка: словарь матчера деплоя/toggle узнаёт ОБА реальных sentinel'а
+	for name, s := range map[string]string{"budget": budget, "breaker-open": open} {
+		if !osc.AxisSentinel(s) {
+			t.Fatalf("osc.AxisSentinel не узнал %s-sentinel %q — переформулировка = ложный откат (C-3)", name, s)
+		}
+	}
+	// негатив: другие классы поверхностей НЕ sentinel (недоказуемо ≠ сломано)
+	for name, s := range map[string]string{
+		"pty-таймаут (core)": wedgeOut,
+		"отказ верба":        "[C] ndm: Cli::Main: system failed [0x7405602]",
+		"ресурсный отказ":    "ERR(fork/exec /bin/ndmc: too many open files): ",
+	} {
+		if osc.AxisSentinel(s) {
+			t.Fatalf("osc.AxisSentinel съел %s-поверхность %q — классы смешаны", name, s)
+		}
+	}
+}
+
 // --- sh(): таймаут + детерминированная зачистка дерева ---
 
 func TestSh_Timeout_KillsTreeAndReaps(t *testing.T) {
@@ -434,6 +490,14 @@ func TestSh_NormalPathUnaffected(t *testing.T) {
 // добить группу, репать и снять запись журнала (волна-13). Поверхность
 // ERR(sh timeout) в обоих исходах гонки; обычный путь прикрыт
 // TestSh_NormalPathUnaffected.
+//
+// Детерминизм (К7-C5): прежде тест ждал исходы реальными sleep-опросами
+// (10мс × до 3s на pidfile и на журнал) — под load воркер мог не уложиться
+// в дедлайны опроса (flake), а «pidfile не появился за 3s» и не доказывал
+// смерть: sh мог проснуться ПОСЛЕ выхода теста. Теперь тест ждёт ШОВ
+// shWorkerSettled — воркер сигналит завершение ветви (Kill → Wait → репа →
+// журнал → поверхность) — и только потом делает мгновенные проверки: шов
+// сильнее опроса (после него репа и снятие журнала УЖЕ случились).
 func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 	old := shTimeout
 	shTimeout = time.Nanosecond // дедлайн в прошлом: Start за него не успевает
@@ -450,6 +514,14 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 		shLedgerMu.Unlock()
 	})
 
+	// шов завершения воркера (once: шов общий на процесс — параллельные
+	// sh()-вызовы чужих тестов не должны пере-закрыть канал)
+	settled := make(chan struct{})
+	var once sync.Once
+	oldHook := shWorkerSettled
+	shWorkerSettled = func() { once.Do(func() { close(settled) }) }
+	t.Cleanup(func() { shWorkerSettled = oldHook })
+
 	pidFile := filepath.Join(dir, "sh.pid")
 	script := fmt.Sprintf("echo $$ > %s; sleep 60", shQuote(pidFile))
 	out := sh(script)
@@ -457,38 +529,27 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 		t.Fatalf("out = %q, want ERR(sh timeout…)-поверхность", out)
 	}
 
-	// Дерево мертво в любом исходе гонки: успел echo до группового SIGKILL —
-	// pid исчез из /proc; обогнал kill — дерево умерло до тела скрипта (живой
-	// «sleep 60» записал бы pidfile гарантированно за 3s — его отсутствие
-	// тоже доказательство смерти).
-	deadline := time.Now().Add(3 * time.Second)
-	var pid int
-	for {
-		b, err := os.ReadFile(pidFile)
-		if err == nil {
-			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			break
-		}
-		if time.Now().After(deadline) {
-			break // kill обогнал echo: дерево умерло до первой строки скрипта
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if pid != 0 {
-		awaitProcGone(t, pid, "spawn-pending таймаут-вызов")
+	// воркер завершил ветвь: добил группу, отрепал (Wait), снял журнал
+	select {
+	case <-settled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("воркер sh() не завершился за 5s — самопроверка дедлайна spawn-pending не сработала")
 	}
 
-	// запись журнала снята воркером (самопроверка дедлайна), не висит вечно
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(shLedgerPath); os.IsNotExist(err) {
-			break
+	// запись журнала снята воркером (самопроверка дедлайна), мгновенно:
+	// после шва опрос не нужен — shLedgerRemove в ветви воркера ДО шва
+	if _, err := os.Stat(shLedgerPath); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(shLedgerPath)
+		t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
+	}
+
+	// дерево мертво в любом исходе гонки: echo успел до группового SIGKILL —
+	// pid есть в pidfile и исчез из /proc (репа воркера ДО шва); kill обогнал
+	// echo — pidfile не появился и уже не появится (sh мёртв, Wait вернулся).
+	if b, err := os.ReadFile(pidFile); err == nil {
+		if pid, _ := strconv.Atoi(strings.TrimSpace(string(b))); pid != 0 {
+			awaitProcGone(t, pid, "spawn-pending таймаут-вызов")
 		}
-		if time.Now().After(deadline) {
-			b, _ := os.ReadFile(shLedgerPath)
-			t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 

@@ -283,11 +283,6 @@ type Daemon struct {
 	// штамп deploy-CLI не затирается).
 	circleMu    sync.Mutex
 	circleStamp string
-	// sbDestIP — capability-кэш зонда sbcaps.go (P1 24.12). K6: путь рендера
-	// гварда от зонда отвязан (guard рендерится ip_cidr; dest_ip не
-	// существует upstream) — зонд жив КАК ИНФРАСТРУКТУРА, потребителей нет.
-	// atomic.Value(bool), пишется один раз при первом зонде.
-	sbDestIP atomic.Value // bool
 	// tunGenSeen — успешная генерация конфига tunTick уже была (К5-hardening
 	// п.1, поле 24.12: doh-декларация не доезжала до живого конфига). На
 	// ПЕРВОЙ генерации жизни процесса dns-only-дефер запрещён (см. tunTick):
@@ -468,6 +463,14 @@ func (d *Daemon) warnPlaceholders(logger func(string)) {
 // детерминированно.
 var shTimeout = 35 * time.Second
 
+// shWorkerSettled — тестовый шов завершения воркера sh() (паттерн
+// PVSleep/oscSettleSleep, К7-C5): воркер дёргает его ПОСЛЕ завершения своей
+// ветви (репа дерева + журнал + поверхность в done). Прод — nil (ноль
+// стоимости). Тесты spawn-pending гонки (ndm_budget_test) ждут шов вместо
+// реальных sleep-опросов /proc+журнала: детерминизм вместо гонки
+// планировщика с 3s-дедлайнами.
+var shWorkerSettled func()
+
 // shWrapSuffix — хвост обёртки тела скрипта. Обязателен: sh (dash) EXEC-
 // оптимизирует последнюю простую команду — одно-командный скрипт («ps w»)
 // замещает sh тем же pid, cmdline перестаёт быть «/bin/sh -c …», и
@@ -519,6 +522,11 @@ func sh(script string) string {
 	}
 	done := make(chan string, 1)
 	go func() {
+		// снимок шва на входе горутины: тест ставит его ДО sh() — гонки с
+		// restore в cleanup нет (happens-before через go-стейтмент)
+		if settled := shWorkerSettled; settled != nil {
+			defer settled()
+		}
 		if err := cmd.Start(); err != nil {
 			done <- fmt.Sprintf("ERR(%v): ", err)
 			return

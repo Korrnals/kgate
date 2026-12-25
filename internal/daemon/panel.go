@@ -17,6 +17,8 @@ package daemon
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -40,8 +42,14 @@ const (
 	exitIPCache = 60 * time.Second // exit-IP опрашивается не чаще
 )
 
+// panelSession — сессия панели. pwFP — отпечаток креденшела НА МОМЕНТ
+// ВЫДАЧИ (К7-C6в): ротация пароля (смена panel.password) инвалидирует все
+// сессии, выданные под прежним креденшелом — sessionOK сверяет отпечаток
+// с ТЕКУЩИМ паролем при каждом запросе. Хранится отпечаток (sha256), не
+// сам пароль — утечка дампа сессий не раскрывает креденшел.
 type panelSession struct {
 	expires time.Time
+	pwFP    string
 }
 
 type panelServer struct {
@@ -142,10 +150,27 @@ func (p *panelServer) newToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// passwordFP — отпечаток ТЕКУЩЕГО креденшела (под p.mu: ротация пароля
+// мутирует p.password под тем же мьютексом).
+func (p *panelServer) passwordFP() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sum := sha256.Sum256([]byte(p.password))
+	return hex.EncodeToString(sum[:])
+}
+
+// passwordOK — сравнение пароля (К7-C6б, CWE-208): constant-time — наивный
+// `pw != p.password` рано выходит на первом расхождении байтов и на длине,
+// отдавая тайминговый оракул подбора креденшела панели.
+func passwordOK(provided, real string) bool {
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(real)) == 1
+}
+
 func (p *panelServer) sessionOK(token string) bool {
 	if token == "" {
 		return false
 	}
+	fp := p.passwordFP() // сверка с ТЕКУЩИМ креденшелом: ротация инвалидирует сессии
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s, ok := p.sessions[token]
@@ -153,7 +178,7 @@ func (p *panelServer) sessionOK(token string) bool {
 		delete(p.sessions, token)
 		return false
 	}
-	return true
+	return s.pwFP == fp
 }
 
 func (p *panelServer) currentToken(r *http.Request) string {
@@ -231,7 +256,10 @@ func (p *panelServer) loginHandler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		pw = r.PostFormValue("password")
 	}
-	if pw != p.password {
+	p.mu.Lock()
+	okPW := passwordOK(pw, p.password)
+	p.mu.Unlock()
+	if !okPW {
 		p.recordFail(ip)
 		http.Error(w, "неверный пароль", http.StatusUnauthorized)
 		return
@@ -241,12 +269,16 @@ func (p *panelServer) loginHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "token: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	fp := p.passwordFP() // под p.mu — до лока сессий (мьютекс нереентерабелен)
 	p.mu.Lock()
-	p.sessions[token] = panelSession{expires: time.Now().Add(sessionTTL)}
+	p.sessions[token] = panelSession{expires: time.Now().Add(sessionTTL), pwFP: fp}
 	p.mu.Unlock()
+	// Secure-флаг (К7-C6а): панель живёт ТОЛЬКО на TLS-листенере (ServeTLS,
+	// MinVersion TLS12) — флаг бесплатен: cookie не уходит по открытому
+	// каналу даже при ошибочной абсолютной ссылке/прокси-переписывании.
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: token, Path: "/kgate",
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: true,
 		MaxAge: int(sessionTTL.Seconds()),
 	})
 	http.Redirect(w, r, "/kgate/", http.StatusSeeOther)
@@ -258,7 +290,7 @@ func (p *panelServer) logoutHandler(w http.ResponseWriter, r *http.Request) {
 	delete(p.sessions, token)
 	p.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/kgate", MaxAge: -1,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: true})
 	fmt.Fprint(w, "ok")
 }
 
