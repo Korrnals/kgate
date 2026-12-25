@@ -81,8 +81,10 @@ subscribe-apply — уже OSC-полен (healthgate); фаза-2 переуп�
 | Параллельные мутации | окно = расширение deploy.epoch; вторая мутация при открытом окне = отказ; краш CLI закрывается тиком демона |
 
 ## 5. Фазировка
-**Фаза 1** (закрывает все 5 живых отказов 24.12): toggle полный круг; deploy CA-preflight + промежуточная сверка + расширение PV dns-осями; policy set (sync-откат); общий конверт + health-snapshot API. Инцидент «невидимый apply-отказ» закрыт F1 (57283b8), OSC добавляет PV «route_guard не в apply=*».
-**Фаза 2**: ru*; update (.prev + верифицирующий рестарт-вердикт); certs pre-flight + --offline; destroy снапшот + abort-on-first-red; переупаковка subscribe-гейта (§8.6: после стабилизации фазы-1); all-vpn/all-direct per-target.
+**Фаза 1 — выполнено, поехало в test.2**: toggle-круг (полный круг защиты); deploy CA-preflight / промежуточная сверка / PV; policy set с sync-откатом; общий конверт громкого отчёта + health-snapshot API; пакет `internal/osc`; certs pre-flight + `--offline` (9e28b13); dest-drift чистка (К4); WARN панельного drift + `kgate policy drift` (Area 6); guard ip_cidr (К6 — вышел за пределы исходной спеки, отмечено).
+**Фаза 2 — истинный остаток**: ru*; update (.prev); destroy (снапшот + abort); subscribe-переупаковка; all-vpn/all-direct per-target откат; авто-adopt Variant А + маркер происхождения (архком 25.12).
+
+Сверено с фактом доставки 25.12, архком.
 
 ## 6. Тест-стратегия
 Сеамы (паттерны shRunFn/sbVersionFn, verbFn/showFn dnshealth, probe-замыкания healthgate, nowFn ndm_budget, fake-транспорт deploy) → хаос = последовательность ответов сеамов. Таблица сценариев: toggle dns-red → ROLLED BACK ровно одним обратным вербом; ndm ERR mid-way → откат сделанного; deploy снос биндинга между стадиями → auto-RESTORE; битый baseline → ROLLBACK FAILED; .bak нет → NO-BACKUP keep; policy set перечитка разошлась → обратный верб; ru check-rejected → re-Apply; certs пустой каталог+роутерный ca → отказ; update версия не подтвердилась → .prev; breaker на всех вызовах → pre-flight отказ всех, кроме reboot. Инварианты конверта: не-зелёный = rc≠0 + блок; зелёный = ровно один «✓ PV»; pre-flight отказ = ноль мутаций. Санитарные: PV без ложных красных в бут-окне (урок 7219a991), change-only флеш-ассерты. Golden: health-snapshot JSON-схема, CLI-рендер конверта. Soak: полевая матрица (toggle×N, deploy --only ndm на живом Proxy0, policy set) — критерий: ноль ручных вмешательств в сценариях, которые раньше роняли LAN.
