@@ -188,7 +188,7 @@ func TestStatus_MemoryLimitField(t *testing.T) {
 	// + udp-поля ноги obs-cli-v119x внутри relay_stats + route_guard ноги
 	// route-loop v1.19.x + osc (вердикт последнего OSC-круга toggle, фаза-1
 	// К2, TL §8.1); правило «новые поля только в конец» сохранено байтово.
-	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"ok","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":"","osc_taken_at":"","stack_since":""}`+"\n") {
+	if !strings.HasSuffix(statusJSON(t, d), `,"memory_limit":"256MiB","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"ok","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":"","osc_taken_at":"","stack_since":"","osc_budget":"13m0s"}`+"\n") {
 		t.Fatal("хвост Status-JSON: memory_limit → dns_state → conntrack → heap_mb/mem → relay_stats(+udp) → route_guard (новые поля — только в конец)")
 	}
 }

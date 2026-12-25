@@ -2208,6 +2208,13 @@ type Status struct {
 	// не замерялся (до первой пробы Proxy0). ТОЛЬКО в конце структуры
 	// (совместимость, как OscTakenAt выше).
 	StackSince string `json:"stack_since"`
+	// OscBudget — честный бюджет OSC-круга toggle до вердикта (К7-A лег
+	// A-2в, полевой rc=143: протокол убивал клиента на 120s при круге
+	// 120-130s): сумма двух PV × осей × PVWindow + запас на вербы отката;
+	// клиент/протокол ждут budget+запас и при истечении ведут в поле osc
+	// (вердикт доедет по завершении круга). ТОЛЬКО в конце структуры
+	// (совместимость, как StackSince выше).
+	OscBudget string `json:"osc_budget"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2330,6 +2337,7 @@ func (d *Daemon) status() Status {
 	}
 	st.Osc, st.OscTakenAt = d.lastOscStatus()
 	st.StackSince = d.stackModeSince()
+	st.OscBudget = toggleOSCBudget().String()
 	return st
 }
 
@@ -3191,6 +3199,9 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			"proxy0":     proxyField,
 			"osc":        env.Verdict.String(),
 			"osc_report": env.Render(),
+			// К7-A (лег A-2в): честный бюджет круга — клиент ждёт budget+запас,
+			// полевой протокол больше не убивает toggle на 120s (rc=143) вслепую
+			"osc_budget": toggleOSCBudget().String(),
 		})
 	})
 }

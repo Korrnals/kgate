@@ -9,6 +9,7 @@ package osc
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Verdict — исход операции с точки зрения OSC.
@@ -85,6 +86,12 @@ type Envelope struct {
 	// Обязателен и конкретен для ROLLBACK FAILED (§1.3; пустой = громкий
 	// маркер нарушения контракта в рендере).
 	Manual []string
+	// Budget — ожидаемая длительность круга до вердикта (К7-A, лег A-2в:
+	// полевой rc=143 — полевой протокол убивал клиента на 120s при круге
+	// 120-130s). Честная сумма окон исполнителя (settling + PV×оси + окна
+	// бута/отката); 0 = не указана — строка в рендер не идёт, прежние
+	// вызывающие формат не меняют.
+	Budget time.Duration
 }
 
 // GreenEnvelope — зелёный конверт из результата PV: одна строка «✓ PV» со
@@ -147,7 +154,12 @@ func (e Envelope) ExitCode() int {
 // громкий маркер нарушения контракта (не молчаливый пропуск).
 func (e Envelope) Render() string {
 	if e.Verdict == VerdictGreen {
-		return fmt.Sprintf("✓ PV: %s — не сломано (OSC-2)", e.Reason)
+		out := fmt.Sprintf("✓ PV: %s — не сломано (OSC-2)", e.Reason)
+		if e.Budget > 0 {
+			out += "\nожидаемая длительность: до ~" + e.Budget.Round(time.Second).String() +
+				" — при обрыве клиента вердикт будет в kgate status поле osc"
+		}
+		return out
 	}
 
 	head := "=== OSC: ROLLED BACK ==="
@@ -163,6 +175,10 @@ func (e Envelope) Render() string {
 	var b strings.Builder
 	b.WriteString(head + "\n")
 	b.WriteString("причина: " + nonEmpty(e.Reason, "(причина не записана — контракт OSC-4 нарушен)") + "\n")
+	if e.Budget > 0 {
+		b.WriteString("ожидаемая длительность: до ~" + e.Budget.Round(time.Second).String() +
+			" — при обрыве клиента вердикт будет в kgate status поле osc\n")
+	}
 
 	b.WriteString("что сделано:\n")
 	if len(e.Steps) == 0 {

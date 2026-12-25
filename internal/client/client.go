@@ -371,20 +371,59 @@ func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 }
 
 // ToggleOscWait — окно ожидания OSC-круга toggle (фаза-1 К2, TL §8.1):
-// PV до 60s + возможный откат с повторным PV + вербы ≈ бюджет демона
-// ToggleOSCBudget с запасом. var — сеам тестов.
+// PV до 60s + возможный откат с повторным PV + вербы ≈ бюджет демона с
+// запасом. FALLBACK для старого демона без честного бюджета (osc_budget):
+// новый путь ждёт budget+запас (toggleBudget + ToggleOscMargin, К7-A).
+// var — сеам тестов.
 var ToggleOscWait = 4 * time.Minute
 
+// ToggleOscMargin — запас поверх честного бюджета круга (К7-A, лег A-2в:
+// полевой rc=143 — протокол убивал клиента на 120s при круге 120-130s;
+// budget+запас снимает «тихую смерть»: при истечении клиент печатает, где
+// будет вердикт, вместо молчаливого обрыва). var — сеам тестов.
+var ToggleOscMargin = 90 * time.Second
+
+// toggleBudget — честный бюджет круга демона (поле osc_budget статуса,
+// К7-A); (0, false) = старый демон без поля / транспорт-отказ — вызывающий
+// ждёт ToggleOscWait как прежде.
+func toggleBudget(c *model.Config) (time.Duration, bool) {
+	b, code, err := apiRaw(c, "GET", "/api/v1/status", nil, 0)
+	if err != nil || code >= 400 {
+		return 0, false
+	}
+	return parseOscBudget(b)
+}
+
+// parseOscBudget — разбор поля osc_budget из тела статуса (чистая функция —
+// тест-поверхность): (0, false) = поле нет/битое/неположительное — старый
+// демон или чужой ответ, вызывающий ждёт ToggleOscWait как прежде.
+func parseOscBudget(b []byte) (time.Duration, bool) {
+	var st struct {
+		OscBudget string `json:"osc_budget"`
+	}
+	if json.Unmarshal(b, &st) != nil || st.OscBudget == "" {
+		return 0, false
+	}
+	d, err := time.ParseDuration(st.OscBudget)
+	if err != nil || d <= 0 {
+		return 0, false
+	}
+	return d, true
+}
+
 // toggleReply — ответ /api/v1/toggle с OSC-полями (фаза-1 К2): osc — вердикт
-// («green» | «rolled_back» | «rollback_failed» | «kept»; словарь
-// osc.Verdict, К5-hardening п.5), osc_report — рендер конверта §1.3
-// (печатается в stdout как есть; rc = ExitCode конверта). Демон старой
-// версии полей не несёт — оба optional.
+// («green» | «rolled_back» | «rollback_failed» | «kept» |
+// «rolled_back_degraded»; словарь osc.Verdict, К5-hardening п.5 + К7-A),
+// osc_report — рендер конверта §1.3 (печатается в stdout как есть;
+// rc = ExitCode конверта), osc_budget — честный бюджет круга (К7-A:
+// дублирует статус — конверт несёт ожидаемую длительность). Демон старой
+// версии полей не несёт — все optional.
 type toggleReply struct {
 	Ndmc      string `json:"ndmc"`
 	Proxy0    string `json:"proxy0"`
 	Osc       string `json:"osc"`
 	OscReport string `json:"osc_report"`
+	OscBudget string `json:"osc_budget"`
 }
 
 // toggleWaitMessage — совет оператору при исчерпании окна круга toggle
@@ -406,17 +445,25 @@ func toggleWaitMessage(err error) string {
 // человеческий совет toggleWaitMessage (К5-hardening п.12: отказ транспорта
 // и таймаут окна круга — разные советы).
 func Toggle(c *model.Config, state string) int {
+	fmt.Println("=== toggle", state, "===")
+	// Честный бюджет круга (К7-A, лег A-2в): демон объявляет osc_budget —
+	// клиент ждёт budget+запас; полевой протокол, читающий stdout, видит
+	// длительность ЗАРАНЕЕ (полевой rc=143: тихая смерть на 120s без вердикта).
+	wait := ToggleOscWait
+	if budget, ok := toggleBudget(c); ok {
+		wait = budget + ToggleOscMargin
+		fmt.Printf("osc: бюджет круга до ~%s (+запас %s) — жду вердикт; при обрыве вердикт будет в kgate status поле osc\n",
+			budget.Round(time.Second), ToggleOscMargin)
+	}
 	b, code, err := apiRaw(c, "POST", "/api/v1/toggle",
-		strings.NewReader(`{"state":"`+state+`"}`), ToggleOscWait)
+		strings.NewReader(`{"state":"`+state+`"}`), wait)
 	if err != nil {
 		// окно круга исчерпано (или демон недоступен): круг мог продолжаться —
 		// вердикт смотрят в статусе, rc≠0 (непроверенный исход ≠ успех, OSC-4)
-		fmt.Println("=== toggle", state, "===")
 		fmt.Println(toggleWaitMessage(err))
 		return 1
 	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
-	fmt.Println("=== toggle", state, "===")
 	var rep toggleReply
 	if json.Unmarshal(b, &rep) != nil || (rep.Osc == "" && rep.OscReport == "") {
 		// демон без OSC-полей (старая версия) — прежний вывод байт-в-байт

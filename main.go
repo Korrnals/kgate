@@ -795,6 +795,11 @@ Read-only диагностика: показывает, что реально в
 			// (г) dns отвечает — эпизоды rollback-без-демона 24.12 и
 			// fallback-вступления 25.12: ROLLED BACK при деградировавшем поле.
 			r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackHealth(c) })
+			// честный бюджет деплоя до вердикта (К7-A, лег A-2в): полевой
+			// протокол видит длительность ЗАРАНЕЕ (класс rc=143 — обрыв на 120s
+			// без вердикта); при обрыве вердикт доедет в kgate status поле osc
+			fmt.Printf("→ osc: бюджет деплоя до вердикта до ~%s (бут ≤45s + подъём ≤90s + оси PV с settling 90s + egress-окно + откат с ретрай-стартами ×2) — заложи таймаут с запасом\n",
+				deploy.OscDeployGateBudget().Round(time.Second))
 			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
 			// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
 			// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается

@@ -117,7 +117,7 @@ func TestStatusStackSinceField(t *testing.T) {
 	if got := d.stackModeSince(); got != "2026-12-25T09:44:00Z" {
 		t.Fatalf("stackModeSince: %q", got)
 	}
-	b, err := json.Marshal(Status{Stack: "fallback", StackSince: "2026-12-25T09:44:00Z"})
+	b, err := json.Marshal(Status{Stack: "fallback", StackSince: "2026-12-25T09:44:00Z", OscBudget: "13m0s"})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -125,10 +125,23 @@ func TestStatusStackSinceField(t *testing.T) {
 	if !strings.Contains(s, `"stack":"fallback"`) || !strings.Contains(s, `"stack_since":"2026-12-25T09:44:00Z"`) {
 		t.Fatalf("JSON статуса обязан нести stack + stack_since: %s", s)
 	}
-	if !strings.HasSuffix(s, `"stack_since":"2026-12-25T09:44:00Z"}`) {
-		t.Fatalf("новое поле — ТОЛЬКО в конце структуры (совместимость клиентов): %s", s)
+	if !strings.HasSuffix(s, `"stack_since":"2026-12-25T09:44:00Z","osc_budget":"13m0s"}`) {
+		t.Fatalf("новые поля — ТОЛЬКО в конце структуры (совместимость клиентов): %s", s)
 	}
 	if !strings.Contains(s, `"osc_taken_at"`) {
 		t.Fatalf("порядок полей: osc_taken_at обязан предшествовать stack_since: %s", s)
+	}
+}
+
+// Честный бюджет круга toggle (К7-A, лег A-2в): детерминированная сумма
+// двух PV × осей × прод-окно + запас — 780s; поле osc_budget статуса несёт
+// ровно её (пин байт-совместимости уже держит значение).
+func TestToggleOSCBudget_HonestSum(t *testing.T) {
+	want := time.Duration(2*len(toggleOSCAxes))*oscPVWindowProd + 60*time.Second
+	if got := toggleOSCBudget(); got != want {
+		t.Fatalf("toggleOSCBudget = %v, want %v", got, want)
+	}
+	if want != 13*time.Minute {
+		t.Fatalf("честная сумма (2 PV × 6 осей × 60s + запас 60s) = 13m0s, получила %v", want)
 	}
 }
