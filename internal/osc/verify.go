@@ -28,12 +28,76 @@ var axisNames = []string{AxisDNSIn, AxisNdnProxy, AxisBindings, AxisEgress, Axis
 
 // AxisResult — исход проверки одной оси: имя, вердикт, причина, число
 // попыток (boot-tolerant окно: Attempts>1 — признак тёплого ожидания,
-// урок гонки 23.12, board 7219a991).
+// урок гонки 23.12, board 7219a991). Reason — классифицированная
+// reason-chain красной оси (OSC-2, К7-C1: поле 24.12 ×3 оси ×3 деплоя
+// теряло подлинную причину под load — мониторинг обязан различать КЛАСС
+// сбоя, даже когда поверхность пробы потеряла текст; зелёная ось — пусто).
 type AxisResult struct {
 	Name     string `json:"name"`
 	OK       bool   `json:"ok"`
 	Detail   string `json:"detail"`
+	Reason   string `json:"reason,omitempty"`
 	Attempts int    `json:"attempts"`
+}
+
+// ReasonClass — класс причины красной оси (reason-chain OSC-2). Три класса,
+// причины не теряются: класс различим даже по пустой поверхности.
+type ReasonClass string
+
+const (
+	// ReasonTimeoutTransport — проба не доехала до оси: ndmc/sh-таймаут,
+	// транспорт умер, ответ не получен. Поле 24.12 (деплой №1.5): пустая
+	// причина красной оси = ndmc-таймаут под load 14–21 — этот класс и есть
+	// честная классификация потерянного текста.
+	ReasonTimeoutTransport ReasonClass = "timeout-transport"
+	// ReasonNDMCOverload — вызов НЕ выполнялся: ndm budget/breaker зарезал
+	// пробу (sentinel ndm_budget.go; каскад PV×БЮДЖЕТ). Ось «недоказуема»,
+	// не «сломано» — голоса регрессии не даёт.
+	ReasonNDMCOverload ReasonClass = "ndmc-overload"
+	// ReasonAxisReal — ось дала живое наблюдение (текст пробы дошёл):
+	// причина подлинная, сохраняется байт-в-байт.
+	ReasonAxisReal ReasonClass = "axis-real"
+)
+
+// ClassifyReason — класс причины по поверхности пробы. Порядок важен:
+// sentinel (вызов не выполнялся) различается ДО транспортных маркеров —
+// sentinel-текст сам содержит «недоступен», но это другой класс.
+// Неразбираемая/пустая поверхность = timeout-transport (полевой факт 24.12:
+// терянная причина — это ndmc-таймаут под load, не тишина оси).
+func ClassifyReason(detail string) ReasonClass {
+	if AxisSentinel(detail) || strings.Contains(strings.ToLower(detail), "sentinel:") {
+		return ReasonNDMCOverload
+	}
+	d := strings.ToLower(strings.TrimSpace(detail))
+	if d == "" {
+		return ReasonTimeoutTransport
+	}
+	for _, m := range []string{
+		"не завершился за", "sh timeout", "таймаут", "timeout",
+		"connection refused", "недоступен", "не ответил", "транспорт", "pty",
+	} {
+		if strings.Contains(d, m) {
+			return ReasonTimeoutTransport
+		}
+	}
+	return ReasonAxisReal
+}
+
+// ReasonChain — классифицированная reason-chain красной оси (в конверте,
+// поле Reason): «класс: причина». Причины не теряются ни на одной из трёх
+// поверхностей: пустая деталь классифицируется по полевому факту и несёт
+// маркер OSC-2; sentinel несёт свой текст (вызов не выполнялся); живое
+// наблюдение сохраняется байт-в-байт. Машина различает класс префиксом,
+// человек читает причину. Зелёной оси chain не навязывается ("").
+func ReasonChain(detail string) string {
+	switch ClassifyReason(detail) {
+	case ReasonNDMCOverload:
+		return "ndmc-overload (вызов не выполнялся — ndm budget/breaker): " + strings.TrimSpace(detail)
+	case ReasonTimeoutTransport:
+		return "timeout-transport: " + EnsureDetail(false, detail)
+	default:
+		return "axis-real: " + strings.TrimSpace(detail)
+	}
 }
 
 // VerifyResult — результат PV по всем ЗАЯВЛЕННЫМ осям. Green = ВСЕ оси
@@ -158,7 +222,12 @@ func runAxis(name string, probe func() Axis, clock func() time.Time) AxisResult 
 			return AxisResult{Name: name, OK: true, Detail: ax.Detail, Attempts: attempt}
 		}
 		if attempt >= pvMaxAttempts || !clock().Before(deadline) {
-			return AxisResult{Name: name, OK: false, Detail: EnsureDetail(false, ax.Detail), Attempts: attempt}
+			return AxisResult{
+				Name: name, OK: false,
+				Detail:   EnsureDetail(false, ax.Detail),
+				Reason:   ReasonChain(ax.Detail), // reason-chain OSC-2: класс не теряется даже с текстом (К7-C1)
+				Attempts: attempt,
+			}
 		}
 		PVSleep(PVAttemptGap)
 	}
