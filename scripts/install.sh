@@ -29,14 +29,16 @@ set -eu
 
 REPO="Korrnals/kgate"
 DEST="${KGATE_DEST:-$HOME/.local/bin}"
-SINGBOX_VER=1.14.10   # pinned in the Makefile too; keep in sync
+SINGBOX_VER=1.14.11   # pinned in the Makefile too; keep in sync
 # pinned sha256 of the sing-box tarballs (supply-chain, wave-1 B6; source:
 # https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/… —
 # recompute with sha256sum when bumping SINGBOX_VER). Pins must match the
 # *-musl.tar.gz assets this script downloads (the 1.14.4 amd64 pin was
-# historically the plain glibc asset's hash — corrected in the 1.14.10 bump):
-SINGBOX_SHA256_arm64="a7d6e6d3a77e572735994a3dda96a48f60b454463d2b03a6fa65bf783e3726a1"
-SINGBOX_SHA256_amd64="24a403542634e41096e485a3ecf771a536a809450d31fe1794d41eba38ea4182"
+# historically the plain glibc asset's hash — corrected in the 1.14.10 bump;
+# 1.14.11 pins re-verified by fresh download AND GitHub API digest 2026-12-25;
+# 1.14.11 arm64 binary = field bit-parity, binary sha256 prefix 64063d77):
+SINGBOX_SHA256_arm64="e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a"
+SINGBOX_SHA256_amd64="95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e"
 
 PLATFORM=""
 for a in "$@"; do

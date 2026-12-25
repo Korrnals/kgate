@@ -88,9 +88,16 @@ grep -q 'sing-box-$(SB_MIPSLE_VER)-linux-mipsle-softfloat.tar.gz' Makefile \
 MAKE_SB=$(sed -n 's/^SINGBOX_VER := \([0-9.]*\)$/\1/p' Makefile)
 MAKE_SB_M=$(sed -n 's/^SB_MIPSLE_VER := \([0-9.]*\)$/\1/p' Makefile)
 INST_SB=$(sed -n 's/^SINGBOX_VER=\([0-9.]*\).*$/\1/p' scripts/install.sh)
-[ -n "$MAKE_SB" ] && [ "$MAKE_SB" = "$MAKE_SB_M" ] && [ "$MAKE_SB" = "$INST_SB" ] \
-  || fail "пины версии рассинхронизированы: Makefile SINGBOX_VER=$MAKE_SB SB_MIPSLE_VER=$MAKE_SB_M install.sh SINGBOX_VER=$INST_SB"
-ok "пины: SB_MIPSLE_VER=$MAKE_SB_M, sha256 64-hex, версии синхронны (Makefile arm64/mipsle/install.sh)"
+# Two engine pin lines (v1.19.4 k8-batch): the arm64 line (Makefile
+# SINGBOX_VER) must equal install.sh SINGBOX_VER — one engine across build
+# and installer paths. SB_MIPSLE_VER is a SEPARATE field-tested line
+# (KN-1810, own sha256 pin): since v1.19.2 the field runs arm64 musl
+# 1.14.11 (bit-parity, binary sha256 64063d77…) while mipsle stays 1.14.10 —
+# three-way equality is no longer the invariant.
+[ -n "$MAKE_SB" ] && [ "$MAKE_SB" = "$INST_SB" ] \
+  || fail "пины arm64-линии рассинхронизированы: Makefile SINGBOX_VER=$MAKE_SB != install.sh SINGBOX_VER=$INST_SB"
+[ -n "$MAKE_SB_M" ] || fail "Makefile: SB_MIPSLE_VER отсутствует — mipsle-линия обязана остаться запиненной"
+ok "пины: SINGBOX_VER=$MAKE_SB (Makefile=install.sh), SB_MIPSLE_VER=$MAKE_SB_M (своя линия, sha256 64-hex)"
 
 grep -q 'build-ipk-mipsel.sh' Makefile && fail "Makefile: sed-костыль build-ipk-mipsel.sh ещё жив"
 grep -q 'scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4' Makefile \

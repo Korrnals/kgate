@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"kgate/internal/build"
+	"kgate/internal/client"
 	"kgate/internal/model"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
@@ -213,6 +214,14 @@ type Daemon struct {
 	// мьютекс, НЕ tickMu (status() зовётся без него).
 	foNoteMu sync.Mutex
 	foNote   string
+	// exitIP cache (P3-7, v1.19.4): the tunnel's public egress IP for
+	// Status.ExitIP and the panel payload — ONE probe path per process (the
+	// panel no longer keeps its own). Written/read by HTTP status goroutines
+	// — separate mutex, NOT tickMu (same discipline as foNote above).
+	// exitIPCached() is the only probe entry point.
+	exitIPMu sync.Mutex
+	exitIP   string
+	exitIPAt time.Time
 	// Сеамы фейловера (nil = прод; тесты подменяют пробу/время/рестарт/живость
 	// — детерминированная state machine без реального HTTP и спавна):
 	entryProbeBases   []string         // базы clash API для перебора (nil/пусто = прод d.clashEndpoints(): 127.0.0.1 + 192.168.1.1)
@@ -2223,6 +2232,15 @@ type Status struct {
 	// (вердикт доедет по завершении круга). ТОЛЬКО в конце структуры
 	// (совместимость, как StackSince выше).
 	OscBudget string `json:"osc_budget"`
+	// ExitIP — текущий публичный egress-IP туннеля (v1.19.4 нога k8-B,
+	// P3-7): client.FetchExitIP через cfg.Daemon.RelayUpstream (socks5),
+	// общий с панелью кэш exitIPCache (60s) — один путь пробы на процесс.
+	// Пусто (ключ omit, omitempty) = проба ещё не удалась или RelayUpstream
+	// не декларирован: отсутствие честнее выдуманного значения. Проба
+	// синхронная в status() — потолок 5s раз в 60s на опрос (класс
+	// панельной пробы; кэш гасит частоту). ТОЛЬКО в конце структуры
+	// (совместимость, как OscBudget выше).
+	ExitIP string `json:"exit_ip,omitempty"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2239,6 +2257,35 @@ type RelayStatus struct {
 	CloseUDPIdle    int64 `json:"close_udp_idle"`    // reap: тишина udpIdleTimeout при живой control-ноге
 	CloseUDPTimeout int64 `json:"close_udp_timeout"` // grace после ошибки control-ноги / принудительное закрытие сокета
 	CloseUDPEOF     int64 `json:"close_udp_eof"`     // grace после чистого EOF control-ноги (штатное сворачивание)
+}
+
+// fetchExitIPFn — test seam for the egress probe (prod = client.FetchExitIP;
+// tests swap it for a fake — no network, deterministic caching semantics).
+var fetchExitIPFn = client.FetchExitIP
+
+// exitIPCached returns the tunnel's current public egress IP, probing through
+// cfg.Daemon.RelayUpstream (socks5) at most once per exitIPCache (60s) — the
+// same mechanism the web panel used; the panel now reads THIS cache (P3-7,
+// one probe path per process). Semantics:
+//   - RelayUpstream undeclared → no probe at all, "" (honest: nothing to ask);
+//   - probe error → keep the previous value (stale IP beats flapping "");
+//   - success → cache + return.
+//
+// status() is polled (HTTP goroutines) — exitIPMu, never tickMu.
+func (d *Daemon) exitIPCached() string {
+	if d.cfg.Daemon.RelayUpstream == "" {
+		return ""
+	}
+	d.exitIPMu.Lock()
+	defer d.exitIPMu.Unlock()
+	if d.exitIP != "" && time.Since(d.exitIPAt) <= exitIPCache {
+		return d.exitIP
+	}
+	if ip, err := fetchExitIPFn(d.cfg.Daemon.RelayUpstream); err == nil {
+		d.exitIP = ip
+		d.exitIPAt = time.Now()
+	}
+	return d.exitIP
 }
 
 func (d *Daemon) status() Status {
@@ -2346,6 +2393,9 @@ func (d *Daemon) status() Status {
 	st.Osc, st.OscTakenAt = d.lastOscStatus()
 	st.StackSince = d.stackModeSince()
 	st.OscBudget = toggleOSCBudget().String()
+	// P3-7: egress IP last (struct-tail discipline); "" omits the key —
+	// probe never succeeded / RelayUpstream undeclared.
+	st.ExitIP = d.exitIPCached()
 	return st
 }
 

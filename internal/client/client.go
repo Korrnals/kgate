@@ -535,7 +535,7 @@ func PolicyList(c *model.Config) {
 		return
 	}
 	fmt.Println("политики:", strings.Join(rep.Policies, ", "))
-	policyPrintHosts(rep.Hosts)
+	policyPrintHosts(rep.Hosts, rep.Segments)
 	policyPrintSegments(rep.Segments)
 	policyWarnDrift(c)
 }
@@ -546,7 +546,7 @@ func PolicyDevices(c *model.Config) {
 	if !ok {
 		return
 	}
-	policyPrintHosts(rep.Hosts)
+	policyPrintHosts(rep.Hosts, rep.Segments)
 }
 
 // PolicySegments: только сегменты (kgate policy segments).
@@ -558,13 +558,26 @@ func PolicySegments(c *model.Config) {
 	policyPrintSegments(rep.Segments)
 }
 
-func policyPrintHosts(hosts []policyHostView) {
+// policyPrintHosts renders the device table. An unbound host (Policy="")
+// INHERITS its segment's policy (ndm verb `ip hotspot policy <segment> <name>`
+// covers every host of the segment without own bindings), so the effective
+// policy column says "(сегмент Home: VPN)" — not "(дефолт: напрямую)", which
+// is only honest when the segment itself is unbound (P2-6).
+func policyPrintHosts(hosts []policyHostView, segs []policySegmentView) {
+	segPol := make(map[string]string, len(segs))
+	for _, s := range segs {
+		segPol[s.Name] = strings.TrimSpace(s.Policy)
+	}
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "ИМЯ\tIP\tMAC\tСЕГМЕНТ\tПОЛИТИКА\tАКТИВНО")
 	for _, h := range hosts {
 		pol := dash(h.Policy)
 		if pol == "-" {
-			pol = "(дефолт: напрямую)"
+			if sp := segPol[h.Segment]; sp != "" {
+				pol = fmt.Sprintf("(сегмент %s: %s)", h.Segment, sp)
+			} else {
+				pol = "(дефолт: напрямую)"
+			}
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			dash(h.Hostname), dash(h.IP), dash(h.MAC), dash(h.Segment), pol, yesno(h.Active))

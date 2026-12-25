@@ -30,8 +30,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"kgate/internal/client"
 )
 
 const (
@@ -58,8 +56,6 @@ type panelServer struct {
 	mu       sync.Mutex
 	sessions map[string]panelSession
 	fails    map[string][]time.Time
-	exitIP   string
-	exitIPAt time.Time
 }
 
 func newPanelServer(d *Daemon) *panelServer {
@@ -334,18 +330,11 @@ func splitHostPort(addr string) (string, string, error) {
 // ---- API ----
 
 // statusHandler: реюз d.status() (тот же кодовый путь, что питает
-// /api/v1/status mTLS API) + exit-IP через socks-туннель (internal/client).
+// /api/v1/status mTLS API) + exit-IP из ОБЩЕГО daemon-кэша (exitIPCached,
+// P3-7 — панель свою пробу больше не ведёт).
 func (p *panelServer) statusHandler(w http.ResponseWriter, r *http.Request) {
 	st := p.d.status()
-	p.mu.Lock()
-	if p.exitIP == "" || time.Since(p.exitIPAt) > exitIPCache {
-		if ip, err := client.FetchExitIP(p.d.cfg.Daemon.RelayUpstream); err == nil {
-			p.exitIP = ip
-			p.exitIPAt = time.Now()
-		}
-	}
-	exitIP := p.exitIP
-	p.mu.Unlock()
+	exitIP := p.d.exitIPCached()
 	if exitIP == "" {
 		exitIP = "недоступен"
 	}
