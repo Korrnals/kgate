@@ -86,6 +86,94 @@ echo "kgate: fill in the real server/password in /opt/etc/sing-box/config.json"
 echo "kgate: (placeholders HY2_PASSWORD / hy2.example.com WILL NOT work),"
 echo "kgate: then: /opt/etc/init.d/S99kgate start"
 EOF
+
+# ---- engine-guard (v1.19.4 P1-2): пин движка + бэкап + чужой-движок-детект ----
+# Инцидент 25.12: релизный ipk 1.19.3 заменил полевой движок 1.14.11 (sha
+# 64063d77…) на 1.14.10 — восстановлен вручную из бэкапа ДО рестарта. Гард:
+#   - пин = установленная конфиг-точка /opt/etc/kgate/engine.pin с ОБЪЯВЛЕННЫМИ
+#     сборкой значениями (Makefile SB_DECL_VER — $(SINGBOX_VER)/$(SB_MIPSLE_VER),
+#     sha256 — фактический sha упакованного здесь бинаря): источник пина не
+#     зависит от порядка мерджей ног поезда;
+#   - бэкап /opt/etc/kgate/engine-backup/sing-box: write-once (preinst сеет ДО
+#     распаковки, здесь — только если ещё нет), refresh демоном при совпадении
+#     с пином; restore-источник при подмене движка чужим ipk;
+#   - постинст сравнивает движок ipk с прежним пином поля: ipk с движком НЕ
+#     строго старше пина (класс инцидента, включая равные версии с другими
+#     байтами) не переписывает пин и восстанавливает полевой движок из бэкапа
+#     ГРОМКО; легитимный апгрейд (объявленная версия строго старше пина)
+#     принимает новый пин честно.
+# Блок пишется отдельным файлом с плейсхолдерами + sed: heredoc-литерал без
+# build-shell-расширений, подставляются ровно два значения.
+EG_DECL_VER="${SB_DECL_VER:-}"
+if [ -z "$EG_DECL_VER" ]; then
+  echo "WARN: SB_DECL_VER не задан — engine.pin уйдёт без version-label (Makefile обязан передавать \$(SINGBOX_VER) / \$(SB_MIPSLE_VER))" >&2
+fi
+EG_DECL_SHA=$(sha256sum "$SB" | awk '{print $1}')
+cat > "$T/eg-block.sh" <<'EGEOF'
+
+# ---- engine-guard (v1.19.4 P1-2): пин движка + бэкап + чужой-движок-детект ----
+EG_PIN=/opt/etc/kgate/engine.pin
+EG_BAK=/opt/etc/kgate/engine-backup/sing-box
+EG_DECL_VER='@SB_DECL_VER@'
+EG_DECL_SHA='@SB_DECL_SHA@'
+mkdir -p /opt/etc/kgate/engine-backup 2>/dev/null
+eg_p12() { echo "$1" | cut -c1-12; }
+eg_ver_gt() { awk -v a="$1" -v b="$2" 'BEGIN{split(a,x,".");split(b,y,".");for(i=1;i<=3;i++){if((x[i]+0)>(y[i]+0))exit 0;if((x[i]+0)<(y[i]+0))exit 1}exit 1}'; }
+EG_SHA=$(sha256sum /opt/sbin/sing-box 2>/dev/null | awk '{print $1}')
+EG_OLD_SHA=$(sed -n 's/.*sha256=\([0-9a-fA-F]\{8,\}\).*/\1/p' "$EG_PIN" 2>/dev/null)
+EG_OLD_VER=$(sed -n 's/.*version=\([^ ]*\).*/\1/p' "$EG_PIN" 2>/dev/null)
+if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; then
+  # ЧУЖОЙ движок = ipk НЕ несёт версию СТРОГО СТАРШЕ пина поля (decl <= old,
+  # включая равные версии с другими байтами — tamper-класс): fail-safe,
+  # restore + громкий WARN, пин не переписываем. Легитимный апгрейд — только
+  # строго старше.
+  if [ -z "$EG_DECL_VER" ] || ! eg_ver_gt "$EG_DECL_VER" "$EG_OLD_VER"; then
+    echo "engine-guard: ГРОМКИЙ WARN: ipk несёт движок sing-box ${EG_DECL_VER:-unknown} (sha $(eg_p12 "$EG_DECL_SHA")), объявленный пин поля — ${EG_OLD_VER:-unknown} (sha $(eg_p12 "$EG_OLD_SHA"))"
+    EG_BAK_SHA=$(sha256sum "$EG_BAK" 2>/dev/null | awk '{print $1}')
+    if [ -n "$EG_BAK_SHA" ] && [ "$EG_BAK_SHA" = "$EG_OLD_SHA" ]; then
+      cp -f /opt/sbin/sing-box "/opt/etc/kgate/engine-backup/ipk-sing-box-$(echo "$EG_SHA" | cut -c1-8)" 2>/dev/null
+      if cp -f "$EG_BAK" /opt/sbin/sing-box; then
+        echo "engine-guard: полевой движок ВОССТАНОВЛЕН из бэкапа kgate (движок цел; пин остался на ${EG_OLD_VER:-unknown}; чужой бинарь сохранён в engine-backup/ipk-sing-box-*)"
+      else
+        echo "engine-guard: restore НЕ удался — движок снесён ipk; restore руками: cp $EG_BAK /opt/sbin/sing-box && /opt/etc/init.d/S99kgate restart"
+      fi
+    else
+      echo "engine-guard: бэкап отсутствует/не совпадает с пином — движок НЕ восстановлен; restore руками: cp $EG_BAK /opt/sbin/sing-box && /opt/etc/init.d/S99kgate restart"
+    fi
+    # пин НЕ переписываем: поле остаётся на объявленной версии; демон при
+    # старте повторит WARN (engine-guard), если restore не удался.
+  else
+    echo "engine-guard: движок ipk принят как новый объявленный пин (version=${EG_DECL_VER:-unknown} sha256=$(eg_p12 "$EG_DECL_SHA")…)"
+    echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PIN"
+    cp -f /opt/sbin/sing-box "$EG_BAK" 2>/dev/null   # бэкап = объявленный движок
+  fi
+else
+  if [ ! -f "$EG_PIN" ] && [ -f "$EG_BAK" ]; then
+    EG_PRE_SHA=$(sha256sum "$EG_BAK" 2>/dev/null | awk '{print $1}')
+    if [ -n "$EG_PRE_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_PRE_SHA" != "$EG_SHA" ]; then
+      echo "engine-guard: ГРОМКИЙ WARN: на поле был движок sha $(eg_p12 "$EG_PRE_SHA") — ipk заменил его на объявленный ${EG_DECL_VER:-unknown} (sha $(eg_p12 "$EG_DECL_SHA")); прежний сохранён в $EG_BAK (restore: cp $EG_BAK /opt/sbin/sing-box && /opt/etc/init.d/S99kgate restart)"
+    fi
+  fi
+  echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PIN"
+  [ -f "$EG_BAK" ] || cp -f /opt/sbin/sing-box "$EG_BAK" 2>/dev/null
+fi
+EGEOF
+sed -i "s|@SB_DECL_VER@|$EG_DECL_VER|; s|@SB_DECL_SHA@|$EG_DECL_SHA|" "$T/eg-block.sh"
+cat "$T/eg-block.sh" >> "$T/control/postinst"
+
+# preinst — write-once бэкап полевого движка ДО распаковки ipk (restore-
+# источник для postinst-детекта). Best-effort: провал не блокирует установку
+# (opkg абортил бы install на ненулевом rc preinst).
+cat > "$T/control/preinst" <<'EOF'
+#!/bin/sh
+# engine-guard (v1.19.4 P1-2): сеять бэкап полевого движка до распаковки.
+if [ ! -f /opt/etc/kgate/engine-backup/sing-box ] && [ -f /opt/sbin/sing-box ]; then
+  mkdir -p /opt/etc/kgate/engine-backup 2>/dev/null
+  cp -f /opt/sbin/sing-box /opt/etc/kgate/engine-backup/sing-box 2>/dev/null
+fi
+exit 0
+EOF
+chmod 0755 "$T/control/preinst"
 chmod 0755 "$T/control/postinst"
 
 # CA pool fallback: firmware normally ships /etc/ssl/certs, but Entware
@@ -171,7 +259,7 @@ fi
 chmod 0755 "$T/data/opt/sbin/kgate"
 
 # 4) tar внутри tar: control.tar.gz, data.tar.gz
-tar --format=ustar --owner=0 --group=0 -czf "$T/control.tar.gz" -C "$T/control" control conffiles postinst
+tar --format=ustar --owner=0 --group=0 -czf "$T/control.tar.gz" -C "$T/control" control conffiles postinst preinst
 tar --format=ustar --owner=0 --group=0 -czf "$T/data.tar.gz" -C "$T/data" opt
 
 # 5) внешний tar + gzip = итоговый .ipk
@@ -190,5 +278,8 @@ grep -q "^Architecture: ${ARCH}$" "$ctrl" || { echo "FATAL: control: Architectur
 grep -q "^Version: ${VER}-1$"     "$ctrl" || { echo "FATAL: control: Version не равен ${VER}-1" >&2; exit 1; }
 grep -q "^Depends: .\+"           "$ctrl" || { echo "FATAL: control: Depends пуст" >&2; exit 1; }
 [ -x "$T/verify/postinst" ] || { echo "FATAL: postinst не исполняемый внутри control.tar.gz" >&2; exit 1; }
+[ -x "$T/verify/preinst" ] || { echo "FATAL: preinst не исполняемый внутри control.tar.gz" >&2; exit 1; }
+grep -q "EG_DECL_VER='$EG_DECL_VER'" "$T/verify/postinst" || { echo "FATAL: engine-pin декларации не дошли до postinst (EG_DECL_VER='$EG_DECL_VER')" >&2; exit 1; }
+grep -q "EG_DECL_SHA='$EG_DECL_SHA'" "$T/verify/postinst" || { echo "FATAL: engine-pin sha-декларация не дошла до postinst" >&2; exit 1; }
 
 echo "IPK: $PKG ($(stat -c%s "$PKG") байт, arch: ${ARCH})"

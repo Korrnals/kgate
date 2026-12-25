@@ -79,6 +79,81 @@ IPK_DIR="$T/out" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-mips
 grep -q 'INC-1712' "$T/log-inc1712" || fail "FATAL гейта не называет INC-1712"
 ok "INC-1712: ELF-гейт отклонил чужую архитектуру с внятной причиной"
 
+# ---------- 2c. engine-guard: пин движка в ipk (v1.19.4 P1-2) ----------
+# Инцидент 25.12: ipk 1.19.3 подменил полевой sing-box 1.14.11 → 1.14.10.
+# ipk ОБЯЗАН нести декларации пина (SB_DECL_VER + sha256 упакованного бинаря)
+# в postinst (pin/backup/чужой-движок-детект) и write-once preinst-бэкап.
+IPK_DIR="$T/out" SB_DECL_VER=1.14.11 bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/sb-bin" >/dev/null 2>&1 \
+  || fail "build-ipk.sh с SB_DECL_VER упал"
+tar -xzOf "$T/out/kgate_0.0.0-test-1_aarch64-3.10.ipk" ./control.tar.gz | tar -xz -C "$T/ca"
+grep -q "EG_DECL_VER='1.14.11'" "$T/ca/postinst" || fail "postinst: SB_DECL_VER не дошёл до engine.pin-блока"
+grep -q "EG_DECL_SHA='[0-9a-f]\{64\}'" "$T/ca/postinst" || fail "postinst: нет 64-hex sha-декларации движка"
+grep -q '/opt/etc/kgate/engine.pin' "$T/ca/postinst" || fail "postinst: пин пишется не в установленную конфиг-точку engine.pin"
+grep -q '/opt/etc/kgate/engine-backup/sing-box' "$T/ca/postinst" || fail "postinst: бэкап-каталог kgate не задействован"
+grep -q 'ВОССТАНОВЛЕН из бэкапа' "$T/ca/postinst" || fail "postinst: нет авто-restore ветки чужого движка"
+grep -q 'restore руками: cp' "$T/ca/postinst" || fail "postinst: нет restore-подсказки"
+[ -x "$T/ca/preinst" ] || fail "preinst не exec внутри control.tar.gz"
+grep -q 'engine-backup/sing-box' "$T/ca/preinst" && grep -q 'exit 0' "$T/ca/preinst" \
+  || fail "preinst: нет write-once бэкапа полевого движка"
+# sha-декларация = фактический sha упакованного бинаря (источник пина — сборка)
+grep -q "EG_DECL_SHA='$(sha256sum "$T/sb-bin" | awk '{print $1}')'" "$T/ca/postinst" \
+  || fail "EG_DECL_SHA не равен sha256 упакованного sing-box (пин оторвался от артефакта)"
+ok "engine-guard: пин (SB_DECL_VER+sha256 артефакта), бэкап и restore-ветки в ipk"
+
+# Makefile обязан передавать SB_DECL_VER из объявлений (порядок мерджей ног
+# безразличен: значение берётся из $(SINGBOX_VER)/$(SB_MIPSLE_VER))
+grep -q 'SB_DECL_VER=$(SINGBOX_VER) IPK_DIR' Makefile || fail "Makefile ipk: SB_DECL_VER не из SINGBOX_VER"
+grep -q 'SB_DECL_VER=$(SB_MIPSLE_VER) IPK_DIR' Makefile || fail "Makefile ipk-mipsel: SB_DECL_VER не из SB_MIPSLE_VER"
+ok "Makefile: SB_DECL_VER наследует объявленный SINGBOX_VER/SB_MIPSLE_VER (без хардкода)"
+
+# ---------- 2d. engine-guard postinst: поведенческие сценарии ----------
+# Логика eg-блока исполняется ПО-НАСТОЯЩЕМУ: пути /opt переписываются в
+# песочницу, прогоняются три сценария — свежая установка, ЧУЖОЙ движок
+# (класс инцидента 25.12: равная-или-старшая версия пина при другом sha),
+# легитимный апгрейд (decl строго старше пина).
+awk '/# ---- engine-guard \(v1.19.4 P1-2\)/{flag=1} flag' "$T/ca/postinst" > "$T/eg-block.sh" \
+  || fail "engine-guard: eg-блок не извлечён из postinst"
+sed -e "s|/opt/etc/kgate/engine.pin|$T/sbx/engine.pin|g" \
+    -e "s|/opt/etc/kgate/engine-backup/sing-box|$T/sbx/engine-backup/sing-box|g" \
+    -e "s|/opt/etc/kgate/engine-backup/ipk-sing-box-|$T/sbx/engine-backup/ipk-sing-box-|g" \
+    -e "s|/opt/sbin/sing-box|$T/sbx/sing-box|g" \
+    "$T/eg-block.sh" > "$T/eg-postinst.sh"
+mkdir -p "$T/sbx/engine-backup"
+mkengine() { printf '%s' "$2" > "$1"; }
+
+# сценарий 1 — свежая установка: пин записан, бэкап сеян из установленного
+mkengine "$T/sbx/sing-box" "ipk engine first"
+sh "$T/eg-postinst.sh" >/dev/null 2>&1
+grep -q '^version=1.14.11 sha256=[0-9a-f]\{64\}$' "$T/sbx/engine.pin" || fail "fresh: пин не записан/не той формы"
+[ -f "$T/sbx/engine-backup/sing-box" ] || fail "fresh: бэкап не сеян"
+[ "$(cat "$T/sbx/engine-backup/sing-box")" = "ipk engine first" ] || fail "fresh: бэкап не равен установленному движку"
+ok "engine-guard fresh: пин + бэкап сеются"
+
+# сценарий 2 — ЧУЖОЙ движок (инцидент 25.12): пин поля 1.14.11, ipk приносит
+# ту же/старшую-равную версию с другим sha → ГРОМКИЙ WARN + авто-restore из
+# бэкапа + пин НЕ переписан + чужой бинарь сохранён рядом
+printf 'version=1.14.11 sha256=%s\n' "$(sha256sum "$T/sbx/engine-backup/sing-box" | awk '{print $1}')" > "$T/sbx/engine.pin"
+mkengine "$T/sbx/sing-box" "FOREIGN ipk engine"
+sh "$T/eg-postinst.sh" > "$T/eg2.log" 2>&1
+grep -q 'ГРОМКИЙ WARN' "$T/eg2.log" || fail "foreign: нет ГРОМКОГО WARN"
+grep -q 'ВОССТАНОВЛЕН из бэкапа' "$T/eg2.log" || fail "foreign: нет строки восстановления"
+[ "$(cat "$T/sbx/sing-box")" = "FOREIGN ipk engine" ] && fail "foreign: движок НЕ восстановлен из бэкапа"
+ls "$T/sbx/engine-backup/"ipk-sing-box-* >/dev/null 2>&1 || fail "foreign: чужой бинарь не сохранён для осознанного adoption"
+grep -q 'version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "foreign: пин переписан чужим ipk"
+[ "$(cat "$T/sbx/sing-box")" = "ipk engine first" ] || fail "foreign: восстановлен не тот движок"
+ok "engine-guard foreign: WARN + auto-restore + пин цел + чужой сохранён"
+
+# сценарий 3 — легитимный апгрейд: decl строго старше пина → принят, пин
+# переписан, бэкап refresh на новый объявленный движок
+printf 'version=1.14.10 sha256=%s\n' "$(sha256sum "$T/sbx/sing-box" | awk '{print $1}')" > "$T/sbx/engine.pin"
+mkengine "$T/sbx/sing-box" "NEW declared engine"
+sh "$T/eg-postinst.sh" > "$T/eg3.log" 2>&1
+grep -q 'принят как новый объявленный пин' "$T/eg3.log" || fail "upgrade: новый пин не принят"
+grep -q '^version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "upgrade: пин не переписан на объявленный"
+[ "$(cat "$T/sbx/sing-box")" = "NEW declared engine" ] || fail "upgrade: движок затронут при легитимном апгрейде"
+[ "$(cat "$T/sbx/engine-backup/sing-box")" = "NEW declared engine" ] || fail "upgrade: бэкап не refresh-нут на новый объявленный"
+ok "engine-guard upgrade: decl>пин принят, пин и бэкап refresh-нуты"
+
 # ---------- 3. Makefile-пины ----------
 grep -q '^SB_MIPSLE_VER := ' Makefile || fail "Makefile: нет SB_MIPSLE_VER"
 SB_SHA=$(sed -n 's/^SB_MIPSLE_SHA256 := \([0-9a-f]\{64\}\)$/\1/p' Makefile)

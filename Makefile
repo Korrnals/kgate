@@ -83,8 +83,12 @@ release-binaries: ensure-empty
 	@ls -la $(DIST_DIR)/
 
 # Entware .ipk: бинарник + init-скрипт + конфиг-пример; ставится opkg install
+# SB_DECL_VER — объявленный движок в engine.pin (engine-guard v1.19.4 P1-2):
+# источник пина = сборочная декларация $(SINGBOX_VER) (после ноги k8-B —
+# 1.14.11), не «что стоит на поле»; sha256 ipk-скрипт считает от упакованного
+# бинаря — при бампе SINGBOX_VER пин следует сам, без правок ног-потребителей.
 ipk: release-binaries build/sing-box
-	@IPK_DIR=$(IPK_DIR) scripts/build-ipk.sh $(VERSION) $(DIST_DIR)/kgate-$(VERSION)-linux-arm64 build/sing-box
+	@SB_DECL_VER=$(SINGBOX_VER) IPK_DIR=$(IPK_DIR) scripts/build-ipk.sh $(VERSION) $(DIST_DIR)/kgate-$(VERSION)-linux-arm64 build/sing-box
 
 install-cli: build
 	@mkdir -p ~/.local/bin && cp kgate ~/.local/bin/ && echo "установлен: ~/.local/bin/kgate"
@@ -198,7 +202,7 @@ build-mipsel: payload-mipsel
 
 ipk-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@mkdir -p $(DIST_DIR)
-	@IPK_DIR=$(DIST_DIR) scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4
+	@SB_DECL_VER=$(SB_MIPSLE_VER) IPK_DIR=$(DIST_DIR) scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4
 
 clean-mipsel:
 	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer internal/deploy/payload.tgz

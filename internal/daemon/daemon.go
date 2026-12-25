@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"kgate/internal/build"
+	"kgate/internal/engineguard"
 	"kgate/internal/model"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
@@ -91,6 +92,10 @@ type Daemon struct {
 	// превращался в stall тика ~2.7 мин, wedged sh-спавны копили pipe-fd).
 	// Нулевое значение = passthrough (демоны без New() — тесты — не режутся).
 	ndmBr ndmBreaker
+	// enginePinPath/engineBackupPath — сеамы тестов гарда движка ("" = дефолт
+	// engineguard.PinPath / BackupPath): /opt/etc в тестах не существует.
+	enginePinPath    string
+	engineBackupPath string
 	// сеамы проб status() (kgate-010; nil = прод-реализация, паттерн ndm()):
 	// тестам нужен детерминированный Status без shell/dial/clash-опроса.
 	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
@@ -1656,6 +1661,60 @@ func (d *Daemon) autoupStatusField() string {
 	return ""
 }
 
+// ---- engine guard (k8-план v1.19.4 P1-2) ----
+
+// enginePinFile / engineBackupFile — пути пина и бэкапа движка; "" в сеамах
+// = прод-константы engineguard (тесты подставляют временные каталоги —
+// /opt/etc на тестовом хосте не существует).
+func (d *Daemon) enginePinFile() string {
+	if d.enginePinPath != "" {
+		return d.enginePinPath
+	}
+	return engineguard.PinPath
+}
+
+func (d *Daemon) engineBackupFile() string {
+	if d.engineBackupPath != "" {
+		return d.engineBackupPath
+	}
+	return engineguard.BackupPath
+}
+
+// engineGuardBoot — sha/версия-чек полевого движка при старте демона против
+// объявленного пина (engine.pin, пишет ipk-постинст из сборочных деклараций).
+// Цель (инцидент 25.12: релизный ipk 1.19.3 подменил /opt/sbin/sing-box
+// 1.14.11 → 1.14.10, восстановлен вручную ДО рестарта): ipk с чужим движком
+// не сносит поле МОЛЧА. Механика:
+//   - Mismatch → ГРОМКИЙ WARN (stdout → boot.log + kgate.log через logger)
+//     с restore-подсказкой; туннель НЕ глушим — availability first;
+//   - Match → бэкап refresh (restore-источник = подтверждённый движок);
+//   - NoPin → тихая строка (легаси-инсталляции без ipk ≥ v1.19.4);
+//   - NoEngine/BadPin → громкие аномалии окружения (спавн всё равно упадёт).
+func (d *Daemon) engineGuardBoot(logger func(string)) {
+	engine := engineguard.EnginePath
+	if d.cfg != nil && d.cfg.Daemon.SingBoxBin != "" {
+		engine = d.cfg.Daemon.SingBoxBin
+	}
+	res := engineguard.Check(engine, d.enginePinFile())
+	switch res.Status {
+	case engineguard.StatusMatch:
+		if err := engineguard.EnsureBackup(engine, d.engineBackupFile()); err != nil {
+			logger("engine-guard: бэкап движка НЕ обновлён (" + err.Error() + ") — restore-исходник может отсутствовать")
+		}
+		logger("engine-guard: движок соответствует пину (" + res.Pin.String() + ")")
+	case engineguard.StatusMismatch:
+		for _, line := range res.Loud() {
+			logger(line)
+		}
+	case engineguard.StatusNoPin:
+		logger("engine-guard: пин движка отсутствует (" + d.enginePinFile() + ") — чек пропущен (легаси-инсталляция; пин пишет ipk ≥ v1.19.4)")
+	case engineguard.StatusNoEngine:
+		logger("engine-guard: ГРОМКИЙ WARN: движок " + engine + " не найден — спавн движка упадёт; restore: " + engineguard.RestoreHint)
+	case engineguard.StatusBadPin:
+		logger("engine-guard: ГРОМКИЙ WARN: пин движка нечитаем (" + res.Reason + ") — переустанови ipk; чек пропущен")
+	}
+}
+
 // deployInFlight сообщает, что на роутере идёт/недавно прошёл deploy: штамп
 // deploy.epoch ставит Services-шаг деплоя перед рестартом движка (и CLI
 // apply перед своим гейтом); по завершении деплоя CLI снимает маркер,
@@ -2754,6 +2813,7 @@ func (d *Daemon) Run() error {
 		}
 	}
 	fmt.Println("kgate daemon: старт, тик", d.cfg.Daemon.Interval)
+
 	// FD limit on the daemon itself: children inherit it. Two steps: hard first, then soft.
 	lim := unix.Rlimit{Cur: d.cfg.Daemon.RlimitNofile * 2, Max: d.cfg.Daemon.RlimitNofile * 2}
 	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
@@ -2771,6 +2831,14 @@ func (d *Daemon) Run() error {
 			f.WriteString(line)
 		}
 	}
+
+	// ENGINE-ГАРД (k8-план v1.19.4 P1-2, инцидент 25.12: ipk 1.19.3 подменил
+	// полевой движок 1.14.11 на 1.14.10): sha/версия /opt/sbin/sing-box против
+	// объявленного пина engine.pin. Расхождение = ГРОМКИЙ WARN (stdout →
+	// boot.log через S99 + kgate.log через logger — оба канала одним вызовом)
+	// + restore-подсказка; туннель НЕ глушим (гард — наблюдаемость, не
+	// kill-switch). Бэкап refresh-ится при совпадении с пином (restore-источник).
+	d.engineGuardBoot(logger)
 
 	// capacity (v1.18.8): мягкий лимит кучи САМОГО демона — debug.SetMemoryLimit
 	// из limits.memory_mb. Это точка «демон стартует себя»: работает при любом
