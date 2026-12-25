@@ -786,7 +786,7 @@ func driftStripLine(m map[string]any) string {
 			tag = "—"
 		}
 	}
-	return "config drift: снято постороннее правило (dest " + d + " → " + tag + ") — конфиг теперь только из декларации"
+	return "config drift: снято постороннее правило (dest " + d + " → " + tag + ") — конфиг теперь только из декларации; верни волю декларацией (kgate.yaml: tun.private_throws / dns.hosts / соотв. секция) и kgate deploy — ручные правки живого конфига не переживают рендер"
 }
 
 // tunMatrixRules — правила матрицы. ГОЛОВОЙ стоит ВЫДЕЛЕННАЯ relay-гранула
