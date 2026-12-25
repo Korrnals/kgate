@@ -27,8 +27,8 @@ import (
 )
 
 // wedgeOut — ERR-поверхность клина: ровно то, что ndmc-вызов возвращает при
-// wedged core (ptyRun timeout → реквизиция). Префикс «ERR(» — сигнатура
-// ndmCoreUnavailable.
+// wedged core (ptyRun timeout → реквизиция). PTY-таймаут — единственная
+// немедленно окно-открывающая поверхность (ndmFailCore).
 const wedgeOut = "ERR(ndmc не завершился за 30s (реквизирован по PTY hangup: wait))"
 const breakerOpenPrefix = "ERR(ndm core недоступен: circuit-breaker открыт до "
 const budgetPrefix = "ERR(ndm budget исчерпан"
@@ -196,6 +196,143 @@ func TestNDMBreaker_ZeroValuePassesThrough(t *testing.T) {
 	}
 }
 
+// --- P0-2: классификация отказов (verb-level / ресурсные / core) ---
+
+// Юнит-таблица поверхностей: parse → verb (окна нет); EMFILE → resource
+// (окна нет, отдельный канал); PTY-таймаут → core (окно немедленно).
+func TestNDMFailKind_Table(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		out  string
+		want ndmFailKind
+	}{
+		{"", ndmFailNone},
+		{"state: up", ndmFailNone},
+		{"[C] ndm: Cli::Main: system failed [0x7405602]", ndmFailNone},
+		{"ERR(exit status 123): [E] x", ndmFailVerb}, // argparse/отказ верба — клин 24.12
+		{"ERR(exit status 1): x", ndmFailVerb},       // exit-статус С выводом = разговор был, core ответил
+		{`ERR(ndmc: cmd rejected, '$'/backtick not allowed: "x")`, ndmFailVerb},
+		{"ERR(exit status 1): ", ndmFailUnknown},  // К5-hardening п.10: мгновенная смерть спавна (ни байта вывода)
+		{"ERR(signal: killed): ", ndmFailUnknown}, // killed без вывода = разговор НЕ был — crash-loop
+		{"ERR(fork/exec /bin/ndmc: too many open files): ", ndmFailResource},
+		{"ERR(fork/exec /bin/ndmc: resource temporarily unavailable): ", ndmFailResource},
+		{"ERR(pty nonblock: too many open files): ", ndmFailResource},
+		{"ERR(pipe2: too many open files): ", ndmFailResource},
+		{wedgeOut, ndmFailCore},
+		{"ERR(ndmc не завершился за 30s (реквизирован по PTY hangup: exit status 2))", ndmFailCore},
+		{"ERR(что-то новое неизвестное)", ndmFailUnknown}, // catch-all — серию растит, окно нет
+	}
+	for _, c := range cases {
+		if got := ndmFailClass(c.out); got != c.want {
+			t.Errorf("ndmFailClass(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+}
+
+// Verb-level отказ (exit 123 — поверхность шторма 24.12) НИКОГДА не открывает
+// окно и серию не растит: полный круг-трип exec-пути доказывает, что core жив.
+func TestNDMBreaker_VerbLevelExit123_NoWindow(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return "ERR(exit status 123): [E] invalid parameters" }
+	for i := 0; i < 20; i++ {
+		_ = d.ndm("ip route 1.2.3.4 0.0.0.0")
+	}
+	d.ndmBr.mu.Lock()
+	defer d.ndmBr.mu.Unlock()
+	if d.ndmBr.level != 0 || !d.ndmBr.openUntil.IsZero() || d.ndmBr.series != 0 {
+		t.Fatalf("verb-уровень обязан держать окно закрытым и серию нулём: level=%d series=%d openUntil=%v",
+			d.ndmBr.level, d.ndmBr.series, d.ndmBr.openUntil)
+	}
+}
+
+// Одиночный ресурсный отказ — окно не открывает (отдельный канал/счётчик).
+func TestNDMBreaker_ResourceFail_NoWindowCounterOnly(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return "ERR(fork/exec /bin/ndmc: too many open files): " }
+	for i := 0; i < 2; i++ {
+		_ = d.ndm("show clock")
+	}
+	d.ndmBr.mu.Lock()
+	noWindow := d.ndmBr.openUntil.IsZero() && d.ndmBr.level == 0
+	fails := d.ndmBr.resourceFails
+	d.ndmBr.mu.Unlock()
+	if !noWindow {
+		t.Fatal("ресурсный отказ не должен открывать окно core")
+	}
+	if fails != 2 {
+		t.Fatalf("resourceFails = %d, want 2 (отдельный счётчик канала)", fails)
+	}
+}
+
+// K=3 подряд exec-отказов (ресурсных) — окно открывается; уровень растёт по
+// тем же ×2-правилам. Успех сбрасывает счётчики канала.
+func TestNDMBreaker_ResourceSeries_TripsAtK3(t *testing.T) {
+	old := ndmFailSeriesLimit
+	ndmFailSeriesLimit = 3
+	t.Cleanup(func() { ndmFailSeriesLimit = old })
+
+	d := New(&model.Config{})
+	now := time.Unix(1_700_000_000, 0)
+	d.ndmBr.nowFn = func() time.Time { return now }
+	d.ndmcFn = func(string) string { return "ERR(fork/exec /bin/ndmc: too many open files): " }
+
+	_ = d.ndm("v")
+	_ = d.ndm("v")
+	if !d.ndmBr.openUntil.IsZero() {
+		t.Fatal("окно открылось до K=3 подряд")
+	}
+	_ = d.ndm("v") // третий подряд — окно
+	want := now.Add(ndmBackoffBase)
+	if !d.ndmBr.openUntil.Equal(want) {
+		t.Fatalf("окно после K=3 = %v, want %v (уровень 1 = база)", d.ndmBr.openUntil, want)
+	}
+	d.ndmBr.mu.Lock()
+	fails := d.ndmBr.resourceFails
+	d.ndmBr.mu.Unlock()
+	if fails != 3 {
+		t.Fatalf("resourceFails = %d, want 3", fails)
+	}
+
+	// успех — эпизод закрыт: серия/уровень/счётчик-лог сброшены (счётчик
+	// накопительный за жизнь процесса — не сбрасывается). Часы двигаем за
+	// окно backoff, иначе gate вернёт sentinel и success до observe не дойдёт.
+	d.ndmcFn = func(string) string { return "ok" }
+	now = now.Add(ndmBackoffBase + time.Second)
+	_ = d.ndm("v")
+	d.ndmBr.mu.Lock()
+	defer d.ndmBr.mu.Unlock()
+	if d.ndmBr.level != 0 || !d.ndmBr.openUntil.IsZero() || d.ndmBr.resourceLogged {
+		t.Fatalf("успех обязан сбросить эпизод: level=%d logged=%v", d.ndmBr.level, d.ndmBr.resourceLogged)
+	}
+	if d.ndmBr.resourceFails != 3 {
+		t.Fatalf("накопительный счётчик ресурсных отказов = %d, want 3", d.ndmBr.resourceFails)
+	}
+}
+
+// Verb-уровень между exec-отказами доказывает exec-путь здоровым: серию
+// НЕ продолжает (K=3 считается ПОДРЯД).
+func TestNDMBreaker_VerbBetweenExecFails_ResetsSeries(t *testing.T) {
+	old := ndmFailSeriesLimit
+	ndmFailSeriesLimit = 3
+	t.Cleanup(func() { ndmFailSeriesLimit = old })
+
+	d := New(&model.Config{})
+	answers := []string{
+		"ERR(fork/exec /bin/ndmc: too many open files): ",
+		"ERR(exit status 123): verb refused",
+		"ERR(fork/exec /bin/ndmc: too many open files): ",
+		"ERR(fork/exec /bin/ndmc: too many open files): ",
+	}
+	i := 0
+	d.ndmcFn = func(string) string { out := answers[i]; i++; return out }
+	for range answers {
+		_ = d.ndm("v")
+	}
+	if !d.ndmBr.openUntil.IsZero() {
+		t.Fatal("verb-уровень между exec-отказами должен рвать серию — окно не открывается")
+	}
+}
+
 // TestNDMBreaker_ConcurrentBudgetSmoke (пин QA волны-13) — конкурентный
 // smoke дисциплины gate(): 32 параллельных d.ndm() при бюджете 2 — спавнов
 // ≤ 2, каждый остальной вызов получил budget-sentinel, счётчик бюджета не
@@ -352,5 +489,23 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 			t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// К5-hardening п.10 (quality F8): crash-loop ndmc (мгновенная смерть спавна
+// без вывода — «exit status N» с пустым payload) РАСТИТ серию и открывает
+// окно на K=3 — прежний verb-класс сбрасывал серию, окно не открывалось
+// никогда, спавн-смерть штормила без молчания breaker'а.
+func TestNDMBreaker_InstantExitCrashLoop_OpensWindow(t *testing.T) {
+	d := New(&model.Config{})
+	d.ndmcFn = func(string) string { return "ERR(exit status 1): " }
+	for i := 0; i < ndmFailSeriesLimit; i++ {
+		_ = d.ndm("show clock")
+	}
+	d.ndmBr.mu.Lock()
+	defer d.ndmBr.mu.Unlock()
+	if d.ndmBr.openUntil.IsZero() || d.ndmBr.series != 0 {
+		t.Fatalf("crash-loop мгновенных смертей обязан открыть окно на K=%d: openUntil=%v series=%d",
+			ndmFailSeriesLimit, d.ndmBr.openUntil, d.ndmBr.series)
 	}
 }

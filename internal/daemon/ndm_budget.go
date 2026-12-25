@@ -15,18 +15,23 @@
 //  1. budget на окно тика: тело тика не может сделать бесконечность
 //     ndm-вызовов — сверх лимита вызовы откладываются (reconciler-дисциплина
 //     «состояние не тронуто, повтор на следующем тике» сохранена);
-//  2. backoff при недоступности core: ERR-поверхность вызова = клин —
-//     окно молчания 1мин → ×2 за подряд клин → потолок 15мин. Один клин
-//     (30s) на окно вместо клина на каждом тике; стабильно wedged core =
+//  2. backoff при недоступности core: окно открывается ТОЛЬКО на PTY-таймаут
+//     («не завершился за 30s» — сигнатура клина) ИЛИ на K=3 подряд
+//     exec-отказов (P0-2, клин 24.12: прежний код открывал окно на ЛЮБУЮ
+//     ERR-поверхность — систематически отклоняемый верб, например кривой
+//     `ip route <ip> 0.0.0.0`, давал шторм окон). Verb-уровень (exit-статус
+//     получен) и ресурсный отказ спавна (EMFILE/pipe2 — отдельный счётчик)
+//     окно не открывают: 1мин → ×2 → потолок 15мин; стабильно wedged core =
 //     одна проба раз в 15 минут.
 //
 // КОНТРАКТ СЕНТИНЕЛА: зарезанный вызов возвращает ERR(…)-строку —
 // ndmcFailed/ndmExecFailed парсят её как отказ (совместимость поверхностей),
 // верб не выполнялся, состояние не тронуто. fail-loud: громкая строка
-// открытия окна + sentinel на каждом зарезанном вызове. Сигнатура клина —
-// ТОЛЬКО exec-поверхность «ERR(»-префикс: отказ ВЕРБА («[C] … system
-// failed») — живой core, отвечающий отказом, окно не открывает; собственный
-// отказ фильтра верба (cmd rejected) — баг вызывающего, не клин.
+// открытия окна + sentinel на каждом зарезанном вызове. Отказ ВЕРБА
+// («[C] … system failed») — живой core, отвечающий отказом, окно не
+// открывает; verb-уровень ERR-поверхности (exit 123) и cmd rejected —
+// exec-путь здоров, окно не открывают; ресурсный отказ спавна — отдельный
+// канал наблюдаемости, окно core не открывает.
 package daemon
 
 import (
@@ -61,6 +66,14 @@ type ndmBreaker struct {
 	openUntil  time.Time
 	level      int  // подряд клинов (уровень backoff ×2)
 	loggedOpen bool // громкая строка открытия окна — log-once на окно
+
+	// Классификация отказов (P0-2): series — подряд идущие exec-отказы
+	// (ресурсные + непарсируемые; verb-уровень не растит), K=3 → окно;
+	// resourceFails/resourceLogged — отдельный канал локальных ресурсных
+	// отказов спавна (EMFILE-класс): окно core не открывает.
+	series         int
+	resourceFails  int
+	resourceLogged bool
 
 	// armed — рубильник прод-режима: New() ставит true; нулевой демон —
 	// passthrough.
@@ -114,19 +127,48 @@ func (b *ndmBreaker) gate() (sentinel string, blocked bool) {
 }
 
 // observe — результат РЕАЛЬНОГО вызова (sentinel'ы сюда не доходят — они
-// возвращаются gate'ом до спавна). ERR-поверхность = клин: окно открывается,
-// уровень ×2. Любой другой ответ (включая отказ верба — core жив и
-// отвечает) — серия клинов сброшена, окно закрыто.
+// возвращаются gate'ом до спавна). Классификация (P0-2, клин 24.12):
+//   - verb-уровень (exit-статус/аргумент-парс/cmd rejected) — exec-путь
+//     ПОЛНЫЙ круг-трип прошёл, core жив и ответил: серия и уровень сброшены,
+//     окно не открывается никогда (прежний код открывал окно на ЛЮБУЮ
+//     ERR-поверхность — систематически отклоняемый верб давал шторм окон);
+//   - ресурсный отказ спавна (fork/exec EMFILE/pipe2/…) — отдельный
+//     счётчик b.resourceFails (канал наблюдаемости), окно core не открывает,
+//     но серию растит;
+//   - PTY-таймаут (сигнатура клина) — окно открывается НЕМЕДЛЕННО (уровень ×2);
+//   - K=ndmFailSeriesLimit подряд exec-отказов (resource+unknown) — окно.
+//     Verb-уровень серию НЕ растит: он доказывает exec-путь здоровым.
+//
+// Любой живой ответ (включая отказ верба «[C] … system failed») — серия и
+// уровень сброшены.
 func (b *ndmBreaker) observe(out string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.armed {
 		return
 	}
-	if !ndmCoreUnavailable(out) {
+	kind := ndmFailClass(out)
+	switch kind {
+	case ndmFailNone, ndmFailVerb:
 		b.level = 0
+		b.series = 0
 		b.openUntil = time.Time{}
 		b.loggedOpen = false
+		b.resourceLogged = false
+		return
+	case ndmFailResource:
+		b.resourceFails++
+		if !b.resourceLogged {
+			b.resourceLogged = true
+			// Громкая строка первого ресурсного отказа на эпизод (log-once,
+			// сброс успехом): EMFILE-шторм не должен ни открывать окно core
+			// (маскировка причины), ни шумить на каждый вызов.
+			fmt.Println("kgate: ndm exec: ЛОКАЛЬНЫЙ ресурсный отказ спавна (" + ndmFailHead(out) + ") — счётчик " +
+				fmt.Sprint(b.resourceFails) + "; окно core не открывается (не «core недоступен»)")
+		}
+	}
+	b.series++
+	if kind != ndmFailCore && b.series < ndmFailSeriesLimit {
 		return
 	}
 	b.level++
@@ -135,24 +177,103 @@ func (b *ndmBreaker) observe(out string) {
 		base = ndmBackoffMax
 	}
 	b.openUntil = b.now().Add(base)
+	b.series = 0
 	if !b.loggedOpen {
 		b.loggedOpen = true
 		// Громкая строка вне logger-замыкания (ndm зовут и из HTTP-горутин,
 		// где logger'а нет): stdout демона идёт в boot-лог S99kgate; каждая
 		// жертва-вызов дополнительно несёт sentinel в свой лог-канал
 		// (route-pin/dns-health/статус).
-		fmt.Println("kgate: ndm circuit-breaker ОТКРЫТ: core недоступен (ERR-поверхность), окно до " +
+		reason := "exec-отказы " + fmt.Sprint(ndmFailSeriesLimit) + " подряд"
+		if kind == ndmFailCore {
+			reason = "core недоступен (PTY-таймаут)"
+		}
+		fmt.Println("kgate: ndm circuit-breaker ОТКРЫТ: " + reason + ", окно до " +
 			b.openUntil.Format("15:04:05") + " (уровень " + fmt.Sprint(b.level) + ")")
 	}
 }
 
-// ndmCoreUnavailable — сигнатура «core недоступен»: exec-поверхность
-// «ERR(»-префикс (таймаут PTY/реквизиция/отказ fork). Отказ верба
-// («[C] … system failed») и собственный отказ фильтра верба (cmd rejected)
-// клином не считаются.
-func ndmCoreUnavailable(out string) bool {
+// ndmFailSeriesLimit — K: подряд идущие exec-отказы (ресурсные и
+// непарсируемые ERR-поверхности), после которых окно открывается. PTY-таймаут
+// окну не ждёт серии. var — test seam.
+var ndmFailSeriesLimit = 3
+
+// ndmFailKind — класс отказа ndm-вызова по ERR-поверхности (P0-2).
+//
+//	ndmFailNone     — не ERR-поверхность: живой ответ core, включая отказ
+//	                  верба «[C] … system failed» (core жив и отвечает);
+//	ndmFailVerb     — verb-уровень: полный круг-трип exec-пути (exit-статус
+//	                  получен — argparse/exit 123/отказ верба) либо отказ
+//	                  СВОЕГО фильтра верба (cmd rejected — спавна не было);
+//	ndmFailResource — локальный ресурсный отказ спавна (fork/exec:
+//	                  EMFILE/ENOENT/pipe2/pty-инициализация);
+//	ndmFailCore     — PTY-таймаут ptyRun («не завершился за …») — сигнатура
+//	                  клина, окно немедленно;
+//	ndmFailUnknown  — прочая ERR-поверхность: окно не открывает, серию
+//	                  растит (K=3 catch-all против неизвестных клинов).
+type ndmFailKind int
+
+const (
+	ndmFailNone ndmFailKind = iota
+	ndmFailVerb
+	ndmFailResource
+	ndmFailCore
+	ndmFailUnknown
+)
+
+// ndmFailKind классифицирует поверхность. ПОРЯДОК ВАЖЕН: PTY-таймаут
+// проверяется ПЕРЕД verb-классом — хвост таймаут-поверхности может нести
+// wait-ошибку («реквизирован по PTY hangup: exit status 2»).
+func ndmFailClass(out string) ndmFailKind {
 	if !strings.HasPrefix(out, "ERR(") {
-		return false
+		return ndmFailNone
 	}
-	return !strings.Contains(out, "cmd rejected")
+	l := strings.ToLower(out)
+	switch {
+	case strings.Contains(l, "cmd rejected"):
+		return ndmFailVerb
+	case strings.Contains(l, "не завершился за"), strings.Contains(l, "sh timeout"):
+		return ndmFailCore
+	case strings.Contains(l, "exit status"), strings.Contains(l, "signal: "):
+		// К5-hardening п.10 (quality F8): exit/сигнал с ПУСТЫМ payload =
+		// мгновенная смерть спавна — crash-loopящий ndmc умер, не сказав ни
+		// одного байта («валидного разговора не было»). unknown-класс: серия
+		// растит, окно открывается на K=3 — прежний verb-класс СБРАСЫВАЛ
+		// серию (полный круг-трип доказан только РАЗГОВОРОМ) и crash-loop
+		// окна не получал вовсе.
+		if ndmErrPayload(out) == "" {
+			return ndmFailUnknown
+		}
+		return ndmFailVerb
+	case strings.Contains(l, "fork/exec"), strings.Contains(l, "too many open files"),
+		strings.Contains(l, "resource temporarily unavailable"), strings.Contains(l, "pipe2"),
+		strings.Contains(l, "pty nonblock"), strings.Contains(l, "no such file"):
+		return ndmFailResource
+	default:
+		return ndmFailUnknown
+	}
+}
+
+// ndmErrPayload — payload ERR-поверхности («ERR(<err>): <out>»): текст после
+// первого «): », обрезанный; разделителя/текста нет = пусто (звонок не
+// произвёл вывода).
+func ndmErrPayload(out string) string {
+	const sep = "): "
+	i := strings.Index(out, sep)
+	if i < 0 {
+		return ""
+	}
+	return strings.TrimSpace(out[i+len(sep):])
+}
+
+// ndmFailHead — компактная первая строка поверхности для громких логов.
+func ndmFailHead(out string) string {
+	s := strings.TrimSpace(out)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 120 {
+		s = s[:120]
+	}
+	return s
 }

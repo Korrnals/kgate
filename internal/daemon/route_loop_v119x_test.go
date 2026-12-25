@@ -9,12 +9,21 @@ package daemon
 //     раньше catch-all — ре-инжект не доходит до direct;
 //   - идемпотентность пересборки (скелет = выход прошлого рендера);
 //   - loud-счётчик summarizeTunGuard (off / counts / pending при потере iface).
+//
+// K6 24.12: guard-формы (pin/throw) рендерятся через ip_cidr + source-маркер
+// 0.0.0.0/0 — dest_ip не существует upstream (пробы трёх ядер 24.12 отвергли
+// поле), верси-гейт P1/sbcaps снят с пути рендера: полная anti-loop защита
+// на ВСЕХ ядрах, легаси-ветки «нулевой guard на старом ядре» больше нет.
 
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"kgate/internal/model"
 )
 
 // skelWithServer — меняет server outbound'а с тегом tag (мутация фикстуры
@@ -162,14 +171,14 @@ func TestRouteLoopGuard_PrivateUplinkPins(t *testing.T) {
 	if pin >= catchIdx {
 		t.Errorf("pin-правило rules[%d] НЕ раньше catch-all rules[%d] (first match wins — правило мертво)", pin, catchIdx)
 	}
-	if dst := v.Route.Rules[pin].DestIP; len(dst) != 1 || dst[0] != "192.168.67.178/32" {
-		t.Errorf("pin dest_ip = %v", dst)
+	if dst := v.Route.Rules[pin].IPCIDR; len(dst) != 1 || dst[0] != "192.168.67.178/32" {
+		t.Errorf("pin ip_cidr = %v", dst)
 	}
 	if throw < 0 || throw >= catchIdx {
 		t.Errorf("throw-правило (utkg-ноги) отсутствует/после catch-all: throw=%d catch=%d", throw, catchIdx)
 	} else {
 		want := map[string]bool{"10.54.1.0/30": false, "fd5a:1f:5401::/126": false}
-		for _, d := range v.Route.Rules[throw].DestIP {
+		for _, d := range v.Route.Rules[throw].IPCIDR {
 			if _, ok := want[d]; ok {
 				want[d] = true
 			}
@@ -207,8 +216,8 @@ func TestRouteLoopGuard_MeshPoolsNotReinjected(t *testing.T) {
 		t.Errorf("форма throw-правила: action=%q outbound=%q, хочу terminal reject без outbound", r.Action, r.Outbound)
 	}
 	want := []string{"10.1.10.0/24", "10.54.1.0/30", "192.168.4.0/24", "fd5a:1f:5401::/126"}
-	if strings.Join(r.DestIP, " ") != strings.Join(want, " ") {
-		t.Errorf("dest_ip = %v, хочу канон+sorted %v", r.DestIP, want)
+	if strings.Join(r.IPCIDR, " ") != strings.Join(want, " ") {
+		t.Errorf("ip_cidr = %v, хочу канон+sorted %v", r.IPCIDR, want)
 	}
 	// матрица цела: relay-гранула (geo-оси = geosite+geoip пара) не тронута
 	base, err := buildTunSingBoxConfig(testSkeleton(t), []tunSegmentInput{baseSeg()}, tunMTU)
@@ -218,8 +227,8 @@ func TestRouteLoopGuard_MeshPoolsNotReinjected(t *testing.T) {
 	if n, n0 := len(rulesWithSource(v, relayLoopbackCIDR)), len(rulesWithSource(unmarshalGen(t, base), relayLoopbackCIDR)); n != n0 {
 		t.Errorf("relay-гранул %d, в baseline без guard %d — матрица сдвинулась", n, n0)
 	}
-	if s := summarizeTunGuard(out); s != "throw=4 pin=0 iface=none" {
-		t.Errorf("loud-счётчик = %q", s)
+	if s := summarizeTunGuard(out); s != "throw=4 pin=n/a iface=none" {
+		t.Errorf("loud-счётчик = %q, хочу честную форму pin=n/a (литералов нет — pin неприменим)", s)
 	}
 }
 
@@ -324,6 +333,118 @@ func TestRouteLoopGuard_ThrowSegmentCollisionFailClosed(t *testing.T) {
 	}
 }
 
+// K6 (поле 24.12: dest_ip не существует upstream — пробы трёх ядер
+// отвергли поле; верси-гейт P1/sbcaps снят): guard-формы рендерятся
+// ВСЕГДА назначением через ip_cidr + source-маркер 0.0.0.0/0 — ни одного
+// dest_ip-ключа в рендере, точный набор ключей обеих форм; «нулевой
+// guard на старом ядре» (легаси-ветка P1, ADR-0002 п.17 golden) больше
+// не существует — на всех ядрах один guarded-рендер.
+func TestRouteLoopGuard_GuardFormsIPCIDR(t *testing.T) {
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	segs := []tunSegmentInput{baseSeg()}
+	out, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{
+			PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"},
+			UplinkIface:   "eth3",
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// несуществующее поле не эмитится ни под каким видом
+	if strings.Contains(string(out), `"dest_ip"`) {
+		t.Fatalf("guarded-рендер несёт dest_ip (поле не существует upstream):\n%s", out)
+	}
+	v := unmarshalGen(t, out)
+	pin, throw, catchIdx := guardRuleIndexes(v)
+	if pin < 0 || throw < 0 || pin >= catchIdx || throw >= catchIdx {
+		t.Fatalf("guard-формы не встали перед catch-all: pin=%d throw=%d catch=%d", pin, throw, catchIdx)
+	}
+	// точная форма pin-правила: source-маркер + ip_cidr + outbound
+	if got := v.Route.Rules[pin]; got.SourceIPCIDR == nil || len(got.IPCIDR) != 1 || got.Outbound != uplinkDirectTag || got.Action != "" {
+		t.Errorf("pin-форма уехала: %+v", got)
+	}
+	if len(v.Route.Rules[throw].IPCIDR) != 4 {
+		t.Errorf("throw-форма: ip_cidr %v, хочу 4 пула", v.Route.Rules[throw].IPCIDR)
+	}
+	// ключи обеих форм — ровно контракт (лишних полей нет)
+	for _, i := range []int{pin, throw} {
+		m := rawRuleMap(t, out, i)
+		for k := range m {
+			switch k {
+			case "source_ip_cidr", "ip_cidr", "outbound", "action":
+			default:
+				t.Errorf("правило %d несёт посторонний ключ %q (%v)", i, k, m)
+			}
+		}
+		if _, ok := m["ip_cidr"]; !ok {
+			t.Errorf("правило %d без ip_cidr — K6-форма сломана: %v", i, m)
+		}
+	}
+	if s := summarizeTunGuard(out); s != "throw=4 pin=1 iface=eth3" {
+		t.Errorf("loud-счётчик = %q, хочу throw=4 pin=1 iface=eth3", s)
+	}
+}
+
+// rawRuleMap — правило i отрендеренного конфига как сырая map (проверка
+// точного набора ключей без view-фильтра).
+func rawRuleMap(t *testing.T, gen []byte, i int) map[string]any {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal(gen, &cfg); err != nil {
+		t.Fatalf("рендер не парсится: %v", err)
+	}
+	route, _ := cfg["route"].(map[string]any)
+	rules, _ := route["rules"].([]any)
+	if i >= len(rules) {
+		t.Fatalf("правила %d нет в рендере (%d шт)", i, len(rules))
+	}
+	m, _ := rules[i].(map[string]any)
+	if m == nil {
+		t.Fatalf("правило %d не объект", i)
+	}
+	return m
+}
+
+// Real-check golden (env-gate KGATE_SINGBOX_BIN, паттерн
+// TestGoldenConfig_RealSingBoxCheck): K6 24.12 — guarded-рендер
+// (ip_cidr-форма, полная anti-loop защита) ОБЯЗАН проходить check на
+// ЛЮБОМ ядре: dest_ip не существует upstream (пробы 24.12 отвергли поле
+// на 1.14.10/1.14.11/1.15.0-beta.6), ip_cidr+source форма field-verified
+// на всех трёх (1.14.10 — прецедент real-check К4). Тест гоняется
+// против каждого бинаря из матрицы (KGATE_SINGBOX_BIN).
+func TestGoldenConfig_GuardIPCIDR_RealSingBoxCheck(t *testing.T) {
+	bin := os.Getenv("KGATE_SINGBOX_BIN")
+	if bin == "" {
+		t.Skip("KGATE_SINGBOX_BIN не задан — золотая проба с реальным sing-box пропущена")
+	}
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	segs := []tunSegmentInput{baseSeg()}
+	guarded, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{
+			PrivateThrows: []string{"192.168.4.0/24", "10.1.10.0/24"},
+			UplinkIface:   "eth3",
+		})
+	if err != nil {
+		t.Fatalf("генерация guarded: %v", err)
+	}
+	if strings.Contains(string(guarded), `"dest_ip"`) {
+		t.Fatalf("guarded-рендер несёт несуществующее поле dest_ip:\n%s", guarded)
+	}
+	// форма (K6-д): ip_cidr+source (guardAnySource) — pin и throw перед catch-all
+	v := unmarshalGen(t, guarded)
+	pin, throw, catchIdx := guardRuleIndexes(v)
+	if pin < 0 || throw < 0 || pin >= catchIdx || throw >= catchIdx {
+		t.Fatalf("guard-формы не встали перед catch-all: pin=%d throw=%d catch=%d", pin, throw, catchIdx)
+	}
+	path := filepath.Join(t.TempDir(), "guarded-ipcidr.json")
+	if err := os.WriteFile(path, guarded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if check := sh(shQuote(bin) + " check -c " + shQuote(path)); strings.HasPrefix(check, "ERR(") {
+		t.Fatalf("guarded-рендер (ip_cidr) отвергнут реальным check (ядро %s): %s", semverToken(sh(shQuote(bin)+" version")), check)
+	}
+}
+
 // Кривая форма, дожившая до рендера (мимо Validate) — тоже fail-closed.
 func TestRouteLoopGuard_BadCIDRFailClosed(t *testing.T) {
 	_, err := buildTunSingBoxConfigGuarded(testSkeleton(t), []tunSegmentInput{baseSeg()}, nil, tunMTU, "",
@@ -336,6 +457,83 @@ func TestRouteLoopGuard_BadCIDRFailClosed(t *testing.T) {
 func TestSummarizeTunGuard_OffOnGarbage(t *testing.T) {
 	if s := summarizeTunGuard([]byte("{не json")); s != "off" {
 		t.Errorf("битый вход: %q, хочу off", s)
+	}
+}
+
+// F1 (карточка bc5e68c3): формулировка обязана различать причины pin=0 —
+// «нечего pinить» (pin=n/a, честное состояние) vs «пин потребован, но не
+// лег» (pending-форма, деградация).
+func TestSummarizeTunGuard_PinCauseForms(t *testing.T) {
+	segs := []tunSegmentInput{baseSeg()}
+	// (1) нет приватных литералов, throws по декларации → pin=n/a
+	out, err := buildTunSingBoxConfigGuarded(testSkeleton(t), segs, nil, tunMTU, "",
+		tunGuardInput{PrivateThrows: []string{"192.168.4.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out); s != "throw=3 pin=n/a iface=none" {
+		t.Errorf("без литералов: %q, хочу throw=3 pin=n/a iface=none (пул + 2 utkg-ноги)", s)
+	}
+	// (2) литерал есть, iface не разрешён → pending-форма (pin=0 не n/a)
+	skel := skelWithServer(t, testSkeleton(t), "hy2-out", "192.168.67.178")
+	out2, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "", tunGuardInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out2); s != "throw=0 pin=0 iface=none pending=1" {
+		t.Errorf("литерал без iface: %q, хочу pending-форму", s)
+	}
+	// (3) литерал + живой iface → pin лег, числовая форма
+	out3, err := buildTunSingBoxConfigGuarded(skel, segs, nil, tunMTU, "",
+		tunGuardInput{UplinkIface: "eth3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := summarizeTunGuard(out3); s != "throw=2 pin=1 iface=eth3" {
+		t.Errorf("литерал + iface: %q, хочу throw=2 pin=1 iface=eth3", s)
+	}
+}
+
+// F1 (карточка bc5e68c3): apply-отказ — причина «нечем применить» — обязан
+// гореть в route_guard маркером apply=*, а не молча-старым счётчиком
+// рендера. Три класса отказа: write / check / swap.
+func TestApplyGeneratedConfig_StoresApplyCause(t *testing.T) {
+	gen := []byte("{\"outbounds\":[],\"route\":{\"rules\":[]}}\n")
+	want := summarizeTunGuard(gen) // «off» — счётчик рендера как база маркера
+
+	newDaemon := func(configPath string) *Daemon {
+		d := &Daemon{cfg: &model.Config{}}
+		d.cfg.Daemon.SingBoxConfig = configPath
+		d.cfg.Daemon.SingBoxBin = "/opt/sbin/sing-box"
+		return d
+	}
+	// (1) check отверг (класс инцидента 24.12: unknown field; K6 — класс
+	// остался, поле в примере актуальное — dest_ip больше не эмитится)
+	dir := t.TempDir()
+	d := newDaemon(filepath.Join(dir, "config.json"))
+	d.shRunFn = func(string) string { return "ERR(exit status 1): FATAL decode: unknown field \"ip_cidr\"" }
+	d.applyGeneratedConfig(gen, func(string) {})
+	if got := d.routeGuardStatus(); got != want+" apply=check-rejected" {
+		t.Errorf("check-reject: %q, хочу %q", got, want+" apply=check-rejected")
+	}
+	// (2) запись не удалась
+	d2 := newDaemon(filepath.Join(dir, "no-such-dir", "config.json"))
+	d2.shRunFn = func(string) string { return "ok" }
+	d2.applyGeneratedConfig(gen, func(string) {})
+	if got := d2.routeGuardStatus(); got != want+" apply=write-failed" {
+		t.Errorf("write-fail: %q, хочу %q", got, want+" apply=write-failed")
+	}
+	// (3) подмена не удалась (цель rename — каталог: write .new проходит,
+	// swap падает)
+	dirPath := filepath.Join(dir, "as-dir")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d3 := newDaemon(dirPath)
+	d3.shRunFn = func(string) string { return "ok" }
+	d3.applyGeneratedConfig(gen, func(string) {})
+	if got := d3.routeGuardStatus(); got != want+" apply=swap-failed" {
+		t.Errorf("swap-fail: %q, хочу %q", got, want+" apply=swap-failed")
 	}
 }
 

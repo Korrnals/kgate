@@ -168,6 +168,10 @@ func (d *Daemon) tunTick(logger func(string)) {
 	// громкая строка в summary), пулы из tun.private_throws режут catch-all
 	// ip_is_private→direct строго перед ним.
 	guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}
+	// K6 24.12: guard рендерится ВСЕГДА (ip_cidr-форма, field-verified на
+	// 1.14.10/1.14.11/1.15.0-beta.6; dest_ip не существует upstream) —
+	// верси-гейт P1/sbcaps (destIPRules + NoDestIP) снят с пути рендера;
+	// сам зонд жив как инфраструктура (sbcaps.go, потребителей нет).
 	gen, gerr := buildTunSingBoxConfigGuarded(cur, segs, dnsUps, d.cfg.Tun.MTU, bridgeHost, guard)
 	if gerr != nil {
 		// ключ = класс причины (микро-волна-2 п.5): причина отказов разная
@@ -177,6 +181,9 @@ func (d *Daemon) tunTick(logger func(string)) {
 			"tun: генерация конфига не удалась: "+gerr.Error()+" — файл не пишу; kill-цепочки и sysctl обслуживаю ниже")
 	} else {
 		d.ksClearWarnPrefix("genfail")
+		// успешная генерация состоялась: запоминаем (первая за жизнь процесса
+		// — dns-only-дефер на ней не действует, см. комментарий у условия ниже)
+		firstGen := !d.tunGenSeen.Swap(true)
 		// loud-счётчик guard'а (route-loop leg): summary последнего рендера
 		// едет в Status.RouteGuard; log-once по СОСТОЯНИЮ (смена iface/пулов
 		// = новая верба, повтор = тишина; off — ключ снят). sing-box при
@@ -198,7 +205,16 @@ func (d *Daemon) tunTick(logger func(string)) {
 			// сверка ловила бы guard-дельту как «не только dns» (guard
 			// одинаков в gen/genBase — дельта остаётся строго dns)
 			genBase, berr := buildTunSingBoxConfigGuarded(cur, segs, nil, d.cfg.Tun.MTU, "", guard)
-			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged {
+			// DNS-DEFER НЕ ДЕЙСТВУЕТ НА ПЕРВОЙ ГЕНЕРАЦИИ ЖИЗНИ ПРОЦЕССА (п.1
+			// К5-hardening, поле 24.12: doh-декларация не доезжала до живого
+			// конфига движка). Конфиг на диске мог остаться от OSC-отката или
+			// прошлого демона ДО смены декларации — dns-only-дефер глотал
+			// декларационную дельту dns-блока НАВСЕГДА (дальнейшей содержательной
+			// перегенерации в тихом доме нет, т.е. сервер из декларации не
+			// появлялся). На буте рестарт бесплатен: tunTick идёт ДО ensure —
+			// движок спавнится на конфиг с диска, swap ничего не стоит.
+			// Mid-run компромисс kgate-015 п.3 (dns-only без рестарта) сохранён.
+			if berr == nil && tunDnsOnlyDiff(gen, genBase, curFile) && !blChanged && !firstGen {
 				d.ksWarnOnce(logger, "dns-defer", "tun: изменился ТОЛЬКО dns-блок ("+strconv.Itoa(len(dnsUps))+" healthy) — рестарт движка не оправдан, dns-блок уедет при следующей перегенерации")
 			} else {
 				// дефер разрешён применением: dns-блок уезжает в составе полной
@@ -397,19 +413,28 @@ func (d *Daemon) ksClearWarnPrefix(prefix string) {
 //     — Go-литерал, а не shell; "$(…)" и backticks в нём исполняются).
 func (d *Daemon) applyGeneratedConfig(gen []byte, logger func(string)) {
 	tmp := d.cfg.Daemon.SingBoxConfig + ".new"
+	// F1 (карточка bc5e68c3, поле 24.12): apply-отказ — отдельная причина
+	// «нечем применить» в route_guard: статус различает «guard отрендерен,
+	// но инфраструктура применить отказала» (маркер apply=*) от честного
+	// «guard выключен/неприменим». Маркер перезаписывается следующим
+	// успешным рендером (Store в тике идёт до apply) — живёт ровно до
+	// первого apply без отказа.
 	if err := os.WriteFile(tmp, gen, 0600); err != nil {
 		logger("tun: запись " + tmp + " не удалась: " + err.Error())
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=write-failed")
 		return
 	}
 	check := d.shRun(shQuote(d.cfg.Daemon.SingBoxBin) + " check -c " + shQuote(tmp))
 	if strings.HasPrefix(check, "ERR(") {
 		os.Remove(tmp)
 		logger("tun: sing-box check отверг пересобранный конфиг: " + check + " — живой конфиг не тронут")
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=check-rejected")
 		return
 	}
 	if err := os.Rename(tmp, d.cfg.Daemon.SingBoxConfig); err != nil {
 		os.Remove(tmp)
 		logger("tun: подмена конфига не удалась: " + err.Error())
+		d.routeGuard.Store(summarizeTunGuard(gen) + " apply=swap-failed")
 		return
 	}
 	// Коалесинг (v1.19.0 leg-1, архком п.3c): swap исполняется сразу, recycle

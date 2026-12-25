@@ -2,8 +2,9 @@
 //
 //	/opt/etc/kgate/policy-baseline.json — baseline B(k) «что kgate сам записал»:
 //	  перезаписывается ТОЛЬКО успешным apply политик деплоя (пост-чтение
-//	  running-config), успешными policy set-* вызовами демона (вне этого
-//	  среза) и adopt'ом. Файл — единственный способ отличить C1 (штатная
+//	  running-config), успешными policy set-* вызовами демона (v1.19.2,
+//	  binding-persist D1: internal/daemon/policy_persist.go — идемпотентно,
+//	  change-only) и adopt'ом. Файл — единственный способ отличить C1 (штатная
 //	  декларационная дельта, тихий apply) от U1 (руки, спросить).
 //	/opt/etc/kgate/deploy.result — ключи, отклонённые ndm при ПОСЛЕДНЕМ деплое
 //	  (класс K1). Перезаписывается каждым прогоном deploy-стадии Policies:
@@ -22,6 +23,18 @@ import (
 
 	"kgate/internal/policy"
 )
+
+// BaselinePath — путь baseline-файла на роутере. Единая константа для обоих
+// писателей (deploy-стадия Policies и демон policy set-*, v1.19.2): разъезд
+// пути = два несходящихся baseline, хуже отсутствия файла.
+const BaselinePath = "/opt/etc/kgate/policy-baseline.json"
+
+// DeployResultPath — путь deploy.result на роутере (отказы ndm последнего
+// деплоя, класс K1). Единая константа читателей (deploy-стадия Policies и
+// read-only снапшот дрейфа демона /api/v1/policy/drift, area-6): та же
+// дисциплина, что BaselinePath выше, — разъезд пути = два разных множества
+// «отказов последнего деплоя», K1-класс перестаёт быть фактом.
+const DeployResultPath = "/opt/etc/kgate/deploy.result"
 
 // Baseline — содержимое policy-baseline.json. Значения — ТОЛЬКО фактические
 // привязки VPN|NO-VPN (unbound-ключи в файл не попадают: B=Ø кодируется

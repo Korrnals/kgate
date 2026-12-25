@@ -5,7 +5,10 @@ package daemon
 // truth is `show ip hotspot` (running-config does NOT reflect host binds).
 // Mutating verbs are idempotent: a set to the ALREADY-BOUND policy sends no
 // ndmc writes at all (no bind verb, no flash save); all-vpn/all-direct skip
-// hosts whose binding already matches.
+// hosts whose binding already matches. Fixation (v1.19.2 D1, policy_persist.go):
+// every successful set-* records the outcome in policy-baseline.json and
+// adopts the line into the router kgate.yaml (change-only file writes; the
+// already-bound branch still sends zero ndmc verbs).
 
 import (
 	"encoding/json"
@@ -13,6 +16,8 @@ import (
 	"net/http"
 	"strings"
 
+	"kgate/internal/bindings"
+	"kgate/internal/osc"
 	"kgate/internal/policy"
 )
 
@@ -44,15 +49,25 @@ func isClientPolicyErr(err error) bool {
 // (`policy <seg> <VPN|NO-VPN>` lines), which drive the list views, the
 // active column and the set-path idempotence checks.
 func (d *Daemon) hotspotTable() (policy.Table, error) {
+	tbl, _, _, err := d.hotspotTableFull()
+	return tbl, err
+}
+
+// hotspotTableFull — hotspotTable с сырыми ЯВНЫМИ биндингами running-config.
+// Оверклей затирает класс явного биндинга эффективным значением; set-кругу
+// (К3) нужна и явная форма — источник отката («эффективный VPN» мог быть
+// наследованием сегмента, а не host-биндингом). Та же пара чтений, ноль
+// лишних ndm-вызовов.
+func (d *Daemon) hotspotTableFull() (policy.Table, map[string]string, map[string]string, error) {
 	out := d.ndm(policy.ShowHotspotCmd)
 	if ndmExecFailed(out) { // wave-2 F5: SHOW-путь — только exec-сбой, не вербальный матч
-		return policy.Table{}, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
+		return policy.Table{}, nil, nil, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
 	}
 	tbl := policy.ParseHotspot(out)
 
 	cfg := d.ndm(policy.ShowRunningConfigCmd)
 	if ndmExecFailed(cfg) {
-		return policy.Table{}, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowRunningConfigCmd, strings.TrimSpace(cfg))
+		return policy.Table{}, nil, nil, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowRunningConfigCmd, strings.TrimSpace(cfg))
 	}
 	bindings := policy.ParseHotspotBindings(cfg)
 	for i := range tbl.Hosts {
@@ -66,7 +81,7 @@ func (d *Daemon) hotspotTable() (policy.Table, error) {
 			tbl.Segments[i].Policy = p
 		}
 	}
-	return tbl, nil
+	return tbl, bindings, segBinds, nil
 }
 
 // policyNames lists the policy objects ndm currently knows (error surface:
@@ -199,12 +214,14 @@ func (d *Daemon) policyList() (map[string]any, error) {
 
 // policySetDevice binds target (MAC|hostname) to VPN|NO-VPN or unbinds
 // ("none"). Errors name the missing piece: unknown device, unknown policy
-// object (v2 deploy not applied), ndm rejection.
+// object (v2 deploy not applied), ndm rejection. OSC-круг (К3, policy_osc.go):
+// preValue ДО верба → верб → persist (D1) → live-перечитка → конверт;
+// расхождение перечитки = sync-откат (OSC-3), rc-семантика на CLI.
 func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 	if !validTarget(pol) {
 		return nil, userErrf("policy: %q — разрешены VPN|NO-VPN|none", pol)
 	}
-	tbl, err := d.hotspotTable()
+	tbl, hostBinds, segBinds, err := d.hotspotTableFull()
 	if err != nil {
 		return nil, err
 	}
@@ -220,15 +237,27 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 	} else if !exists {
 		return nil, userErrf("политика %s не найдена в ndm (show ip policy) — сначала kgate deploy: ndm-commands.sh v2 создаёт VPN/NO-VPN", pol)
 	}
+	key := strings.ToLower(h.MAC)
+	op := setOp{
+		kind: "device", key: key, display: h.Hostname + " (" + key + ")",
+		pol: pol, want: bind,
+		pre: d.captureSetPre(bindings.DeviceKey(key), h.Policy, hostBinds, segBinds),
+	}
 	// idempotence (wave-1 C6): the binding already matches — no bind verb,
-	// no flash save (each ndm-save wears the flash).
+	// no flash save (each ndm-save wears the flash). Фиксация (v1.19.2 D1)
+	// идёт и на этой ветке: успех утилиты = намерение владельца, baseline и
+	// декларация обязаны его нести, даже если ndm писать не пришлось.
 	if h.Policy == bind {
-		return map[string]any{
+		op.already = true
+		out := map[string]any{
 			"resolved": map[string]string{
 				"hostname": h.Hostname, "mac": h.MAC, "ip": h.IP, "segment": h.Segment,
 			},
 			"policy": pol, "ndmc": "(уже привязан — ndmc-записей не было)", "save": "", "already": true,
-		}, nil
+		}
+		d.persistPolicySet(out, bindings.DeviceKey(key), bind, pol)
+		d.policySetFinish(out, op)
+		return out, nil
 	}
 	cmd, err := policy.BindDeviceCmd(h.MAC, bind)
 	if err != nil {
@@ -237,24 +266,27 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 	if err := d.policyBind(cmd); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"resolved": map[string]string{
 			"hostname": h.Hostname, "mac": h.MAC, "ip": h.IP, "segment": h.Segment,
 		},
 		"policy": pol,
 		"ndmc":   cmd,
 		"save":   d.policySave(),
-	}, nil
+	}
+	d.persistPolicySet(out, bindings.DeviceKey(key), bind, pol)
+	d.policySetFinish(out, op)
+	return out, nil
 }
 
 // policySetSegment binds target (bridge/ap token or description) to
 // VPN|NO-VPN or unbinds ("none"). Segment bind covers the whole segment;
-// per-device binds override it (ndm semantics).
+// per-device binds override it (ndm semantics). OSC-круг — см. policySetDevice.
 func (d *Daemon) policySetSegment(target, pol string) (map[string]any, error) {
 	if !validTarget(pol) {
 		return nil, userErrf("policy: %q — разрешены VPN|NO-VPN|none", pol)
 	}
-	tbl, err := d.hotspotTable()
+	tbl, hostBinds, segBinds, err := d.hotspotTableFull()
 	if err != nil {
 		return nil, err
 	}
@@ -270,12 +302,22 @@ func (d *Daemon) policySetSegment(target, pol string) (map[string]any, error) {
 	} else if !exists {
 		return nil, userErrf("политика %s не найдена в ndm (show ip policy) — сначала kgate deploy: ndm-commands.sh v2 создаёт VPN/NO-VPN", pol)
 	}
-	// idempotence (wave-1 C6): see policySetDevice
+	op := setOp{
+		kind: "segment", key: s.Name, display: s.Name + " (" + s.Description + ")",
+		pol: pol, want: bind,
+		pre: d.captureSetPre(bindings.SegmentKey(s.Name), s.Policy, hostBinds, segBinds),
+	}
+	// idempotence (wave-1 C6): see policySetDevice (фиксация v1.19.2 D1 —
+	// тоже на обеих ветках)
 	if s.Policy == bind {
-		return map[string]any{
+		op.already = true
+		out := map[string]any{
 			"resolved": map[string]string{"name": s.Name, "description": s.Description},
 			"policy":   pol, "ndmc": "(уже привязан — ndmc-записей не было)", "save": "", "already": true,
-		}, nil
+		}
+		d.persistPolicySet(out, bindings.SegmentKey(s.Name), bind, pol)
+		d.policySetFinish(out, op)
+		return out, nil
 	}
 	cmd, err := policy.BindSegmentCmd(s.Name, bind)
 	if err != nil {
@@ -284,17 +326,23 @@ func (d *Daemon) policySetSegment(target, pol string) (map[string]any, error) {
 	if err := d.policyBind(cmd); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"resolved": map[string]string{"name": s.Name, "description": s.Description},
 		"policy":   pol,
 		"ndmc":     cmd,
 		"save":     d.policySave(),
-	}, nil
+	}
+	d.persistPolicySet(out, bindings.SegmentKey(s.Name), bind, pol)
+	d.policySetFinish(out, op)
+	return out, nil
 }
 
 // policyAllVPN binds EVERY ACTIVE host to VPN (design §CLI: all-vpn).
 // Already-bound and offline hosts are skipped without ndmc writes; per-host
 // ndm rejections are collected, not fatal — the summary stays honest.
+// OSC фаза-1 (TL §8.5): после вербов — live-перечитка; расхождение = конверт
+// со списком прежних значений по pre-списку, БЕЗ массовых обратных вербов
+// (бюджет ndmBudgetPerTick=32 не жечь; per-target откат — фаза-2).
 func (d *Daemon) policyAllVPN() (map[string]any, error) {
 	exists, err := d.policyExists(policy.PolicyVPN)
 	if err != nil {
@@ -303,12 +351,13 @@ func (d *Daemon) policyAllVPN() (map[string]any, error) {
 	if !exists {
 		return nil, userErrf("политика VPN не найдена в ndm — сначала kgate deploy (ndm-commands.sh v2)")
 	}
-	tbl, err := d.hotspotTable()
+	tbl, hostBinds, _, err := d.hotspotTableFull()
 	if err != nil {
 		return nil, err
 	}
 	bound, skipped := 0, 0
 	var errs []string
+	var changedMACs []string
 	for _, h := range tbl.Hosts {
 		if !h.Active || h.Policy == policy.PolicyVPN {
 			skipped++
@@ -322,27 +371,32 @@ func (d *Daemon) policyAllVPN() (map[string]any, error) {
 			errs = append(errs, h.MAC+": "+err.Error())
 			continue
 		}
+		changedMACs = append(changedMACs, strings.ToLower(h.MAC))
 		bound++
 	}
 	if bound > 0 {
 		d.policySave()
 	}
-	return map[string]any{
+	out := map[string]any{
 		"policy": policy.PolicyVPN, "bound": bound, "skipped": skipped,
 		"total": len(tbl.Hosts), "errors": errs, "saved": bound > 0,
-	}, nil
+		"prev": policyAllPrev(changedMACs, hostBinds),
+	}
+	policyAllFinish(out, d.policyAllPV(changedMACs, policy.PolicyVPN), changedMACs, hostBinds, policy.PolicyVPN, "all-vpn", errs)
+	return out, nil
 }
 
 // policyAllDirect unbinds EVERY bound host (design §CLI: all-direct) —
 // including offline ones, whose stale binds would silently re-apply later.
-// Unbound hosts are skipped without ndmc writes.
+// Unbound hosts are skipped without ndmc writes. OSC фаза-1 — см. policyAllVPN.
 func (d *Daemon) policyAllDirect() (map[string]any, error) {
-	tbl, err := d.hotspotTable()
+	tbl, hostBinds, _, err := d.hotspotTableFull()
 	if err != nil {
 		return nil, err
 	}
 	unbound, skipped := 0, 0
 	var errs []string
+	var changedMACs []string
 	for _, h := range tbl.Hosts {
 		if h.Policy == "" {
 			skipped++
@@ -356,15 +410,19 @@ func (d *Daemon) policyAllDirect() (map[string]any, error) {
 			errs = append(errs, h.MAC+": "+err.Error())
 			continue
 		}
+		changedMACs = append(changedMACs, strings.ToLower(h.MAC))
 		unbound++
 	}
 	if unbound > 0 {
 		d.policySave()
 	}
-	return map[string]any{
+	out := map[string]any{
 		"policy": policy.PolicyNone, "unbound": unbound, "skipped": skipped,
 		"total": len(tbl.Hosts), "errors": errs, "saved": unbound > 0,
-	}, nil
+		"prev": policyAllPrev(changedMACs, hostBinds),
+	}
+	policyAllFinish(out, d.policyAllPV(changedMACs, ""), changedMACs, hostBinds, "", "all-direct", errs)
+	return out, nil
 }
 
 // ---- HTTP wiring ----
@@ -386,6 +444,17 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 				writeErr(w, policyUserErr{msg: "метод " + r.Method + " запрещён: endpoint мутирует — используй POST"}, http.StatusMethodNotAllowed)
 				return
 			}
+			// GUARD (каскад-ревью, спека §4): мутация при открытом круге
+			// (deploy-окно / toggle / другой set) = отказ ДО вербов — ноль
+			// ndmc-вызовов, ноль записей baseline/декларации. Baseline-писатели
+			// (recordPolicyBinding, read-modify-write) исполняются внутри круга
+			// — сериализованы тем же circleMu.
+			if !d.beginMutationCircle() {
+				logger("policy: ОТКАЗАН " + r.URL.Path + " — открыт другой круг мутации (deploy-окно или предыдущий круг не завершён)")
+				http.Error(w, "policy set отложен: открыт другой круг мутации (deploy на роутере или toggle/policy set ещё идёт) — вторая мутация при открытом окне запрещена (§4); повтори после завершения", http.StatusConflict)
+				return
+			}
+			defer d.endMutationCircle()
 			out, err := wrap(r)
 			if err != nil {
 				code := http.StatusInternalServerError
@@ -402,6 +471,17 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 				summary = fmt.Sprintf("bound=%v skipped=%v total=%v", b, out["skipped"], out["total"])
 			} else if u, ok := out["unbound"]; ok {
 				summary = fmt.Sprintf("unbound=%v skipped=%v total=%v", u, out["skipped"], out["total"])
+			}
+			// отказ фиксации (v1.19.2 D1) — в лог ГРОМКО: утилита применена,
+			// но персистентный слой не обновлён (молчать не право)
+			if pe, ok := out["persist_error"].(string); ok && pe != "" {
+				summary += " | PERSIST ОШИБКА: " + pe
+			}
+			// OSC-вердикт не-зелёный (К3 sync-откат/keep фиксации) — в лог
+			// ГРОМКО: rc≠0 на CLI обязан иметь daemon-след
+			if v, ok := out["osc"].(osc.Verdict); ok && v != osc.VerdictGreen {
+				rep, _ := out["osc_report"].(string)
+				summary += " | OSC " + v.String() + ": " + firstLine(rep)
 			}
 			logger("policy: " + r.URL.Path + " " + summary)
 			// fallback-режим: ndm-привязка не маршрутизирует (Proxy0 мёртв) —
@@ -429,6 +509,16 @@ func (d *Daemon) registerPolicyHandlers(mux *http.ServeMux, logger func(string))
 		out, err := d.policyList()
 		if err != nil {
 			writeErr(w, err, http.StatusInternalServerError) // ndmc down = 500, не пустая таблица (wave-1 C1)
+			return
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	// read-only снапшот дрейфа (area-6, Т-1Б): сырые снимки live/baseline/
+	// rejected для клиентской классификации — см. policy_drift.go.
+	mux.HandleFunc("/api/v1/policy/drift", func(w http.ResponseWriter, r *http.Request) {
+		out, err := d.policyDriftSnapshot()
+		if err != nil {
+			writeErr(w, err, http.StatusInternalServerError) // ndmc down = 500, не пустой снимок (wave-1 C1)
 			return
 		}
 		json.NewEncoder(w).Encode(out)

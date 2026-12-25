@@ -51,6 +51,11 @@ func deployRunner(t *testing.T, laptopYaml string) (*Runner, *fakeTransport) {
 		if strings.Contains(script, "cat /opt/etc/kgate/kgate.yaml") {
 			return routerYamlWithRUExit, nil
 		}
+		// OSC CA-preflight (фаза-1 К2): фейковый роутер тестов — чистая
+		// установка (роутерного ca.crt нет) — preflight проходит без конфликта
+		if strings.Contains(script, "sha256sum") {
+			return "KGATE_CA=absent", nil
+		}
 		return "", nil
 	}}
 	r.ssh = tr
@@ -177,13 +182,19 @@ subscription:
 	}
 }
 
-// Полная локальная декларация (со своим uri) не читает роутерный yaml:
-// merge не нужен, ssh-чтение не тратится.
+// Полная локальная декларация (ru_exit со своим uri + своя секция policies)
+// читает роутерный yaml РОВНО ОДИН раз — и только union-merge policies
+// (каскад P1-3: ключи роутерной фиксации доезжают даже при полной локальной
+// декларации); ru_exit-merge НЕ читает (локальный блок полон). Кэш на прогон:
+// второй merge (стадия Policies) в транспорт не ходит.
 func TestConfigAndCerts_DeclaredWithURI_NoRouterRead(t *testing.T) {
 	laptop := `host: 192.0.2.1
 server_ip: 192.0.2.10
 api:
   ca: ` + trTempCA(t) + `
+policies:
+  segments:
+    Home: VPN
 subscription:
   ru_exit:
     enabled: true
@@ -191,10 +202,14 @@ subscription:
 `
 	r, tr := deployRunner(t, laptop)
 	captureStdout(t, func() { r.ConfigAndCerts(r.c) })
+	reads := 0
 	for _, s := range tr.scripts {
 		if strings.Contains(s, "cat /opt/etc/kgate/kgate.yaml") {
-			t.Fatal("роутерный yaml прочитан при полной локальной декларации — merge не нужен")
+			reads++
 		}
+	}
+	if reads != 1 {
+		t.Fatalf("роутерный yaml при полной локальной декларации читается ровно один раз (union policies), прочитан %d", reads)
 	}
 }
 

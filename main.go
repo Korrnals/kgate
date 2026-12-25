@@ -18,6 +18,7 @@ import (
 	"kgate/internal/daemon"
 	"kgate/internal/deploy"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 	"kgate/internal/subscribe"
 	"kgate/internal/update"
 
@@ -457,6 +458,7 @@ NO-VPN — напрямую через провайдера (ISP). Устрой�
 (ndm show ip hotspot); политики VPN/NO-VPN создаёт deploy (ndm-commands.sh v2).
 
   kgate policy list                                        — устройства + сегменты + политики (live)
+  kgate policy drift                                       — дрейф живых привязок vs декларации (read-only, rc=0)
   kgate policy devices                                     — только устройства
   kgate policy segments                                    — только сегменты (и число устройств)
   kgate policy set device <MAC|hostname> <VPN|NO-VPN|none> — none = снять привязку
@@ -471,6 +473,10 @@ MAC надёжнее hostname: имена могут повторяться. П�
 
 	list := &cobra.Command{Use: "list", Short: "таблица: hostname/ip/mac/сегмент/политика + сегменты",
 		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyList(load()); return nil }}
+	// drift (area-6, Т-1Б): read-only таблица дрейфа — ничего не чинит; rc=0
+	// при любом дрейфе, ненулевой только на сломанном транспорте/демоне.
+	drift := &cobra.Command{Use: "drift", Short: "дрейф живых привязок vs декларации + baseline (read-only, rc=0)",
+		RunE: func(cmd *cobra.Command, args []string) error { return client.PolicyDrift(load()) }}
 	devices := &cobra.Command{Use: "devices", Short: "только устройства",
 		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyDevices(load()); return nil }}
 	segments := &cobra.Command{Use: "segments", Short: "сегменты с их политиками и числом устройств",
@@ -487,36 +493,73 @@ MAC надёжнее hostname: имена могут повторяться. П�
 	setDev := &cobra.Command{
 		Use:   "device <MAC|hostname> <VPN|NO-VPN|none>",
 		Args:  cobra.ExactArgs(2),
-		Short: "привязать устройство (MAC надёжнее) или снять привязку (none)",
+		Short: "привязать устройство (MAC надёжнее) или снять привязку (none) — OSC-круг: PV + sync-откат",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validPol(args[1]); err != nil {
 				return err
 			}
-			client.PolicySet(load(), "device", args[0], args[1])
+			if rc := client.PolicySet(load(), "device", args[0], args[1]); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный конверт (ROLLED BACK/keep) = rc≠0
+			}
 			return nil
 		},
 	}
 	setSeg := &cobra.Command{
 		Use:   "segment <Bridge|имя> <VPN|NO-VPN|none>",
 		Args:  cobra.ExactArgs(2),
-		Short: "привязать весь сегмент (Bridge0/Home) или снять (none)",
+		Short: "привязать весь сегмент (Bridge0/Home) или снять (none) — OSC-круг",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validPol(args[1]); err != nil {
 				return err
 			}
-			client.PolicySet(load(), "segment", args[0], args[1])
+			if rc := client.PolicySet(load(), "segment", args[0], args[1]); rc != 0 {
+				os.Exit(rc)
+			}
 			return nil
 		},
 	}
 	set.AddCommand(setDev, setSeg)
 
 	allVpn := &cobra.Command{Use: "all-vpn", Short: "ВСЕ активные устройства → VPN (offline не трогаем)",
-		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyAllVPN(load()); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.PolicyAllVPN(load()); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный конверт фазы-1 (список прежних значений) = rc≠0
+			}
+			return nil
+		}}
 	allDirect := &cobra.Command{Use: "all-direct", Short: "снять ВСЕ привязки (дефолт = напрямую)",
-		RunE: func(cmd *cobra.Command, args []string) error { client.PolicyAllDirect(load()); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.PolicyAllDirect(load()); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 
-	policy.AddCommand(list, devices, segments, set, allVpn, allDirect)
+	policy.AddCommand(list, devices, segments, set, allVpn, allDirect, drift)
 	return policy
+}
+
+// runCerts — исполнение kgate certs с guard'ом инцидента x509 (спека OSC §2
+// строка certs + TL §8.4): pre-flight ДО любых записей — генерация при пустом
+// локальном каталоге отминтила бы корень; если у живого роутера есть СВОЙ
+// /opt/etc/kgate/ca.crt — отказ; без роутера и без каталога — только явный
+// --offline. Guard-by-refusal: отката не нужно, CA откатом не восстанавливается.
+// probe — сеам «роутер доступен и несёт свой корень» (прод — ssh-проба).
+func runCerts(dir, routerIP string, offline bool, probe func() (present, reachable bool)) error {
+	guard, why := certs.PreFlight(dir, offline, probe)
+	if guard != certs.Proceed {
+		return fmt.Errorf("certs: %s", why)
+	}
+	created, err := certs.Ensure(dir, routerIP)
+	if err != nil {
+		return err
+	}
+	if created {
+		fmt.Printf("certs: корень СОЗДАН: %s/ca.crt (+ ca.key, server/client пары) — доверие демону появится только после deploy\n", dir)
+	} else {
+		fmt.Printf("certs: корень ПЕРЕИСПОЛЬЗОВАН: %s/ca.crt — генерация не требовалась\n", dir)
+	}
+	return nil
 }
 
 func main() {
@@ -670,6 +713,37 @@ Read-only диагностика: показывает, что реально в
 			r.SetPolicyResolution(res)
 			r.SetAutoYes(deployYes)
 			r.Preflight()
+			// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
+			// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
+			// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
+			// демона — база per-axis матрицы было/стало красного гейта.
+			r.SetOscAxesFn(func() (osc.Snapshot, error) {
+				b, code, err := client.HealthSnapshotRaw(c)
+				if err != nil {
+					return osc.Snapshot{}, err
+				}
+				if code >= 400 {
+					return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+				}
+				return osc.ParseSnapshot(b)
+			})
+			// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
+			// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
+			// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
+			if err := r.OscPreSnapshot(c, deployYes); err != nil {
+				return err
+			}
+			// база матрицы было/стало: egress ДО деплоя (прецедент preAlive
+			// ApplyConfigWithGate); красная база = red→red keep (OSC-6)
+			r.SetOscPreAlive(func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      osc: baseline egress ДО деплоя: %v (красная база — регрессий egress не откатываем)\n", err)
+					return false
+				}
+				fmt.Printf("      osc: baseline egress ДО деплоя: exit-IP %s (зелёная база — регрессия будет откатана)\n", strings.TrimSpace(ip))
+				return true
+			}())
 			only := func(s string) bool { return onlyStage == "all" || onlyStage == s }
 			if only("files") {
 				r.Files()
@@ -682,9 +756,10 @@ Read-only диагностика: показывает, что реально в
 			}
 			if only("ndm") {
 				r.NDM()
-				r.Policies()     // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
-				r.DNSHosts()     // декларативные dns-записи (после policies: тот же структурный близнец)
-				r.DNSUpstreams() // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
+				r.OscInterStageBindings() // сверка биндингов=HS сразу после NDM (§4: auto-RESTORE громко)
+				r.Policies()              // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
+				r.DNSHosts()              // декларативные dns-записи (после policies: тот же структурный близнец)
+				r.DNSUpstreams()          // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
 			}
 			if only("services") {
 				// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
@@ -712,6 +787,9 @@ Read-only диагностика: показывает, что реально в
 				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
 				return true
 			}
+			// повторная проба egress для самоверификации отката (каскад D-5,
+			// OSC-3): тот же socks-пробник, что у гейта
+			r.SetOscEgressProbe(probe)
 			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
 			// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
 			// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается
@@ -721,6 +799,10 @@ Read-only диагностика: показывает, что реально в
 			// crash-fallback), вердикт не меняет.
 			r.ClearDeployEpoch()
 			r.RideThroughClose()
+			// OSC FINALLY (фаза-1 К2): снятие артефакта osc-state + громкий
+			// конверт вердикта (зелёный = ровно один «✓ PV», не-зелёный =
+			// блок; rc≠0 несут существующие пути failures/gateErr ниже)
+			r.OscFinally()
 			if r.Failures() > 0 {
 				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
 				os.Exit(1)
@@ -1164,17 +1246,16 @@ Read-only диагностика: показывает, что реально в
 
 	certsCmd := &cobra.Command{
 		Use:   "certs",
-		Short: "генерация mTLS-сертификатов локально (обычно не нужна — deploy делает сам)",
+		Short: "генерация mTLS-сертификатов локально (обычно не нужна — deploy делает сам; guard инцидента x509)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
-			created, err := certs.Ensure(filepath.Dir(c.API.CA), c.Host)
-			if err != nil {
-				return err
-			}
-			fmt.Println("certs:", map[bool]string{true: "generated", false: "already exist"}[created])
-			return nil
+			offline, _ := cmd.Flags().GetBool("offline")
+			return runCerts(filepath.Dir(c.API.CA), c.Host, offline, func() (bool, bool) {
+				return deploy.New(c, false).ProbeRouterCA()
+			})
 		},
 	}
+	certsCmd.Flags().Bool("offline", false, "осознанный обход guard'а: генерация без опроса роутера (окружение без деплоя)")
 	root.AddCommand(certsCmd)
 
 	root.AddCommand(&cobra.Command{Use: "status", Short: "статус стека через демона",
@@ -1184,8 +1265,13 @@ Read-only диагностика: показывает, что реально в
 	root.AddCommand(&cobra.Command{Use: "doctor", Short: "самодиагностика на роутере: версия/туннель/серт/дрейф/панель (read-only)",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Doctor(load()); return nil }})
 	toggle := &cobra.Command{Use: "toggle <on|off>", Args: cobra.ExactArgs(1),
-		Short: "тумблер HYST VPN",
-		RunE:  func(cmd *cobra.Command, args []string) error { client.Toggle(load(), args[0]); return nil }}
+		Short: "тумблер HYST VPN (OSC-круг: PV + авто-откат, rc≠0 у не-зелёного вердикта)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), args[0]); rc != 0 {
+				os.Exit(rc) // OSC-4: не-зелёный вердикт/непроверенный исход = rc≠0
+			}
+			return nil
+		}}
 	root.AddCommand(toggle)
 	ruNode := ""
 	ruFrom := ""
@@ -1310,9 +1396,19 @@ Read-only диагностика: показывает, что реально в
 		RunE:  func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil },
 	}
 	tunnelOn := &cobra.Command{Use: "on", Short: "поднять туннель",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "on"); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), "on"); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 	tunnelOff := &cobra.Command{Use: "off", Short: "опустить туннель",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Toggle(load(), "off"); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.Toggle(load(), "off"); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		}}
 	tunnelStatus := &cobra.Command{Use: "status", Short: "состояние туннеля и стека",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }}
 	tunnelCmd.AddCommand(tunnelOn, tunnelOff, tunnelStatus)

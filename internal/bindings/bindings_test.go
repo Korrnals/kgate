@@ -255,6 +255,37 @@ func TestClassify_MissingKeys(t *testing.T) {
 	}
 }
 
+// binding-persist v1.19.2 (D3, кейс поля 23.12): «ничья привязка» — НЕ про
+// L=Ø, B≠Ø: ключ с kgate-записью не выпадает через nothing-skip
+// (bindings.go, «d=="" && b=="" && l==""») и доживает до U4 — то есть после
+// первой же утилитной операции снос чинится (дефолт авторазрешения —
+// реставрация, deploy/policies_drift.go). Чистое web-действие до первой
+// утилитной операции (D=B=L=Ø после сноса) skip'ом ВЫПАДАЕТ — зафиксированная
+// граница защиты (docs/admin/operations.md), это не волшебство.
+func TestClassify_U4AfterUtilityIsNeverNothingSkipped(t *testing.T) {
+	rows := Classify(Snapshots{
+		D:             snap("dev:"+macA, "VPN"),                     // задекларировано
+		B:             snap("dev:"+macA, "VPN", "dev:"+macB, "VPN"), // kgate писал оба (set-*/apply)
+		L:             Snapshot{},                                   // компонент снёс всё живое
+		BaselineKnown: true,
+	}, nil)
+	m := classBy(t, rows)
+	// снесённая kgate-запись: U4, требует решения (авторежим — реставрация)
+	row, ok := m["dev:"+macA]
+	if !ok || row.Class != ClassU4 || !row.NeedsDecision() {
+		t.Fatalf("L=Ø, B≠Ø, D≠Ø должен быть видим как U4: %v", rows)
+	}
+	// тот же снос для ключа ВНЕ декларации: D==L==Ø — C0 (строка не
+	// выпадает, но и не реставрируется: декларация ничего не просит)
+	if c, ok := m["dev:"+macB]; !ok || c.Class != ClassC0 {
+		t.Fatalf("undeclared-ключ должен остаться видимым (C0), не выпасть: %v", rows)
+	}
+	// настоящая «ничья привязка» (ключ ни в одном снимке) — вне вывода
+	if _, ok := m["dev:11:22:33:44:55:66"]; ok {
+		t.Fatalf("пустой ключ не должен порождать строку: %v", rows)
+	}
+}
+
 // Детерминизм и сортировка: dev: перед seg:, внутри — алфавит.
 func TestClassify_DeterministicOrder(t *testing.T) {
 	d := snap("dev:"+macA, "VPN", "dev:"+macB, "VPN", "seg:"+segA, "VPN", "seg:"+segB, "VPN")

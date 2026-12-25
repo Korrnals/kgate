@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 	"kgate/internal/build"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 	"kgate/internal/policy"
 	"kgate/internal/ruexit"
 )
@@ -78,6 +79,10 @@ type Daemon struct {
 	ndmcFn     func(string) string            // seam для тестов: подмена ndm CLI
 	resolveFn  func(string) ([]net.IP, error) // seam для тестов: подмена резолвера
 	intentPath string                         // seam для тестов: путь intent-файла ("" = дефолт)
+	// rpGW — TTL-кэш next-hop дефолтного маршрута для route-pin вербов
+	// (routepin_gateway.go, P0-1+P1-3): один show ip route на окно TTL
+	// вместо вызова на каждый верб; miss и инвалидация не кэшируются.
+	rpGW rpGWCache
 	// waitPortFn — seam для тестов: ожидание порта движка (nil = прод-диал;
 	// рестарт-цикл bootAutoup тестируется без реального :1080).
 	waitPortFn func(addr string, timeout time.Duration) bool
@@ -256,6 +261,38 @@ type Daemon struct {
 	// | «off». Пишется tunTick под tickMu, читается status() — atomic, без
 	// новой блокировки (паттерн memHeapMB).
 	routeGuard atomic.Value // string
+	// lastOscVerdict — состояние OSC-поля статуса (oscRoundMark): "running"
+	// (круг идёт, К5-hardening п.4) или вердикт последнего завершённого круга
+	// toggle (osc_toggle.go), "" = кругов не было. Пишет HTTP-горутина
+	// toggleHandler, читает status() — atomic (паттерн routeGuard).
+	lastOscVerdict atomic.Value // oscRoundMark
+	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
+	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
+	// сериализуются им; вторая мутация при открытом круге (или при
+	// deploy-окне deployInFlight) отказывается ДО любых вербов. Под этим же
+	// mutex'ом выполняются baseline-писатели read-modify-write
+	// (policy_persist.go recordPolicyBinding) — конкуренция двух записей
+	// baseline физически исключена. circleStamp — содержимое штампа
+	// deploy.epoch, записанного ЭТИМ кругом (снятие — только своё: чужой
+	// штамп deploy-CLI не затирается).
+	circleMu    sync.Mutex
+	circleStamp string
+	// sbDestIP — capability-кэш зонда sbcaps.go (P1 24.12). K6: путь рендера
+	// гварда от зонда отвязан (guard рендерится ip_cidr; dest_ip не
+	// существует upstream) — зонд жив КАК ИНФРАСТРУКТУРА, потребителей нет.
+	// atomic.Value(bool), пишется один раз при первом зонде.
+	sbDestIP atomic.Value // bool
+	// tunGenSeen — успешная генерация конфига tunTick уже была (К5-hardening
+	// п.1, поле 24.12: doh-декларация не доезжала до живого конфига). На
+	// ПЕРВОЙ генерации жизни процесса dns-only-дефер запрещён (см. tunTick):
+	// конфиг на диске мог остаться от OSC-отката/прошлого демона ДО смены
+	// декларации, и дефер глотал декларационную дельту dns-блока навсегда.
+	// Пишется только под tickMu (тело tunTick) — atomic ради честного
+	// happens-before с тестами, тикающими мимо мьютекса.
+	tunGenSeen atomic.Bool
+	// sbVersionFn — тест-сеам зонда версии ядра (nil = прод shRun
+	// `sing-box version`), паттерн shRunFn/restartFn.
+	sbVersionFn func() string
 	// сеамы пробы набора целей (nil = прод TLS/резолв с привязкой к интерфейсу)
 	ruProbeTLS     func(iface, addr, sni string, timeout time.Duration) error
 	ruProbeResolve func(iface, name string, timeout time.Duration) (string, error)
@@ -991,24 +1028,9 @@ func (m *procManager) ensure() []string {
 // time.LoadLocation, но на Keenetic zoneinfo-базы нет).
 var tzOffsetRE = regexp.MustCompile(`^([A-Za-z]{2,5})([+-])([0-9]{1,2})(:[0-9]{2})?$`)
 
-// routePinTarget — цель для статических /32 route-pin'ов. НАТ-дома
-// (EAEU-норма: DHCP-аплинк за верхним роутером) ломают on-link форму
-// `ip route <ip> ISP` — трафик к цели ARP'ится в интерфейс вместо шлюза и
-// .destination становится недостижим (поле 2026-12-05: запиненная нода
-// перестала отвечать из-за собственного же пина). Рабочая форма —
-// `ip route <ip> <gateway>`; шлюз берётся из дефолтного маршрута.
-func (d *Daemon) routePinTarget() string {
-	out := d.ndm("show ip route")
-	for _, l := range strings.Split(out, "\n") {
-		f := strings.Fields(strings.TrimSpace(l))
-		if len(f) >= 4 && f[0] == "0.0.0.0/0" {
-			if net.ParseIP(f[1]) != nil {
-				return f[1] // gateway next-hop дефолтного маршрута
-			}
-		}
-	}
-	return "ISP" // фолбэк: старое поведение (on-link)
-}
+// routePinTarget переехал в routepin_gateway.go (P0-1+P1-3): шлюз дефолта
+// через физический интерфейс, TTL-кэш, skip без валидного next-hop
+// (on-link "0.0.0.0" и туннельные плечи больше не становятся целью верба).
 
 // wanDNS — легаси-цель SBREDIRECT, оставлена как фолбэк: ТСПУ-провайдеры
 // блокируют внешние UDP:53 (поле 2026-12-05: 77.88.8.8 неотвечаем с роутера),
@@ -1291,6 +1313,21 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 	clearWarn("noendpoints")
 	dnsUnhealthy := resolveFailed || nov4Seen // W4-3: seed-гейт видит полное DNS-здоровье тика
 
+	// Целевой шлюз пинов — ОДНА развёртка на тик (TTL-кэш внутри, P1-3;
+	// прежний код звал show ip route на каждый верб — жёг per-tick бюджет).
+	// ok=false (P0-1, клин 24.12): валидного физического next-hop нет —
+	// дефолт только on-link (0.0.0.0) или туннельный (Proxy0/utkg*). Верб
+	// НЕ строим вовсе: `ip route <ip> 0.0.0.0` ndm отклоняет (exit 123 —
+	// шторм отказов 24.12), а on-link форма `ip route <ip> ISP` ломает
+	// НАТ-дома. Stale-пин = прямой маршрут — безопасно; повтор на следующем
+	// тике (физический дефолт может вернуться).
+	gw, _, gwOK := d.routePinTarget()
+	if !gwOK {
+		warn("routegw", "route-pin: валидного физического next-hop в show ip route нет (дефолт on-link/туннельный?) — вербы пинов не строю в этом тике (stale-пин = прямой маршрут, безопасно)")
+		return
+	}
+	clearWarn("routegw")
+
 	// Adds first, then stale removes; every ndmc result is checked — on
 	// failure the pin state stays untouched and the next tick retries.
 	// Removals are gated on ALL adds being confirmed: otherwise a failed add
@@ -1301,8 +1338,9 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 		if _, ok := d.pins[ip]; ok {
 			continue
 		}
-		out := d.ndm("ip route " + ip + " " + d.routePinTarget())
+		out := d.ndm("ip route " + ip + " " + gw)
 		if ndmcFailed(out) {
+			d.rpGWInvalidate() // шлюз мог смениться под нами — перечитать на следующем тике
 			logger("route-pin: НЕ удалось запинить " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			pendingAdds++
 			continue
@@ -1337,8 +1375,9 @@ func (d *Daemon) syncServerPin(logger func(string)) {
 			removedDeferred = true
 			continue
 		}
-		out := d.ndm("no ip route " + ip + " " + d.routePinTarget())
+		out := d.ndm("no ip route " + ip + " " + gw)
 		if ndmcFailed(out) {
+			d.rpGWInvalidate() // симметрично add: шлюз мог смениться — перечитать
 			logger("route-pin: НЕ удалось снять устаревший пин " + ip + " (ndmc: " + strings.TrimSpace(out) + ") — повтор на следующем тике")
 			continue
 		}
@@ -1611,8 +1650,7 @@ func (d *Daemon) autoupStatusField() string {
 // (поле 2026-11-11: туннель завис вниз после деплоя, autoup пропустил
 // подъём по принятому intent=down).
 func (d *Daemon) deployInFlight() bool {
-	path := filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(d.deployEpochPath())
 	if err != nil {
 		return false
 	}
@@ -1621,6 +1659,49 @@ func (d *Daemon) deployInFlight() bool {
 		return false
 	}
 	return time.Since(time.Unix(epoch, 0)) < deployInFlightWindow
+}
+
+// deployEpochPath — путь штампа deploy.epoch (рядом с intent-файлом; тот же
+// файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
+func (d *Daemon) deployEpochPath() string {
+	return filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
+}
+
+// beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
+// Отказ (false): deploy-окно открыто (CLI-деплой на роутере — вслепую не
+// мутацируем) ИЛИ другой круг уже идёт (TryLock — вторая мутация отказом,
+// не очередью). На успех: штамп deploy.epoch на СВОЁ время — супервизор/
+// adoption молчат в круге (та же механика деплоя), снимается endMutationCircle.
+func (d *Daemon) beginMutationCircle() bool {
+	if d.deployInFlight() {
+		return false
+	}
+	if !d.circleMu.TryLock() {
+		return false
+	}
+	stamp := fmt.Sprint(time.Now().Unix())
+	if err := os.WriteFile(d.deployEpochPath(), []byte(stamp), 0644); err != nil {
+		// штамп не записан — супервизор не уведомлён о круге; круг всё равно
+		// идёт под mutex'ом (вторая мутация отказом), запись intent/верб
+		// продолжается: окно короче deployInFlightWindow, риск гонки
+		// adoption-тика минимален, а отказывать мутацию из-за fs-ошибки
+		// маркера — ломать оператора об наблюдаемость.
+		fmt.Printf("kgate: штамп %s не записан (%v) — супервизор НЕ уведомлён о круге мутации\n", d.deployEpochPath(), err)
+	}
+	d.circleStamp = stamp
+	return true
+}
+
+// endMutationCircle — выход из круга: штамп снимается ТОЛЬКО свой
+// (чужой штамп deploy-CLI переживает конец круга), mutex отпускается.
+func (d *Daemon) endMutationCircle() {
+	if b, err := os.ReadFile(d.deployEpochPath()); err == nil && string(b) == d.circleStamp {
+		if err := os.Remove(d.deployEpochPath()); err != nil && !os.IsNotExist(err) {
+			fmt.Printf("kgate: штамп %s не снят (%v) — TTL ≤%v подстрахуют\n", d.deployEpochPath(), err, deployInFlightWindow)
+		}
+	}
+	d.circleStamp = ""
+	d.circleMu.Unlock()
 }
 
 func (d *Daemon) selfToggleFresh() bool {
@@ -2040,6 +2121,23 @@ type Status struct {
 	// 866b7a56 + reject-строки sing-box. ТОЛЬКО в конце структуры (как
 	// RelayStats выше; панель поле не рендерит — /api/v1/status JSON).
 	RouteGuard string `json:"route_guard"`
+	// Osc — состояние последнего OSC-круга toggle (фаза-1 К2, TL §8.1
+	// «вердикт асинхронным полем»; К5-hardening п.4 design F4): "running" —
+	// круг ИДЁТ (от guard'а мутации до замены вердиктом; оператор с
+	// CLI-таймаутом видит именно это, а не предыдущий вердикт — весь круг
+	// длится до ~12 мин); green | rolled_back | rollback_failed | kept —
+	// вердикт последнего ЗАВЕРШЁННОГО круга (словарь osc.Verdict; kept =
+	// громкий keep OSC-6, причина не в мутации — К5-hardening п.5); "" =
+	// кругов не было. Прерванный круг (pre-flight отказ / ndmc отклонил /
+	// файл-ошибки) восстанавливает прежнее значение — «running» не залипает.
+	// Полный рендер конверта — в логе демона и osc_report ответа toggle.
+	// ТОЛЬКО в конце структуры (совместимость, как RouteGuard выше).
+	Osc string `json:"osc"`
+	// OscTakenAt — момент последней смены Osc (RFC3339 UTC): для "running" —
+	// когда круг начался (оператор отличает свежий круг от залипшего), для
+	// вердикта — когда круг завершился; "" = Osc пуст.
+	// ТОЛЬКО в конце структуры.
+	OscTakenAt string `json:"osc_taken_at"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2123,7 +2221,7 @@ func (d *Daemon) status() Status {
 	// выше (класс b83f0d40; счёт shFn/ndmcFn в status() не меняется — пинен
 	// тестом TestStatus_DNSChain_NoLiveProbes).
 	dnsState, dnsChain := d.dnsStateAndChain(time.Now())
-	return Status{
+	st := Status{
 		Version:     build.Version,
 		SingBox:     boolStr(d.mgr.aliveRead(d.mgr.procs[0])), // не-мутирующая: status() зовётся из HTTP-горутин без tickMu (волна 4 P3)
 		Relay:       boolStr(d.relayAlive()),
@@ -2160,6 +2258,8 @@ func (d *Daemon) status() Status {
 		},
 		RouteGuard: d.routeGuardStatus(),
 	}
+	st.Osc, st.OscTakenAt = d.lastOscStatus()
+	return st
 }
 
 // routeGuardStatus — поле Status.RouteGuard: summary anti-loop guard'а
@@ -2170,6 +2270,134 @@ func (d *Daemon) routeGuardStatus() string {
 		return v
 	}
 	return "off"
+}
+
+// oscRoundMark — маркер OSC-поля статуса (К5-hardening п.4): состояние
+// ("running" или вердикт словаря osc.Verdict) + момент смены; prev —
+// прежнее (последний ЗАВЕРШЁННЫЙ) значение для восстановления при
+// прерванном круге.
+type oscRoundMark struct {
+	osc     string
+	takenAt string
+	prev    string
+	prevAt  string
+}
+
+// setOscRunning — «круг идёт»: ставится ПОСЛЕ guard'а мутации (до pre-flight
+// и любых записей) — оператор с CLI-таймаутом видит running, а не предыдущий
+// вердикт (design F4: весь круг до ~12 мин). Прежнее значение запоминается.
+func (d *Daemon) setOscRunning() {
+	m := oscRoundMark{osc: "running", takenAt: time.Now().UTC().Format(time.RFC3339)}
+	if cur, ok := d.lastOscVerdict.Load().(oscRoundMark); ok && cur.osc != "running" {
+		m.prev, m.prevAt = cur.osc, cur.takenAt
+	}
+	d.lastOscVerdict.Store(m)
+}
+
+// setLastOsc — запись вердикта завершённого OSC-круга (toggleHandler);
+// restoreLastOsc — возврат прежнего значения при ПРЕРВАННОМ круге (pre-flight
+// отказ / ndmc отклонил / файл-ошибки): «running» не залипает, поле честно
+// возвращается к последнему завершённому вердикту (или "" — его не было).
+// Чтение — lastOscStatus для Status.Osc/OscTakenAt (atomic, паттерн routeGuard).
+func (d *Daemon) setLastOsc(v osc.Verdict) {
+	d.lastOscVerdict.Store(oscRoundMark{osc: v.String(), takenAt: time.Now().UTC().Format(time.RFC3339)})
+}
+
+func (d *Daemon) restoreLastOsc() {
+	if m, ok := d.lastOscVerdict.Load().(oscRoundMark); ok && m.osc == "running" {
+		d.lastOscVerdict.Store(oscRoundMark{osc: m.prev, takenAt: m.prevAt})
+	}
+}
+
+func (d *Daemon) lastOscStatus() (string, string) {
+	if m, ok := d.lastOscVerdict.Load().(oscRoundMark); ok {
+		return m.osc, m.takenAt
+	}
+	return "", ""
+}
+
+// snapshotHealth — health-снапшот OSC по осям §1.1 спеки docs/spec-osc-v1.md
+// (срез К1 фазы-1): источник (а) pre-flight инвариантов (OSC-1), (б)
+// сравнения post-verify «биндинги = HS» и (в) отката. РЯДОМ с status() и по
+// его дисциплине: ТОЛЬКО кэш мониторов и существующие поверхности — ноль
+// живых DNS-проб (класс b83f0d40):
+//   - proxy0+класс чтения — ndmInterfaceRead (ndmread.go, task:pty-robust);
+//   - dns_in+ndn+upstreams — кэш мониторов (dnsStateAndChain, dnschain.go);
+//   - ndnproxy canary — ndn-плечо того же кэша (dnshealth.go, ndnProbeBudget);
+//   - ndm/breaker sentinel — ERR-поверхность того же чтения Proxy0 (через
+//     d.ndm: breaker-сентинел ndm_budget.go попадает сюда без доп. вызова);
+//   - биндинги живые — policy.CaptureRideThrough (формат ride-through-стейта
+//     = источник отката (в) «re-bind из HS-захвата», §2);
+//   - intent, sha256 живого config.json, route_guard apply-маркер (нога F1:
+//     apply=* зелёным НЕ заметается — Snapshot.ApplyMarker).
+//
+// now — часы вызова (staleness кэша мониторов; API-нога зовёт с time.Now()).
+// Read-only: ни одного верба, ни одного файла не пишет (артефакт osc-state —
+// writeOscState, osc_state.go, по решению мутации).
+func (d *Daemon) snapshotHealth(cmd string, now time.Time) osc.Snapshot {
+	s := osc.Snapshot{Schema: osc.SnapshotSchema, Cmd: cmd, TakenAt: now.UTC().Format(time.RFC3339)}
+
+	// proxy0 + ndm: ОДНО строгое чтение (семья b83f0d40 — когерентная пара,
+	// класс чтения и sentinel из одного рендера).
+	read := d.ndmInterfaceRead("Proxy0")
+	if read.Class == readExecErr {
+		cause := firstLine(policy.StripANSI(read.Render))
+		s.Proxy0 = osc.Axis{Detail: "ndm не ответил: " + cause}
+		s.NDM = osc.Axis{Detail: "sentinel: " + cause}
+	} else {
+		s.Proxy0 = osc.Axis{OK: read.State == "up",
+			Detail: fmt.Sprintf("%s (read=%s, attempts=%d)", read.proxyLine(), read.Class, read.Attempts)}
+		s.NDM = osc.Axis{OK: true,
+			Detail: fmt.Sprintf("ndm отвечает (sentinel: show interface Proxy0, read=%s, attempts=%d)", read.Class, read.Attempts)}
+	}
+
+	// dns_in + ndn + upstreams: кэш мониторов, ноль живых проб (пинен
+	// TestStatus_DNSChain_NoLiveProbes — snapshotHealth расширяет тот же класс).
+	state, chain := d.dnsStateAndChain(now)
+	if chain == nil {
+		s.DNSIn = osc.Axis{OK: true, Detail: "unmanaged: dns.upstreams пуст (dns-in не заведён)"}
+		s.NdnProxy = osc.Axis{OK: true, Detail: "unmanaged: canary ndnproxy не заведён"}
+	} else {
+		s.Upstreams = make([]osc.UpstreamAxis, 0, len(chain.Upstreams))
+		for _, up := range chain.Upstreams {
+			s.Upstreams = append(s.Upstreams, osc.UpstreamAxis{ID: up.ID, State: up.State})
+		}
+		if chain.DnsIn.Mode == "absent" {
+			s.DNSIn = osc.Axis{OK: true, Detail: fmt.Sprintf("dns-in: absent (детур не заведён), state=%s", state)}
+		} else {
+			ok := chain.DnsIn.Answers == "yes" && chain.Stale == "ok"
+			s.DNSIn = osc.Axis{OK: ok, Detail: fmt.Sprintf("dns-in %s: answers=%s, tick=%s, state=%s",
+				chain.DnsIn.Addr, chain.DnsIn.Answers, chain.Stale, state)}
+		}
+		ndnOK := chain.Ndn.State == "healthy" && chain.Stale == "ok"
+		s.NdnProxy = osc.Axis{OK: ndnOK, Detail: fmt.Sprintf("ndnproxy canary: %s (p50=%dms, fails=%d, tick=%s)",
+			chain.Ndn.State, chain.Ndn.P50Ms, chain.Ndn.Fails, chain.Stale)}
+	}
+
+	// биндинги живые: захват ride-through (тот же набор чтений, что у окна
+	// рестарта — единый формат источника отката). Ошибка чтения честно в
+	// BindingsError: consumer pre-flight решает отказ/эскейп (TL §8.4).
+	hosts, binds, segBinds, err := d.rideThroughLive()
+	if err != nil {
+		s.BindingsError = err.Error()
+	} else {
+		s.Bindings = policy.CaptureRideThrough(hosts, binds, segBinds)
+	}
+
+	// intent: файл может отсутствовать (deploy-intent up) — "" честен.
+	if b, err := os.ReadFile(d.intentFile()); err == nil {
+		s.Intent = strings.TrimSpace(string(b))
+	}
+
+	// sha256 живого config.json: "" = не посчитан (не «совпадает»).
+	if sha, err := fileSHA256(d.cfg.Daemon.SingBoxConfig); err == nil {
+		s.ConfigSHA256 = sha
+	}
+
+	// route_guard: apply-маркер (F1) — зелёным не заметается.
+	s.RouteGuard = d.routeGuardStatus()
+	s.ApplyMarker = strings.Contains(s.RouteGuard, " apply=")
+	return s
 }
 
 // dnsStatusField — словарь Status.DNS (kgate-015 п. 4). nil-монитор = секция
@@ -2568,6 +2796,7 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.rotateLogTick(logger)   // гигиена лога: порог размера → цепь .1/.2 (v1.19.0 leg-4; поле 16.12)
 	d.memGuardTick(logger)    // anti-thrash guard: HeapInuse против лимита (п.4a, memguard.go)
 	d.conntrackTick(logger)   // conntrack-observability: read-only count/max + пороги (v1.19.0 п.2, conntrack_obs.go)
+	d.gcOscStateTick(logger)  // OSC: GC просроченных osc-state-артефактов (TL §8.7 — ручного osc gc нет)
 	// коалесинг reconfig-рестартов (v1.19.0 leg-1, п.3c): ДО tunTick —
 	// флуш закрывает накопленное окно, тик ниже может заявить новый pending.
 	d.reconfigRecycleTick(logger)
@@ -2767,6 +2996,11 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 }
 
 // toggleHandler is the /api/v1/toggle endpoint (extracted for tests, wave-1 A3).
+// OSC полный круг (фаза-1 К2, osc_toggle.go): PRE (HS + ndm-предполёт, OSC-1)
+// → MUT (intent → ride-through → верб) → POST-PV (оси §2, boot-tolerant окно)
+// с авто-откатом при регрессии (OSC-3) и громким конвертом (OSC-4). Ответ
+// несёт osc (вердикт-строка) + osc_report (рендер конверта; CLI маппит
+// ExitCode в rc, TL §8.1 «вердикт асинхронным полем»).
 func (d *Daemon) toggleHandler() http.HandlerFunc {
 	return postOnly(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -2778,6 +3012,36 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			return
 		}
 		verb := map[string]string{"on": "up", "off": "down"}[in.State]
+		oscLog := func(s string) { fmt.Println("kgate: " + s) }
+		// GUARD (каскад-ревью, спека §4): вторая мутация при открытом круге
+		// (deploy-окно / другой toggle/ policy set) = отказ ДО мутаций —
+		// ноль вербов, ноль записей intent/osc-state.
+		if !d.beginMutationCircle() {
+			logger := oscLog
+			logger("toggle: ОТКАЗАН — открыт другой круг мутации (deploy-окно или предыдущий круг не завершён)")
+			http.Error(w, "toggle отложен: открыт другой круг мутации (deploy на роутере или предыдущий toggle/policy set ещё идёт) — вторая мутация при открытом окне запрещена (§4); повтори после завершения", http.StatusConflict)
+			return
+		}
+		defer d.endMutationCircle()
+		// RUNNING-МАРКЕР (К5-hardening п.4, design F4): круг идёт — ставится
+		// сразу после guard'а, ДО pre-flight/мутаций; CLI-таймаут оператора
+		// видит osc="running", а не предыдущий вердикт.
+		d.setOscRunning()
+		// OSC PRE (OSC-1): HS + ndm-предполёт ДО любой записи окна (intent —
+		// тоже запись). Отказ = «toggle отложен», ноль мутаций.
+		pre, preEgress, perr := d.togglePreflight(oscLog)
+		if perr != nil {
+			d.restoreLastOsc()
+			http.Error(w, perr.Error(), http.StatusInternalServerError)
+			return
+		}
+		// артефакт osc-state — источник отката: пишется ДО мутации
+		// (crash-safety, паттерн rideThroughOpen); отказ = отмена до изменений
+		if err := d.writeOscState(pre, oscLog); err != nil {
+			d.restoreLastOsc()
+			http.Error(w, "toggle отложен: osc-state не записан ("+err.Error()+") — откат-источника нет, вслепую не мутациирую (OSC-1)", http.StatusInternalServerError)
+			return
+		}
 		// operator intent file: the ONLY off-switch the self-heal respects
 		// (kgate-1.4.6). /opt/etc/kgate survives reboots without ndm save.
 		// Written BEFORE d.toggle: flapSelfHeal (15s tick) reads this file —
@@ -2790,6 +3054,8 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			// BEFORE the mutation — a failed write must abort the toggle
 			// entirely (no ndmc call, no 200): an unrecorded "down" would be
 			// re-raised by flapSelfHeal while the client saw success.
+			d.clearOscState("toggle", oscLog)
+			d.restoreLastOsc()
 			fmt.Printf("kgate: intent write FAILED (%s): %v — toggle прерван\n", d.intentFile(), err)
 			http.Error(w, fmt.Sprintf("запись intent (%s) не удалась: %v — toggle НЕ выполнен (off-switch не удержится)", d.intentFile(), err), http.StatusInternalServerError)
 			return
@@ -2815,7 +3081,11 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		d.markSelfToggle()
 		if ndmcFailed(out) {
 			// intent is already persisted (the off-switch holds); the response
-			// must surface the ndmc rejection, not fake success (wave-1 C4)
+			// must surface the ndmc rejection, not fake success (wave-1 C4).
+			// Круг завершён без PV (верб отклонён — состояние не тронуто):
+			// артефакт снят, вердикт osc не выставляется (500 несёт причину).
+			d.clearOscState("toggle", oscLog)
+			d.restoreLastOsc()
 			http.Error(w, "ndmc отклонил toggle: "+strings.TrimSpace(out), http.StatusInternalServerError)
 			return
 		}
@@ -2827,11 +3097,24 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 				fmt.Printf("kgate: ride-through закрытие не завершено (%v) — тик повторит при Proxy0 up\n", err)
 			}
 		}
-		// keep the sc view/dashboard switch truthful for on-toggles
-		time.Sleep(1 * time.Second)
-		_ = d.ndm("system configuration save")
-		time.Sleep(5 * time.Second)
-		json.NewEncoder(w).Encode(map[string]string{"ndmc": out, "proxy0": d.proxyState()})
+		// OSC POST-PV (оси §2) вместо «sleep 1 + save + sleep 5 + proxyState»:
+		// save теперь только после подтверждённой стабильности (урок 24.12),
+		// proxy0-поле ответа — из PV-чтения (когерентно с вердиктом).
+		env, res := d.togglePostVerify(in.State, verb == "up", pre, preEgress, oscLog)
+		d.setLastOsc(env.Verdict)
+		d.clearOscState("toggle", oscLog)
+		proxyField := d.proxyState()
+		for _, ax := range res.Axes {
+			if ax.Name == osc.AxisProxy0 {
+				proxyField = ax.Detail
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]string{
+			"ndmc":       out,
+			"proxy0":     proxyField,
+			"osc":        env.Verdict.String(),
+			"osc_report": env.Render(),
+		})
 	})
 }
 
@@ -2846,6 +3129,31 @@ func postOnly(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, r)
+	}
+}
+
+// HealthSnapshotResponse — ответ GET /api/v1/health-snapshot (OSC срез К1):
+// версия схемы + снапшот §1.1. Порядок полей — часть контракта.
+type HealthSnapshotResponse struct {
+	Schema   string       `json:"schema"`
+	Snapshot osc.Snapshot `json:"snapshot"`
+}
+
+// healthSnapshotHandler is the /api/v1/health-snapshot endpoint (extracted
+// for tests, паттерн toggleHandler). Read-only: гвард только методный —
+// не-GET получает 405 + Allow (прецедент postOnly); снапшот держит дисциплину
+// status() — кэш мониторов, ноль живых DNS-проб.
+func (d *Daemon) healthSnapshotHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "метод "+r.Method+" запрещён: endpoint read-only — используй GET", http.StatusMethodNotAllowed)
+			return
+		}
+		json.NewEncoder(w).Encode(HealthSnapshotResponse{
+			Schema:   osc.SnapshotSchema,
+			Snapshot: d.snapshotHealth("api", time.Now()),
+		})
 	}
 }
 
@@ -2873,6 +3181,9 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(d.status())
 	})
+	// OSC фаза-1 (срез К1): health-снапшот §1.1 — read-only, без мутаций и
+	// без артефакта (cmd="api" отличает снапшоты наблюдения от командных).
+	mux.HandleFunc("/api/v1/health-snapshot", d.healthSnapshotHandler())
 	mux.Handle("/api/v1/toggle", postOnly(d.toggleHandler()))
 	mux.HandleFunc("/api/v1/ru", func(w http.ResponseWriter, r *http.Request) {
 		d.handleRU(w, r, logger)

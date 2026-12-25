@@ -54,35 +54,55 @@ var changelogCitePin = map[string]map[int]string{
 	// финального дерева accept/v119x-train; переход цикла: v1.19.0-набор ->
 	// changelogHistoricalCites, дедуп независимых переводов — прецедент
 	// quad de17032) ----
+	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12,
+	// живой инцидент «check отвергает пересобранный конфиг на 1.14.10»):
+	// [Unreleased] цитат .go:N не несёт (буллеты binding-persist/F1 — без
+	// цитат), скан остаётся на младшей релизной секции [1.19.1]; строки,
+	// сдвинутые ногами F1 (причинные формы summarizeTunGuard, apply-маркеры
+	// applyGeneratedConfig) и P1 (capability-зонд sbcaps.go, NoDestIP
+	// легаси-рендер, поля Daemon sbDestIP/sbVersionFn), переведены в
+	// historical — токены живы на диске, номера информационные. Drift-ноты
+	// с дерева 57283b8+P1: configgen.go 879->889 (NoDestIP-даунгрейд после
+	// легаси-раннего возврата, +10), 911->927 (поле NoDestIP в
+	// tunGuardInput, ещё +6), 1080->1096, 1123->1139 (суммарно +16);
+	// configgen.go:203 не сдвинут (даунгрейд внутри тела) — остаётся
+	// активным; tun_apply.go 185->190 (NoDestIP-вайринг тика +5);
+	// daemon.go 1684->1691, 2034->2041, 2042->2049, 2138->2145 (+7, поля
+	// sbDestIP/sbVersionFn в структуре) ----
+	// ---- переход v1.19.2-fix -> K4 OSC-чистки (срез K4 поезда v1.19.2,
+	// поле 24.12: ручное dest-only правило пережило рендер-цикл): configgen.go
+	// 203->207 (шапка +4 — K4-доктрина dest-only в комментарии), 889->954,
+	// 927->992, 1096->1161, 1139->1204 (дельта K4 +65 ниже зоны rebuild:
+	// ноги K4 — расширенная чистка rebuildRouteRules + driftStripLine +8
+	// caller-блока); configgen.go:203 ушёл в historical (цитата [1.19.1]
+	// заморожена на старом номере) ----
+	// ---- переход K4 -> K6 guard-ip_cidr (срез K6 поезда v1.19.2, пробы
+	// 24.12: dest_ip не существует upstream на трёх ядрах): guard-эмиссия
+	// переведена на ip_cidr, верси-гейт P1 с пути рендера снят — снесены
+	// NoDestIP-ветка buildTunSingBoxConfigGuarded (-10 выше зоны guard) и
+	// поле NoDestIP tunGuardInput (-6); буллет К6 в [Unreleased] БЕЗ
+	// цитат .go:N (без новых активных пинов), активный tun_apply.go:170 не
+	// сдвинут (снос ниже него); historical-ноты 4 configgen-цитат +
+	// tun_apply.go:185 получили K6-хвосты (номера информационные) ----
+	// ---- переход K6 -> фриз v1.19.2 (цитат-слепой цикл): весь цикл
+	// v1.19.2 (К1-К6, К5-core/hardening) написан БЕЗ цитат .go:N по
+	// решению К6, поэтому после фриза слепы ОБЕ поверхности — и
+	// [Unreleased], и младшая релизная секция [1.19.2]. Источник цитат
+	// скана продвинут на первую СЕКЦИЮ, НЕСУЩУЮ цитаты (сейчас [1.19.1],
+	// цикл v1.19.x-train): её пины остаются АКТИВНЫМИ и резолвятся с
+	// диска текущего дерева (активный tun_apply.go:170 не сдвинут ногами
+	// К5/К6); переходы в historical — по факту дрейфа строк следующими
+	// ногами, как прежде (текст цитат в замороженной секции не чинится) ----
 	"config.go": {
 		341: "PrivateThrows []string `yaml:\"private_throws,omitempty\"`", // tun.private_throws — декларация throw-пулов [route-loop-v119x]
 		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
 	},
-	"configgen.go": {
-		203:  "func buildTunSingBoxConfigGuarded(",                                             // генерация с anti-loop guard'ом; нулевой guard инертен (golden байт-в-байт) [route-loop-v119x]
-		879:  `uplinkDirectTag = "uplink-direct"`,                                              // тег синтетической прямой ноги uplink (bind_interface) [route-loop-v119x]
-		911:  "func privateLiteralUplinks(cfg map[string]any) []string {",                      // uplink-множество = литеральные private IP фида (вся фид-нода, не только активная) [route-loop-v119x]
-		1080: "func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string)", // throw/pin-блоки строго перед catch-all ip_is_private [route-loop-v119x]
-		1123: "func summarizeTunGuard(gen []byte) string {",                                    // loud-счётчик по отрендеренному конфигу (off/counts/pending) [route-loop-v119x]
-	},
 	"tun_apply.go": {
 		170: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x]
-		185: "sum := summarizeTunGuard(gen)",                                                                   // log-once по состоянию guard'а + в Status [route-loop-v119x]
-	},
-	"daemon.go": {
-		1684: "func (d *Daemon) proxyState",              // строгое чтение Proxy0 через ndmread [pty-robust-v119x]
-		2042: "RouteGuard string `json:\"route_guard\"`", // статус-поле в хвосте структуры (совместимость) [route-loop-v119x]
-		2034: "RelayStats RelayStatus",                   // udp-поля аддитивно в конец relay_stats (board 81a8ce16) [obs-cli-v119x]
-		2138: "d.debugStatusField(debugRaw",              // read=/attempts=/pty_* в Status.Debug [pty-robust-v119x]
 	},
 	"ndmread.go": {
 		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
 		143: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
-	},
-	"autogate.go": {
-		95:  "func gateReadQuality",            // качество чтения отдельно от состояния [pty-robust-v119x]
-		120: "func (r *Runner) gateProxy0Read", // proxy0-проба через ssh PTY + bounded-ретрай [pty-robust-v119x]
-		259: "НЕ «proxy0 down»",                // accurate-атрибуция FAIL-вердикта [pty-robust-v119x]
 	},
 	"pty.go": {
 		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
@@ -105,6 +125,26 @@ var changelogCitePin = map[string]map[int]string{
 // цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
+	// ---- срез К5-core (фиксы каскад-ревью, import osc в autogate.go для
+	// матрицы было/стало D-1 + самоверификации отката D-5, +1 строка):
+	// цитаты [1.19.1] autogate.go :95/:120/:287 — токены живы на диске на
+	// :96/:121/:288, номера информационные, с диска не резолвятся ----
+	"autogate.go:95":  "цитата [1.19.1] (gateReadQuality; строку сместила нога К5-core import osc D-1/D-5 -> 96)",
+	"autogate.go:120": "цитата [1.19.1] (gateProxy0Read; строку сместила та же нога -> 121)",
+	"autogate.go:287": "цитата [1.19.1] (accurate-атрибуция FAIL «НЕ «proxy0 down»», была 259->287 ногой К2; К5-core import osc -> 288)",
+	// ---- переход цикла v1.19.x-train -> v1.19.2-fix (ноги F1+P1 24.12;
+	// дрейф-ноты в комментарии над changelogCitePin): токены живы на диске,
+	// номера информационные, с диска не резолвятся ----
+	"configgen.go:879":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; uplinkDirectTag uplink-нога; строку сместила нога P1 NoDestIP-даунгрейд -> 889, нога K4 drift-чистки -> 954, нога K6 guard-ip_cidr без сдвига)",
+	"configgen.go:911":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; privateLiteralUplinks; строку сместила нога P1 -> 927, нога K4 drift-чистки -> 992, нога K6 guard-ip_cidr -> 986)",
+	"configgen.go:1080": "цитата цикла v1.19.x-train (frozen в [1.19.1]; guardPrivateCatchAll; строку сместила нога P1 -> 1096, нога K4 drift-чистки -> 1161, нога K6 guard-ip_cidr -> 1159)",
+	"configgen.go:1123": "цитата цикла v1.19.x-train (frozen в [1.19.1]; summarizeTunGuard; строку сместила нога P1 -> 1139, нога K4 drift-чистки -> 1204, нога K6 guard-ip_cidr -> 1206)",
+	"configgen.go:203":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; buildTunSingBoxConfigGuarded; строку сместила нога K4 drift-чистки (шапка +4, доктрина dest-only) -> 207, нога K6 guard-ip_cidr (шапка ip_cidr, снос NoDestIP-ветки) -> 213)",
+	"tun_apply.go:185":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; sum-Store guard'а в тике; строку сместила нога P1 NoDestIP-вайринг -> 190, нога K6 сняла вайринг (зонд отвязан) -> 189)",
+	"daemon.go:1684":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; proxyState; строку сместила нога P1 поля Daemon -> 1691)",
+	"daemon.go:2034":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RelayStats; строку сместила нога P1 -> 2041)",
+	"daemon.go:2042":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; RouteGuard статус-поле; строку сместила нога P1 -> 2049)",
+	"daemon.go:2138":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; debugStatusField; строку сместила нога P1 -> 2145)",
 	// ---- цикл v1.19.0-batch (семь кодовых ног, union-пины пересверены с
 	// финального дерева accept/v1190-train при фризе): заморожены в [1.19.0],
 	// переведены в historical ногами цикла независимо (переход цикла v1.19.x —
@@ -296,21 +336,37 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 	// а чинить их было бы нельзя — релизные секции заморожены. Пока в
 	// [Unreleased] есть хоть одна цитата, сканируется только она (буллеты
 	// текущего цикла).
+	// ЦИТАТ-СЛЕПОЙ ЦИКЛ (фриз v1.19.2 — см. переход-комментарий над
+	// changelogCitePin): слепой может оказаться и младшая релизная секция
+	// (весь цикл без .go:N). Скан продвигается по ПОДРЯД ИДУЩИМ слепым
+	// секциям до ПЕРВОЙ, несущей цитаты; замороженные цитаты тех секций,
+	// что остались за сканом, по-прежнему не резолвятся с диска. Если не
+	// несёт ни одна — «скан слеп» честно красит как прежде.
 	if len(citeRE.FindAllStringSubmatch(rest, -1)) == 0 {
-		tail := text[start+len(rest):]
-		rel := ""
-		switch {
-		case strings.HasPrefix(tail, "## ["):
-			rel = tail // [Unreleased] был последним до фриза: заголовок релиза идёт сразу
-		case strings.Index(tail, "\n## [") >= 0:
-			rel = tail[strings.Index(tail, "\n## [")+1:]
-		}
-		if rel != "" {
+		scan := rest
+		scanEnd := start + len(rest)
+		for {
+			tail := text[scanEnd:]
+			rel := ""
+			switch {
+			case strings.HasPrefix(tail, "## ["):
+				rel = tail // [Unreleased] был последним до фриза: заголовок релиза идёт сразу
+			case strings.Index(tail, "\n## [") >= 0:
+				rel = tail[strings.Index(tail, "\n## [")+1:]
+			}
+			if rel == "" {
+				break // секций больше нет (футеры): скан остаётся на последней просмотренной
+			}
 			if end := strings.Index(rel[1:], "\n## ["); end >= 0 {
 				rel = rel[:end+1]
 			}
-			rest = rel
+			scan = rel
+			scanEnd += len(rel)
+			if len(citeRE.FindAllStringSubmatch(rel, -1)) > 0 {
+				break // источник найден: первая секция, несущая цитаты
+			}
 		}
+		rest = scan
 	}
 	seen := map[string]int{}
 	for _, m := range citeRE.FindAllStringSubmatch(rest, -1) {

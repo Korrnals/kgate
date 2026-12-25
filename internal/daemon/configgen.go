@@ -13,6 +13,10 @@ package daemon
 // и вычищаются перед пересборкой — скелетом может быть и сгенерированный
 // ранее конфиг. Все source-constrained правила маршрутизации принадлежат
 // генератору; рукописные source_ip_cidr-правила в скелете не поддерживаются.
+// OSC K4 (поле 24.12, single-control-plane): то же для dest-семантики —
+// посторонние dest-only правила (ip_cidr/dest_ip без source_ip_cidr:
+// рукописная правка живого конфига, напр. map Яндекс-подсетей → ru-exit)
+// сносятся с ГРОМКОЙ строкой сноса (rebuildRouteRules).
 //
 // Route-матрица — 5-осевая (ADR-0002 п.14): policy×ipv6×protocols×split×ru.
 // Ядро заводит подсеть VPN-сегмента в tun целиком (route-engine kgate-008),
@@ -196,6 +200,12 @@ func buildTunSingBoxConfigFull(skel []byte, segs []tunSegmentInput, dnsUps []mod
 // стабильную прямую ногу (bind_interface живой не-VPN интерфейс),
 // декларированные пулы throw'ятся перед catch-all ip_is_private→direct.
 // Нулевой guard инертен — вывод байт-в-байт как buildTunSingBoxConfigFull.
+// K6 24.12: guard-правила (pin/throw) рендерятся назначением через
+// route-rule поле ip_cidr + source-маркер 0.0.0.0/0 — поле field-verified
+// на 1.14.10/1.14.11/1.15.0-beta.6 (пробы 24.12), а dest_ip не существует
+// upstream ни в одной версии (json: unknown field на всех трёх) —
+// верси-гейт P1/sbcaps для guard'а снят, полная anti-loop защита на ВСЕХ
+// ядрах без легаси-ветки.
 // Легаси-путь без сегментов и dns-блоков (ранний возврат) guard'а НЕ
 // получает осознанно: там kgate файл не перегенерирует (контракт
 // байт-в-байт), а declaration-гейт model требует tun.segments для
@@ -276,12 +286,14 @@ func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []
 	augmentUplinkPins(cfg, pinIface, uplinks, hasPrivateCatchAll(cfg))
 	throws := guardThrowPools(throwsIn, uplinks, pinIface)
 
+	var drift []string // громкие строки сноса посторонних dest-only правил
 	if len(segs) > 0 {
 		cfg["inbounds"] = rebuildInbounds(cfg["inbounds"], mtu)
-		rules, err := rebuildRouteRules(route, segs, tunnelTag)
+		rules, d, err := rebuildRouteRules(route, segs, tunnelTag)
 		if err != nil {
 			return nil, err
 		}
+		drift = d
 		// guard-блок вставляется строго перед catch-all ip_is_private (он в
 		// ДО-гео базе, раньше матрицы — first match wins; иначе правило
 		// мертво). Артефакты прошлого рендера помечены source_ip_cidr —
@@ -302,6 +314,13 @@ func buildTunSingBoxConfigGuarded(skel []byte, segs []tunSegmentInput, dnsUps []
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("рендер конфига: %w", err)
+	}
+	// громкие строки сноса — ТОЛЬКО после сборки кандидата (строка = факт
+	// сноса в рендере; паттерн громких строк finishRenderedConfig: stderr
+	// демона — S99 редиректит в kgate.log, CLI apply/deploy видят в своём
+	// выводе)
+	for _, l := range drift {
+		fmt.Fprintf(os.Stderr, "kgate: %s\n", l)
 	}
 	return finishRenderedConfig(append(out, '\n'))
 }
@@ -683,12 +702,25 @@ func overlapsCIDR(a, b string) bool {
 // не-завёрнутого протокола (udp→direct) должны бить глобальные гео-правила по
 // всем осям (TCP-only сегмент не должен заворачивать UDP-медиа в tun).
 // Пересборка идемпотентна: прошлые правила-матрицы (source_ip_cidr) вычищены.
-func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag string) ([]any, error) {
+// OSC K4 (поле 24.12): посторонние dest-only правила (ip_cidr/dest_ip БЕЗ
+// source_ip_cidr) тоже вычищены — генератор dest-семантику без source-маркера
+// не рендерит (guard-формы несут source_ip_cidr 0.0.0.0/0, матрица
+// source-only; проверено тестом-инвариантом), значит dest-only в базе — не
+// его: ручная правка живого конфига, не декларация. K6 24.12: guard ездит
+// через ip_cidr (dest_ip не существует upstream) — ip_cidr у генератора
+// бывает ТОЛЬКО в связке с source-маркером 0.0.0.0/0, предикат dest-only
+// (без source) не задевает его формы. Снос громкий (строки в
+// возврате, печатает вызывающий после успешной сборки кандидата) и
+// идемпотентный: после свопа скелет чист — строка замолкает сама. Ручные
+// правила владельцу не запрещены, но жить должны в yaml-декларации
+// (single-control-plane), не в живом конфиге.
+func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag string) ([]any, []string, error) {
 	var base []any
 	if route != nil {
 		base, _ = route["rules"].([]any)
 	}
-	// артефакты прошлой генерации: только правила с source_ip_cidr
+	// артефакты прошлой генерации: только правила с source_ip_cidr (снос
+	// молча — чистка СВОИХ артефактов прошлого рендера, часть идемпотентности)
 	var cleaned []any
 	for _, r := range base {
 		m, _ := r.(map[string]any)
@@ -697,6 +729,22 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 		}
 		cleaned = append(cleaned, r)
 	}
+	// посторонние dest-only правила: ip_cidr/dest_ip без source_ip_cidr
+	var drift []string
+	var kept []any
+	for _, r := range cleaned {
+		m, _ := r.(map[string]any)
+		_, hasDest := m["ip_cidr"]
+		if !hasDest {
+			_, hasDest = m["dest_ip"]
+		}
+		if hasDest {
+			drift = append(drift, driftStripLine(m))
+			continue
+		}
+		kept = append(kept, r)
+	}
+	cleaned = kept
 	// split: до первого гео-правила скелета (rule_set-правила — суффикс)
 	split := len(cleaned)
 	for i, r := range cleaned {
@@ -712,7 +760,33 @@ func rebuildRouteRules(route map[string]any, segs []tunSegmentInput, tunnelTag s
 		rules = append(rules, r)
 	}
 	rules = append(rules, cleaned[split:]...)
-	return rules, nil
+	return rules, drift, nil
+}
+
+// driftStripLine — громкая строка сноса постороннего dest-only правила:
+// dest-список и цель (outbound; без тега — action; нет обоих — «—»).
+func driftStripLine(m map[string]any) string {
+	cidrs := func(key string) string {
+		v, _ := m[key].([]any)
+		parts := make([]string, 0, len(v))
+		for _, c := range v {
+			parts = append(parts, fmt.Sprint(c))
+		}
+		return strings.Join(parts, ",")
+	}
+	d := cidrs("ip_cidr")
+	if d == "" {
+		d = cidrs("dest_ip")
+	}
+	tag, _ := m["outbound"].(string)
+	if tag == "" {
+		if a, _ := m["action"].(string); a != "" {
+			tag = a
+		} else {
+			tag = "—"
+		}
+	}
+	return "config drift: снято постороннее правило (dest " + d + " → " + tag + ") — конфиг теперь только из декларации; верни волю декларацией (kgate.yaml: tun.private_throws / dns.hosts / соотв. секция) и kgate deploy — ручные правки живого конфига не переживают рендер"
 }
 
 // tunMatrixRules — правила матрицы. ГОЛОВОЙ стоит ВЫДЕЛЕННАЯ relay-гранула
@@ -857,8 +931,9 @@ func tunGranuleRules(srcs []string, protocols, split, ru, tunnelTag, ruFOTag, ru
 //     tun.private_throws, среда владельца);
 //   - uplink-адреса фида (литеральные private IP в outbounds) →
 //     стабильная прямая нога: bind_interface на сам аутбаунд (outer-dial
-//     ядром мимо main default) + правило dest_ip→uplink-direct (тот же
-//     bind) для ре-инжекта. Механика — прецедент augmentRUDirectBind
+//     ядром мимо main default) + правило ip_cidr→uplink-direct (тот же
+//     bind; K6 — dest_ip не существует upstream, шапка sbcaps.go) для
+//     ре-инжекта. Механика — прецедент augmentRUDirectBind
 //     (direct-ru: живой не-VPN интерфейс, набор проб, sticky).
 //
 // Оба артефакта несут source_ip_cidr (= маркер генератора, см. шапку
@@ -937,7 +1012,7 @@ func privateLiteralUplinks(cfg map[string]any) []string {
 	return dedup
 }
 
-// toCIDR — IP-литерал в CIDR-форму полного хоста (dest_ip/server пин-формы
+// toCIDR — IP-литерал в CIDR-форму полного хоста (ip_cidr/server пин-формы
 // sing-box одинаково принимают хост; CIDR — канон для дедупа и теста).
 func toCIDR(ip net.IP) string {
 	if ip.To4() != nil {
@@ -1077,6 +1152,10 @@ func hasPrivateCatchAll(cfg map[string]any) bool {
 // guardPrivateCatchAll — вставка throw/pin-блоков СТРОГО перед catch-all
 // ip_is_private. Нет catch-all или нечего вставлять → rules как есть
 // (инертность golden). Возвращает (rules, throwCount, pinCount).
+// K6 24.12: назначение обеих форм — ip_cidr (поле field-verified на всех
+// ядрах; dest_ip не существует upstream — пробы 24.12, шапка sbcaps.go),
+// source-маркер guardAnySource обязателен: без него чистка K4 снесла бы
+// свои guard-формы как посторонние dest-only.
 func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string) ([]any, int, int) {
 	idx := -1
 	for i, r := range rules {
@@ -1096,14 +1175,14 @@ func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string) (
 	if len(uplinks) > 0 && iface != "" {
 		block = append(block, map[string]any{
 			"source_ip_cidr": []string{guardAnySource},
-			"dest_ip":        uplinks,
+			"ip_cidr":        uplinks,
 			"outbound":       uplinkDirectTag,
 		})
 	}
 	if len(throws) > 0 {
 		block = append(block, map[string]any{
 			"source_ip_cidr": []string{guardAnySource},
-			"dest_ip":        throws,
+			"ip_cidr":        throws,
 			"action":         "reject",
 		})
 	}
@@ -1119,7 +1198,11 @@ func guardPrivateCatchAll(rules []any, throws, uplinks []string, iface string) (
 // «throw=<N> pin=<M> iface=<if>» | «throw=<N> pin=0 iface:none». Строка
 // едет в Status.RouteGuard и в log-once вербу тика; sing-box при этом
 // пишет reject каждого ре-инжекта в свой лог — счётчики сходятся по
-// conntrack-спаду (приёмка поля).
+// conntrack-спаду (приёмка поля). K6 24.12: guard рендерится всегда
+// (ip_cidr-форма, верси-гейт снят), «off» остался только честным
+// инертным состоянием — нечего guardить (публичный uplink, пулов нет)
+// или вход не разбирается; был ещё смысл «ядро без dest_ip» — умер
+// вместе с полем. F1-маркеры apply=* (apply-канал) при счётчике не менялись.
 func summarizeTunGuard(gen []byte) string {
 	var cfg struct {
 		Outbounds []struct {
@@ -1131,7 +1214,7 @@ func summarizeTunGuard(gen []byte) string {
 		Route struct {
 			Rules []struct {
 				SourceIPCIDR []string `json:"source_ip_cidr"`
-				DestIP       []string `json:"dest_ip"`
+				IpCidr       []string `json:"ip_cidr"`
 				Outbound     string   `json:"outbound"`
 				Action       string   `json:"action"`
 			} `json:"rules"`
@@ -1159,9 +1242,9 @@ func summarizeTunGuard(gen []byte) string {
 		}
 		switch {
 		case r.Action == "reject":
-			throw = len(r.DestIP)
+			throw = len(r.IpCidr)
 		case r.Outbound == uplinkDirectTag:
-			pin = len(r.DestIP)
+			pin = len(r.IpCidr)
 		}
 	}
 	if throw == 0 && pin == 0 && pending == 0 {
@@ -1170,7 +1253,20 @@ func summarizeTunGuard(gen []byte) string {
 	if iface == "" {
 		iface = "none"
 	}
-	s := "throw=" + strconv.Itoa(throw) + " pin=" + strconv.Itoa(pin) + " iface=" + iface
+	// F1 (карточка bc5e68c3, поле 24.12): голый «pin=0» двузначен и лжёт.
+	// Различение причин:
+	//   throw=N pin=n/a iface=X         — «нечего pinить»: приватных
+	//     литералов в фиде нет вовсе (ни непинутых pending, ни уже
+	//     связанных) — pin неприменим, ЧЕСТНОЕ состояние, не дефект;
+	//   throw=N pin=0 iface=X pending=K — «пин потребован, но не лег»:
+	//     литералы есть, живой iface не разрешён — деградация, pending
+	//     шумит;
+	//   throw=N pin=M iface=X           — pin лег (M литералов).
+	pinWord := strconv.Itoa(pin)
+	if pin == 0 && pending == 0 {
+		pinWord = "n/a"
+	}
+	s := "throw=" + strconv.Itoa(throw) + " pin=" + pinWord + " iface=" + iface
 	if pending > 0 {
 		s += " pending=" + strconv.Itoa(pending)
 	}

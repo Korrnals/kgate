@@ -5,8 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
+
+	"kgate/internal/policy"
 )
 
 // policyFixtureHotspot mirrors the design's ground truth for `show ip hotspot`:
@@ -54,24 +58,121 @@ const policyFixturePolicies = `
              name: NO-VPN
 `
 
-func policyTestDaemon(t *testing.T) (*Daemon, *fakeNDM) {
+// policySetFake — динамический ndm-сеанс поверх fakeNDM для set-путей (К3
+// PV-перечитка): bind/unbind-вербы пишут СИНТЕТИЧЕСКИЙ running-config — живой
+// ndm применяет верб синхронно, и перечитка обязана это видеть (статический
+// фейк делал бы каждый успешный set «разошедшимся»). Статический ответ
+// responses["show running-config"], выставленный тестом явно, имеет
+// приоритет (золотые/крупные фикстуры остаются статическими). stuck — хаос
+// §6: верб «принят», running-config НЕ изменился (перечитка разойдётся →
+// sync-откат).
+type policySetFake struct {
+	*fakeNDM
+	binds map[string]string // mac lower → политика (синтетический running-config)
+	segs  map[string]string // ndm-имя сегмента → политика
+	stuck bool
+}
+
+func (f *policySetFake) mutatingVerb(cmd string) bool {
+	for _, p := range []string{"ip hotspot host ", "ip hotspot policy ", "no ip hotspot host ", "no ip hotspot policy "} {
+		if strings.HasPrefix(cmd, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *policySetFake) run(cmd string) string {
+	if f.mutatingVerb(cmd) {
+		f.cmds = append(f.cmds, cmd)
+		if f.failOn[cmd] { // отказ верба — синтетическое состояние не трогает
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		}
+		if f.stuck {
+			return "OK"
+		}
+		f.apply(cmd)
+		return "OK"
+	}
+	if cmd == policy.ShowRunningConfigCmd {
+		if _, ok := f.responses[cmd]; ok { // статическая фикстура — приоритет
+			return f.fakeNDM.run(cmd)
+		}
+		f.cmds = append(f.cmds, cmd) // синтетический рендер тоже в журнал (пины последовательностей)
+		return f.renderRunCfg()
+	}
+	return f.fakeNDM.run(cmd)
+}
+
+func (f *policySetFake) apply(cmd string) {
+	p := strings.Fields(cmd)
+	switch {
+	case strings.HasPrefix(cmd, "ip hotspot host "): // host <mac> policy <name>
+		f.binds[strings.ToLower(p[3])] = p[5]
+	case strings.HasPrefix(cmd, "no ip hotspot host "): // no ip hotspot host <mac> policy
+		delete(f.binds, strings.ToLower(p[4]))
+	case strings.HasPrefix(cmd, "ip hotspot policy "): // policy <seg> <name>
+		f.segs[p[3]] = p[4]
+	case strings.HasPrefix(cmd, "no ip hotspot policy "): // no ip hotspot policy <seg>
+		delete(f.segs, p[4])
+	}
+}
+
+// renderRunCfg — детерминированный рендер синтетического running-config
+// (парсеры бегают строками-regex'ами: форма полей — как в живых фикстурах).
+func (f *policySetFake) renderRunCfg() string {
+	var b strings.Builder
+	b.WriteString("ip hotspot\n")
+	for _, s := range sortedMapKeys(f.segs) {
+		b.WriteString(" policy " + s + " " + f.segs[s] + "\n")
+	}
+	for _, m := range sortedMapKeys(f.binds) {
+		b.WriteString(" host " + m + " policy " + f.binds[m] + "\n")
+	}
+	b.WriteString("!\n")
+	return b.String()
+}
+
+func sortedMapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func policyTestDaemon(t *testing.T) (*Daemon, *policySetFake) {
 	t.Helper()
 	d, fake := testDaemon(t, "203.0.113.10")
+	// v1.19.2 D1: фиксация set-* пишет baseline/декларацию рядом с
+	// SourcePath — тестам нужен temp (иначе baseline шёл бы в прод-путь
+	// /opt/etc/kgate, недоступный для записи вне роутера, и каждый тест
+	// получал бы ложный persist_error).
+	sp := filepath.Join(t.TempDir(), "kgate.yaml")
+	if err := os.WriteFile(sp, []byte("host: 192.0.2.1\nserver_ip: 203.0.113.10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.SourcePath = sp
 	fake.responses = map[string]string{
 		"show ip hotspot": policyFixtureHotspot,
 		"show ip policy":  policyFixturePolicies,
 	}
-	return d, fake
+	sf := &policySetFake{fakeNDM: fake, binds: map[string]string{}, segs: map[string]string{}}
+	d.ndmcFn = sf.run // перечитка PV (К3) видит эффект вербов — см. policySetFake
+	return d, sf
 }
 
-func assertCmds(t *testing.T, fake *fakeNDM, want []string, label string) {
+// assertCmds — пин журнала ndm-команд (сеанс-агностик: fakeNDM и
+// policySetFake несут одинаковое поле cmds).
+func assertCmds(t *testing.T, cmds []string, want []string, label string) {
 	t.Helper()
-	if len(fake.cmds) != len(want) {
-		t.Fatalf("%s: cmds = %v, want %v", label, fake.cmds, want)
+	if len(cmds) != len(want) {
+		t.Fatalf("%s: cmds = %v, want %v", label, cmds, want)
 	}
 	for i := range want {
-		if fake.cmds[i] != want[i] {
-			t.Fatalf("%s: cmds[%d] = %q, want %q (all: %v)", label, i, fake.cmds[i], want[i], fake.cmds)
+		if cmds[i] != want[i] {
+			t.Fatalf("%s: cmds[%d] = %q, want %q (all: %v)", label, i, cmds[i], want[i], cmds)
 		}
 	}
 }
@@ -87,12 +188,13 @@ func TestPolicySetDevice_ByHostname_BindsVPN(t *testing.T) {
 	if out["ndmc"] != "ip hotspot host 5c:eb:f6:aa:bb:01 policy NO-VPN" {
 		t.Errorf("ndmc = %v", out["ndmc"])
 	}
-	assertCmds(t, fake, []string{
+	assertCmds(t, fake.cmds, []string{
 		"show ip hotspot",
 		"show running-config",
 		"show ip policy",
 		"ip hotspot host 5c:eb:f6:aa:bb:01 policy NO-VPN",
 		"system configuration save",
+		"show running-config", // PV-перечитка (К3): явный биндинг = заявленному
 	}, "bind-vpn")
 }
 
@@ -104,11 +206,12 @@ func TestPolicySetDevice_None_UnbindAttrForm(t *testing.T) {
 	if _, err := d.policySetDevice("5c:eb:f6:aa:bb:01", "none"); err != nil {
 		t.Fatalf("unbind: %v", err)
 	}
-	assertCmds(t, fake, []string{
+	assertCmds(t, fake.cmds, []string{
 		"show ip hotspot",
 		"show running-config",
 		"no ip hotspot host 5c:eb:f6:aa:bb:01 policy",
 		"system configuration save",
+		"show running-config", // PV-перечитка (К3): явного биндинга больше нет
 	}, "unbind")
 }
 
@@ -119,7 +222,7 @@ func TestPolicySetDevice_RejectsUnknownPolicy(t *testing.T) {
 	} else if !isClientPolicyErr(err) {
 		t.Errorf("enum violation must be a user error, got: %v", err)
 	}
-	assertCmds(t, fake, nil, "reject-enum") // enum checked first: no ndmc traffic at all
+	assertCmds(t, fake.cmds, nil, "reject-enum") // enum checked first: no ndmc traffic at all
 }
 
 func TestPolicySetDevice_PolicyObjectMissing(t *testing.T) {
@@ -129,7 +232,7 @@ func TestPolicySetDevice_PolicyObjectMissing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "не найдена") || !isClientPolicyErr(err) {
 		t.Fatalf("missing policy object must be a user error, got: %v", err)
 	}
-	assertCmds(t, fake, []string{"show ip hotspot", "show running-config", "show ip policy"}, "missing-policy")
+	assertCmds(t, fake.cmds, []string{"show ip hotspot", "show running-config", "show ip policy"}, "missing-policy")
 }
 
 func TestPolicySetDevice_MissingHost(t *testing.T) {
@@ -166,9 +269,9 @@ func TestPolicySetSegment_ByName(t *testing.T) {
 	if _, err := d.policySetSegment("bridge1", "VPN"); err != nil { // by token
 		t.Fatalf("unbind segment: %v", err)
 	}
-	assertCmds(t, fake, []string{
-		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy Home NO-VPN", "system configuration save",
-		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy LAN VPN", "system configuration save",
+	assertCmds(t, fake.cmds, []string{
+		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy Home NO-VPN", "system configuration save", "show running-config",
+		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy LAN VPN", "system configuration save", "show running-config",
 	}, "segment")
 }
 
@@ -226,10 +329,14 @@ ip policy NO-VPN
 func TestPolicySetSegment_AssociationRender(t *testing.T) {
 	d, fake := policyTestDaemon(t)
 	fake.responses = map[string]string{
-		"show ip hotspot":     policyFixtureHotspotAssociation,
-		"show running-config": policyFixtureRunCfgSegmentBinds,
-		"show ip policy":      policyFixturePolicies,
+		"show ip hotspot": policyFixtureHotspotAssociation,
+		"show ip policy":  policyFixturePolicies,
 	}
+	// синтетический running-config (policySetFake) засеян формой живой
+	// фикстуры policyFixtureRunCfgSegmentBinds: статический ответ здесь
+	// не годится — PV-перечитка обязана видеть эффект вербов
+	fake.segs = map[string]string{"Home": "VPN", "Bridge2": "NO-VPN"}
+	fake.binds = map[string]string{"aa:bb:cc:dd:ee:01": "NO-VPN"}
 	// idempotence from the running-config overlay: Home already VPN —
 	// the three shows only, no bind verb, no flash save
 	out, err := d.policySetSegment("Home", "VPN")
@@ -265,11 +372,11 @@ func TestPolicySetSegment_AssociationRender(t *testing.T) {
 	if out["already"] != true {
 		t.Errorf("already = %v (overlay idempotence failed)", out["already"])
 	}
-	assertCmds(t, fake, []string{
-		"show ip hotspot", "show running-config", "show ip policy",
-		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy Home NO-VPN", "system configuration save",
-		"show ip hotspot", "show running-config", "no ip hotspot policy Home", "system configuration save", // none → policyExists skipped
-		"show ip hotspot", "show running-config", "show ip policy",
+	assertCmds(t, fake.cmds, []string{
+		"show ip hotspot", "show running-config", "show ip policy", // (1) already: вербов не было, PV не нужен
+		"show ip hotspot", "show running-config", "show ip policy", "ip hotspot policy Home NO-VPN", "system configuration save", "show running-config", // (2) bind + PV
+		"show ip hotspot", "show running-config", "no ip hotspot policy Home", "system configuration save", "show running-config", // (3) none → policyExists skipped + PV
+		"show ip hotspot", "show running-config", "show ip policy", // (4) already
 	}, "segment-association")
 }
 
@@ -300,12 +407,13 @@ func TestPolicyAllVPN_ActiveOnly_SkipsBound(t *testing.T) {
 	if out["bound"] != 3 || out["skipped"] != 2 || out["total"] != 5 {
 		t.Errorf("summary = %v", out)
 	}
-	assertCmds(t, fake, []string{
+	assertCmds(t, fake.cmds, []string{
 		"show ip policy", "show ip hotspot", "show running-config",
 		"ip hotspot host aa:bb:cc:dd:ee:ff policy VPN",
 		"ip hotspot host aa:bb:cc:dd:ee:10 policy VPN",
 		"ip hotspot host aa:bb:cc:dd:ee:11 policy VPN",
 		"system configuration save",
+		"show running-config", // PV-перечитка фазы-1 (К3, TL §8.5)
 	}, "all-vpn")
 }
 
@@ -319,11 +427,12 @@ func TestPolicyAllDirect_UnbindsAllBound(t *testing.T) {
 	if out["unbound"] != 1 || out["skipped"] != 4 || out["total"] != 5 {
 		t.Errorf("summary = %v", out)
 	}
-	assertCmds(t, fake, []string{
+	assertCmds(t, fake.cmds, []string{
 		"show ip hotspot",
 		"show running-config",
 		"no ip hotspot host 5c:eb:f6:aa:bb:01 policy",
 		"system configuration save",
+		"show running-config", // PV-перечитка фазы-1 (К3, TL §8.5)
 	}, "all-direct")
 }
 
@@ -466,22 +575,11 @@ func TestPolicyMutate_GET_Rejected405(t *testing.T) {
 }
 
 // wave-1 C6: повторный set того же устройства на ту же политику — уже
-// привязан: ни bind-верба, ни ndm-save (лишние save носят flash).
+// привязан: ни bind-верба, ни ndm-save (лишние save носят flash). Первому
+// set-кругу (К3) хватает динамического policySetFake: PV-перечитка видит
+// эффект верба, второй set выходит через already без PV (мутации нет).
 func TestPolicySetDevice_Idempotent_NoRewrite(t *testing.T) {
 	d, fake := policyTestDaemon(t)
-	// the fixture is static — make the fake reflect the first bind so the
-	// second set sees the converged table (as the live ndm would)
-	bind := "ip hotspot host aa:bb:cc:dd:ee:ff policy VPN"
-	base := d.ndmcFn
-	d.ndmcFn = func(cmd string) string {
-		if cmd == bind {
-			fake.responses["show ip hotspot"] = strings.Replace(
-				policyFixtureHotspot,
-				"mac: aa:bb:cc:dd:ee:ff\n                      ip: 192.168.2.20\n                  policy:",
-				"mac: aa:bb:cc:dd:ee:ff\n                      ip: 192.168.2.20\n                  policy: VPN", 1)
-		}
-		return base(cmd)
-	}
 	if _, err := d.policySetDevice("smart-tv", "VPN"); err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +604,7 @@ func TestPolicySetDevice_Idempotent_NoRewrite(t *testing.T) {
 	if out["already"] != true {
 		t.Fatalf("повторный set: already = %v, want true (out=%v)", out["already"], out)
 	}
-	assertCmds(t, fake, []string{"show ip hotspot", "show running-config", "show ip policy"}, "повторный set не должен писать в ndm")
+	assertCmds(t, fake.cmds, []string{"show ip hotspot", "show running-config", "show ip policy"}, "повторный set не должен писать в ndm")
 }
 
 // kgate-002: оверлей на большом running-config (golden-фикстура 30.8 КБ,

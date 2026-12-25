@@ -65,6 +65,7 @@ func stubRuleSetDiskFixture(t *testing.T) {
 type tunRule struct {
 	SourceIPCIDR []string `json:"source_ip_cidr"`
 	DestIP       []string `json:"dest_ip"`
+	IPCIDR       []string `json:"ip_cidr"`
 	Network      []string `json:"network"`
 	RuleSet      []string `json:"rule_set"`
 	Outbound     string   `json:"outbound"`

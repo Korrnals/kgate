@@ -20,6 +20,7 @@ import (
 	"kgate/internal/bindings"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/yamlx"
 )
 
 // PolicyResolution — bulk-решение по ВСЕМ дрейф-строкам сразу (спека:
@@ -139,15 +140,39 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 		case ResolveAdoptUser:
 			def = decisionAdopt
 		}
+		// binding-persist v1.19.2 (D3, аудит 7711424d, поле 23.12): дефолт
+		// АВТОРАЗРЕШЕНИЯ (non-tty/--yes без bulk-флагов) для U4-строк —
+		// реставрация, не keep. U4 = D≠Ø ∧ B≠Ø ∧ L=Ø: привязку писал kgate
+		// (baseline — свидетельство), и живое исчезло без ведома утилиты;
+		// типичный источник — не рука владельца, а ndm (реаквация компонента
+		// «Клиент прокси», прошивка/сброс). Прежний keep-дефолт делал тезис
+		// «следующий Policies-прогон восстановит из декларации» ЛОЖНЫМ:
+		// стадия сохраняла снос. U1/U2 (живая правка, которая ВЕЗДЕ видна
+		// как воля) и UB (B неизвестен — различать нечем) остаются keep;
+		// явный --keep-user перекрывает реставрацию (воля оператора —
+		// старше), bulk-флаги работают как прежде. В tty-диалоге дефолт
+		// Enter=keep не меняется: там решение принимает человек построчно.
+		autoU4 := def == decisionKeep && r.resolution == ResolveInteractive
+		u4Restored := 0
 		for _, row := range drift {
+			if autoU4 && row.Class == bindings.ClassU4 {
+				decisions[row.Key] = decisionRevert
+				u4Restored++
+				continue
+			}
 			decisions[row.Key] = def
 		}
 		switch def {
 		case decisionKeep:
 			if r.resolution == ResolveKeepUser {
 				fmt.Printf("  %s --keep-user: дрейф сохранён как есть, живое состояние не трогается\n", r.mark(true))
+			} else if kept := len(drift) - u4Restored; kept > 0 {
+				fmt.Printf("  %s stdin — не терминал (или --yes): %d строк сохранено как есть (keep-user); таблица выше — для ручного разбора\n", r.warnMark(), kept)
 			} else {
-				fmt.Printf("  %s stdin — не терминал (или --yes): дрейф сохранён как есть (keep-user); таблица выше — для ручного разбора\n", r.warnMark())
+				fmt.Printf("  %s stdin — не терминал (или --yes): keep-строк не осталось после реставрации U4\n", r.warnMark())
+			}
+			if u4Restored > 0 {
+				fmt.Printf("  %s U4: %d привязок снесено при известном baseline — по умолчанию реставрируются из декларации (восстановлено: снесено не владельцем); --keep-user отменяет\n", r.warnMark(), u4Restored)
 			}
 		case decisionRevert:
 			fmt.Printf("  %s --enforce-declaration: %d строк будет возвращено к декларации\n", r.mark(true), len(drift))
@@ -293,7 +318,7 @@ func adoptIntoYaml(path string, edits []adoptEdit) error {
 	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
 		return fmt.Errorf("%s: корень yaml — не отображение", path)
 	}
-	polNode := mapValue(root.Content[0], "policies")
+	polNode := yamlx.MapValue(root.Content[0], "policies")
 	if polNode == nil || polNode.Kind != yaml.MappingNode {
 		return fmt.Errorf("%s: секция policies не найдена или не отображение — adopt нечему править", path)
 	}
@@ -334,7 +359,7 @@ func adoptIntoYaml(path string, edits []adoptEdit) error {
 // (последовательность отображений; строковая форма без mac невалидна и
 // валидацию не проходит — по ней искать нечего).
 func adoptDeviceNode(polNode *yaml.Node, e adoptEdit) error {
-	seq := mapValue(polNode, "devices")
+	seq := yamlx.MapValue(polNode, "devices")
 	if seq == nil || seq.Kind != yaml.SequenceNode {
 		return fmt.Errorf("секция policies.devices не найдена или не список")
 	}
@@ -343,7 +368,7 @@ func adoptDeviceNode(polNode *yaml.Node, e adoptEdit) error {
 		if item.Kind != yaml.MappingNode {
 			continue // строковая форма невалидна — пропускаем
 		}
-		macNode := mapValue(item, "mac")
+		macNode := yamlx.MapValue(item, "mac")
 		if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
 			continue
 		}
@@ -365,19 +390,19 @@ func adoptDeviceNode(polNode *yaml.Node, e adoptEdit) error {
 // у существующей записи устройства; узлы мутируются НА МЕСТЕ — комментарии
 // строки и соседние поля сохраняются.
 func setDevicePolicyFields(item *yaml.Node, e adoptEdit) {
-	setScalarField(item, "policy", e.DeclValue)
+	yamlx.SetScalar(item, "policy", e.DeclValue)
 	if e.DeclValue != policy.PolicyNoVPN && e.DeclValue != policy.PolicyNone {
 		return
 	}
 	for _, axis := range []string{"protocols", "split", "ru"} {
-		removeField(item, axis)
+		yamlx.RemoveField(item, axis)
 	}
 }
 
 // adoptSegmentNode — правка/добавление сегмента в policies.segments
 // (отображение имя → политика/объект-матрица).
 func adoptSegmentNode(polNode *yaml.Node, e adoptEdit) error {
-	segs := mapValue(polNode, "segments")
+	segs := yamlx.MapValue(polNode, "segments")
 	if segs == nil || segs.Kind != yaml.MappingNode {
 		return fmt.Errorf("секция policies.segments не найдена или не отображение")
 	}
@@ -392,10 +417,10 @@ func adoptSegmentNode(polNode *yaml.Node, e adoptEdit) error {
 			val.Value = e.DeclValue
 			val.Tag = "!!str"
 		case val.Kind == yaml.MappingNode:
-			setScalarField(val, "policy", e.DeclValue)
+			yamlx.SetScalar(val, "policy", e.DeclValue)
 			if e.DeclValue == policy.PolicyNoVPN || e.DeclValue == policy.PolicyNone {
 				for _, axis := range []string{"ipv6", "protocols", "split", "ru"} {
-					removeField(val, axis)
+					yamlx.RemoveField(val, axis)
 				}
 			}
 		default:
@@ -411,45 +436,5 @@ func adoptSegmentNode(polNode *yaml.Node, e adoptEdit) error {
 }
 
 // mapValue — значение ключа в mapping-узле (nil, если узел не mapping или
-// ключа нет).
-func mapValue(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}
-
 // setScalarField — замена значения поля в mapping-узле на месте; поля нет —
-// пара добавляется в конец.
-func setScalarField(m *yaml.Node, key, val string) {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			v := m.Content[i+1]
-			if v.Kind == yaml.ScalarNode {
-				v.Value = val
-				v.Tag = "!!str"
-				return
-			}
-		}
-	}
-	m.Content = append(m.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"},
-		&yaml.Node{Kind: yaml.ScalarNode, Value: val, Tag: "!!str"})
-}
-
 // removeField — удаление пары ключ-значение из mapping-узла (оси при
-// усыновлении исключающей политики).
-func removeField(m *yaml.Node, key string) {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value != key {
-			continue
-		}
-		m.Content = append(m.Content[:i], m.Content[i+2:]...)
-		return
-	}
-}

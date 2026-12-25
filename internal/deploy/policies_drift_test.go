@@ -20,14 +20,16 @@ import (
 // running-config (мутируется вербами), ip policy, baseline и deploy.result;
 // upload кладёт файлы на «роутер» (baseline/deploy.result живут в моке).
 type policyMock struct {
-	runCfg     string
-	ipPolicy   string
-	baseline   string
-	result     string
-	uploaded   map[string]string
-	verbCalls  []string
-	verbalFail map[string]bool // верб → вербальный отказ ndm (rc=0 + error[…])
-	saves      int
+	runCfg      string
+	ipPolicy    string
+	baseline    string
+	result      string
+	routerYaml  string // v1.19.2 D1b: ответ на cat kgate.yaml (policies-merge); "" = файла нет
+	routerReads int    // v1.19.2: число cat роутерного yaml (пин «нет повода — нет чтения»)
+	uploaded    map[string]string
+	verbCalls   []string
+	verbalFail  map[string]bool // верб → вербальный отказ ndm (rc=0 + error[…])
+	saves       int
 }
 
 func newPolicyMock() *policyMock {
@@ -46,6 +48,12 @@ func (m *policyMock) stateOutput() string {
 
 func (m *policyMock) run(script string) (string, error) {
 	switch {
+	case strings.Contains(script, "cat /opt/etc/kgate/kgate.yaml"):
+		m.routerReads++
+		if m.routerYaml == "" {
+			return "", fmt.Errorf("роутерный yaml не прочитан")
+		}
+		return m.routerYaml, nil
 	case strings.Contains(script, "ip hotspot"):
 		m.verbCalls = append(m.verbCalls, script)
 		if m.verbalFail[script] {
@@ -783,7 +791,9 @@ func TestKeepDecisionSurvivesBaselineSweep(t *testing.T) {
 }
 
 // U4-keep тоже переживает свип: прежнее baseline-значение сохраняется, ключ
-// остаётся U4 (а не становится C1-тихим apply).
+// остаётся U4 (а не становится C1-тихим apply). С v1.19.2 U4 при явном
+// --keep-user: авторазрешение (без флагов) уже реставрирует U4 — keep для
+// него только как явная воля оператора; инвариант теста не изменился.
 func TestKeepU4SurvivesBaselineSweep(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Policies = model.Policies{
@@ -797,9 +807,13 @@ func TestKeepU4SurvivesBaselineSweep(t *testing.T) {
 	r := New(cfg, false)
 	r.ssh = m
 	r.SetPolicyStdin(strings.NewReader(""), false)
+	r.SetPolicyResolution(ResolveKeepUser)
 	out1 := captureStdout(t, func() { r.Policies() })
 	if r.failures != 0 || !containsCmd(m.verbCalls, "ndmc -c 'ip hotspot policy Home VPN'") {
 		t.Fatalf("первый прогон сломан:\n%s", out1)
+	}
+	if containsCmd(m.verbCalls, "ndmc -c 'ip hotspot host 54:ae:bc:9c:de:bf policy VPN'") {
+		t.Fatalf("--keep-user протестирован revert'ом U4: %v", m.verbCalls)
 	}
 	if !strings.Contains(m.baseline, `"54:ae:bc:9c:de:bf":"VPN"`) {
 		t.Fatalf("U4-keep вытеснен из baseline свипом: %s", m.baseline)
@@ -808,6 +822,7 @@ func TestKeepU4SurvivesBaselineSweep(t *testing.T) {
 	r2 := New(cfg, false)
 	r2.ssh = m
 	r2.SetPolicyStdin(strings.NewReader(""), false)
+	r2.SetPolicyResolution(ResolveKeepUser)
 	verbsBefore := len(m.verbCalls)
 	out2 := captureStdout(t, func() { r2.Policies() })
 	if !strings.Contains(out2, "U4") {

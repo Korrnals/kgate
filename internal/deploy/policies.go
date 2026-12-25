@@ -184,6 +184,12 @@ func revertPlan(drift []bindings.Row, decisions map[bindings.Key]policyDecision)
 			failed = append(failed, revertFailure{Key: row.Key, Reason: fmt.Sprintf("верб не построен: %v", err)})
 			continue
 		}
+		// реставрация U4 (автоматический дефолт v1.19.2 D3 или явный revert):
+		// ключ возвращает запись, которую снес НЕ kgate — громкая подпись в
+		// строке применения (разрешение дефолта — resolveDrift)
+		if row.Class == bindings.ClassU4 {
+			v.label += " — восстановлено: снесено не владельцем"
+		}
 		plan = append(plan, v)
 	}
 	sort.SliceStable(failed, func(i, j int) bool { return failed[i].Key < failed[j].Key })
@@ -203,8 +209,13 @@ const (
 // baseline — «что kgate сам записал», deploy.result — отказы ndm последнего
 // деплоя (класс K1).
 const (
-	baselinePath = "/opt/etc/kgate/policy-baseline.json"
-	resultPath   = "/opt/etc/kgate/deploy.result"
+	// baselinePath — единая константа с писателем демона (v1.19.2 D1):
+	// разъезд пути = два несходящихся baseline, хуже отсутствия файла.
+	// resultPath — та же дисциплина для читателей deploy.result
+	// (bindings.DeployResultPath): путь вынесен в bindings для read-only
+	// снапшота дрейфа демона (area-6), alias сохранён для policyStateScript.
+	baselinePath = bindings.BaselinePath
+	resultPath   = bindings.DeployResultPath
 )
 
 // policyStateScript — один заход: running-config, show ip policy, baseline,
@@ -264,6 +275,11 @@ func (r *Runner) readPolicyState() (rc, ipPolicy, baselineRaw, resultRaw string,
 // baseline (успешный apply) и deploy.result (вердикт этого прогона).
 func (r *Runner) Policies() {
 	fmt.Println("→ deploy: hotspot policies (declarative, drift-aware)")
+	// v1.19.2 D1 (mergeRouterPolicies, по образцу ru_exit-merge): локальный
+	// конфиг без секции policies принимает роутерный источник истины —
+	// иначе стадия не увидела бы утилитных привязок вовсе, и их снос не
+	// доехал бы до дрейф-таблицы (D=Ø → строки нет → нечего реставрировать).
+	r.mergeRouterPolicies(&r.c.Policies)
 	if err := r.c.Policies.Validate(); err != nil {
 		r.fatal("конфиг policies: " + err.Error())
 	}
