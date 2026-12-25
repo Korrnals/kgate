@@ -30,18 +30,14 @@ package daemon
 // («ничья привязка») и не защищаются ничем — это не волшебство.
 
 import (
-	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"kgate/internal/bindings"
+	"kgate/internal/decl"
 	"kgate/internal/model"
 	"kgate/internal/policy"
-	"kgate/internal/yamlx"
 )
 
 // policyBaselineFilePath — путь baseline-файла: каталог исходника конфига
@@ -112,12 +108,15 @@ func (d *Daemon) recordPolicyBinding(k bindings.Key, bindVal string) string {
 }
 
 // adoptPolicyIntoYaml — adopt строки привязки в секцию policies роутерного
-// kgate.yaml + in-memory зеркало. Возвращает статус для ответа.
+// kgate.yaml + in-memory зеркало. Правка — через ЕДИНЫЙ дом декларации
+// (internal/decl, K7-B): тот же API, которым клиент адоптирует НОУТБУЧНЫЙ
+// yaml и которым правит deploy --adopt-user — поверхности set/drift/deploy
+// перестают расходиться (полевой факт Т-4). Возвращает статус для ответа.
 func (d *Daemon) adoptPolicyIntoYaml(k bindings.Key, polAPI string) string {
 	if d.cfg == nil || d.cfg.SourcePath == "" {
 		return "пропущено: локальный yaml не задан (SourcePath пуст)"
 	}
-	changed, err := adoptPolicyLine(d.cfg.SourcePath, k, polAPI)
+	changed, err := decl.AdoptPolicyLine(d.cfg.SourcePath, k, polAPI)
 	if err != nil {
 		return "ОШИБКА: " + err.Error()
 	}
@@ -205,7 +204,7 @@ func (d *Daemon) revertPolicyDeclaration(k bindings.Key, pre setPre) (string, bo
 		return "декларация НЕ возвращена: pre-чтение kgate.yaml не удалось — не выдумываю", false
 	}
 	if pre.declNode == nil {
-		changed, err := removePolicyLine(d.cfg.SourcePath, k)
+		changed, err := decl.RemovePolicyLine(d.cfg.SourcePath, k)
 		if err != nil {
 			return "строка декларации, добавленная командой, НЕ снята: " + err.Error(), false
 		}
@@ -214,7 +213,7 @@ func (d *Daemon) revertPolicyDeclaration(k bindings.Key, pre setPre) (string, bo
 		}
 		return "строка декларации, добавленная командой, снята (" + d.reloadPoliciesFromDisk() + ")", true
 	}
-	changed, err := restorePolicyNode(d.cfg.SourcePath, k, pre.declNode)
+	changed, err := decl.RestorePolicyNode(d.cfg.SourcePath, k, pre.declNode)
 	if err != nil {
 		return "декларация НЕ возвращена к прежнему поддереву: " + err.Error(), false
 	}
@@ -237,319 +236,7 @@ func (d *Daemon) reloadPoliciesFromDisk() string {
 	return "память перечитана с диска"
 }
 
-// removePolicyLine — снятие строки записи цели из декларации (зеркало
-// adoptPolicyLine по механике yaml.Node + атомарной записи; секция policies
-// без записей цели остаётся — чужие записи не трогает).
-func removePolicyLine(path string, k bindings.Key) (bool, error) {
-	root, err := readYamlRoot(path)
-	if err != nil {
-		return false, err
-	}
-	changed, err := func() (bool, error) {
-		polNode := yamlx.MapValue(root.Content[0], "policies")
-		if polNode == nil {
-			return false, nil
-		}
-		if k.IsDevice() {
-			seq := yamlx.MapValue(polNode, "devices")
-			if seq == nil {
-				return false, nil
-			}
-			mac := k.Raw()
-			for i, item := range seq.Content {
-				if item.Kind != yaml.MappingNode {
-					continue
-				}
-				macNode := yamlx.MapValue(item, "mac")
-				if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
-					continue
-				}
-				seq.Content = append(seq.Content[:i], seq.Content[i+1:]...)
-				if len(seq.Content) == 0 {
-					// опустевшая секция снимается (файл возвращается к
-					// pre-виду, если команда создала её с нуля)
-					yamlx.RemoveField(polNode, "devices")
-				}
-				if len(polNode.Content) == 0 {
-					yamlx.RemoveField(root.Content[0], "policies")
-				}
-				return true, nil
-			}
-			return false, nil
-		}
-		segs := yamlx.MapValue(polNode, "segments")
-		if segs == nil {
-			return false, nil
-		}
-		seg := k.Raw()
-		for i := 0; i+1 < len(segs.Content); i += 2 {
-			if segs.Content[i].Value != seg {
-				continue
-			}
-			segs.Content = append(segs.Content[:i], segs.Content[i+2:]...)
-			if len(segs.Content) == 0 {
-				yamlx.RemoveField(polNode, "segments")
-			}
-			if len(polNode.Content) == 0 {
-				yamlx.RemoveField(root.Content[0], "policies")
-			}
-			return true, nil
-		}
-		return false, nil
-	}()
-	if err != nil || !changed {
-		return false, err
-	}
-	return true, writeYamlRoot(path, root)
-}
-
-// restorePolicyNode — возврат pre-поддерева записи в декларацию (device item
-// / segment value возвращаются ЦЕЛИКОМ: поля, оси, форма — всё как до
-// команды; строки нет — вставляется на место).
-func restorePolicyNode(path string, k bindings.Key, captured *yaml.Node) (bool, error) {
-	root, err := readYamlRoot(path)
-	if err != nil {
-		return false, err
-	}
-	if k.IsDevice() {
-		polNode := yamlx.EnsureMapping(root.Content[0], "policies")
-		seq := yamlx.EnsureSequence(polNode, "devices")
-		mac := k.Raw()
-		for _, item := range seq.Content {
-			if item.Kind != yaml.MappingNode {
-				continue
-			}
-			macNode := yamlx.MapValue(item, "mac")
-			if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
-				continue
-			}
-			item.Kind, item.Tag = captured.Kind, captured.Tag
-			item.Content = captured.Content
-			return true, writeYamlRoot(path, root)
-		}
-		seq.Content = append(seq.Content, captured)
-		return true, writeYamlRoot(path, root)
-	}
-	polNode := yamlx.EnsureMapping(root.Content[0], "policies")
-	segs := yamlx.EnsureMapping(polNode, "segments")
-	seg := k.Raw()
-	for i := 0; i+1 < len(segs.Content); i += 2 {
-		if segs.Content[i].Value != seg {
-			continue
-		}
-		segs.Content[i+1] = captured
-		return true, writeYamlRoot(path, root)
-	}
-	segs.Content = append(segs.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: seg, Tag: "!!str"}, captured)
-	return true, writeYamlRoot(path, root)
-}
-
-// findDeclNode — поддерево записи цели в декларации (device item / segment
-// value); nil = записи нет. Только чтение — узлы не создаёт.
-func findDeclNode(root *yaml.Node, k bindings.Key) *yaml.Node {
-	polNode := yamlx.MapValue(root, "policies")
-	if polNode == nil {
-		return nil
-	}
-	if k.IsDevice() {
-		seq := yamlx.MapValue(polNode, "devices")
-		if seq == nil {
-			return nil
-		}
-		mac := strings.ToLower(k.Raw())
-		for _, item := range seq.Content {
-			if item.Kind != yaml.MappingNode {
-				continue
-			}
-			macNode := yamlx.MapValue(item, "mac")
-			if macNode != nil && strings.ToLower(strings.TrimSpace(macNode.Value)) == mac {
-				return item
-			}
-		}
-		return nil
-	}
-	segs := yamlx.MapValue(polNode, "segments")
-	if segs == nil {
-		return nil
-	}
-	for i := 0; i+1 < len(segs.Content); i += 2 {
-		if segs.Content[i].Value == k.Raw() {
-			return segs.Content[i+1]
-		}
-	}
-	return nil
-}
-
-// deepCopyNode — рекурсивная копия поддерева (capture ДО верба: файл живёт
-// своей жизнью, узел обязан остаться неизменным).
-func deepCopyNode(n *yaml.Node) *yaml.Node {
-	if n == nil {
-		return nil
-	}
-	cp := *n
-	cp.Content = make([]*yaml.Node, len(n.Content))
-	for i, c := range n.Content {
-		cp.Content[i] = deepCopyNode(c)
-	}
-	return &cp
-}
-
-// readYamlRoot — общая преамбула adopt/remove/restore: чтение + разбор
-// корня-отображения (fail-loud на пустом/чужом файле).
-func readYamlRoot(path string) (*yaml.Node, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var root yaml.Node
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, fmt.Errorf("%s пуст — править нечего", path)
-	}
-	if err := yaml.Unmarshal(raw, &root); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("%s: корень yaml — не отображение", path)
-	}
-	return &root, nil
-}
-
-// writeYamlRoot — общий хвост adopt/remove/restore: рендер (indent 2 — формат
-// kgate.yaml) + атомарная замена с сохранением прав.
-func writeYamlRoot(path string, root *yaml.Node) error {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(root); err != nil {
-		return fmt.Errorf("%s: рендер: %w", path, err)
-	}
-	if err := enc.Close(); err != nil {
-		return fmt.Errorf("%s: закрытие рендера: %w", path, err)
-	}
-	tmp := path + ".policy-tmp"
-	mode := os.FileMode(0o600)
-	if st, serr := os.Stat(path); serr == nil {
-		mode = st.Mode().Perm()
-	}
-	if err := os.WriteFile(tmp, buf.Bytes(), mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// adoptPolicyLine — точечная правка kgate.yaml через yaml.Node (зеркало
-// adoptIntoYaml из deploy, с той разницей, что отсутствующая секция policies
-// СОЗДАЕТСЯ: это первый adopt на роутере, где декларации не было — не ошибка).
-// Возвращает changed=false, когда файл уже несёт значение (идемпотентный
-// повтор — flash и churn комментариям ни к чему).
-func adoptPolicyLine(path string, k bindings.Key, pol string) (bool, error) {
-	root, err := readYamlRoot(path)
-	if err != nil {
-		return false, err
-	}
-	var changed bool
-	if k.IsDevice() {
-		changed, err = adoptDeviceLine(root.Content[0], k, pol)
-	} else {
-		changed, err = adoptSegmentLine(root.Content[0], k, pol)
-	}
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", path, err)
-	}
-	if !changed {
-		return false, nil
-	}
-	return true, writeYamlRoot(path, root)
-}
-
-// adoptDeviceLine — policies.devices: правка существующей записи по MAC или
-// добавление {mac, policy}. При NO-VPN/none оси удаляются (валидность при
-// следующем model.Load).
-func adoptDeviceLine(root *yaml.Node, k bindings.Key, pol string) (bool, error) {
-	mac := k.Raw()
-	if !policy.ValidMAC(mac) {
-		return false, fmt.Errorf("mac %q вне ndm-барьера формы", mac)
-	}
-	polNode := yamlx.EnsureMapping(root, "policies")
-	seq := yamlx.EnsureSequence(polNode, "devices")
-	for _, item := range seq.Content {
-		if item.Kind != yaml.MappingNode {
-			continue // строковая форма невалидна — не трогаем
-		}
-		macNode := yamlx.MapValue(item, "mac")
-		if macNode == nil || strings.ToLower(strings.TrimSpace(macNode.Value)) != mac {
-			continue
-		}
-		if cur := yamlx.MapValue(item, "policy"); cur != nil && cur.Kind == yaml.ScalarNode && cur.Value == pol {
-			axesCleared := pol != policy.PolicyNoVPN && pol != policy.PolicyNone ||
-				!yamlx.HasAnyField(item, "protocols", "split", "ru")
-			if axesCleared {
-				return false, nil
-			}
-		}
-		yamlx.SetScalar(item, "policy", pol)
-		if pol == policy.PolicyNoVPN || pol == policy.PolicyNone {
-			for _, axis := range []string{"protocols", "split", "ru"} {
-				yamlx.RemoveField(item, axis)
-			}
-		}
-		return true, nil
-	}
-	item := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	item.Content = []*yaml.Node{
-		{Kind: yaml.ScalarNode, Value: "mac", Tag: "!!str"},
-		{Kind: yaml.ScalarNode, Value: mac, Tag: "!!str"},
-		{Kind: yaml.ScalarNode, Value: "policy", Tag: "!!str"},
-		{Kind: yaml.ScalarNode, Value: pol, Tag: "!!str"},
-	}
-	seq.Content = append(seq.Content, item)
-	return true, nil
-}
-
-// adoptSegmentLine — policies.segments: правка/добавление ключа сегмента.
-// Значение — скаляр (политика) или отображение (матрица): политика
-// пишется в поле policy, оси при NO-VPN/none удаляются.
-func adoptSegmentLine(root *yaml.Node, k bindings.Key, pol string) (bool, error) {
-	seg := k.Raw()
-	if !policy.ValidPolicyName(seg) {
-		return false, fmt.Errorf("сегмент %q вне ndm-токен-барьера", seg)
-	}
-	polNode := yamlx.EnsureMapping(root, "policies")
-	segs := yamlx.EnsureMapping(polNode, "segments")
-	for i := 0; i+1 < len(segs.Content); i += 2 {
-		if segs.Content[i].Value != seg {
-			continue
-		}
-		val := segs.Content[i+1]
-		switch {
-		case val.Kind == yaml.ScalarNode:
-			if val.Value == pol {
-				return false, nil
-			}
-			val.Value = pol
-			val.Tag = "!!str"
-			return true, nil
-		case val.Kind == yaml.MappingNode:
-			pcur := yamlx.MapValue(val, "policy")
-			if pcur != nil && pcur.Kind == yaml.ScalarNode && pcur.Value == pol &&
-				(pol != policy.PolicyNoVPN && pol != policy.PolicyNone ||
-					!yamlx.HasAnyField(val, "ipv6", "protocols", "split", "ru")) {
-				return false, nil
-			}
-			yamlx.SetScalar(val, "policy", pol)
-			if pol == policy.PolicyNoVPN || pol == policy.PolicyNone {
-				for _, axis := range []string{"ipv6", "protocols", "split", "ru"} {
-					yamlx.RemoveField(val, axis)
-				}
-			}
-			return true, nil
-		default:
-			return false, fmt.Errorf("значение сегмента %s — не строка и не отображение (%s)", seg, val.Tag)
-		}
-	}
-	segs.Content = append(segs.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: seg, Tag: "!!str"},
-		&yaml.Node{Kind: yaml.ScalarNode, Value: pol, Tag: "!!str"})
-	return true, nil
-}
+// Правка декларации (adopt/remove/restore/поиск узла) — в ЕДИНОМ ДОМЕ
+// internal/decl (K7-B): демон, клиент и deploy ходят в один API. Здесь
+// остаются только демон-специфичные обвязки (пути SourcePath, in-memory
+// зеркало, revert-статусы).

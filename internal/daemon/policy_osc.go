@@ -41,6 +41,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"kgate/internal/bindings"
+	"kgate/internal/decl"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
 )
@@ -128,7 +129,7 @@ func (d *Daemon) captureSetPre(k bindings.Key, effective string, hostBinds, segB
 				root.Kind == yaml.DocumentNode && len(root.Content) > 0 &&
 				root.Content[0].Kind == yaml.MappingNode {
 				pre.declKnown = true
-				pre.declNode = deepCopyNode(findDeclNode(root.Content[0], k))
+				pre.declNode = decl.DeepCopyNode(decl.FindDeclNode(root.Content[0], k))
 			}
 		}
 	}
