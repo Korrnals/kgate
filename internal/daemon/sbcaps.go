@@ -1,4 +1,4 @@
-// sbcaps.go — capability-детект ядра sing-box (probe-инфраструктура).
+// sbcaps.go — capability-инфраструктура ядра sing-box (разбор версии).
 //
 // История: P1 24.12 — живой инцидент: генератор рендерил guard-правила с
 // route-rule полем dest_ip безразлично к версии ядра, а sing-box 1.14.10
@@ -16,9 +16,15 @@
 // назначения ip_cidr и работает на ВСЕХ ядрах; путь рендера гварда от
 // зонда отвязан (tun_apply.go/configgen.go, поле NoDestIP удалено).
 //
-// САМ ЗОНД (разбор версии + порог-сравнение) СОХРАНЁН как инфраструктура
-// будущих capability-нужд; ЖИВЫХ ПОТРЕБИТЕЛЕЙ НЕТ — вызов destIPRules
-// означает будущую ногу, и её автор обязан сначала повторить пробы.
+// К7-C4 — ОГРЫЗОК СНЕСЁН (guard-by-structure): вердикт destIPRules
+// («supported» по синтаксическому порогу для НЕСУЩЕСТВУЮЩЕГО поля) кэш
+// sbDestIP и таблица destIPSupportedVerdict удалены целиком — поле без
+// потребителей не может ни «поддерживаться», ни молча вернуться. СОХРАНЕНА
+// база capability-проб: semverToken / semverParts / sbCoreVersion (сеам
+// sbVersionFn — паттерн shRunFn). Будущая capability-нога обязана сначала
+// ПОВТОРИТЬ field-пробы на трёх ядрах (урок K6: синтаксический порог
+// подтверждённого несуществующего поля — ложный вердикт), и только потом
+// строить на этой базе гейт.
 
 package daemon
 
@@ -26,56 +32,6 @@ import (
 	"strconv"
 	"strings"
 )
-
-// destIPMinCore — минорная версия ядра, начиная с которой route-rule поле
-// dest_ip известно. ИСТОРИЧЕСКИЙ артефакт K6: поле field-verified не
-// существует upstream ни в одной версии (пробы 1.14.10/1.14.11/1.15.0-beta.6,
-// 24.12 — json: unknown field на всех трёх), порог для guard'а снят
-// (эмиссия через ip_cidr). Значение сохранено как часть probe-инфраструктуры
-// (образец порог-сравнения для будущих capability-ног).
-const destIPMinCore = "1.15.0"
-
-// destIPRules — поддерживает ядро поле dest_ip по СИНТАКСИЧЕСКОМУ порогу
-// destIPMinCore? K6 24.12: field-verified поле не существует ни в одной
-// версии upstream — вердикт «supported» синтаксический, содержательной
-// нагрузки не несёт; живых потребителей нет (guard рендерится ip_cidr,
-// путь рендера от зонда отвязан). Зонд один на процесс (бинарь меняется
-// только деплоем, а деплой рестартует демона — S99; кэш в Daemon.sbDestIP).
-// Отказ зонда/неразбираемая версия → false.
-func (d *Daemon) destIPRules(logger func(string)) bool {
-	if v, ok := d.sbDestIP.Load().(bool); ok {
-		return v
-	}
-	v, ver := d.probeDestIPRules()
-	d.sbDestIP.Store(v)
-	if !v {
-		shown := ver
-		if shown == "" {
-			shown = "неопознанной версии"
-		}
-		logger("tun: sbcaps: ядро sing-box " + shown + " не поддерживает route-rule поле dest_ip по порогу " + destIPMinCore + " (K6: поле не существует upstream — пробы 24.12 отвергли его на 1.14.10/1.14.11/1.15.0-beta.6; guard рендерится ip_cidr, зонд без потребителей)")
-	}
-	return v
-}
-
-// probeDestIPRules — зондирует версию ядра и сравнивает с destIPMinCore.
-// Возвращает также разобранную версию (для громкой строки).
-func (d *Daemon) probeDestIPRules() (bool, string) {
-	ver := semverToken(d.sbCoreVersion())
-	return destIPSupportedVerdict(ver), ver
-}
-
-// destIPSupportedVerdict — версия ≥ порога destIPMinCore? (синтаксический
-// вердикт probe-инфраструктуры; содержательно dest_ip не существует ни в
-// одной версии — см. шапку). Неразбираемая версия = unsupported.
-func destIPSupportedVerdict(ver string) bool {
-	maj, min, pat, ok := semverParts(ver)
-	if !ok {
-		return false
-	}
-	tmaj, tmin, tpat, _ := semverParts(destIPMinCore)
-	return maj > tmaj || (maj == tmaj && (min > tmin || (min == tmin && pat >= tpat)))
-}
 
 // sbCoreVersion — вывод `sing-box version` (прода: shRun по декларированному
 // бинарю; тесты — сеам sbVersionFn, паттерн shRunFn/restartFn).

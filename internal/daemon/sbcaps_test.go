@@ -1,27 +1,24 @@
 package daemon
 
-// sbcaps_test — probe-инфраструктура capability-детекта ядра sing-box
-// (P1 24.12, инцидент «check отвергает пересобранный конфиг каждые ~15с
-// на 1.14.10»):
+// sbcaps_test — capability-инфраструктура ядра sing-box (шапка sbcaps.go):
 //   - парсер версии (формат `sing-box version`, мусор, две части);
-//   - порог destIPMinCore обе стороны (fake-версии; СИНТАКСИЧЕСКИЙ вердикт
-//     probe-инфраструктуры — содержательно dest_ip не существует upstream,
-//     пробы 24.12 отвергли поле на 1.14.10/1.14.11/1.15.0-beta.6);
-//   - отказ зонда = unsupported;
-//   - кэш на процесс: зонд выполняется один раз.
+//   - К7-C4 guard-by-structure: destIP-огрызок снесён (вердикт «supported»
+//     для несуществующего поля + кэш sbDestIP), база capability-проб
+//     (semverToken/semverParts/sbCoreVersion) СОХРАНЕНА.
 //
-// K6 24.12: путь рендера гварда от зонда ОТВЯЗАН (guard рендерится
-// ip_cidr на всех ядрах) — зонд без живых потребителей, сохранён как
-// инфраструктура (шапка sbcaps.go). Контракт guarded-рендера —
-// route_loop_v119x_test.go (TestRouteLoopGuard_GuardFormsIPCIDR и
-// TestGoldenConfig_GuardIPCIDR_RealSingBoxCheck, env-gate
-// KGATE_SINGBOX_BIN).
+// История: P1 24.12 (инцидент «check отвергает пересобранный конфиг каждые
+// ~15с на 1.14.10») → верси-гейт; K6 24.12 (field-пробы трёх ядер:
+// dest_ip не существует upstream) → гейт снят, guard рендерится ip_cidr.
+// Контракт guarded-рендера — route_loop_v119x_test.go
+// (TestRouteLoopGuard_GuardFormsIPCIDR и TestGoldenConfig_GuardIPCIDR_
+// RealSingBoxCheck, env-gate KGATE_SINGBOX_BIN).
 
 import (
-	"strings"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"reflect"
 	"testing"
-
-	"kgate/internal/model"
 )
 
 func TestSemverTokenAndParts(t *testing.T) {
@@ -54,59 +51,72 @@ func TestSemverTokenAndParts(t *testing.T) {
 	}
 }
 
-// Fake-версии обе стороны порога: ниже — unsupported, порог и выше —
-// supported (синтаксический вердикт зонда; содержательного рендер-эффекта
-// нет — guard от зонда отвязан, K6).
-func TestDestIPRules_FakeVersionsBothSides(t *testing.T) {
-	logs := &logcap{}
-	cases := []struct {
-		out        string
-		supported  bool
-		wantSubstr string // в громкой строке при unsupported
-	}{
-		{"sing-box version 1.14.10\n\nEnvironment: go1.26.12 linux/arm64", false, "1.14.10"},
-		{"sing-box version 1.14.11", false, "1.14.11"},
-		{"sing-box version 1.15.0", true, ""},
-		{"sing-box version 1.16.3", true, ""},
-		{"sing-box version 2.0.1", true, ""},
-		{"ERR(127): not found", false, "неопознанной версии"},
+// TestSbcaps_DestIPStubTornDown — К7-C4 guard-by-structure: зонд dest_ip не
+// имеет потребителей — огрызок (вердикт «supported» для поля, которое не
+// существует ни в одной версии upstream, кэш sbDestIP, порог-таблица)
+// удалён целиком, а не «закомментирован». Пин по структуре пакета: ни
+// объявлений destIP*, ни поля-кэша на Daemon; база capability-проб
+// (парсер версии + сеам) на месте — будущая нога строит гейт ТОЛЬКО на
+// повторных field-пробах (урок K6).
+func TestSbcaps_DestIPStubTornDown(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "sbcaps.go", nil, 0)
+	if err != nil {
+		t.Fatalf("sbcaps.go не парсится: %v", err)
 	}
-	for _, c := range cases {
-		d := &Daemon{cfg: &model.Config{}}
-		d.sbVersionFn = func() string { return c.out }
-		if got := d.destIPRules(logs.add); got != c.supported {
-			t.Errorf("версия %q: supported=%v, хочу %v", c.out, got, c.supported)
+	tornDown := map[string]bool{
+		"destIPRules":            false,
+		"probeDestIPRules":       false,
+		"destIPSupportedVerdict": false,
+		"destIPMinCore":          false,
+	}
+	kept := map[string]bool{
+		"semverToken":   false,
+		"semverParts":   false,
+		"sbCoreVersion": false,
+	}
+	scan := func(id *ast.Ident) {
+		if id == nil {
+			return
 		}
-		if !c.supported {
-			line := strings.Join(logs.lines, "\n")
-			if !strings.Contains(line, c.wantSubstr) || !strings.Contains(line, "dest_ip") {
-				t.Errorf("версия %q: громкая строка о даунгрейде не называет версию/причину: %q", c.out, line)
+		if _, ok := tornDown[id.Name]; ok {
+			tornDown[id.Name] = true
+		}
+		if _, ok := kept[id.Name]; ok {
+			kept[id.Name] = true
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.FuncDecl:
+			scan(v.Name)
+		case *ast.GenDecl:
+			for _, spec := range v.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, name := range vs.Names {
+						scan(name)
+					}
+				}
+				if ts, ok := spec.(*ast.TypeSpec); ok {
+					scan(ts.Name)
+				}
 			}
 		}
-		logs.lines = nil
+		return true
+	})
+	for name, found := range tornDown {
+		if found {
+			t.Errorf("огрызок %s вернулся в sbcaps.go — поле dest_ip не существует upstream (K6): потребители запрещены без повторных field-проб", name)
+		}
 	}
-}
-
-// Кэш на процесс: второй вызов берёт sbDestIP, зонд не повторяется
-// (бинарь меняется только деплоем с рестартом демона).
-func TestDestIPRules_ProbeCachedOnce(t *testing.T) {
-	calls := 0
-	d := &Daemon{cfg: &model.Config{}}
-	d.sbVersionFn = func() string {
-		calls++
-		return "sing-box version 1.14.10"
+	for name, found := range kept {
+		if !found {
+			t.Errorf("база capability-проб %s пропала — снос огрызка не должен трогать парсер версии/сеам (шапка sbcaps.go)", name)
+		}
 	}
-	logs := &logcap{}
-	if d.destIPRules(logs.add) {
-		t.Fatal("1.14.10 обязан быть unsupported")
-	}
-	if d.destIPRules(logs.add) {
-		t.Fatal("повторный вызов: кэш потерялся")
-	}
-	if calls != 1 {
-		t.Errorf("зонд выполнился %d раз, хочу 1 (кэш на процесс)", calls)
-	}
-	if n := logs.count("dest_ip"); n != 1 {
-		t.Errorf("громкая строка %d раз, хочу 1 (log при зонде, не на каждом тике)", n)
+	// кэш зонда снесён со структуры демона: поле без потребителей не живёт
+	dt := reflect.TypeOf(Daemon{})
+	if _, ok := dt.FieldByName("sbDestIP"); ok {
+		t.Error("Daemon.sbDestIP вернулся — кэш зонда без потребителей запрещён (К7-C4)")
 	}
 }

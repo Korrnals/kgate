@@ -277,11 +277,6 @@ type Daemon struct {
 	// штамп deploy-CLI не затирается).
 	circleMu    sync.Mutex
 	circleStamp string
-	// sbDestIP — capability-кэш зонда sbcaps.go (P1 24.12). K6: путь рендера
-	// гварда от зонда отвязан (guard рендерится ip_cidr; dest_ip не
-	// существует upstream) — зонд жив КАК ИНФРАСТРУКТУРА, потребителей нет.
-	// atomic.Value(bool), пишется один раз при первом зонде.
-	sbDestIP atomic.Value // bool
 	// tunGenSeen — успешная генерация конфига tunTick уже была (К5-hardening
 	// п.1, поле 24.12: doh-декларация не доезжала до живого конфига). На
 	// ПЕРВОЙ генерации жизни процесса dns-only-дефер запрещён (см. tunTick):
