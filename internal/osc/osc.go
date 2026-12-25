@@ -79,6 +79,12 @@ type Snapshot struct {
 	// снапшот обязателен, биндинги честно «неизвестны» — потребитель
 	// (pre-flight) решает: отказ или --yes-эскейп (TL §8.4).
 	BindingsError string `json:"bindings_error,omitempty"`
+	// BindingsNote — захват удался, но НЕПОЛНЫЙ (K7-B, улика Т-3: pre-HS
+	// после ребута видел 2/6 биндингов — гейт полноты rideThroughLiveChecked
+	// не дополз до ожидания декларация ∪ baseline): сверка биндингов будет
+	// неполной, потребители обязаны не читать пустоту как «привязок нет».
+	// Пусто = полнота сошлась (или ожидания не было).
+	BindingsNote string `json:"bindings_note,omitempty"`
 	// Intent — операторский intent-файл: "up" | "down" | "" (файла нет).
 	Intent string `json:"intent"`
 	// ConfigSHA256 — sha256 живого config.json; "" = не посчитан (честно:

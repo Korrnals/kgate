@@ -2377,11 +2377,14 @@ func (d *Daemon) snapshotHealth(cmd string, now time.Time) osc.Snapshot {
 	// биндинги живые: захват ride-through (тот же набор чтений, что у окна
 	// рестарта — единый формат источника отката). Ошибка чтения честно в
 	// BindingsError: consumer pre-flight решает отказ/эскейп (TL §8.4).
-	hosts, binds, segBinds, err := d.rideThroughLive()
+	// K7-B: захват идёт через гейт полноты БЕЗ ретраев (per-API сон — latency
+	// статуса); неполнота — честная note в снапшоте, не немые 2/6 (улика Т-3).
+	hosts, binds, segBinds, hsNote, err := d.rideThroughLiveChecked(nil, 0)
 	if err != nil {
 		s.BindingsError = err.Error()
 	} else {
 		s.Bindings = policy.CaptureRideThrough(hosts, binds, segBinds)
+		s.BindingsNote = hsNote
 	}
 
 	// intent: файл может отсутствовать (deploy-intent up) — "" честен.
@@ -2650,6 +2653,13 @@ func (d *Daemon) Run() error {
 	// старте + пересборка (тик + netlink NEWADDR); tun.segments пуст =
 	// downgrade-режим (снятие артефактов, каскад P1).
 	d.routesStart(logger, model.Dur(d.cfg.Daemon.Interval, 15*time.Second))
+
+	// boot-drift привязок (K7-B, улика Т-3: биндинги, не пережившие ребут,
+	// молчали до первого деплоя): read-only доклад дрейфа через ЕДИНУЮ
+	// матрицу авторазрешения с deploy (bindings.DefaultResolutions) —
+	// U4 виден сразу в логе загрузки, решения НЕ применяются здесь
+	// (restore-вербы — домен deploy с таблицей и оператором).
+	d.bootPolicyDrift(logger)
 
 	if d.proxyUnavailable() {
 		logger("stack: Proxy0 недоступен (ndm-компонент «Клиент прокси» не установлен?) — режим FALLBACK: tcp выбранных устройств → REDIRECT :1081 (kgate policy set device … VPN)")
