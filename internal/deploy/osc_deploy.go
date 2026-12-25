@@ -108,6 +108,67 @@ func (r *Runner) SetOscAxesFn(fn OscAxesFn) { r.oscAxesFn = fn }
 // D-5: прод-замыкание = тот же socks-пробник, что у гейта).
 func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
 
+// StackHealth — вердикт пробы ПОЛНОГО стека после отката (К7-A, P1: класс
+// подтверждён 2/2 эпизодами поля). Самоверификация осей vs PRE (D-5) не
+// видела смерть демона и деградацию стека: rollback-без-демона 24.12
+// (7 минут) и fallback-вступление 25.12 09:44-12:00 — откат отчитался
+// ROLLED BACK, поле тем временем деградировало. Ноги лега:
+// (а) демон жив (pid+API mTLS отвечает), (б) proxy0 up, (в) stack ≠ fallback
+// (kgate status stack: fallback = деградация), (г) dns отвечает.
+type StackHealth struct {
+	DaemonAlive bool   // (а) API демона отвечает (mTLS, любой HTTP-код)
+	Proxy0Up    bool   // (б) proxy0 state: up
+	StackMode   string // (в) поле stack статуса: proxy0 | fallback | "" (не доказано)
+	DNSOK       bool   // (г) dns отвечает (dns_state healthy/unmanaged)
+	DNSState    string // сырое поле dns_state (для человеческой причины)
+	Detail      string // человеческая причина деградации ("" при OK)
+}
+
+// OK — полный стек жив: ВСЕ четыре ноги лега. «Не доказано» (пустой
+// stack-поле старого демона) ≠ зелёное — fail-closed: вердикт DEGRADED громче
+// ложного ROLLED BACK (эпизоды поля — ровно про молчаливую деградацию).
+func (h StackHealth) OK() bool {
+	return h.DaemonAlive && h.Proxy0Up && h.StackMode == "proxy0" && h.DNSOK
+}
+
+// Why — человеческий перечень деградаций (Detail замещает, если проба несёт
+// свой текст).
+func (h StackHealth) Why() string {
+	if strings.TrimSpace(h.Detail) != "" {
+		return h.Detail
+	}
+	var legs []string
+	if !h.DaemonAlive {
+		legs = append(legs, "демон не ожил (API mTLS недоступен)")
+	}
+	if !h.Proxy0Up {
+		legs = append(legs, "proxy0 не поднялся")
+	}
+	switch {
+	case h.StackMode == "fallback":
+		legs = append(legs, "stack=fallback (деградация: туннель не несёт трафик)")
+	case h.StackMode == "":
+		legs = append(legs, "stack-поле статуса пусто (не доказано)")
+	}
+	if !h.DNSOK {
+		dns := h.DNSState
+		if strings.TrimSpace(dns) == "" {
+			dns = "нет данных"
+		}
+		legs = append(legs, "dns не отвечает (dns_state="+dns+")")
+	}
+	if len(legs) == 0 {
+		return "неизвестная деградация"
+	}
+	return strings.Join(legs, "; ")
+}
+
+// SetStackHealthProbe — сеам пробы ПОЛНОГО стека после отката (К7-A:
+// прод-замыкание main.go — client.StackHealth по mTLS status; моки в тестах).
+// nil = старый вызывающий: верификация недоказуема честно (шаг-нота), вердикт
+// держится на стадиях + осях — как oscAxesFn==nil.
+func (r *Runner) SetStackHealthProbe(fn func() StackHealth) { r.stackHealthProbeF = fn }
+
 // LastOSC — конверт последнего OSC-вердикта деплоя (FINALLY печатает; nil =
 // OSC-поверхность не взводилась — dry-run/--yes-эскейп без гейта).
 func (r *Runner) LastOSC() *osc.Envelope { return r.lastOSC }
@@ -752,6 +813,25 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 	}
 
 	reason := "финальный гейт деплоя красный при зелёной базе: " + why + " — авто-откат по стадиям §2 исполнен (config из .bak → рестарт → биндинги из HS → мост); регрессии: " + strings.Join(regress, "; ")
+	// верификация ПОЛНОГО стека после restore+рестарта (К7-A, P1): оси vs PRE
+	// не видели смерть демона/деградацию стека (эпизоды rollback-без-демона
+	// 24.12 и fallback-вступления 25.12 — ROLLED BACK при деградировавшем
+	// поле). Деградация, не снятая bounded retry-start ×2, → громкий
+	// ROLLED BACK DEGRADED (честный вердикт: откат исполнен, стек
+	// деградировал, что вернуть руками) — раньше осей: мёртвый демон сделал
+	// бы оси «не доказаны» и вердикт ROLLED BACK солгал.
+	stackSteps, stackDegraded := r.oscRollbackStackVerify()
+	steps = append(steps, stackSteps...)
+	if len(stackDegraded) > 0 {
+		manual := []string{
+			"kgate status — смотри поля stack/proxy0/dns_state: " + strings.Join(stackDegraded, "; "),
+			"при мёртвом стеке: /opt/etc/init.d/S99kgate start; восстановление стека: docs/recovery-manual.md",
+			"туннель не поднимается: kgate toggle on (супервизор уважает intent=down)",
+		}
+		env := osc.RollbackDegraded(reason+"; верификация полного стека после отката: деградация НЕ снята ретрай-стартом ×"+fmt.Sprint(oscStackRetryStarts)+" — "+strings.Join(stackDegraded, "; "), steps, manual)
+		r.lastOSC = &env
+		return &DeployGateFailure{fmt.Errorf("%s — откат исполнен по стадиям, но стек после него ДЕГРАДИРОВАЛ (верификация полного стека; retry-start ×%d не спасли): честный вердикт ROLLED BACK DEGRADED, разбирай руками; конверт OSC в FINALLY", why, oscStackRetryStarts)}
+	}
 	// самоверификация отката (каскад D-5, OSC-3): bounded-окно повторных
 	// осей (те же attempt-сеамы) + сверка против PRE-осей — как toggle
 	// (фикс P1-1): post==pre (в т.ч. оба красные) → ROLLED BACK; post хуже
@@ -946,6 +1026,63 @@ func (r *Runner) oscRollbackSelfVerify() (steps []osc.RollStep, worse bool, manu
 		return steps, true, []string{"самоверификация отката: " + strings.Join(worseAxes, "; ")}
 	}
 	return steps, false, nil
+}
+
+// s99StartChain — ретрай-старт движка после отката (К7-A): БЕЗ stop-ноги
+// (полный рестарт уже исполнила rollback-цепочка; повторный stop убил бы
+// поднимающийся демон) — start + status (rc-гейт stepErr'ом).
+const s99StartChain = `/opt/etc/init.d/S99kgate start && /opt/etc/init.d/S99kgate status`
+
+// oscStackBootPause — пауза ретрай-старта стека: бут демона до mTLS API
+// занимает десятки секунд (окно бута гейта gateBootDeadline ≤45s; здесь
+// короче — гейт уже ждал бут после рестарта цепочки, ретрай стартует
+// уже «тёплый» роутер). var — сеам тестов (нулевая пауза).
+var oscStackBootPause = 20 * time.Second
+
+// oscStackBootSleep — сеам паузы ретрай-старта (паттерн oscSettleSleep).
+var oscStackBootSleep = time.Sleep
+
+// oscStackRetryStarts — bounded retry-start стека после отката (бриф К7-A:
+// ровно ×2 — бесконечные рестарты маскировали бы деградацию под «погоди»).
+const oscStackRetryStarts = 2
+
+// oscRollbackStackVerify — верификация ПОЛНОГО стека после restore+рестарта
+// rollback-цепочки (К7-A, P1: класс подтверждён 2/2 эпизодами поля —
+// rollback-без-демона 24.12, fallback-вступление 25.12; самоверификация осей
+// vs PRE их не видела: оси мёртвого демона честно «не доказаны» и вердикт
+// ROLLED BACK оставался при деградировавшем поле). Ноги лега: (а) демон жив
+// (pid+API mTLS), (б) proxy0 up, (в) stack ≠ fallback, (г) dns отвечает.
+// Деградация → bounded retry-start ×2 (s99StartChain, БЕЗ stop-ноги) →
+// повторная проба. Возвращает (шаги конверта, причины деградации после
+// ретраев; пустой список = стек жив). Сеам не подан (старый вызывающий) —
+// недоказуемость честной нотой, вердикт держится на стадиях + осях.
+func (r *Runner) oscRollbackStackVerify() ([]osc.RollStep, []string) {
+	if r.stackHealthProbeF == nil {
+		return []osc.RollStep{{Desc: "верификация полного стека не выполнялась: сеам пробы стека не подан (старый вызывающий) — вердикт держится на стадиях и осях", Confirmed: false}},
+			nil
+	}
+	var steps []osc.RollStep
+	h := r.stackHealthProbeF()
+	if h.OK() {
+		steps = append(steps, osc.RollStep{Desc: "верификация полного стека после отката: демон жив (API mTLS), proxy0 up, stack=proxy0, dns отвечает", Confirmed: true})
+		return steps, nil
+	}
+	why := h.Why()
+	fmt.Printf("  %s osc: стек после отката ДЕГРАДИРОВАЛ (%s) — bounded retry-start ×%d\n", r.warnMark(), why, oscStackRetryStarts)
+	steps = append(steps, osc.RollStep{Desc: "верификация полного стека после отката: деградация (" + why + ")", Confirmed: false})
+	for attempt := 1; attempt <= oscStackRetryStarts; attempt++ {
+		err := r.stepErr(fmt.Sprintf("osc-откат: ретрай-старт %d/%d (S99kgate)", attempt, oscStackRetryStarts), s99StartChain)
+		steps = append(steps, osc.RollStep{Desc: fmt.Sprintf("ретрай-старт %d/%d (S99kgate start)", attempt, oscStackRetryStarts), Confirmed: err == nil})
+		oscStackBootSleep(oscStackBootPause)
+		h = r.stackHealthProbeF()
+		if h.OK() {
+			steps = append(steps, osc.RollStep{Desc: "повторная проба стека: демон жив (API mTLS), proxy0 up, stack=proxy0, dns отвечает", Confirmed: true})
+			return steps, nil
+		}
+	}
+	final := h.Why()
+	steps = append(steps, osc.RollStep{Desc: "повторные пробы стека после ретрай-стартов: деградация не снята (" + final + ")", Confirmed: false})
+	return steps, []string{final}
 }
 
 // oscBridgeHost — host декларации моста (обратная распаковка id

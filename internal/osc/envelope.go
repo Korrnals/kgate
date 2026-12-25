@@ -15,10 +15,11 @@ import (
 type Verdict int
 
 const (
-	VerdictGreen          Verdict = iota // доказано «не сломано» (OSC-2)
-	VerdictRolledBack                    // PV красный при зелёном pre → откат (OSC-3)
-	VerdictRollbackFailed                // откат не подтвердился — громкий провал
-	VerdictKept                          // громкий keep (OSC-6): причина не в мутации (К5-hardening п.5)
+	VerdictGreen              Verdict = iota // доказано «не сломано» (OSC-2)
+	VerdictRolledBack                        // PV красный при зелёном pre → откат (OSC-3)
+	VerdictRollbackFailed                    // откат не подтвердился — громкий провал
+	VerdictKept                              // громкий keep (OSC-6): причина не в мутации (К5-hardening п.5)
+	VerdictRolledBackDegraded                // откат исполнен, но стек после него деградировал (К7-A: эпизоды 24.12/25.12 — откат отчитался, поле в деградации)
 )
 
 // String — строковая форма вердикта (JSON-поле osc ответов toggle/deploy в
@@ -33,6 +34,8 @@ func (v Verdict) String() string {
 		return "rollback_failed"
 	case VerdictKept:
 		return "kept"
+	case VerdictRolledBackDegraded:
+		return "rolled_back_degraded"
 	}
 	return "unknown"
 }
@@ -53,8 +56,10 @@ func (v *Verdict) UnmarshalJSON(b []byte) error {
 		*v = VerdictRollbackFailed
 	case "kept":
 		*v = VerdictKept
+	case "rolled_back_degraded":
+		*v = VerdictRolledBackDegraded
 	default:
-		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed|kept", s)
+		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed|kept|rolled_back_degraded", s)
 	}
 	return nil
 }
@@ -112,6 +117,19 @@ func Kept(reason string, steps []RollStep, manual []string) Envelope {
 	return Envelope{Verdict: VerdictKept, Reason: reason, Steps: steps, Manual: manual}
 }
 
+// RollbackDegraded — конверт честного «откат исполнен, стек деградировал»
+// (К7-A): стадии отката подтвердились, но верификация ПОЛНОГО стека после
+// restore+рестарта не сошлась (демон не ожил / proxy0 не поднялся / стек в
+// fallback / dns не отвечает) за bounded retry-start ×2. НЕ смешивается ни
+// с ROLLED BACK («всё вернулось»), ни с ROLLBACK FAILED («шаги не
+// подтвердились»): полю требовался именно этот вердикт — эпизоды
+// rollback-без-демона 24.12 и fallback-вступления 25.12 (откат отчитался
+// ROLLED BACK, поле тем временем деградировало). manual («что вернуть
+// руками») ОБЯЗАТЕЛЕН и конкретен — как у RollbackFailed (§1.3).
+func RollbackDegraded(reason string, steps []RollStep, manual []string) Envelope {
+	return Envelope{Verdict: VerdictRolledBackDegraded, Reason: reason, Steps: steps, Manual: manual}
+}
+
 // defaultCheck — дефолтная строка «проверить».
 const defaultCheck = "kgate verify / kgate status"
 
@@ -138,6 +156,9 @@ func (e Envelope) Render() string {
 	}
 	if e.Verdict == VerdictKept {
 		head = "=== OSC: KEPT (причина не в мутации) ==="
+	}
+	if e.Verdict == VerdictRolledBackDegraded {
+		head = "=== OSC: ROLLED BACK DEGRADED (откат исполнен, стек деградировал) ==="
 	}
 	var b strings.Builder
 	b.WriteString(head + "\n")
