@@ -84,6 +84,15 @@ var changelogCitePin = map[string]map[int]string{
 	// цитат .go:N (без новых активных пинов), активный tun_apply.go:170 не
 	// сдвинут (снос ниже него); historical-ноты 4 configgen-цитат +
 	// tun_apply.go:185 получили K6-хвосты (номера информационные) ----
+	// ---- переход K6 -> фриз v1.19.2 (цитат-слепой цикл): весь цикл
+	// v1.19.2 (К1-К6, К5-core/hardening) написан БЕЗ цитат .go:N по
+	// решению К6, поэтому после фриза слепы ОБЕ поверхности — и
+	// [Unreleased], и младшая релизная секция [1.19.2]. Источник цитат
+	// скана продвинут на первую СЕКЦИЮ, НЕСУЩУЮ цитаты (сейчас [1.19.1],
+	// цикл v1.19.x-train): её пины остаются АКТИВНЫМИ и резолвятся с
+	// диска текущего дерева (активный tun_apply.go:170 не сдвинут ногами
+	// К5/К6); переходы в historical — по факту дрейфа строк следующими
+	// ногами, как прежде (текст цитат в замороженной секции не чинится) ----
 	"config.go": {
 		341: "PrivateThrows []string `yaml:\"private_throws,omitempty\"`", // tun.private_throws — декларация throw-пулов [route-loop-v119x]
 		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
@@ -327,21 +336,37 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 	// а чинить их было бы нельзя — релизные секции заморожены. Пока в
 	// [Unreleased] есть хоть одна цитата, сканируется только она (буллеты
 	// текущего цикла).
+	// ЦИТАТ-СЛЕПОЙ ЦИКЛ (фриз v1.19.2 — см. переход-комментарий над
+	// changelogCitePin): слепой может оказаться и младшая релизная секция
+	// (весь цикл без .go:N). Скан продвигается по ПОДРЯД ИДУЩИМ слепым
+	// секциям до ПЕРВОЙ, несущей цитаты; замороженные цитаты тех секций,
+	// что остались за сканом, по-прежнему не резолвятся с диска. Если не
+	// несёт ни одна — «скан слеп» честно красит как прежде.
 	if len(citeRE.FindAllStringSubmatch(rest, -1)) == 0 {
-		tail := text[start+len(rest):]
-		rel := ""
-		switch {
-		case strings.HasPrefix(tail, "## ["):
-			rel = tail // [Unreleased] был последним до фриза: заголовок релиза идёт сразу
-		case strings.Index(tail, "\n## [") >= 0:
-			rel = tail[strings.Index(tail, "\n## [")+1:]
-		}
-		if rel != "" {
+		scan := rest
+		scanEnd := start + len(rest)
+		for {
+			tail := text[scanEnd:]
+			rel := ""
+			switch {
+			case strings.HasPrefix(tail, "## ["):
+				rel = tail // [Unreleased] был последним до фриза: заголовок релиза идёт сразу
+			case strings.Index(tail, "\n## [") >= 0:
+				rel = tail[strings.Index(tail, "\n## [")+1:]
+			}
+			if rel == "" {
+				break // секций больше нет (футеры): скан остаётся на последней просмотренной
+			}
 			if end := strings.Index(rel[1:], "\n## ["); end >= 0 {
 				rel = rel[:end+1]
 			}
-			rest = rel
+			scan = rel
+			scanEnd += len(rel)
+			if len(citeRE.FindAllStringSubmatch(rel, -1)) > 0 {
+				break // источник найден: первая секция, несущая цитаты
+			}
 		}
+		rest = scan
 	}
 	seen := map[string]int{}
 	for _, m := range citeRE.FindAllStringSubmatch(rest, -1) {
