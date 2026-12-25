@@ -31,6 +31,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"kgate/internal/engineguard"
 )
 
 const repo = "Korrnals/kgate"
@@ -905,6 +907,19 @@ func Run(appVersion string) int {
 	// which would otherwise kill THIS process mid-flight. Proxy0 опускается при
 	// stop и поднимется автоматически (boot_autoup) через ~25-40с.
 	if _, err := os.Stat("/opt/etc/init.d/S99kgate"); err == nil {
+		// ENGINE-ГАРД (k8-план v1.19.4 P1-2, инцидент 25.12): полевой движок
+		// против объявленного пина engine.pin — restore-подсказка живёт в
+		// выводе update по плану. Чек ДО рестарта сервиса: WARN виден
+		// оператору сразу, а не в boot.log после рестарта. NoPin — тихо
+		// (легаси-инсталляции); Match/NoEngine/BadPin решает демон при
+		// старте (update лишь дублирует Mismatch в stdout оператору).
+		if res := engineguard.Check(engineguard.EnginePath, engineguard.PinPath); res.Status == engineguard.StatusMismatch {
+			fmt.Println("=== ENGINE-ГАРД: полевой движок не соответствует объявленному пину ===")
+			for _, line := range res.Loud() {
+				fmt.Println(line)
+			}
+			fmt.Println("обновление продолжится, но туннель может не подняться на чужом движке — восстанови движок ДО рестарта сервиса")
+		}
 		fmt.Println("перезапускаю S99kgate (туннель поднимется автоматически за ~30-60с)…")
 		// stop+start вместо restart: у S99, установленного старыми версиями kgate,
 		// restart-кейса нет — self-update обязан работать с любым установленным
