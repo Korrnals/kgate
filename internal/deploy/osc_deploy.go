@@ -108,6 +108,113 @@ func (r *Runner) SetOscAxesFn(fn OscAxesFn) { r.oscAxesFn = fn }
 // D-5: прод-замыкание = тот же socks-пробник, что у гейта).
 func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
 
+// StackHealth — вердикт пробы ПОЛНОГО стека после отката (К7-A, P1: класс
+// подтверждён 2/2 эпизодами поля). Самоверификация осей vs PRE (D-5) не
+// видела смерть демона и деградацию стека: rollback-без-демона 24.12
+// (7 минут) и fallback-вступление 25.12 09:44-12:00 — откат отчитался
+// ROLLED BACK, поле тем временем деградировало. Ноги лега:
+// (а) демон жив (pid+API mTLS отвечает), (б) proxy0 up, (в) stack ≠ fallback
+// (kgate status stack: fallback = деградация), (г) dns отвечает.
+type StackHealth struct {
+	DaemonAlive bool   // (а) API демона отвечает (mTLS, любой HTTP-код)
+	Proxy0Up    bool   // (б) proxy0 state: up
+	StackMode   string // (в) поле stack статуса: proxy0 | fallback | "" (не доказано)
+	DNSOK       bool   // (г) dns отвечает (dns_state healthy/unmanaged)
+	DNSState    string // сырое поле dns_state (для человеческой причины)
+	Detail      string // человеческая причина деградации ("" при OK)
+}
+
+// OK — полный стек жив: ВСЕ четыре ноги лега. «Не доказано» (пустой
+// stack-поле старого демона) ≠ зелёное — fail-closed: вердикт DEGRADED громче
+// ложного ROLLED BACK (эпизоды поля — ровно про молчаливую деградацию).
+func (h StackHealth) OK() bool {
+	return h.DaemonAlive && h.Proxy0Up && h.StackMode == "proxy0" && h.DNSOK
+}
+
+// Why — человеческий перечень деградаций (Detail замещает, если проба несёт
+// свой текст).
+func (h StackHealth) Why() string {
+	if strings.TrimSpace(h.Detail) != "" {
+		return h.Detail
+	}
+	var legs []string
+	if !h.DaemonAlive {
+		legs = append(legs, "демон не ожил (API mTLS недоступен)")
+	}
+	if !h.Proxy0Up {
+		legs = append(legs, "proxy0 не поднялся")
+	}
+	switch {
+	case h.StackMode == "fallback":
+		legs = append(legs, "stack=fallback (деградация: туннель не несёт трафик)")
+	case h.StackMode == "":
+		legs = append(legs, "stack-поле статуса пусто (не доказано)")
+	}
+	if !h.DNSOK {
+		dns := h.DNSState
+		if strings.TrimSpace(dns) == "" {
+			dns = "нет данных"
+		}
+		legs = append(legs, "dns не отвечает (dns_state="+dns+")")
+	}
+	if len(legs) == 0 {
+		return "неизвестная деградация"
+	}
+	return strings.Join(legs, "; ")
+}
+
+// SetStackHealthProbe — сеам пробы ПОЛНОГО стека после отката (К7-A:
+// прод-замыкание main.go — client.StackHealth по mTLS status; моки в тестах).
+// nil = старый вызывающий: верификация недоказуема честно (шаг-нота), вердикт
+// держится на стадиях + осях — как oscAxesFn==nil.
+func (r *Runner) SetStackHealthProbe(fn func() StackHealth) { r.stackHealthProbeF = fn }
+
+// EgressPath — классификация пути egress-пробы (К7-A, лег A-2а; полевой
+// факт Т-1А/Т-2: socks-проба через :1080 принимала прямой ISP-путь за
+// «живой egress» после toggle-off → self-revert ×3).
+type EgressPath int
+
+const (
+	EgressDead   EgressPath = iota // canary не ответил (путь не доказан)
+	EgressTunnel                   // canary ответил через туннель (exit ≠ прямой-база)
+	EgressDirect                   // canary ответил с ПРЯМОГО ISP-пути (exit = прямой-база): туннель трафик НЕ несёт
+)
+
+// String — словарь классификации (логи/детали осей).
+func (p EgressPath) String() string {
+	switch p {
+	case EgressTunnel:
+		return "tunnel"
+	case EgressDirect:
+		return "direct"
+	}
+	return "dead"
+}
+
+// SetOscEgressClassify — сеам классификации пути egress (К7-A): canary через
+// proxy0 vs прямой iface — ось знает, какой egress ожидаем на данном
+// полутакте (on-полутакт: pre жив → ожидаем tunnel; off-полутакт: pre не был
+// жив → ось suspended честной нотой, прямой путь ожидаем). Прод-замыкание
+// main.go: socks-проба через роутер + прямая проба ноутбука; nil = старый
+// вызывающий — ось живёт по bool-сеаму oscEgressProbeF (известная слепота к
+// прямому пути, класс поля Т-1А/Т-2).
+func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgressClassifyF = fn }
+
+// oscDeployGateBudget — ЧЕСТНЫЙ бюджет деплоя до вердикта (К7-A, лег A-2в:
+// конверт несёт ожидаемую длительность — полевой rc=143). Сумма худших окон
+// по константам гейта: бут демона GateBootWait (45s) + подтверждение подъёма
+// GateWaitUpTimeout (90s) + egress-окно subGateProbeAttempts×gateProbePause
+// (12×5s=60s) + оси PV: (gateProbeAttempts-1)×gateProbePause + settling
+// oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека: рестарт ~15s
+// + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s) ≈ 105s. Итого
+// ~415s; округление до 420s — константа с запасом на ndm-вербы.
+var oscDeployGateBudget = 420 * time.Second
+
+// OscDeployGateBudget — честный бюджет деплоя до вердикта (К7-A): печатается
+// main.go ДО гейта — полевой протокол видит ожидаемую длительность заранее
+// (класс rc=143: обрыв без вердикта); конверт несёт ту же величину (Budget).
+func OscDeployGateBudget() time.Duration { return oscDeployGateBudget }
+
 // LastOSC — конверт последнего OSC-вердикта деплоя (FINALLY печатает; nil =
 // OSC-поверхность не взводилась — dry-run/--yes-эскейп без гейта).
 func (r *Runner) LastOSC() *osc.Envelope { return r.lastOSC }
@@ -118,6 +225,7 @@ func (r *Runner) LastOSC() *osc.Envelope { return r.lastOSC }
 // CHANGELOG-цитат (TestChangelogGoLineCitationsResolve).
 func (r *Runner) markOSCGreen(res osc.VerifyResult) {
 	env := osc.GreenEnvelope(res)
+	env.Budget = oscDeployGateBudget // К7-A: конверт несёт ожидаемую длительность круга
 	r.lastOSC = &env
 }
 
@@ -674,6 +782,7 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 			manual = append(manual, "оси не доказаны из-за ndm budget/breaker — повтори проверку, когда breaker закроется (kgate status поле ndm)")
 		}
 		env := osc.Kept(reason, steps, manual) // К5-hardening п.5: keep = kept, не RollbackFailed-форма
+		env.Budget = oscDeployGateBudget       // К7-A: конверт несёт ожидаемую длительность круга
 		r.lastOSC = &env
 		fmt.Printf("  %s osc: красное было красным и ДО деплоя (red→red) — откат НЕ выполнялся, конверт в FINALLY (OSC-6)\n", r.warnMark())
 		return &DeployGateFailure{fmt.Errorf("%s; регрессии нет (OSC-6: red→red по всем красным осям) — откат не выполнялся, новый стек ОСТАВЛЕН громко; диагностика: kgate status, kgate verify, kgate logs", why)}
@@ -692,6 +801,7 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 		steps = append(steps, osc.RollStep{Desc: "откат конфига НЕ выполнялся: .bak отсутствует — NO-BACKUP keep (возвращать нечем, маскировать под откат запрещено)", Confirmed: true})
 		manual = append([]string{"config.json.bak отсутствовал ещё на pre-HS — прежнего конфига не было; туннель, вероятно, мёртв: kgate verify, kgate logs; возврат в статический дом: kgate subscribe remove + deploy"}, manual...)
 		env := osc.RollbackFailed("гейт красный ("+why+"); откат конфига невозможен: config.json.bak отсутствует — NO-BACKUP keep, новый конфиг ОСТАВЛЕН", steps, manual)
+		env.Budget = oscDeployGateBudget // К7-A: конверт несёт ожидаемую длительность круга
 		r.lastOSC = &env
 		return &DeployGateFailure{fmt.Errorf("гейт красный (%s); откат НЕВОЗМОЖЕН: config.json.bak отсутствует (первый деплой) — NO-BACKUP keep громко, состояние конфига не маскируется под откат; см. конверт OSC", why)}
 	case !strings.Contains(out, "restored"):
@@ -752,6 +862,26 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 	}
 
 	reason := "финальный гейт деплоя красный при зелёной базе: " + why + " — авто-откат по стадиям §2 исполнен (config из .bak → рестарт → биндинги из HS → мост); регрессии: " + strings.Join(regress, "; ")
+	// верификация ПОЛНОГО стека после restore+рестарта (К7-A, P1): оси vs PRE
+	// не видели смерть демона/деградацию стека (эпизоды rollback-без-демона
+	// 24.12 и fallback-вступления 25.12 — ROLLED BACK при деградировавшем
+	// поле). Деградация, не снятая bounded retry-start ×2, → громкий
+	// ROLLED BACK DEGRADED (честный вердикт: откат исполнен, стек
+	// деградировал, что вернуть руками) — раньше осей: мёртвый демон сделал
+	// бы оси «не доказаны» и вердикт ROLLED BACK солгал.
+	stackSteps, stackDegraded := r.oscRollbackStackVerify()
+	steps = append(steps, stackSteps...)
+	if len(stackDegraded) > 0 {
+		manual := []string{
+			"kgate status — смотри поля stack/proxy0/dns_state: " + strings.Join(stackDegraded, "; "),
+			"при мёртвом стеке: /opt/etc/init.d/S99kgate start; восстановление стека: docs/recovery-manual.md",
+			"туннель не поднимается: kgate toggle on (супервизор уважает intent=down)",
+		}
+		env := osc.RollbackDegraded(reason+"; верификация полного стека после отката: деградация НЕ снята ретрай-стартом ×"+fmt.Sprint(oscStackRetryStarts)+" — "+strings.Join(stackDegraded, "; "), steps, manual)
+		env.Budget = oscDeployGateBudget // К7-A: конверт несёт ожидаемую длительность круга
+		r.lastOSC = &env
+		return &DeployGateFailure{fmt.Errorf("%s — откат исполнен по стадиям, но стек после него ДЕГРАДИРОВАЛ (верификация полного стека; retry-start ×%d не спасли): честный вердикт ROLLED BACK DEGRADED, разбирай руками; конверт OSC в FINALLY", why, oscStackRetryStarts)}
+	}
 	// самоверификация отката (каскад D-5, OSC-3): bounded-окно повторных
 	// осей (те же attempt-сеамы) + сверка против PRE-осей — как toggle
 	// (фикс P1-1): post==pre (в т.ч. оба красные) → ROLLED BACK; post хуже
@@ -761,10 +891,12 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 	if svWorse {
 		manual = append(manual, svManual...)
 		env := osc.RollbackFailed(reason+"; самоверификация осей после отката: мир ХУЖЕ pre", steps, manual)
+		env.Budget = oscDeployGateBudget // К7-A: конверт несёт ожидаемую длительность круга
 		r.lastOSC = &env
 		return &DeployGateFailure{fmt.Errorf("%s — откат исполнен, но самоверификация осей показала мир ХУЖЕ pre (OSC-3): разбирай руками, конверт OSC в FINALLY", why)}
 	}
 	env := osc.RolledBack(reason, steps)
+	env.Budget = oscDeployGateBudget // К7-A: конверт несёт ожидаемую длительность круга
 	if len(svManual) > 0 {
 		env.Manual = svManual // оси после отката не доказаны — честный manual
 	}
@@ -874,6 +1006,27 @@ func (r *Runner) oscRollbackSelfVerify() (steps []osc.RollStep, worse bool, manu
 		}
 	}
 	if !have {
+		// оси не ожили: решает egress-нога. Сеам классификации (К7-A):
+		// «жив» = canary через ТУННЕЛЬ (прямой ISP-путь живым egress не
+		// считается — полевой класс Т-1А/Т-2); off-полутакт — ось suspended.
+		if r.oscEgressClassifyF != nil {
+			path, det := r.oscEgressClassifyF()
+			switch {
+			case !r.osc.preAlive:
+				// off-полутакт: pre не был жив — прямой путь ожидаем, голоса нет
+			case path == EgressDirect:
+				return []osc.RollStep{{Desc: "самоверификация: оси демона не ожили в окне, egress отвечает с ПРЯМОГО ISP-пути — туннель трафик не несёт (" + det + ")", Confirmed: false}},
+					true,
+					[]string{"после отката egress жив только напрямую (класс поля Т-1А/Т-2) — прежний конфиг вернулся, но туннель не поднялся: kgate status (stack/proxy0), kgate verify; при необходимости kgate toggle on"}
+			case path == EgressDead:
+				return []osc.RollStep{{Desc: "самоверификация: оси демона не ожили в окне, egress не отвечает при живой pre-базе (" + det + ")", Confirmed: false}},
+					true,
+					[]string{"после отката egress не ожил — прежний конфиг вернулся, но туннель не поднялся: kgate status, kgate verify; при необходимости kgate toggle on"}
+			}
+			return []osc.RollStep{{Desc: "самоверификация осей НЕ доказана: health-snapshot не ожил в окне (демон перезапускается после отката)", Confirmed: false}},
+				false,
+				[]string{"оси после отката не доказаны — сверь kgate status / kgate verify"}
+		}
 		if r.oscEgressProbeF != nil {
 			egOK, egHad = r.oscEgressProbeF(), true
 		}
@@ -928,12 +1081,31 @@ func (r *Runner) oscRollbackSelfVerify() (steps []osc.RollStep, worse bool, manu
 	} else if !ok {
 		notes = append(notes, "живые биндинги после отката не прочитаны — сверка с HS не доказана")
 	}
-	// egress: повторная проба (pre-база = preAlive)
-	if r.oscEgressProbeF != nil {
-		egOK, egHad = r.oscEgressProbeF(), true
-	}
-	if egHad && r.osc.preAlive && !egOK {
-		worseAxes = append(worseAxes, "ось egress: была жива на pre, после отката не ожила")
+	// egress: повторная проба (pre-база = preAlive). Сеам классификации
+	// (К7-A, лег A-2а): on-полутакт (preAlive) — «жив» = canary через
+	// ТУННЕЛЬ; прямой ISP-путь (socks-проба отвечает мимо туннеля) живым
+	// egress НЕ считается (полевой факт Т-1А/Т-2: класс принимал прямой путь
+	// за живой после toggle-off → self-revert ×3). Off-полутакт (!preAlive) —
+	// ось SUSPENDED честной нотой: ожидание «мёртв» совпадает и с прямым
+	// путём (альтернатива-минимум брифа), классификация не даёт голоса.
+	if r.oscEgressClassifyF != nil {
+		path, det := r.oscEgressClassifyF()
+		switch {
+		case !r.osc.preAlive:
+			notes = append(notes, "ось egress suspended (off-полутакт: pre не был жив — прямой путь ожидаем, классификация не голосует; проба: "+path.String()+", "+det+")")
+		case path == EgressDirect:
+			worseAxes = append(worseAxes, "ось egress: отвечает с ПРЯМОГО ISP-пути после отката — туннель трафик не несёт ("+det+")")
+		case path == EgressDead:
+			worseAxes = append(worseAxes, "ось egress: была жива на pre, после отката не ожила ("+det+")")
+		}
+	} else {
+		// старый bool-сеам (известная слепота к прямому пути — класс Т-1А/Т-2)
+		if r.oscEgressProbeF != nil {
+			egOK, egHad = r.oscEgressProbeF(), true
+		}
+		if egHad && r.osc.preAlive && !egOK {
+			worseAxes = append(worseAxes, "ось egress: была жива на pre, после отката не ожила")
+		}
 	}
 	steps = append(steps, osc.RollStep{
 		Desc:      "самоверификация осей после отката: " + map[bool]string{true: "мир вернулся в pre (сверка против PRE-осей)", false: "мир ХУЖЕ pre"}[len(worseAxes) == 0],
@@ -946,6 +1118,63 @@ func (r *Runner) oscRollbackSelfVerify() (steps []osc.RollStep, worse bool, manu
 		return steps, true, []string{"самоверификация отката: " + strings.Join(worseAxes, "; ")}
 	}
 	return steps, false, nil
+}
+
+// s99StartChain — ретрай-старт движка после отката (К7-A): БЕЗ stop-ноги
+// (полный рестарт уже исполнила rollback-цепочка; повторный stop убил бы
+// поднимающийся демон) — start + status (rc-гейт stepErr'ом).
+const s99StartChain = `/opt/etc/init.d/S99kgate start && /opt/etc/init.d/S99kgate status`
+
+// oscStackBootPause — пауза ретрай-старта стека: бут демона до mTLS API
+// занимает десятки секунд (окно бута гейта gateBootDeadline ≤45s; здесь
+// короче — гейт уже ждал бут после рестарта цепочки, ретрай стартует
+// уже «тёплый» роутер). var — сеам тестов (нулевая пауза).
+var oscStackBootPause = 20 * time.Second
+
+// oscStackBootSleep — сеам паузы ретрай-старта (паттерн oscSettleSleep).
+var oscStackBootSleep = time.Sleep
+
+// oscStackRetryStarts — bounded retry-start стека после отката (бриф К7-A:
+// ровно ×2 — бесконечные рестарты маскировали бы деградацию под «погоди»).
+const oscStackRetryStarts = 2
+
+// oscRollbackStackVerify — верификация ПОЛНОГО стека после restore+рестарта
+// rollback-цепочки (К7-A, P1: класс подтверждён 2/2 эпизодами поля —
+// rollback-без-демона 24.12, fallback-вступление 25.12; самоверификация осей
+// vs PRE их не видела: оси мёртвого демона честно «не доказаны» и вердикт
+// ROLLED BACK оставался при деградировавшем поле). Ноги лега: (а) демон жив
+// (pid+API mTLS), (б) proxy0 up, (в) stack ≠ fallback, (г) dns отвечает.
+// Деградация → bounded retry-start ×2 (s99StartChain, БЕЗ stop-ноги) →
+// повторная проба. Возвращает (шаги конверта, причины деградации после
+// ретраев; пустой список = стек жив). Сеам не подан (старый вызывающий) —
+// недоказуемость честной нотой, вердикт держится на стадиях + осях.
+func (r *Runner) oscRollbackStackVerify() ([]osc.RollStep, []string) {
+	if r.stackHealthProbeF == nil {
+		return []osc.RollStep{{Desc: "верификация полного стека не выполнялась: сеам пробы стека не подан (старый вызывающий) — вердикт держится на стадиях и осях", Confirmed: false}},
+			nil
+	}
+	var steps []osc.RollStep
+	h := r.stackHealthProbeF()
+	if h.OK() {
+		steps = append(steps, osc.RollStep{Desc: "верификация полного стека после отката: демон жив (API mTLS), proxy0 up, stack=proxy0, dns отвечает", Confirmed: true})
+		return steps, nil
+	}
+	why := h.Why()
+	fmt.Printf("  %s osc: стек после отката ДЕГРАДИРОВАЛ (%s) — bounded retry-start ×%d\n", r.warnMark(), why, oscStackRetryStarts)
+	steps = append(steps, osc.RollStep{Desc: "верификация полного стека после отката: деградация (" + why + ")", Confirmed: false})
+	for attempt := 1; attempt <= oscStackRetryStarts; attempt++ {
+		err := r.stepErr(fmt.Sprintf("osc-откат: ретрай-старт %d/%d (S99kgate)", attempt, oscStackRetryStarts), s99StartChain)
+		steps = append(steps, osc.RollStep{Desc: fmt.Sprintf("ретрай-старт %d/%d (S99kgate start)", attempt, oscStackRetryStarts), Confirmed: err == nil})
+		oscStackBootSleep(oscStackBootPause)
+		h = r.stackHealthProbeF()
+		if h.OK() {
+			steps = append(steps, osc.RollStep{Desc: "повторная проба стека: демон жив (API mTLS), proxy0 up, stack=proxy0, dns отвечает", Confirmed: true})
+			return steps, nil
+		}
+	}
+	final := h.Why()
+	steps = append(steps, osc.RollStep{Desc: "повторные пробы стека после ретрай-стартов: деградация не снята (" + final + ")", Confirmed: false})
+	return steps, []string{final}
 }
 
 // oscBridgeHost — host декларации моста (обратная распаковка id

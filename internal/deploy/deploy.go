@@ -81,10 +81,12 @@ type Runner struct {
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
 	// поверхности честно пропускаются громко (TL §8.4).
-	osc             oscState
-	oscAxesFn       OscAxesFn
-	oscEgressProbeF func() bool // повторная проба egress (самоверификация отката, D-5)
-	lastOSC         *osc.Envelope
+	osc                oscState
+	oscAxesFn          OscAxesFn
+	oscEgressProbeF    func() bool                 // повторная проба egress (самоверификация отката, D-5)
+	oscEgressClassifyF func() (EgressPath, string) // классификация пути egress: tunnel|direct|dead (К7-A)
+	stackHealthProbeF  func() StackHealth          // проба ПОЛНОГО стека после отката (К7-A)
+	lastOSC            *osc.Envelope
 }
 
 func New(c *model.Config, dry bool) *Runner {

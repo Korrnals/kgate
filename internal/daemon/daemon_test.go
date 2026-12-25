@@ -944,7 +944,7 @@ func TestStatus_LegacyConfig_ByteCompat(t *testing.T) {
 	// ноги obs-cli-v119x, route_guard «off» (route-loop v1.19.x: до первого
 	// рендера guard не заявлял ног) — порядок хвоста по canonical-гармонизации
 	// поезда
-	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":"","osc_taken_at":""}`
+	want := legacy[:len(legacy)-1] + `,"tun":"absent","kill_switch":"—","dns":"unmanaged","failover":"off","ru_mode":"—","memory_limit":"off","dns_state":"unmanaged","conntrack":"n/a","heap_mb":0,"mem":"n/a","relay_stats":{"active":0,"close_idle":0,"close_eof":0,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":"","osc_taken_at":"","stack_since":"","osc_budget":"13m0s"}`
 	if got != want+"\n" {
 		t.Fatalf("new fields must append at the end with degrade values:\n got:  %s\n want: %s", got, want)
 	}

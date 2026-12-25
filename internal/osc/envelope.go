@@ -9,16 +9,18 @@ package osc
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Verdict — исход операции с точки зрения OSC.
 type Verdict int
 
 const (
-	VerdictGreen          Verdict = iota // доказано «не сломано» (OSC-2)
-	VerdictRolledBack                    // PV красный при зелёном pre → откат (OSC-3)
-	VerdictRollbackFailed                // откат не подтвердился — громкий провал
-	VerdictKept                          // громкий keep (OSC-6): причина не в мутации (К5-hardening п.5)
+	VerdictGreen              Verdict = iota // доказано «не сломано» (OSC-2)
+	VerdictRolledBack                        // PV красный при зелёном pre → откат (OSC-3)
+	VerdictRollbackFailed                    // откат не подтвердился — громкий провал
+	VerdictKept                              // громкий keep (OSC-6): причина не в мутации (К5-hardening п.5)
+	VerdictRolledBackDegraded                // откат исполнен, но стек после него деградировал (К7-A: эпизоды 24.12/25.12 — откат отчитался, поле в деградации)
 )
 
 // String — строковая форма вердикта (JSON-поле osc ответов toggle/deploy в
@@ -33,6 +35,8 @@ func (v Verdict) String() string {
 		return "rollback_failed"
 	case VerdictKept:
 		return "kept"
+	case VerdictRolledBackDegraded:
+		return "rolled_back_degraded"
 	}
 	return "unknown"
 }
@@ -53,8 +57,10 @@ func (v *Verdict) UnmarshalJSON(b []byte) error {
 		*v = VerdictRollbackFailed
 	case "kept":
 		*v = VerdictKept
+	case "rolled_back_degraded":
+		*v = VerdictRolledBackDegraded
 	default:
-		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed|kept", s)
+		return fmt.Errorf("osc: вердикт %q вне словаря green|rolled_back|rollback_failed|kept|rolled_back_degraded", s)
 	}
 	return nil
 }
@@ -80,6 +86,12 @@ type Envelope struct {
 	// Обязателен и конкретен для ROLLBACK FAILED (§1.3; пустой = громкий
 	// маркер нарушения контракта в рендере).
 	Manual []string
+	// Budget — ожидаемая длительность круга до вердикта (К7-A, лег A-2в:
+	// полевой rc=143 — полевой протокол убивал клиента на 120s при круге
+	// 120-130s). Честная сумма окон исполнителя (settling + PV×оси + окна
+	// бута/отката); 0 = не указана — строка в рендер не идёт, прежние
+	// вызывающие формат не меняют.
+	Budget time.Duration
 }
 
 // GreenEnvelope — зелёный конверт из результата PV: одна строка «✓ PV» со
@@ -112,6 +124,19 @@ func Kept(reason string, steps []RollStep, manual []string) Envelope {
 	return Envelope{Verdict: VerdictKept, Reason: reason, Steps: steps, Manual: manual}
 }
 
+// RollbackDegraded — конверт честного «откат исполнен, стек деградировал»
+// (К7-A): стадии отката подтвердились, но верификация ПОЛНОГО стека после
+// restore+рестарта не сошлась (демон не ожил / proxy0 не поднялся / стек в
+// fallback / dns не отвечает) за bounded retry-start ×2. НЕ смешивается ни
+// с ROLLED BACK («всё вернулось»), ни с ROLLBACK FAILED («шаги не
+// подтвердились»): полю требовался именно этот вердикт — эпизоды
+// rollback-без-демона 24.12 и fallback-вступления 25.12 (откат отчитался
+// ROLLED BACK, поле тем временем деградировало). manual («что вернуть
+// руками») ОБЯЗАТЕЛЕН и конкретен — как у RollbackFailed (§1.3).
+func RollbackDegraded(reason string, steps []RollStep, manual []string) Envelope {
+	return Envelope{Verdict: VerdictRolledBackDegraded, Reason: reason, Steps: steps, Manual: manual}
+}
+
 // defaultCheck — дефолтная строка «проверить».
 const defaultCheck = "kgate verify / kgate status"
 
@@ -129,7 +154,12 @@ func (e Envelope) ExitCode() int {
 // громкий маркер нарушения контракта (не молчаливый пропуск).
 func (e Envelope) Render() string {
 	if e.Verdict == VerdictGreen {
-		return fmt.Sprintf("✓ PV: %s — не сломано (OSC-2)", e.Reason)
+		out := fmt.Sprintf("✓ PV: %s — не сломано (OSC-2)", e.Reason)
+		if e.Budget > 0 {
+			out += "\nожидаемая длительность: до ~" + e.Budget.Round(time.Second).String() +
+				" — при обрыве клиента вердикт будет в kgate status поле osc"
+		}
+		return out
 	}
 
 	head := "=== OSC: ROLLED BACK ==="
@@ -139,9 +169,16 @@ func (e Envelope) Render() string {
 	if e.Verdict == VerdictKept {
 		head = "=== OSC: KEPT (причина не в мутации) ==="
 	}
+	if e.Verdict == VerdictRolledBackDegraded {
+		head = "=== OSC: ROLLED BACK DEGRADED (откат исполнен, стек деградировал) ==="
+	}
 	var b strings.Builder
 	b.WriteString(head + "\n")
 	b.WriteString("причина: " + nonEmpty(e.Reason, "(причина не записана — контракт OSC-4 нарушен)") + "\n")
+	if e.Budget > 0 {
+		b.WriteString("ожидаемая длительность: до ~" + e.Budget.Round(time.Second).String() +
+			" — при обрыве клиента вердикт будет в kgate status поле osc\n")
+	}
 
 	b.WriteString("что сделано:\n")
 	if len(e.Steps) == 0 {

@@ -266,6 +266,12 @@ type Daemon struct {
 	// toggle (osc_toggle.go), "" = кругов не было. Пишет HTTP-горутина
 	// toggleHandler, читает status() — atomic (паттерн routeGuard).
 	lastOscVerdict atomic.Value // oscRoundMark
+	// stackMode — текущий режим стека с моментом вступления (К7-A, лег A-1):
+	// fallback = деградация (эпизод 25.12 09:44-12:00: демон автостартовал в
+	// окно без tun и 2ч16м жил в fallback молча — поле stack факт показывало,
+	// но ни «since», ни вступления/повышения никто не видел). Пишут boot и
+	// supervisorTick, читает status() — atomic (паттерн routeGuard).
+	stackMode atomic.Value // stackModeMark
 	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
 	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
 	// сериализуются им; вторая мутация при открытом круге (или при
@@ -1775,6 +1781,63 @@ func (d *Daemon) proxyUnavailable() bool {
 	return d.proxyState() == "state: unknown"
 }
 
+// ---- stack mode: громкое fallback-вступление + автоповышение (К7-A) ----
+
+// stackModeMark — маркер режима стека (К7-A, лег A-1): fallback-вступление
+// обязано быть ГРОМКИМ — эпизоды rollback-без-демона 24.12 и fallback-окна
+// 25.12 09:44-12:00: поле stack факт несло, но момента вступления и перехода
+// назад не видел никто (ни лог-хвост владельца, ни rollback-верификация).
+type stackModeMark struct {
+	fallback bool
+	since    string // RFC3339 UTC момент вступления в ТЕКУЩИЙ режим
+}
+
+// stackModeEnter — фиксация вступления в режим (fallback=true = ДЕГРАДАЦИЯ)
+// с громкой строкой лога ОДИН раз на вступление: тик (15s) не спамит лог.
+// Не-переход (режим не сменился) — no-op.
+func (d *Daemon) stackModeEnter(fallback bool, logger func(string)) {
+	if cur, ok := d.stackMode.Load().(stackModeMark); ok && cur.fallback == fallback {
+		return
+	}
+	m := stackModeMark{fallback: fallback, since: time.Now().UTC().Format(time.RFC3339)}
+	d.stackMode.Store(m)
+	if fallback {
+		logger("stack: ДЕГРАДАЦИЯ — вступление в FALLBACK с " + m.since +
+			": Proxy0 недоступен, VPN-устройства без туннеля (kgate status: stack=fallback, stack_since=" + m.since + "); возврат Proxy0 даст громкое автоповышение")
+	} else {
+		logger("stack: режим proxy0 с " + m.since)
+	}
+}
+
+// stackModeLeave — АВТОПОВЫШЕНИЕ из FALLBACK после поднятия туннеля (К7-A):
+// громкая строка + снятие KGATE_FB в легаси-доме (без tun-секции fallbackApply
+// ставил REDIRECT :1081 — без снятия устройства остаются на прямом редиректе
+// вместо Proxy0 и после возврата компонента). Туннельный дом (route-engine
+// ведёт маршрутизацию) — только громкая строка. Не был в fallback — no-op.
+func (d *Daemon) stackModeLeave(logger func(string)) {
+	cur, ok := d.stackMode.Load().(stackModeMark)
+	if !ok || !cur.fallback {
+		return
+	}
+	logger("stack: Proxy0 вернулся — АВТОПОВЫШЕНИЕ из FALLBACK (был с " + cur.since + "): tcp выбранных устройств снова через Proxy0")
+	d.stackMode.Store(stackModeMark{fallback: false, since: time.Now().UTC().Format(time.RFC3339)})
+	if len(d.cfg.Tun.Segments) == 0 {
+		out := d.shRun("/opt/sbin/iptables -t nat -D PREROUTING -j KGATE_FB 2>/dev/null; /opt/sbin/iptables -t nat -F KGATE_FB 2>/dev/null; /opt/sbin/iptables -t nat -X KGATE_FB 2>/dev/null\necho withdrawn")
+		if iptablesApplyFailed(out) {
+			logger("stack: снятие KGATE_FB при повышении ОШИБКА: " + firstLine(out))
+		}
+	}
+}
+
+// stackModeSince — значение поля stack_since статуса (К7-A): RFC3339
+// вступления в ТЕКУЩИЙ режим; "" = ещё не замерялся (до первой пробы Proxy0).
+func (d *Daemon) stackModeSince() string {
+	if m, ok := d.stackMode.Load().(stackModeMark); ok {
+		return m.since
+	}
+	return ""
+}
+
 // fallbackApply синхронизирует iptables REDIRECT-правила для устройств,
 // привязанных к политике VPN (источник истины — живой `show ip hotspot`,
 // та же таблица, что у policy API). Полная пересборка цепочки KGATE_FB на
@@ -2138,6 +2201,20 @@ type Status struct {
 	// вердикта — когда круг завершился; "" = Osc пуст.
 	// ТОЛЬКО в конце структуры.
 	OscTakenAt string `json:"osc_taken_at"`
+	// StackSince — момент вступления в ТЕКУЩИЙ режим stack (RFC3339 UTC,
+	// К7-A лег A-1: fallback-вступление громко — эпизод 25.12 09:44-12:00,
+	// деградация 2ч16м без «since»); пары с полем stack: «fallback +
+	// stack_since» = живая деградация с известным моментом; "" = режим ещё
+	// не замерялся (до первой пробы Proxy0). ТОЛЬКО в конце структуры
+	// (совместимость, как OscTakenAt выше).
+	StackSince string `json:"stack_since"`
+	// OscBudget — честный бюджет OSC-круга toggle до вердикта (К7-A лег
+	// A-2в, полевой rc=143: протокол убивал клиента на 120s при круге
+	// 120-130s): сумма двух PV × осей × PVWindow + запас на вербы отката;
+	// клиент/протокол ждут budget+запас и при истечении ведут в поле osc
+	// (вердикт доедет по завершении круга). ТОЛЬКО в конце структуры
+	// (совместимость, как StackSince выше).
+	OscBudget string `json:"osc_budget"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2259,6 +2336,8 @@ func (d *Daemon) status() Status {
 		RouteGuard: d.routeGuardStatus(),
 	}
 	st.Osc, st.OscTakenAt = d.lastOscStatus()
+	st.StackSince = d.stackModeSince()
+	st.OscBudget = toggleOSCBudget().String()
 	return st
 }
 
@@ -2663,7 +2742,10 @@ func (d *Daemon) Run() error {
 
 	if d.proxyUnavailable() {
 		logger("stack: Proxy0 недоступен (ndm-компонент «Клиент прокси» не установлен?) — режим FALLBACK: tcp выбранных устройств → REDIRECT :1081 (kgate policy set device … VPN)")
+		d.stackModeEnter(true, logger) // К7-A: ДЕГРАДАЦИЯ громко + поле stack_since (эпизод 25.12: fallback-вступление жило молча)
 		d.fallbackApply(logger)
+	} else {
+		d.stackModeEnter(false, logger) // база режима: поле stack_since честно с бута
 	}
 
 	// graceful shutdown (1.11.0 + каскад P2, Code-F3): SIGTERM/SIGINT
@@ -2793,7 +2875,10 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 	d.rideThroughTick(logger) // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up)
 	d.syncServerPin(logger)
 	if d.proxyUnavailable() {
-		d.fallbackApply(logger) // DHCP-смены IP устройств — пересборка цепочки
+		d.fallbackApply(logger)        // DHCP-смены IP устройств — пересборка цепочки
+		d.stackModeEnter(true, logger) // К7-A: вступление в FALLBACK громко, один раз на переход
+	} else {
+		d.stackModeLeave(logger) // К7-A: автоповышение из FALLBACK после поднятия туннеля (громко; легаси — снятие KGATE_FB)
 	}
 	if !d.iptablesOK() {
 		logger("supervisor: dns-rules снесены — восстанавливаю")
@@ -3124,6 +3209,9 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 			"proxy0":     proxyField,
 			"osc":        env.Verdict.String(),
 			"osc_report": env.Render(),
+			// К7-A (лег A-2в): честный бюджет круга — клиент ждёт budget+запас,
+			// полевой протокол больше не убивает toggle на 120s (rc=143) вслепую
+			"osc_budget": toggleOSCBudget().String(),
 		})
 	})
 }
