@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.19.2] - 2026-12-25
+
 ### Added
 
 - **Каркас Operations Safety Contract: пакет internal/osc +
@@ -3668,7 +3670,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.1...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.2...HEAD
+[1.19.2]: https://github.com/Korrnals/kgate/compare/v1.19.1...v1.19.2
 [1.19.1]: https://github.com/Korrnals/kgate/compare/v1.19.0...v1.19.1
 [1.19.0]: https://github.com/Korrnals/kgate/compare/v1.18.11...v1.19.0
 [1.18.11]: https://github.com/Korrnals/kgate/compare/v1.18.10...v1.18.11
