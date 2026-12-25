@@ -457,6 +457,14 @@ func (d *Daemon) warnPlaceholders(logger func(string)) {
 // детерминированно.
 var shTimeout = 35 * time.Second
 
+// shWorkerSettled — тестовый шов завершения воркера sh() (паттерн
+// PVSleep/oscSettleSleep, К7-C5): воркер дёргает его ПОСЛЕ завершения своей
+// ветви (репа дерева + журнал + поверхность в done). Прод — nil (ноль
+// стоимости). Тесты spawn-pending гонки (ndm_budget_test) ждут шов вместо
+// реальных sleep-опросов /proc+журнала: детерминизм вместо гонки
+// планировщика с 3s-дедлайнами.
+var shWorkerSettled func()
+
 // shWrapSuffix — хвост обёртки тела скрипта. Обязателен: sh (dash) EXEC-
 // оптимизирует последнюю простую команду — одно-командный скрипт («ps w»)
 // замещает sh тем же pid, cmdline перестаёт быть «/bin/sh -c …», и
@@ -508,6 +516,11 @@ func sh(script string) string {
 	}
 	done := make(chan string, 1)
 	go func() {
+		// снимок шва на входе горутины: тест ставит его ДО sh() — гонки с
+		// restore в cleanup нет (happens-before через go-стейтмент)
+		if settled := shWorkerSettled; settled != nil {
+			defer settled()
+		}
 		if err := cmd.Start(); err != nil {
 			done <- fmt.Sprintf("ERR(%v): ", err)
 			return

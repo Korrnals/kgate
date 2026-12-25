@@ -490,6 +490,14 @@ func TestSh_NormalPathUnaffected(t *testing.T) {
 // добить группу, репать и снять запись журнала (волна-13). Поверхность
 // ERR(sh timeout) в обоих исходах гонки; обычный путь прикрыт
 // TestSh_NormalPathUnaffected.
+//
+// Детерминизм (К7-C5): прежде тест ждал исходы реальными sleep-опросами
+// (10мс × до 3s на pidfile и на журнал) — под load воркер мог не уложиться
+// в дедлайны опроса (flake), а «pidfile не появился за 3s» и не доказывал
+// смерть: sh мог проснуться ПОСЛЕ выхода теста. Теперь тест ждёт ШОВ
+// shWorkerSettled — воркер сигналит завершение ветви (Kill → Wait → репа →
+// журнал → поверхность) — и только потом делает мгновенные проверки: шов
+// сильнее опроса (после него репа и снятие журнала УЖЕ случились).
 func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 	old := shTimeout
 	shTimeout = time.Nanosecond // дедлайн в прошлом: Start за него не успевает
@@ -506,6 +514,14 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 		shLedgerMu.Unlock()
 	})
 
+	// шов завершения воркера (once: шов общий на процесс — параллельные
+	// sh()-вызовы чужих тестов не должны пере-закрыть канал)
+	settled := make(chan struct{})
+	var once sync.Once
+	oldHook := shWorkerSettled
+	shWorkerSettled = func() { once.Do(func() { close(settled) }) }
+	t.Cleanup(func() { shWorkerSettled = oldHook })
+
 	pidFile := filepath.Join(dir, "sh.pid")
 	script := fmt.Sprintf("echo $$ > %s; sleep 60", shQuote(pidFile))
 	out := sh(script)
@@ -513,38 +529,27 @@ func TestSh_Timeout_SpawnPending_WorkerSelfKills(t *testing.T) {
 		t.Fatalf("out = %q, want ERR(sh timeout…)-поверхность", out)
 	}
 
-	// Дерево мертво в любом исходе гонки: успел echo до группового SIGKILL —
-	// pid исчез из /proc; обогнал kill — дерево умерло до тела скрипта (живой
-	// «sleep 60» записал бы pidfile гарантированно за 3s — его отсутствие
-	// тоже доказательство смерти).
-	deadline := time.Now().Add(3 * time.Second)
-	var pid int
-	for {
-		b, err := os.ReadFile(pidFile)
-		if err == nil {
-			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			break
-		}
-		if time.Now().After(deadline) {
-			break // kill обогнал echo: дерево умерло до первой строки скрипта
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if pid != 0 {
-		awaitProcGone(t, pid, "spawn-pending таймаут-вызов")
+	// воркер завершил ветвь: добил группу, отрепал (Wait), снял журнал
+	select {
+	case <-settled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("воркер sh() не завершился за 5s — самопроверка дедлайна spawn-pending не сработала")
 	}
 
-	// запись журнала снята воркером (самопроверка дедлайна), не висит вечно
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(shLedgerPath); os.IsNotExist(err) {
-			break
+	// запись журнала снята воркером (самопроверка дедлайна), мгновенно:
+	// после шва опрос не нужен — shLedgerRemove в ветви воркера ДО шва
+	if _, err := os.Stat(shLedgerPath); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(shLedgerPath)
+		t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
+	}
+
+	// дерево мертво в любом исходе гонки: echo успел до группового SIGKILL —
+	// pid есть в pidfile и исчез из /proc (репа воркера ДО шва); kill обогнал
+	// echo — pidfile не появился и уже не появится (sh мёртв, Wait вернулся).
+	if b, err := os.ReadFile(pidFile); err == nil {
+		if pid, _ := strconv.Atoi(strings.TrimSpace(string(b))); pid != 0 {
+			awaitProcGone(t, pid, "spawn-pending таймаут-вызов")
 		}
-		if time.Now().After(deadline) {
-			b, _ := os.ReadFile(shLedgerPath)
-			t.Fatalf("запись журнала не снята после spawn-pending таймаута: %s", b)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
