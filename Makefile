@@ -4,7 +4,13 @@
 # при их отсутствии используются examples/etc/*.
 # Артефакты релиза: make release-binaries (Go-бинари) + make ipk (Entware-пакет).
 
-SINGBOX_VER := 1.14.10
+# arm64 engine line (tracks install.sh SINGBOX_VER — scripts/tests gate).
+# 1.14.11 = the field version since v1.19.2 (scp'd reference, bit-parity;
+# binary sha256 64063d77… re-verified by fresh download 2026-12-25, tarball
+# sha256 matches the GitHub API digest). The v1.19.3 ipk carried 1.14.10 —
+# this pin lagged the field; mipsle (SB_MIPSLE_VER below) stays on its own
+# field-tested line at 1.14.10.
+SINGBOX_VER := 1.14.11
 # MUSL static: Keenetic lacks a glibc loader (field 2026-11-11: dynamic binary = "not found")
 SB_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SINGBOX_VER)/sing-box-$(SINGBOX_VER)-linux-arm64-musl.tar.gz
 VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0-dev)
