@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.19.3] - 2026-12-25
+
 ### Fixed
 
 - **Роллбэк деплоя верифицирует ПОЛНЫЙ стек (К7-A, P1)** — самоверификация
@@ -30,6 +32,53 @@
   toggle: честные 2 PV × 6 осей × окно + запас = 13m — статус-поле
   `osc_budget` + поле ответа toggle); клиент ждёт budget+запас (90s) и при
   истечении ведёт в `kgate status` поле osc вместо молчаливого обрыва.
+- **Единый авторитет декларации: set/drift/adoption ходят одним API
+  (К7-B, P2)** — полевой факт Т-4: policy set писал роутерный yaml, а
+  drift читал ноутбучный; свежие set-значения всплывали в diff как C1
+  «применится тихо», и следующий деплой мог отменить снос владельца.
+  Новый пакет `internal/decl` (`AdoptPolicyLine`/`RemovePolicyLine`/
+  `RestorePolicyNode` поверх yamlx-дома): демон policy set (роутерный
+  yaml), клиент policy set (ноутбучный yaml; усыновление ТОЛЬКО при
+  зелёном конверте) и `kgate deploy --adopt-user` ходят одним API;
+  ~100 строк дрейфующих зеркальных копий срезаны. Тест-матрица
+  set→decl→drift — все три поверхности согласны.
+- **U4/defaults — доктрина владельца одной матрицей (К7-B)** —
+  `bindings.DefaultResolutions`: единая матрица авторазрешения дрейфа
+  для deploy resolveDrift и boot-drift демона (U4 → реставрация из
+  декларации, остальное — keep). Снос по воле владельца
+  (`policy set none`) в матрицу не входит: после set и усыновления
+  декларация несёт none-сентинел, устройство наследует сегментную
+  политику, host-верб не строится.
+- **Гейт полноты HS-захвата + boot-drift (К7-B, улика Т-3)** — pre-HS
+  после ребута видел 2/6 биндингов молча. Захват ride-through и status
+  сравнивается с ожиданием (декларация ∪ baseline); неполный захват
+  доулавливается ретрай-окном (3 попытки), не дополз — громкий WARN и
+  note в osc-снапшоте (`BindingsNote`). Boot-drift — read-only доклад
+  дрейфа привязок в логе загрузки через ту же матрицу авторазрешения,
+  ноль вербов.
+- **OSC-2 reason-chain: причина красной оси не теряется (К7-C)** —
+  осевые пробы деплоя/демона под load теряли подлинную причину
+  («причина потеряна поверхностью пробы»). Классифицированная цепочка
+  «класс: причина» (ndmc-overload / timeout-transport / axis-real)
+  строится по поверхности пробы и идёт в конверт оси: пустая деталь
+  классифицируется по полевому факту с маркером OSC-2, sentinel несёт
+  свой текст (вызов не выполнялся), живое наблюдение сохраняется
+  байт-в-байт.
+- **Armed-preflight прямые пины ×2 + кросс-пин sentinel-литералов
+  (К7-C)** — тесты-претенденты из QA-ре-аудита v1.19.2: прямые пробы
+  armed-breaker для policy set и deploy; sentinel-литералы
+  `ndm_budget` ↔ `osc.AxisSentinel` связаны кросс-пином — расхождение
+  словарей ловит тест, а не поле.
+- **Снос destIP-огрызка sbcaps (guard-by-structure) + детерминизация
+  флейка spawn-pending (К7-C)** — мёртвая capability-ветка удалена
+  (гвард структурой, не условием); флейк
+  `TestSh_Timeout_SpawnPending` переведён на worker-сеам — спонтанные
+  красные прогоны больше не роняют поезд.
+- **Panel hardening ×3 (К7-C)** — Secure-флаг cookie сессии (панель
+  отдаётся только по TLS), сравнение пароля в constant-time
+  (`subtle.ConstantTimeCompare`, CWE-208) и ротация пароля
+  инвалидирует все выданные сессии (сессия привязана к отпечатку
+  креденшела на момент выдачи; хранится sha256-отпечаток, не пароль).
 
 ## [1.19.2] - 2026-12-25
 
@@ -3701,7 +3750,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.2...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.3...HEAD
+[1.19.3]: https://github.com/Korrnals/kgate/compare/v1.19.2...v1.19.3
 [1.19.2]: https://github.com/Korrnals/kgate/compare/v1.19.1...v1.19.2
 [1.19.1]: https://github.com/Korrnals/kgate/compare/v1.19.0...v1.19.1
 [1.19.0]: https://github.com/Korrnals/kgate/compare/v1.18.11...v1.19.0
