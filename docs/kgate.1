@@ -35,6 +35,49 @@ show\-верб, ANSI/CR вычищены (kgate\-002: без tty ndmc клипу
 .B config view | path | edit
 показать конфиг / напечатать путь / открыть в редакторе.
 .TP
+.B setup
+первая установка одним шагом (ADR\-0004): ssh\-ключ клиента, учётка и
+канал роутера, стек и конфиг — вместо ручного марафона
+\fBconfig create && deploy\fR. Полуинтерактивный мастер: план шагов →
+подтверждение отпечатка ssh\-хоста (SHA256, да/нет ДО пароля, пин
+per\-port) → одноразовый админ\-пароль (\fI/dev/tty\fR no\-echo;
+\fB\-\-password\-stdin\fR для скриптов; \fB\-\-password\fR ЗАПРЕЩЁН —
+секрет в argv светится в /proc/*/cmdline всем локальным процессам;
+\fIKGATE_SSH_PASSWORD\fR — repair\-only, вычищается из env) → установка
+ssh\-ключа (append\-only, маркер «kgate\-managed», опции
+no\-port\-forwarding,no\-agent\-forwarding) → verify key\-auth свежим
+соединением ДО любых мутаций → базовый конфиг из ndm\-реалий → вызов
+существующего \fBdeploy\fR (страж обоих каналов после каждой мутирующей
+фазы: key\-auth жив И пароль\-аут включён).
+.br
+Два пути входа: детекция по признакам Entware (\fItest \-d
+/opt/etc/init.d\fR) — роутер или ноутбук; неоднозначность — громкий
+отказ, путь задаётся флагами \fB\-\-path router\fR / \fB\-\-path
+client\fR. Повторный запуск = «продолжить с места отказа» (per\-step
+SKIP; пароль не запрашивается, если key\-auth уже жив). На роутере
+дополнительно ревизия ADR\-0004: учётка kgate born\-locked (поле «!» в
+\fI/opt/etc/passwd\fR, пароля не существует), выделенный openssh\-канал
+учётки \fB:2222\fR (PasswordAuthentication no, AllowUsers kgate, свой
+AuthorizedKeysFile, LAN\-bind), У9\-проба тройки; владельческие ключи и
+firmware\-строки не читаются и не пишутся.
+Опции: \fB\-\-path\fR \fIrouter|client\fR, \fB\-\-host\fR \fIадрес\fR
+(клиент\-путь; иначе промпт или конфиг), \fB\-\-admin\fR \fIлогин\fR
+(firmware ssh :22 для SFTP\-фоллбека; дефолт $KGATE_SSH_ADMIN, затем
+temp), \fB\-\-password\-stdin\fR.
+.br
+Ротация ключа учётки: \fBkgate setup \-\-rotate\fR — recovery\-класс,
+управляемый ответ на «украденный ключ»: принудительно НОВАЯ пара ключа
+учётки (выделенный файл рядом с клиентским, суффикс \fI\-kgate\fR; ключ
+root\-канала не заменяется), verify\-окно (оба ключа валидны), проверка
+:2222 свежим dial с НОВЫМ ключом ДО удаления старого, затем замена
+\fIkgate_authorized_keys\fR одной маркерной строкой (старый ключ уходит
+вместе с заменой файла — не append; непустое прошлое — в .bak;
+never\-clobber: пустая/безмаркерная запись запрещена, отказ громко с
+restore\-подсказкой из .bak). Запись требует root\-сессии: админ\-пароль
+один раз через root\-канал :222 (пароль\-аут — канал самовосстановления)
+прежде firmware SFTP :22. В логе — только SHA256\-отпечатки, материалы
+не печатаются.
+.TP
 .B deploy
 деплой стека на роутер по ssh (идемпотентные стадии:
 preflight, files, migrate, config, ndm, services).
@@ -92,6 +135,13 @@ Range\-resume в тот же временный файл, stall\-watchdog 20с; 
 новые \fBaaaa\fR / \fBtun\fR / \fBkill_switch\fR (ADR\-0002, спят до
 активации) и \fBdns\fR (kgate\-015: healthy / degraded / dead / unmanaged /
 starting): словарь значений — docs/api/endpoints\-status\-verify.md.
+.br
+\fBstatus dns\fR — dedicated dns chain\-view (волна C): вся цепь DNS одним
+блоком — первичная строка \fIdns_state\fR, dns\-in :5354 (отвечает +
+слушает: tracked\-живость движка, не socket\-проба), путь детура,
+per\-upstream {state, p50, кольцо потерь, backoff}, ndn, failover,
+параметры кэша/serve\-stale рендера, пины dns.hosts. Те же данные —
+\fBkgate dns list\fR (таблично) и \fBkgate dns status\fR.
 .TP
 .B doctor
 самодиагностика на роутере (read\-only): версия демона vs бинарник,
@@ -106,6 +156,16 @@ dns.upstreams теми же пробами, что у health\-монитора; 
 строка unmanaged. FAIL\-строки с подсказкой, exit 1
 при проблемах; вне роутера проверки деградируют в WARN без влияния на
 exit\-код.
+.br
+Волна C: канарейка DNS\-TUN (только detour\-режим) — проба в мост
+bridge:5354 доказывает плечо dns\-in→туннель→апстрим ЦЕЛИКОМ (LAN\-проба
+ndnproxy её не покрывает; инцидент «цепь DNS\-TUN невидима»). Блок
+«учётка kgate» (У9 ревизии ADR\-0004, read\-only fs\-факты): учётка в
+\fI/opt/etc/passwd\fR, поле пароля «!» (born\-locked), ключ канала
+\fI/opt/etc/kgate/kgate_authorized_keys\fR с маркером, один passwd\-мир
+(kgate нет в firmware /etc/passwd); дрейф — FAIL с подсказкой recovery:
+повторный \fBkgate setup\fR восстанавливает ТОЛЬКО kgate\-скоп (учётку,
+ключи канала, конфиг :2222), владельческие ключи не трогает.
 .TP
 .B udp-smoke
 круговой UDP\-тест релея (гейт деплоя kgate\-004): идёт путём LAN\-клиентов
@@ -129,6 +189,30 @@ hostname/ip/mac/сегмент/политика), \fBdevices\fR, \fBsegments\fR,
 \fBall\-direct\fR (снять все привязки). Привязка устройства перекрывает
 сегментную; изменения сохраняются в ndm (save).
 .TP
+.B dns list | status | pin <host> <ip> | unpin <host> | probe <домен>
+DNS\-операции через mTLS API демона (волна C) — вместо правок yaml +
+deploy + ssh\-nslookup. \fBlist\fR — апстримы + health + пины
+таблично; \fBstatus\fR — chain\-view целиком (= \fBkgate status dns\fR).
+\fBpin\fR / \fBunpin\fR — static A\-запись: ndm\-верб \fIip host\fR +
+фиксация в обе декларации (роутерная — демон, ноутбучная — adopt);
+host — hostname\-токен (буквы/цифры/./\-, ≤253), ip — только
+IPv4\-литерал. \fBprobe\fR — проба РЕАЛЬНОГО домена через текущую цепь:
+ndn (127.0.0.1:53, весь LAN\-путь: перехват→фильтр→апстримы) всегда;
+dns\-in bridge:5354 (туннельное плечо) в detour\-режиме. rc=0, пока
+живо хоть одно плечо; rc≠0 — цепь мертва целиком (для скриптов/noc).
+.TP
+.B relay [status] | restart
+ручной цикл tolerant\-SOCKS релея (127.0.0.1:1090; волна C).
+\fBrelay\fR (или \fBrelay status\fR) — состояние: listening
+(tracked\-состояние, не socket\-проба), TCP/UDP\-сессии и причины
+закрытий (relay_stats), сводка rebirth/quiet guard'ов (relay_guard) —
+читается из \fI/api/v1/status\fR, ноль живых проб.
+\fBrelay restart\fR — закрыть accept\-листенер и переподнять БЕЗ
+рестарта демона: живые сессии не рвутся (закрывается только листенер);
+гвард круга мутации общий с deploy/toggle; отказ громкий с rc≠0
+(открытый круг мутации, слушатель уже мёртв — его переподняет
+автоматика на тике, отказ bind).
+.TP
 .B subscribe add <url> | update | remove | status
 подписка провайдера вместо статического конфига: base64 URI\-лист (vless
 включая Reality/flow, hysteria2, trojan, shadowsocks) или готовый sing\-box
@@ -147,17 +231,46 @@ JSON разбираются в outbounds с селектором и примен
 было живо → стало мертво = откат; было мертво → стало мертво = сохранить
 (кейс ротации кредов); туннель деградировал по порогу entry\-failover =
 внеплановый refresh (не чаще раза в 15m); backoff неудач ×2 до 24h.
+.br
+\fBsubscribe status\fR (волна C) — ПОЛНОЕ состояние: ноутбучный state
+JSON + поколение с роутера — url, updated_at, узлы, feed_hash и
+feed_fp (отпечаток поколения по сырым байтам фида), пины
+hostname→IP последнего резолва, last_attempt/last_result, вердикт
+конвергенции \fIfeed=divergent(since, attempts)\fR при несходящейся
+выдаче (подозревай ротацию у провайдера; демон сам продолжит пары
+с backoff).
 .TP
 .B routes rollback
 откат route\-артефактов супервизора tun (ADR\-0002 route\-engine, семантика
 спит до активации): снимает правила 7850/7900/8000 и таблицы 5401–5404 —
 ручная очистка остатков после дрейфа/аварии.
 .TP
+.B rollback
+одно\-командный откат ЖИВОГО конфига движка на предыдущее поколение
+\fIconfig.json.bak\fR (волна C; бэкап пишет PushConfig при каждом
+успешном свопе — прежнее поколение всегда на диске). Полный круг:
+проверка бэкапа (отказ ДО мутаций, если бэкапа нет) → deploy\-маркер
+(супервизор/автообновление молчат ≤4.5 мин) → intent=up → атомарный
+возврат бэкапа → верифицированный рестарт S99kgate → verify (proxy0 up +
+egress жив, один автотоггл\-ретрай, иначе громкий FAIL) → снятие
+маркера. После успеха локальная apply\-копия подписки синхронизируется
+с восстановленным конфигом — следующий deploy не упрётся в гейт
+расхождения копии. Подтверждение — как у \fBdestroy\fR (мутация живого
+конфига); \fB\-\-yes\fR для скриптов, \fB\-\-dry\-run\fR — только план.
+Отличать от \fBroutes rollback\fR: тот снимает route\-артефакты
+tun\-режима, этот возвращает конфиг движка.
+.TP
 .B ruexit <on|off>
 RU\-анонимизация: on = global, off = rule (нужен серверный RU\-rule).
 .TP
-.B logs
-последние логи демона (kgate.log + boot\-лог).
+.B logs [kgate|singbox|boot|all]
+логи всех sink'ов стека (волна C; дефолт — все три, хвосты по 40 строк).
+Опции: \fB\-\-lines\fR \fIN\fR (1..500, дефолт 40), \fB\-\-grep\fR
+\fIподстрока\fR (регистрозависимый фильтр — предсказуем для скриптов),
+\fB\-\-follow\fR (следить: poll каждые 2с по byte\-offset; требует ОДИН
+файл — дельта нескольких файлов одним offset не выражается). ANSI/CR/NUL
+вычищаются до печати и фильтра: singbox.log несёт escape\-последовательности
+— grep по сырым байтам молча падал в «binary file matches».
 .TP
 .B reboot
 ребут роутера.
@@ -206,7 +319,10 @@ host\-ключи роутеров (TOFU: пишутся при первом по
 /opt/var/log/{kgate,kgate\-boot,singbox}.log
 .SH EXAMPLES
 .TP
-установка «с нуля»:
+установка «с нуля» одним глаголом (ADR\-0004):
+.B kgate setup
+.TP
+ручной путь (конфиг уже создан):
 .B kgate config create && kgate deploy
 .TP
 проверка туннеля:
@@ -220,3 +336,6 @@ host\-ключи роутеров (TOFU: пишутся при первом по
 .SH SEE ALSO
 Репозиторий: https://github.com/Korrnals/kgate
 (доки: docs/admin/install.md, docs/admin/uninstall.md, docs/admin/operations.md).
+.\" TODO(purge): команда `kgate purge` добавляется следом отдельной ногой
+.\" волны C (вне базы docs-ноги C5) — секция COMMANDS пополняется здесь.
+.\" Секцию вносить по факту кода той ноги; до её мержа верба не существует.

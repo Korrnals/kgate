@@ -47,9 +47,19 @@
 - 🔵 `POST /api/v1/policy/all-vpn` — все активные устройства → VPN
 - 🔵 `POST /api/v1/policy/all-direct` — снять все привязки (всё напрямую)
 
+### DNS и релей — [endpoints-dns-relay.md](endpoints-dns-relay.md)
+
+- 🟢 `GET /api/v1/dns` — chain-view DNS + пины декларации (наблюдение из кэша)
+- 🟢 `GET /api/v1/dns/probe` — явная проба домена через текущую цепь
+- 🔵 `POST /api/v1/dns/hosts` — pin/unpin static A-записи (`dns.hosts`)
+- 🔵 `POST /api/v1/relay/restart` — рестарт слушателя релея без рестарта демона
+
+> Состояние релея (`relay` / `relay_stats` / `relay_guard`) — часть
+> `GET /api/v1/status`, отдельного GET-эндпоинта нет.
+
 ### Эксплуатация — [endpoints-logs-reboot.md](endpoints-logs-reboot.md)
 
-- 🟢 `GET /api/v1/logs` — хвост логов демона (plain text)
+- 🟢 `GET /api/v1/logs` — хвосты логов `kgate`/`singbox`/`boot` + follow-протокол `offset`/`X-Kgate-Log-Size`
 - 🔴 `POST /api/v1/reboot` — перезагрузка роутера
 
 ## 📏 Конвенции
