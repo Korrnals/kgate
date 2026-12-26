@@ -167,6 +167,32 @@ RU\-анонимизация: on = global, off = rule (нужен серверн
 .TP
 .B version
 версия бинарника.
+.TP
+.B purge
+ПОЛНОЕ удаление ВСЕХ следов kgate с роутера — надмножество \fBdestroy\fR
+(алиас: \fBuninstall\fR). Помимо файлов стека и ndm\-объектов снимает
+kernel\-артефакты демона (iptables KILLSWITCH4/6, KGEXITNAT, SBREDIRECT;
+ip rules pref 96/97/7850/7900/8000, таблицы 5401–5404, tun utkg) и
+ревизионные поверхности: канал учётки \fB:2222\fR, учётку kgate
+(passwd/group с md5\-инвариантом «ушла ровно kgate\-строка», home, spool)
+и openssh\-server по критерию (пакет удаляется только если чужих живых
+ssh\-демонов нет; iptables остаётся всегда — общая зависимость Entware).
+.br
+Печатает полный план из единого инвентарного реестра (каждый путь/объект
+с источником\-установщиком file:line), затем typed\-подтверждение в
+терминале (\fBy\fR/\fByes\fR/\fBд\fR/\fBда\fR); без TTY — только
+\fB\-\-yes\fR (для скриптов), \fB\-\-dry\-run\fR — план без контакта
+с роутером. Бэкап \fI/tmp/kgate\-purge\-backup\-<ts>.tar.gz\fR ставится
+ДО любых удалений файлов/учётки (провал бэкапа отменяет удаления
+fail\-loud; живёт в tmpfs — исчезает при ребуте). Пины/DNS снимаются
+ТОЛЬКО из data\-driven множества kgate — NVRAM\-статики владельца
+неприкосновенны. Финальный свип: каждый элемент инвентаря отсутствует,
+do\-not\-touch цел (sha256 владельческих authorized_keys, tcp\-пробы
+\fB:22\fR/\fB:222\fR, атрибуция диффа running\-config) + отчёт
+«удалено / сохранено / НЕ тронуто (владельческое)». НЕ трогаются:
+firmware ssh \fB:22\fR, dropbear \fB:222\fR, владельческие
+authorized_keys и NVRAM, чужие пакеты Entware, клиентские файлы ноутбука.
+Идемпотентно: на чистом роутере — «уже чисто» без подтверждения.
 .SH OPTIONS
 .TP
 .BR \-c ", " \-\-config " " \fIpath\fR
@@ -217,6 +243,9 @@ host\-ключи роутеров (TOFU: пишутся при первом по
 .TP
 снять весь стек:
 .B kgate destroy
+.TP
+полностью удалить ВСЕ следы kgate (учётка, kernel, \fB:2222\fR):
+.B kgate purge
 .SH SEE ALSO
 Репозиторий: https://github.com/Korrnals/kgate
 (доки: docs/admin/install.md, docs/admin/uninstall.md, docs/admin/operations.md).
