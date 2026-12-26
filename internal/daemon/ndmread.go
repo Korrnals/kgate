@@ -22,7 +22,6 @@ package daemon
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"kgate/internal/policy"
 )
@@ -33,80 +32,23 @@ import (
 // отказ — дальше решает вызывающий (fallback/лом), а не читалка.
 var ndmReadRetries = 2
 
-// ndmReadClass — класс качества одного ndm-чтения.
-type ndmReadClass int
+// Классы качества ndm-рендеров живут в internal/policy (quality.go) —
+// общий лист для демона и деплойера (setup читает ndm поверх ssh-PTY,
+// ADR-0004 п.5): единый источник вместо второй копии. Здесь — алиасы,
+// чтобы все call-сайты демона остались без изменений.
+type ndmReadClass = policy.ReadClass
 
 const (
-	// readOK — полный, парсируемый рендер (up/down/missing — легитимные ответы).
-	readOK ndmReadClass = iota
-	// readEmpty — ноль значимых байт при нулевом exit (обрыв рендера).
-	readEmpty
-	// readGarbage — повреждённый рендер: control-байты, или текст без
-	// recognizable структуры show-interface (обрывок «priority: 1200»).
-	readGarbage
-	// readExecErr — ERR-поверхность: exec-отказ/таймаут/breaker-sentinel.
-	// Это НЕ garbage: вызов не выполнялся или был реквизирован.
-	readExecErr
+	readOK      = policy.ReadOK
+	readEmpty   = policy.ReadEmpty
+	readGarbage = policy.ReadGarbage
+	readExecErr = policy.ReadExecErr
 )
 
-func (c ndmReadClass) String() string {
-	switch c {
-	case readOK:
-		return "ok"
-	case readEmpty:
-		return "empty"
-	case readGarbage:
-		return "garbage"
-	case readExecErr:
-		return "err"
-	}
-	return "?"
-}
+func hasControlGarbage(s string) bool { return policy.HasControlGarbage(s) }
 
-// hasControlGarbage — C0/control-байты кроме \t и \n (ANSI уже снят
-// StripANSI). Нулевой байт из полевого инцидента проходит сюда; легитимный
-// ndm-рендер control-символов не содержит вовсе.
-func hasControlGarbage(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b < 0x20 && b != '\t' && b != '\n' {
-			return true
-		}
-		if b == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
-// classifyInterfaceRender — строгий парсер рендера «show interface <name>»:
-// полный ответ обязан нести ЛИБО маркер состояния («state: up|down»), ЛИБО
-// легитимный presence-отказ («unable to find Proxy0» / «unsupported
-// interface type» — зеркало deploy-ного proxy0Missing, полевой KN-1810).
-// Пусто → readEmpty; control-мусор или структура без обоих маркеров →
-// readGarbage. Возвращает состояние "up"|"down"|"missing"|"" + класс.
 func classifyInterfaceRender(out string) (state string, cls ndmReadClass) {
-	cleaned := policy.StripANSI(out)
-	if hasControlGarbage(cleaned) {
-		return "", readGarbage
-	}
-	lower := strings.ToLower(cleaned)
-	if strings.TrimSpace(lower) == "" {
-		return "", readEmpty
-	}
-	if strings.Contains(lower, "unable to find proxy0") ||
-		strings.Contains(lower, "unsupported interface type") {
-		return "missing", readOK
-	}
-	if strings.Contains(lower, "state: up") {
-		return "up", readOK
-	}
-	if strings.Contains(lower, "state: down") {
-		return "down", readOK
-	}
-	// Текст есть, структуры нет: обрывок чужого рендера, «err(…)» верба,
-	// таймаутный огрызок — чем угодно. Это garbage, не состояние.
-	return "", readGarbage
+	return policy.ClassifyInterfaceRender(out)
 }
 
 // ifaceRead — результат строгого чтения интерфейса: последний рендер,

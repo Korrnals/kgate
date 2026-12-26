@@ -101,8 +101,10 @@ var changelogCitePin = map[string]map[int]string{
 		170: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x]
 	},
 	"ndmread.go": {
-		88:  "func classifyInterfaceRender",      // строгий класс ok/empty/garbage [pty-robust-v119x]
-		143: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
+		85: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
+	},
+	"quality.go": {
+		69: "func ClassifyInterfaceRender", // строгий класс ok/empty/garbage; переехал из daemon в общий лист policy [pty-robust-v119x; перенос волной C C1]
 	},
 	"pty.go": {
 		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
