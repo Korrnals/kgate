@@ -17,6 +17,7 @@
 package deploy
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -33,10 +34,10 @@ import (
 	"kgate/internal/model"
 )
 
-// kgateKeyMarker — маркер-комментарий строки kgate в authorized_keys (Д2:
+// KgateKeyMarker — маркер-комментарий строки kgate в authorized_keys (Д2:
 // монопольный маркер; удаление маркированной строки = самодостаточный откат,
 // отдельный бэкап-файл отвергнут альтернативами ADR).
-const kgateKeyMarker = "kgate-managed"
+const KgateKeyMarker = "kgate-managed"
 
 // kgateKeyOptions — опции строки ключа (Д2). ВАЖНО: no-pty ЗАПРЕЩЁН —
 // ndmc-чтения ходят через PTY (ptyRun); строка с no-pty ломает чтения
@@ -59,9 +60,9 @@ func pubMaterial(signer ssh.Signer) string {
 // фоллбек-форма — только маркер.
 func markedAuthorizedLine(signer ssh.Signer, withOptions bool) string {
 	if withOptions {
-		return kgateKeyOptions + " " + pubMaterial(signer) + " " + kgateKeyMarker
+		return kgateKeyOptions + " " + pubMaterial(signer) + " " + KgateKeyMarker
 	}
-	return pubMaterial(signer) + " " + kgateKeyMarker
+	return pubMaterial(signer) + " " + KgateKeyMarker
 }
 
 // ensureKeyPair makes sure a private key exists at path (generating a fresh
@@ -74,42 +75,63 @@ func ensureKeyPair(path string) (ssh.Signer, error) {
 		}
 		return ssh.ParsePrivateKey(key)
 	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	signer, priv, err := generateKeyPair()
 	if err != nil {
 		return nil, err
 	}
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		return nil, err
-	}
-	// OpenSSH-format private key (openssh-key-v1), like ssh-keygen produces.
-	// NOTE: MarshalPrivateKey takes the RAW crypto.PrivateKey — passing the
-	// ssh.Signer here type-switches into "unsupported key type
-	// *ssh.wrappedSigner" and killed every fresh selfkey bootstrap.
-	pemBlock, err := ssh.MarshalPrivateKey(priv, "kgate")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := pem.Encode(f, pemBlock); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	pubLine := pubMaterial(signer)
-	if err := os.WriteFile(path+".pub", []byte(pubLine+"\n"), 0o644); err != nil {
+	if err := persistKeyPair(path, priv); err != nil {
 		return nil, err
 	}
 	fmt.Printf("  [OK] сгенерирована ssh-пара: %s (+ .pub)\n", path)
 	return signer, nil
+}
+
+// generateKeyPair — свежая ed25519-пара ТОЛЬКО в памяти (без записи на диск).
+// Ротация ключа учётки (C2) использует её до успешного verify: локальная
+// запись непроверенного ключа могла бы оставить машину с ключом, которого
+// канал не принимает.
+func generateKeyPair() (ssh.Signer, crypto.PrivateKey, error) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	return signer, priv, nil
+}
+
+// persistKeyPair — запись пары на диск: приватный ключ OpenSSH-форматом
+// (openssh-key-v1, как ssh-keygen) 0600 + .pub 0644.
+// NOTE: MarshalPrivateKey takes the RAW crypto.PrivateKey — passing the
+// ssh.Signer here type-switches into "unsupported key type
+// *ssh.wrappedSigner" and killed every fresh selfkey bootstrap.
+func persistKeyPair(path string, priv crypto.PrivateKey) error {
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "kgate")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := pem.Encode(f, pemBlock); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return err
+	}
+	pubLine := pubMaterial(signer)
+	return os.WriteFile(path+".pub", []byte(pubLine+"\n"), 0o644)
 }
 
 // verifyKeyAuth — свежее соединение ТОЛЬКО с ключом (анти-lockout ADR-0004

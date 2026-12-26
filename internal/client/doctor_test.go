@@ -15,6 +15,7 @@ import (
 
 	"fmt"
 	"kgate/internal/build"
+	"kgate/internal/deploy"
 	"kgate/internal/model"
 	"net/http"
 	"net/http/httptest"
@@ -64,8 +65,20 @@ func routerPlatformDeps() (procRead func(string) (string, error), binVersion fun
 	return procRead, binVersion, linkTarget
 }
 
+// kgateRevisionFiles — здоровый У9-мир: учётка born-locked только в
+// /opt/etc/passwd, ключ канала на месте (ревизия ADR-0004 применена).
+func kgateRevisionFiles() map[string]string {
+	return map[string]string{
+		"/opt/etc/passwd": "root:x:0:0:root:/root:/bin/sh\nsshd:x:100:100:sshd:/opt/etc/ssh:/bin/false\n" +
+			deploy.KgateUserName + ":!:1000:1000:kgate sftp channel:/opt/home/kgate:/bin/false\n",
+		"/etc/passwd":                          "root:x:0:0:root:/root:/bin/sh\nadmin:x:0:0:admin:/mnt/...:/bin/sh\n",
+		"/opt/etc/kgate/kgate_authorized_keys": "no-port-forwarding,no-agent-forwarding ssh-ed25519 AAAACLIENTKEYPLACEHOLDER " + deploy.KgateKeyMarker + "\n",
+	}
+}
+
 func okDeps() doctorDeps {
 	procRead, binVersion, linkTarget := routerPlatformDeps()
+	revFiles := kgateRevisionFiles()
 	return doctorDeps{
 		daemonStatus: func() (string, error) { return build.Version, nil },
 		ndmcShow: func(cmd string) (string, error) {
@@ -81,6 +94,12 @@ func okDeps() doctorDeps {
 		procRead:    procRead,
 		binVersion:  binVersion,
 		linkTarget:  linkTarget,
+		fileRead: func(path string) (string, error) {
+			if c, ok := revFiles[path]; ok {
+				return c, nil
+			}
+			return "", notExistErr(path)
+		},
 	}
 }
 
@@ -357,7 +376,7 @@ func TestDoctor_TC0_IPEntwareBusybox_OK(t *testing.T) {
 func TestDoctor_OutputParses(t *testing.T) {
 	out, code := doctorRun(t, okDeps())
 	rowRE := regexp.MustCompile(`^(OK|WARN|FAIL)\s+(\S[^\s]*(?: [^\s]+)*?)\s{2,}`)
-	failN, names, inTC0, inDNS := 0, map[string]bool{}, false, false
+	failN, names, inTC0, inDNS, inRev := 0, map[string]bool{}, false, false, false
 	for _, line := range strings.Split(out, "\n") {
 		if line == "--- TC-0 / платформа ---" {
 			inTC0 = true
@@ -365,6 +384,10 @@ func TestDoctor_OutputParses(t *testing.T) {
 		}
 		if line == "--- DNS / резолверы ---" {
 			inDNS = true
+			continue
+		}
+		if line == "--- SSH-канал учётки (ревизия ADR-0004) ---" {
+			inRev = true
 			continue
 		}
 		m := rowRE.FindStringSubmatch(line)
@@ -379,14 +402,105 @@ func TestDoctor_OutputParses(t *testing.T) {
 			failN++
 		}
 	}
-	// зелёный прогон: 6 базовых + 1 dns (легаси unmanaged) + 4 TC-0 = 11 строк
-	if len(names) != 11 {
-		t.Fatalf("parsed %d check rows, want 11:\n%s", len(names), out)
+	// зелёный прогон: 6 базовых + 1 dns (легаси unmanaged) + 4 TC-0 +
+	// 3 У9 (учётка/passwd-мир/ключ — ревизия ADR-0004 применена) = 14 строк
+	if len(names) != 14 {
+		t.Fatalf("parsed %d check rows, want 14:\n%s", len(names), out)
 	}
-	if !names["dns: upstreams"] || !names["ip6tables"] || !names["ядро v6"] || !names["ip6t_REDIRECT"] || !names["ip (Entware)"] {
-		t.Fatalf("dns/TC-0 rows not parsed as names:\n%s", out)
+	if !names["dns: upstreams"] || !names["ip6tables"] || !names["ядро v6"] || !names["ip6t_REDIRECT"] || !names["ip (Entware)"] ||
+		!names["учётка kgate (У9)"] || !names["passwd-мир (У9)"] || !names["ключ канала (У9)"] {
+		t.Fatalf("dns/TC-0/ревизия rows not parsed as names:\n%s", out)
 	}
-	if inTC0 != true || inDNS != true || failN != 0 || code != 0 {
-		t.Fatalf("green run: failN=%d code=%d (want 0/0), headers tc0/dns seen=%v/%v:\n%s", failN, code, inTC0, inDNS, out)
+	if inTC0 != true || inDNS != true || inRev != true || failN != 0 || code != 0 {
+		t.Fatalf("green run: failN=%d code=%d (want 0/0), headers tc0/dns/rev seen=%v/%v/%v:\n%s", failN, code, inTC0, inDNS, inRev, out)
+	}
+}
+
+// ---- У9 ревизии ADR-0004: тройка «учётка есть, пароль заперт, ключ на месте» ----
+
+// TestDoctor_KgateTriple — здоровый мир зелёный; каждый дрейф (снятый замок,
+// отсутствующая учётка/ключ, второй passwd-мир) = FAIL с подсказкой recovery;
+// вне роутера — WARN, exit-код не валится.
+func TestDoctor_KgateTriple(t *testing.T) {
+	files := func() map[string]string { return kgateRevisionFiles() }
+
+	// здоровый мир: 3 зелёные строки У9
+	deps := okDeps()
+	out, code := doctorRun(t, deps)
+	if code != 0 || !strings.Contains(out, "учётка есть, поле пароля «!» (born-locked)") ||
+		!strings.Contains(out, "kgate только в /opt/etc/passwd (один мир Entware)") ||
+		!strings.Contains(out, deploy.KgateKeyMarker+"»)") {
+		t.Fatalf("healthy У9 world must be green (exit=%d):\n%s", code, out)
+	}
+
+	driftCase := func(name string, mutate func(map[string]string) map[string]string, wantFails int, wantTexts ...string) {
+		t.Helper()
+		f := files()
+		mutated := mutate(f)
+		deps := okDeps()
+		deps.fileRead = func(path string) (string, error) {
+			if c, ok := mutated[path]; ok {
+				return c, nil
+			}
+			return "", notExistErr(path)
+		}
+		out, code := doctorRun(t, deps)
+		if code != 1 {
+			t.Fatalf("%s: exit = %d, want 1:\n%s", name, code, out)
+		}
+		for _, want := range wantTexts {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%s: текст %q не найден:\n%s", name, want, out)
+			}
+		}
+		if c := strings.Count(out, "FAIL"); c != wantFails {
+			t.Fatalf("%s: FAIL-строк %d (ожидалось %d):\n%s", name, c, wantFails, out)
+		}
+	}
+
+	// замок снят: поле пароля задано
+	driftCase("unlocked", func(f map[string]string) map[string]string {
+		f["/opt/etc/passwd"] = strings.Replace(f["/opt/etc/passwd"],
+			deploy.KgateUserName+":!:", deploy.KgateUserName+":$1$hash:", 1)
+		return f
+	}, 1, "НЕ заперто", "kgate setup")
+
+	// учётки нет
+	driftCase("no-account", func(f map[string]string) map[string]string {
+		lines := strings.Split(f["/opt/etc/passwd"], "\n")
+		var kept []string
+		for _, l := range lines {
+			if !strings.HasPrefix(l, deploy.KgateUserName+":") {
+				kept = append(kept, l)
+			}
+		}
+		f["/opt/etc/passwd"] = strings.Join(kept, "\n")
+		return f
+	}, 1, "строки kgate нет", "kgate setup")
+
+	// ключ канала отсутствует
+	driftCase("no-keys", func(f map[string]string) map[string]string {
+		delete(f, "/opt/etc/kgate/kgate_authorized_keys")
+		return f
+	}, 1, "отсутствует", "kgate setup")
+
+	// ключ канала без маркера (не канон)
+	driftCase("keys-no-marker", func(f map[string]string) map[string]string {
+		f["/opt/etc/kgate/kgate_authorized_keys"] = "ssh-ed25519 AAAAFOREIGNPLACEHOLDER someone@else\n"
+		return f
+	}, 1, "без маркера", "kgate setup")
+
+	// второй passwd-мир (kgate и в firmware /etc/passwd)
+	driftCase("two-worlds", func(f map[string]string) map[string]string {
+		f["/etc/passwd"] = f["/etc/passwd"] + deploy.KgateUserName + ":!:0:0:kgate sftp channel:/opt/home/kgate:/bin/false\n"
+		return f
+	}, 1, "ВТОРОЙ passwd-мир", "один мир")
+
+	// вне роутера (оба факта отсутствуют): WARN, exit 0
+	deps = okDeps()
+	deps.fileRead = func(path string) (string, error) { return "", notExistErr(path) }
+	out, code = doctorRun(t, deps)
+	if code != 0 || !strings.Contains(out, "WARN учётка kgate (У9)") || !strings.Contains(out, "kgate setup") {
+		t.Fatalf("не-роутер обязан быть WARN с подсказкой setup (exit=%d):\n%s", code, out)
 	}
 }
