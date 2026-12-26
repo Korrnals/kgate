@@ -568,6 +568,27 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 		return
 	}
 
+	// 2'') rebirth guard gate (wave B leg B1, relayguard.go). Field storms
+	// 24.12/25.12×2 (cards fdadf91b/2e379f77/ecbc548d): the ndm-side SNX
+	// transport client re-dials a dead endpoint through this relay 1-7 conn/s
+	// (restart-immune, no backoff) — fd storm 14.3k vs quiet base ~82, swap
+	// thrash, per-connection ERROR lines in singbox.log. The guard bounds the
+	// retry damage per destination (exponential backoff + window dial budget)
+	// at zero cost for healthy endpoints (success resets). A gated attempt
+	// keeps today's client surface (bogus bind + immediate close — same as
+	// the current dead-endpoint flow) while cutting the upstream dial, the
+	// engine-side dial and every per-attempt log line; its volume lands in
+	// the quiet aggregator, not in per-connection lines. UDP stays ungated
+	// (cmd=5 keepalive is benign, card fdadf91b).
+	dstKey := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if !d.rebirthAllow(dstKey) {
+		d.relayQuiet(quietCatRebirthGated, dstKey, "backoff/окно — попытка не выпускалась")
+		// keep today's client surface byte-identical: bogus bind, then close
+		// (the ndm SNX client already treats this as failure and retries)
+		_ = socksReply(conn, 0, 1, net.IPv4zero, 0)
+		return
+	}
+
 	// 3) success to the client (bogus bind) — the traffic stream is transparent after this
 	if err := socksReply(conn, 0, 1, net.IPv4zero, 0); err != nil {
 		return
@@ -580,7 +601,12 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	// как accept-нога выше (архком 23.12 п.1).
 	up, err := relayDial(context.Background(), upstream, d.relayKeepAlive())
 	if err != nil {
-		logl("upstream dial err: " + err.Error())
+		// engine-down class: keyed by upstream (one shared cause), quiet —
+		// the first event of each window logs, the rest is counted; the
+		// destination still arms its backoff so the retry loop stays bounded
+		// until the engine heals.
+		d.relayQuiet(quietCatUpstreamDial, upstream, err.Error())
+		d.rebirthOutcome(dstKey, false, "upstream dial: "+err.Error())
 		return
 	}
 	defer up.Close()
@@ -591,6 +617,14 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	}
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(up, resp); err != nil || resp[1] != 0 {
+		detail := "greeting reply"
+		if err != nil {
+			detail += ": " + err.Error()
+		} else {
+			detail += fmt.Sprintf(": method %d", resp[1])
+		}
+		d.relayQuiet(quietCatUpstreamReject, dstKey, detail)
+		d.rebirthOutcome(dstKey, false, detail)
 		return
 	}
 	// CONNECT request with the same target address (ATYP passthrough)
@@ -609,11 +643,19 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	if _, err := up.Write(append([]byte{5, 1, 0}, append(tgt, pb...)...)); err != nil {
 		return
 	}
-	// sing-box CONNECT reply: VER REP RSV ATYP ADDR PORT
+	// sing-box CONNECT reply: VER REP RSV ATYP ADDR PORT. rep != 0 is THE
+	// dead-endpoint signal of the field storms (engine dial i/o timeout):
+	// it arms the per-destination backoff and goes to the quiet aggregator
+	// instead of the previous silence (the per-connection ERROR line stayed
+	// in singbox.log; with the gate it now appears only for allowed dials —
+	// ≤ rebirthWindowDialBudget per dst per window).
 	if _, _, _, err := socksServerReply(up); err != nil {
+		d.relayQuiet(quietCatUpstreamReject, dstKey, err.Error())
+		d.rebirthOutcome(dstKey, false, err.Error())
 		return
 	}
 	up.SetDeadline(time.Time{})
+	d.rebirthOutcome(dstKey, true, "") // success resets the destination
 
 	// 5) pipe — учёт сессий + grace после FIN/EOF с одной стороны
 	// (архком 23.12 п.1). Причина закрытия — ошибка ПЕРВОго завершившегося
@@ -732,7 +774,9 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 	// control-dial с keepalive — тот же шов, что у CONNECT (лег-consistency)
 	up, err := relayDial(context.Background(), upstream, d.relayKeepAlive())
 	if err != nil {
-		logl("udp: upstream dial err: " + err.Error())
+		// per-attempt retry noise (wave B leg B1): windowed aggregate instead
+		// of one line per association attempt
+		d.relayQuiet(quietCatUDPReject, upstream, "dial: "+err.Error())
 		_ = socksReply(conn, 5, 1, net.IPv4zero, 0)
 		return
 	}
@@ -753,7 +797,7 @@ func (d *Daemon) relayUDPAssociate(conn net.Conn, logl, life func(string), upstr
 	}
 	bnd, bndPort, _, err := socksServerReply(up)
 	if err != nil {
-		logl("udp: upstream associate rejected: " + err.Error())
+		d.relayQuiet(quietCatUDPReject, upstream, "associate: "+err.Error())
 		_ = socksReply(conn, 5, 1, net.IPv4zero, 0)
 		return
 	}

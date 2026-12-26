@@ -181,6 +181,15 @@ type Daemon struct {
 	relayDead       chan struct{}
 	relayFails      int
 	relayNextRebind time.Time
+	// rebirth/quiet — wave B leg B1 (relayguard.go): per-destination backoff
+	// + window budget bounding the ndm-side SNX rebirth retry loop at the
+	// relay gate, and the windowed aggregator for per-attempt noise (upstream
+	// dial errors / rejects / gated attempts). Lazy nil-safe init via
+	// rebirthGuardFor/quietAggFor: tests construct Daemon{} directly.
+	rebirthMu sync.Mutex
+	rebirth   *rebirthGuard
+	quietMu   sync.Mutex
+	quiet     *quietAgg
 	// logRotateKeep — тестовый шов размера хвоста ротации (0 = прод 10MB).
 	logRotateKeep int64
 	// memPress/memHeapMB — anti-thrash guard (v1.19.0 leg-4, memguard.go):
