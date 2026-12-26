@@ -231,6 +231,24 @@ func TestSetupPointerSingleText(t *testing.T) {
 // Спутник ноги C2: `kgate setup --rotate` существует, help описывает ротацию
 // (recovery-класс: новый ключ, verify-окно, never-clobber, админ-пароль один
 // раз) — флаг без описанной семантики = недокументированный деструктив.
+func TestPurgeFlagWired(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"purge"})
+	if err != nil || cmd == nil || cmd.RunE == nil {
+		t.Fatalf("kgate purge отсутствует или не исполним: %v", err)
+	}
+	for _, flag := range []string{"yes", "dry-run"} {
+		if cmd.Flags().Lookup(flag) == nil {
+			t.Fatalf("нет флага --%s (C7: скриптовый режим / план без контакта)", flag)
+		}
+	}
+	for _, want := range []string{"data-driven", "md5-инвариантом", "Бэкап-тар", "do-not-touch", "Идемпотентно"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help purge без %q", want)
+		}
+	}
+}
+
 func TestSetupRotateFlagWired(t *testing.T) {
 	root := newRootCmd()
 	cmd, _, err := root.Find([]string{"setup"})

@@ -1066,6 +1066,63 @@ kgate_authorized_keys одной маркерной строкой (старый
 	destroy.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений")
 	root.AddCommand(destroy)
 
+	purge := &cobra.Command{
+		Use:     "purge",
+		Aliases: []string{"uninstall"},
+		Short:   "ПОЛНОЕ удаление kgate с роутера (destroy-класс: стек, ndm, kernel, :2222, учётка, файлы; подтверждение обязательно)",
+		Long: `ПОЛНОЕ удаление ВСЕХ следов kgate с роутера: стек (S99kgate, бинари,
+конфиги, логи), ndm-объекты (Proxy0, политики, пины, dns-записи — ТОЛЬКО
+data-driven множества kgate: NVRAM-статики владельца не трогаются),
+kernel-артефакты (KILLSWITCH/KGEXITNAT/SBREDIRECT, ip rules, таблицы),
+канал учётки :2222 (ревизия), учётка kgate (passwd/group/home/spool с
+md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар в /tmp ДО ЛЮБЫХ
+удалений; финальный свип (инвентарь отсутствует, do-not-touch цел) и
+отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
+удаляется ТОЛЬКО если живых чужих ssh-демонов нет (установщики — kgate);
+iptables остаётся всегда. Идемпотентно: чистый роутер = «уже чисто».`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
+			if dryRun {
+				fmt.Println("DRY-RUN — изменений не будет (план не сверялся с живым состоянием роутера).")
+				return nil
+			}
+			r := deploy.New(c, false)
+			r.Preflight()
+			// идемпотентность: чистый роутер = «уже чисто» без подтверждения
+			probe, perr := r.PurgeProbeLive()
+			if perr != nil {
+				return fmt.Errorf("purge: проба состояния роутера не выполнилась: %w", perr)
+			}
+			if !probe.HasWork() {
+				fmt.Println("\nроутер уже чист: ни одного объекта инвентаря не найдено (идемпотентный повтор — мутаций не было)")
+				return nil
+			}
+			fmt.Printf("\nживая проба: файлов/каталогов=%d, kernel-остатков=%d, учётка opt=%d/group=%d, :2222 слушает=%v\n",
+				probe.PresentCount(), probe.Kernel, probe.AcctOpt, probe.AcctGroup, probe.ChanList)
+			// typed-подтверждение (прецедент destroy/rollback): без TTY — только --yes
+			ok, cerr := deploy.PurgeConfirm(stdinIsTTY(), os.Stdin)
+			if cerr != nil {
+				return cerr
+			}
+			if !ok {
+				return nil // «отменено» уже напечатано гейтом
+			}
+			if err := r.Purge(); err != nil {
+				fmt.Printf("purge ПРЕРВАН: %v\n", err)
+				os.Exit(1)
+			}
+			if r.Failures() > 0 {
+				fmt.Printf("purge завершён С ОШИБКАМИ (%d шагов) — см. лог выше и отчёт\n", r.Failures())
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	purge.Flags().BoolVar(&assumeYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
+	purge.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений (роутер не контактируется)")
+	root.AddCommand(purge)
+
 	manCmd := &cobra.Command{
 		Use:   "man",
 		Short: "man-страница kgate(1) (roff; в терминале рендерится через man)",
