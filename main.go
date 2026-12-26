@@ -581,6 +581,7 @@ func newRootCmd() *cobra.Command {
   destroy  — снять стек с роутера (с подтверждением; --yes для скриптов)
   config   — create/view/path/edit: yaml-конфиг по дефолтному пути
   update   — самобновление бинарника из GitHub Releases
+  rollback — откат живого конфига движка на config.json.bak
   man      — man-страница kgate(1)
   policy   — политики трафика устройств/сегментов: VPN / NO-VPN / напрямую (policy-v2)
 	status/verify/toggle/ru/ruexit/logs/reboot — mTLS-клиент с ноутбука`,
@@ -1253,6 +1254,107 @@ Read-only диагностика: показывает, что реально в
 			return nil
 		},
 	})
+
+	// kgate rollback (нога C4a волны C, вишлист №5 68a885ef): одно-командный
+	// откат живого конфига движка на config.json.bak (PushConfig пишет его при
+	// каждом свопе) вместо ssh-восстановления руками. Слой —
+	// deploy.RollbackConfig: pre-probe → deploy-маркер → intent=up → restore →
+	// верифицированный рестарт → verify (proxy0 up + egress жив, один
+	// автотоггл-ретрай). Подтверждение — как у destroy (мутация живого конфига).
+	rollbackYes := false
+	rollbackCmd := &cobra.Command{
+		Use:   "rollback",
+		Short: "откат живого конфига движка на config.json.bak (restore → рестарт → verify)",
+		Long: `Одно-командный откат конфига движка на предыдущее поколение.
+
+Бэкап config.json.bak PushConfig пишет при каждом успешном свопе — прежнее
+поколение всегда на диске. Полный круг одной команды:
+
+  проверка backup (отказ ДО мутаций, если бэкапа нет) → deploy-маркер
+  (супервизор/автообновление молчат ≤4.5 мин) → intent=up → атомарный возврат
+  config.json.bak → верифицированный рестарт S99kgate → verify (proxy0 up +
+  egress жив, один автотоггл-ретрай, иначе громкий FAIL) → снятие маркера.
+
+  kgate rollback            — подтверждение в терминале, потом полный круг
+  kgate rollback --yes      — без подтверждения (скрипты)
+  kgate rollback --dry-run  — только план, ничего не исполняется
+
+После успешного отката локальная apply-копия подписки (если есть)
+синхронизируется с восстановленным конфигом — следующий deploy не упрётся
+в гейт расхождения копии. Откат держится: демон-автообновление сверяет фид
+с state.FeedHash (no-change), а не с живым конфигом.`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			r := deploy.New(c, dryRun)
+			if !dryRun && !rollbackYes {
+				if !stdinIsTTY() {
+					return fmt.Errorf("stdin — не терминал: подтверждение невозможно; для скриптов добавь --yes")
+				}
+				fmt.Print("\nОткатить живой конфиг движка на config.json.bak (рестарт стека)? Введи y для продолжения: ")
+				answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				answer = strings.ToLower(strings.TrimSpace(answer))
+				if answer != "y" && answer != "yes" && answer != "д" && answer != "да" {
+					fmt.Println("отменено — ничего не изменено")
+					return nil
+				}
+			}
+			daemonUp := func() bool { return client.PingDaemon(c) }
+			waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+			probe := func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      egress: %v\n", err)
+					return false
+				}
+				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+				return true
+			}
+			if err := r.RollbackConfig(daemonUp, waitUp, probe); err != nil {
+				var rf *deploy.RollbackGateFailure
+				if errors.As(err, &rf) {
+					fmt.Println("=== ROLLBACK: ТУННЕЛЬ НЕ ПОДТВЕРЖДЁН ===")
+					fmt.Println(err.Error())
+				} else {
+					fmt.Println("rollback отклонён:", err)
+				}
+				os.Exit(1)
+			}
+			if !dryRun {
+				// apply-копия подписки (если есть) синхронизируется с живым
+				// (= восстановленным) конфигом — дисциплина ConfigKept
+				// (тикет f1e759e8): устаревшая копия гарантированно роняла бы
+				// следующий deploy на гейте «расхождение версий».
+				subCfgPath := filepath.Join(homeDir, "subscribe-config.json")
+				if _, serr := os.Stat(subCfgPath); serr == nil {
+					live, ferr := r.FetchLiveSingBoxConfig()
+					switch {
+					case ferr != nil:
+						fmt.Println("WARN: локальную apply-копию подписки синхронизировать не удалось:", ferr)
+						fmt.Println("      следующий deploy может упереться в гейт расхождения копии — ремеди: kgate subscribe update, затем повтори deploy")
+					case live == nil:
+						// восстановленный конфиг — прежнее поколение, а файл
+						// apply-копии был: живой конфиг исчез — не молчать.
+						fmt.Println("WARN: живой конфиг роутера не читается после отката (absent) — apply-копия НЕ синхронизирована; проверь /opt/etc/sing-box/config.json")
+					default:
+						if werr := writeFileAtomic(subCfgPath, live, 0o600); werr != nil {
+							fmt.Println("WARN: локальную apply-копию подписки сохранить не удалось:", werr)
+						} else {
+							fmt.Println("локальная apply-копия подписки синхронизирована с восстановленным конфигом")
+						}
+					}
+				}
+				fmt.Println("=== финальная верификация ===")
+				time.Sleep(3 * time.Second)
+				client.Status(c)
+				client.Verify(c)
+			}
+			return nil
+		},
+	}
+	rollbackCmd.Flags().BoolVar(&rollbackYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
+	rollbackCmd.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений")
+	root.AddCommand(rollbackCmd)
 
 	certsCmd := &cobra.Command{
 		Use:   "certs",

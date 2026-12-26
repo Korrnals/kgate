@@ -858,6 +858,24 @@ func latestRelease() (*Release, error) {
 	return nil, lastErr
 }
 
+// twoSidedUpdateNote — UX двухстороннего обновления (нога C4a волны C):
+// ноутбук и роутер несут НЕЗАВИСИМЫЕ копии бинаря; `kgate update` обновляет
+// только ту сторону, где исполнен. Другой стороне — громкая инструкция её
+// легальным путём: роутер-лег обновляется пушем стека обновлённым бинарем
+// (deploy --only files; финальный автогейт деплоя подтверждает туннель),
+// ноутбучная — тем же kgate update на ноутбуке.
+func twoSidedUpdateNote(routerLeg bool) []string {
+	if routerLeg {
+		return []string{
+			"вторая сторона обновления — ноутбук: его копия бинаря осталась прежней; обнови её тем же kgate update на ноутбуке",
+		}
+	}
+	return []string{
+		"вторая сторона обновления — роутер: его копия бинаря осталась прежней. Обнови лег с этого (обновлённого) бинаря:",
+		"  kgate deploy --only files   (пуш стека по ssh; финальный автогейт подтвердит туннель)",
+	}
+}
+
 // Run executes the self-update and returns the process exit code.
 func Run(appVersion string) int {
 	exe, err := os.Executable()
@@ -906,7 +924,9 @@ func Run(appVersion string) int {
 	// on the router: restart the service detached — S99 stop does killall kgate,
 	// which would otherwise kill THIS process mid-flight. Proxy0 опускается при
 	// stop и поднимется автоматически (boot_autoup) через ~25-40с.
-	if _, err := os.Stat("/opt/etc/init.d/S99kgate"); err == nil {
+	_, statErr := os.Stat("/opt/etc/init.d/S99kgate")
+	isRouter := statErr == nil
+	if isRouter {
 		// ENGINE-ГАРД (k8-план v1.19.4 P1-2, инцидент 25.12): полевой движок
 		// против объявленного пина engine.pin — restore-подсказка живёт в
 		// выводе update по плану. Чек ДО рестарта сервиса: WARN виден
@@ -956,6 +976,12 @@ exit 1`)
 		}
 	} else {
 		fmt.Println("новая версия установлена; перезапусти сервис/процесс вручную (на этом хосте S99kgate нет).")
+	}
+	// двухсторонний UX (нога C4a): вторая сторона обновления получает
+	// громкую инструкцию — роутер-лег (deploy --only files) или ноутбук
+	// (kgate update там).
+	for _, line := range twoSidedUpdateNote(isRouter) {
+		fmt.Println(line)
 	}
 	return 0
 }
