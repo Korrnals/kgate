@@ -214,8 +214,13 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			continue
 		}
 		defer sess.Close()
-		var buf bytes.Buffer
-		sess.Stdout, sess.Stderr = &buf, &buf
+		// РАЗДЕЛЬНЫЕ буферы stdout/stderr: общий bytes.Buffer для обоих
+		// потоков = data race (две горутины копирования x/crypto/ssh пишут
+		// несинхронизированный буфер — вывод мог теряться, вердикты скриптов
+		// приходили пустыми). Конкатенация после sess.Run: парсеры вердиктов
+		// маркерные, порядок потоков для них не важен.
+		var buf, errBuf bytes.Buffer
+		sess.Stdout, sess.Stderr = &buf, &errBuf
 		if pty {
 			// PTY обязателен для ndmc-чтений: без tty ndmc рендерит усечённый
 			// вывод (клип хвоста running-config и второго show — парсеры слепы,
@@ -232,7 +237,7 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			go func() { done <- sess.Run(script) }()
 			select {
 			case runErr = <-done:
-				return buf.String(), runErr
+				return buf.String() + errBuf.String(), runErr
 			case <-time.After(ndmcPtyCallTimeout):
 				sess.Close()
 				select {
@@ -243,7 +248,7 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			}
 		}
 		runErr = sess.Run(script)
-		return buf.String(), runErr
+		return buf.String() + errBuf.String(), runErr
 	}
 	if runErr != nil {
 		return "", fmt.Errorf("ssh session failed twice: %w", runErr)

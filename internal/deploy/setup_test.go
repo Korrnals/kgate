@@ -39,7 +39,11 @@ type sshSim struct {
 	showHotspot      string
 	showIface        string
 	authorizedFile   string // если задан: authorized-стейт читается из этого файла
-	ln               net.Listener
+	// execHook — сеам ревизии C1b: скрипты setup_revision (учётка/канал/
+	// ключ/У9) исполняются хуком теста; (out, code, handled) — handled=false
+	// проваливается в базовую simExec-семантику.
+	execHook func(cmd string) (out string, code int, handled bool)
+	ln       net.Listener
 }
 
 func newSSHSim(t *testing.T, password string, optionsSupported bool) *sshSim {
@@ -160,13 +164,15 @@ func (s *sshSim) handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request) {
 			s.mu.Lock()
 			out, code := s.simExec(cmd)
 			s.mu.Unlock()
+			// reply ДО вывода (семантика настоящего sshd): клиент начинает
+			// читать stdout по получении reply — запись до reply гонками
+			// теряла вывод длинных скриптов (флейки C1b-ноги, iter-прут).
+			req.Reply(true, nil)
 			if _, err := ch.Write([]byte(out)); err != nil {
-				req.Reply(false, nil)
 				return
 			}
 			sb := ssh.Marshal(struct{ Code uint32 }{Code: uint32(code)})
 			ch.SendRequest("exit-status", false, sb)
-			req.Reply(true, nil)
 			return
 		case "subsystem":
 			if len(req.Payload) > 4 && string(req.Payload[4:]) == "sftp" {
@@ -203,6 +209,11 @@ func parseExecPayload(p []byte) string {
 // simExec — семантика удалённых команд, которые setup шлёт в тестах:
 // install-скрипт (grep/echo — Д2), ps (страж), show-вербы (конфиг из ndm).
 func (s *sshSim) simExec(cmd string) (string, int) {
+	if s.execHook != nil {
+		if out, code, handled := s.execHook(cmd); handled {
+			return out, code
+		}
+	}
 	switch {
 	case strings.Contains(cmd, "authorized_keys") && strings.Contains(cmd, "key-installed"):
 		return s.simInstallScript(cmd)

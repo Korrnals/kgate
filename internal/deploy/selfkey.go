@@ -33,10 +33,10 @@ import (
 	"kgate/internal/model"
 )
 
-// kgateKeyMarker — маркер-комментарий строки kgate в authorized_keys (Д2:
+// KgateKeyMarker — маркер-комментарий строки kgate в authorized_keys (Д2:
 // монопольный маркер; удаление маркированной строки = самодостаточный откат,
 // отдельный бэкап-файл отвергнут альтернативами ADR).
-const kgateKeyMarker = "kgate-managed"
+const KgateKeyMarker = "kgate-managed"
 
 // kgateKeyOptions — опции строки ключа (Д2). ВАЖНО: no-pty ЗАПРЕЩЁН —
 // ndmc-чтения ходят через PTY (ptyRun); строка с no-pty ломает чтения
@@ -59,9 +59,9 @@ func pubMaterial(signer ssh.Signer) string {
 // фоллбек-форма — только маркер.
 func markedAuthorizedLine(signer ssh.Signer, withOptions bool) string {
 	if withOptions {
-		return kgateKeyOptions + " " + pubMaterial(signer) + " " + kgateKeyMarker
+		return kgateKeyOptions + " " + pubMaterial(signer) + " " + KgateKeyMarker
 	}
-	return pubMaterial(signer) + " " + kgateKeyMarker
+	return pubMaterial(signer) + " " + KgateKeyMarker
 }
 
 // ensureKeyPair makes sure a private key exists at path (generating a fresh

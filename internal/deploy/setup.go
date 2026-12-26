@@ -20,9 +20,12 @@
 // пароль-аут dropbear в v1 не отключается; идемпотентность — verify-семантика
 // и per-step SKIP («продолжить с места отказа»), не файл-маркеры.
 //
-// НЕ в срезе (фаза 2 / v1.x): --rotate, спутник-указатели на status/deploy,
-// системная учётка (вычеркнута словом владельца 26.12), команда отката,
-// per-host идентичности.
+// НЕ в срезе (C2 / v1.x): --rotate (атомарная замена kgate_authorized_keys),
+// API-deploy ре-хост, команда отката, per-host идентичности.
+//
+// РЕВИЗИЯ (C1b, архком-ревизия 26.12 под доктрину владельца, утверждена
+// владельцем): учётка kgate ВОЗВРАЩАЕТСЯ born-locked + выделенный канал
+// :2222 + У9 — см. setup_revision.go (router-путь, после базового стража).
 package deploy
 
 import (
@@ -175,6 +178,9 @@ type setupRun struct {
 	adminUser string
 	path      string        // "router" | "client"
 	guardPsFn func() string // тест-сеам: живой ps w подменяется canned-выводом
+	// revisionDone — дельта ревизии применена в этом запуске (учётка+канал
+	// :2222+ключ живы): финальный страж 4 пунктов после deploy.
+	revisionDone bool
 }
 
 // requireVerified — order-assert анти-lockout (ADR-0004 п.4): мутация до
@@ -245,7 +251,7 @@ func RunSetup(o SetupOptions) error {
 		return derr
 	}
 	s.path = path
-	s.j = newJournal(s.out,
+	names := []string{
 		"цель: адрес роутера / локальный конфиг",
 		"preflight транспорта (:22 firmware / :222 Entware)",
 		"ssh-ключ клиента (генерация/переиспользование)",
@@ -253,12 +259,20 @@ func RunSetup(o SetupOptions) error {
 		"bootstrap: установка ключа на роутер (Д2: append-only, маркер+опции)",
 		"verify key-auth свежим соединением (до любых мутаций)",
 		"страж обоих каналов (key-auth жив И пароль-аут включён)",
+	}
+	// РЕВИЗИЯ ADR-0004 (C1b): учётка+канал+ключ — только router-путь
+	// (клиент-путь учётки на роутере не заводит).
+	if path == "router" {
+		names = append(names, revisionStepNames()...)
+	}
+	names = append(names,
 		"конфиг из ndm-реалий + Config.Validate",
 		"deploy (делегация существующему deploy)",
 	)
 	if path == "client" {
-		s.j.step("client-комплект по новому SSH-ключу (комплект без секретов)")
+		names = append(names, "client-комплект по новому SSH-ключу (комплект без секретов)")
 	}
+	s.j = newJournal(s.out, names...)
 	s.j.plan()
 
 	// 2. цель: конфиг или синтез
@@ -330,6 +344,14 @@ func RunSetup(o SetupOptions) error {
 
 	// 8. страж обоих каналов (до мутаций — базовая линия)
 	if err := s.stepGuard("базовая линия (до мутаций)", "страж обоих каналов (key-auth жив И пароль-аут включён)"); err != nil {
+		s.j.summary()
+		return err
+	}
+
+	// 8b. РЕВИЗИЯ ADR-0004 (C1b): учётка born-locked → канал :2222 → ключ
+	// учётки → verify :2222 → У9; страж 4 пунктов после каждой мутирующей
+	// фазы (router-путь; клиент-путь внутри функции пропускает её).
+	if err := s.stepRevision(); err != nil {
 		s.j.summary()
 		return err
 	}
@@ -500,7 +522,7 @@ func (s *setupRun) resolveTarget() error {
 	cfgPath := s.o.ConfigPath
 	if cfgPath == "" {
 		if s.path == "router" {
-			cfgPath = "/opt/etc/kgate/kgate.yaml"
+			cfgPath = routerKitDir + "/kgate.yaml"
 		} else {
 			home, _ := os.UserHomeDir()
 			cfgPath = filepath.Join(home, ".kgate", "kgate.yaml")
@@ -532,7 +554,7 @@ func (s *setupRun) resolveTarget() error {
 			}
 		}
 	}
-	key := "/opt/etc/kgate/id_ed25519"
+	key := routerKitDir + "/id_ed25519"
 	if s.path == "client" {
 		home, _ := os.UserHomeDir()
 		key = filepath.Join(home, ".kgate", "id_ed25519")
@@ -552,8 +574,8 @@ func (s *setupRun) resolveTarget() error {
 // без нормализации оверрайды терялись бы).
 func (s *setupRun) normalizeTarget() {
 	if s.path == "router" && strings.HasPrefix(s.cfg.SSHKey, "/root/") {
-		s.cfg.SSHKey = "/opt/etc/kgate/id_ed25519"
-		s.j.warn("ssh_key из /root/... нечитаем на роутере (/root — read-only squashfs) — ключ перенесён в /opt/etc/kgate/id_ed25519")
+		s.cfg.SSHKey = routerKitDir + "/id_ed25519"
+		s.j.warn("ssh_key из /root/... нечитаем на роутере (/root — read-only squashfs) — ключ перенесён в " + routerKitDir + "/id_ed25519")
 	}
 	if s.o.Host != "" {
 		s.cfg.Host = s.o.Host
@@ -735,7 +757,7 @@ func (s *setupRun) stepConfig() error {
 	cfgPath := s.o.ConfigPath
 	if cfgPath == "" {
 		if s.path == "router" {
-			cfgPath = "/opt/etc/kgate/kgate.yaml"
+			cfgPath = routerKitDir + "/kgate.yaml"
 		} else {
 			home, _ := os.UserHomeDir()
 			cfgPath = filepath.Join(home, ".kgate", "kgate.yaml")
@@ -912,6 +934,14 @@ func (s *setupRun) stepDeploy() error {
 		return fmt.Errorf("deploy: %w", err)
 	}
 	s.j.done(name, "существующий deploy отработал (страж обоих каналов после каждой мутирующей фазы)")
+	// финальный страж 4 пунктов ревизии: deploy мутирует стек (рестарт S99)
+	// — канал учётки обязан пережить его (если ревизия применялась)
+	if s.revisionDone {
+		if gerr := s.stepGuardRevision("после deploy", revPhaseKey); gerr != nil {
+			s.j.fail(name, gerr.Error())
+			return gerr
+		}
+	}
 	return nil
 }
 
@@ -961,7 +991,7 @@ func (s *setupRun) configPath() string {
 		return s.o.ConfigPath
 	}
 	if s.path == "router" {
-		return "/opt/etc/kgate/kgate.yaml"
+		return routerKitDir + "/kgate.yaml"
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".kgate", "kgate.yaml")
