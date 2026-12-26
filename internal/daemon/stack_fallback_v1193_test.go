@@ -125,7 +125,9 @@ func TestStatusStackSinceField(t *testing.T) {
 	if !strings.Contains(s, `"stack":"fallback"`) || !strings.Contains(s, `"stack_since":"2026-12-25T09:44:00Z"`) {
 		t.Fatalf("JSON статуса обязан нести stack + stack_since: %s", s)
 	}
-	if !strings.HasSuffix(s, `"stack_since":"2026-12-25T09:44:00Z","osc_budget":"13m0s"}`) {
+	if !strings.HasSuffix(s, `"stack_since":"2026-12-25T09:44:00Z","osc_budget":"13m0s","relay_guard":""}`) {
+		// C4b: relay_guard добавлен в КОНЕЦ структуры (та же дисциплина:
+		// новые поля — только в хвост, прежние байты не едут)
 		t.Fatalf("новые поля — ТОЛЬКО в конце структуры (совместимость клиентов): %s", s)
 	}
 	if !strings.Contains(s, `"osc_taken_at"`) {

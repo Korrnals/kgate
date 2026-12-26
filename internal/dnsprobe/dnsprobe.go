@@ -267,6 +267,87 @@ func ProbeDOH(rawURL, serverName, spki string, timeout time.Duration) (time.Dura
 	return time.Since(t0), nil
 }
 
+// ProbeUDPQuery — одна udp A-проба РЕАЛЬНОГО имени по addr (kgate dns probe,
+// вишлист №7): латентность + разобранные IPv4-ответов. В отличие от canary
+// ProbeUDP запрос операторский — нас интересует сам ответ, а не факт
+// round-trip; достоверность пары вопрос-ответ держит respOK (ID/QR). Одна
+// датаграмма без ретрая — та же дисциплина потери, что у canary-проб.
+func ProbeUDPQuery(addr, name string, timeout time.Duration) (time.Duration, []string, error) {
+	q := Query(name)
+	t0 := time.Now()
+	c, err := net.DialTimeout("udp", addr, timeout)
+	if err != nil {
+		return 0, nil, fmt.Errorf("dial %s: %w", addr, err)
+	}
+	defer c.Close()
+	deadline := t0.Add(timeout)
+	_ = c.SetDeadline(deadline)
+	if _, err := c.Write(q); err != nil {
+		return 0, nil, fmt.Errorf("send %s: %w", addr, err)
+	}
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	if err != nil {
+		return 0, nil, fmt.Errorf("read %s (timeout %v): %w", addr, timeout, err)
+	}
+	if !respOK(buf[:n], q) {
+		return 0, nil, fmt.Errorf("ответ %s не опознан (id/QR) — подделка или мусор", addr)
+	}
+	return time.Since(t0), ParseAIPs(buf[:n]), nil
+}
+
+// ParseAIPs — IPv4-адреса из ANSWER-секции DNS-ответа (A-записи, type 1).
+// Сжатие имён (RFC 1035 §4.1.4) поддержано как skip (значения имён не нужны —
+// только позиции). NXDOMAIN/пустой ANSWER = nil (нет данных — НЕ ошибка:
+// вердикт «ответ без A-записей» честнее выдуманного_failure). Обрезанный
+// ответ отдаёт то, что успело распарситься — caller уже проверил respOK.
+func ParseAIPs(resp []byte) []string {
+	if len(resp) < 12 {
+		return nil
+	}
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	// skipName — позиция за именем на off (label-цепочка или pointer 0xC0).
+	skipName := func(off int) int {
+		for {
+			if off >= len(resp) {
+				return len(resp)
+			}
+			l := int(resp[off])
+			if l == 0 {
+				return off + 1
+			}
+			if l&0xC0 == 0xC0 {
+				return off + 2
+			}
+			off += 1 + l
+		}
+	}
+	off := 12
+	for i := 0; i < qd && off < len(resp); i++ {
+		off = skipName(off)
+		off += 4 // qtype + qclass
+	}
+	var ips []string
+	for i := 0; i < an && off+10 <= len(resp); i++ {
+		off = skipName(off)
+		if off+10 > len(resp) {
+			break
+		}
+		rtype := binary.BigEndian.Uint16(resp[off : off+2])
+		rdlen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
+		off += 10
+		if off+rdlen > len(resp) {
+			break
+		}
+		if rtype == 1 && rdlen == 4 {
+			ips = append(ips, net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String())
+		}
+		off += rdlen
+	}
+	return ips
+}
+
 // JoinPort — "host" → "host:port" (порт — часть probe-адреса, не верба).
 func JoinPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
