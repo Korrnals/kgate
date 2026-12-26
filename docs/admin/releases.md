@@ -75,6 +75,10 @@ git pull && make build             # в каталоге клона репози
 
 ### Особенности версий
 
+- **1.19.4** (2026-12-26) — К8-волна «полевая броня»: движок-гард
+  (пин/бэкап/WARN+restore) + автогейт «туннель поднят» (лестница дожития) +
+  пин sing-box 1.14.11 + `exit_ip` в status. Детали —
+  [CHANGELOG](../../CHANGELOG.md).
 - **1.19.3** (2026-12-25) — К7-волна: rollback full-stack verification +
   единый авторитет декларации + P3-hardening батч. Детали —
   [CHANGELOG](../../CHANGELOG.md).
@@ -116,6 +120,7 @@ cosign verify-blob --key cosign.pub --bundle kgate_1.17.0_linux_arm64.tar.gz.sig
 
 | Поезд | cosign `cosign.pub` (fpr = sha256 DER публичной части) | gpg (fpr, uid) |
 |---|---|---|
+| **v1.19.4** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.3** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.2** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.1** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |

@@ -1,5 +1,57 @@
 ## [Unreleased]
 
+## [1.19.4] - 2026-12-26
+
+### Added
+
+- **Движок-гард: пин/бэкап/WARN+restore чужого движка (k8-A, P1-2)** —
+  живой движок на поле обязан сверяться с декларацией сборки, а не
+  считаться истиной (полевой цикл 25–26.12: tamper/порча-класс ловится
+  гвардом, полевая улика 26.12). Postinst сеет
+  `/opt/etc/kgate/engine.pin` из сборочной декларации (`SB_DECL_VER` = пин
+  `SINGBOX_VER` Makefile) и write-once бэкап движка (`engine-backup`);
+  демон при старте сверяет живой движок с пином (sha256 + версия) —
+  расхождение = громкий WARN с restore-подсказкой; postinst при чужом
+  движке (не строго новее пина) делает авто-restore пин-движка, чужой
+  сохраняется рядом (`ipk-sing-box-<sha>`), не молча. Foreign-ipk сценарий
+  доказан на полевой приёмке: громкий WARN + авто-restore, живой движок
+  (64063d77…) не тронут.
+- **`exit_ip` в `kgate status` (k8-B, P3-7)** — внешний egress-IP в статусе
+  клиента и панели: общий кэш 60 с (панель переведена на тот же кэш — один
+  probe-бюджет на обе поверхности), guard на пустой `RelayUpstream`, ошибка
+  пробы хранит последнее известное значение, поле `omitempty`.
+
+Ноты волны: снос владельца = `policy set none` (operations.md); WARN-форма
+массового сноса (C1×bulk) ратифицирована архкомом (ADR-0003), реализация —
+волна B. Ротация логов подтверждена полевой приёмкой (механизм v1.19.0, не
+переоткрывалась).
+
+### Changed
+
+- **Пин движка `SINGBOX_VER` 1.14.11 (k8-B, P2-3)** — Makefile и
+  `install.sh` sha-пины пересчитаны реальным скачиванием + API digest; гейт
+  развязан на две линии: arm64 (Makefile == install.sh, оба 1.14.11) и
+  mipsle (1.14.10 отдельно). Движок поле-проверенный: arm64-musl сборка
+  sha256 64063d77… = полевой эталон бит-в-бит.
+- **`policy list` — сегмент-эффективный рендер (k8-B, P2-6)** — список
+  политик рендерится сегментно, без пер-правиловых проходов; заметно на
+  больших policy-таблицах.
+
+### Fixed
+
+- **Автогейт «туннель поднят»: громкий FAIL + лестница дожития (k8-A)** —
+  bootAutoup при engine-down умирал навсегда: туннель не поднимался, поле
+  оставалось в деградации без сигнала. Теперь — громкий FAIL `engine-down`
+  и лестница дожития из 5 шагов (bounded retry подъёма). Полевая приёмка:
+  туннель поднят за 21 с.
+- **Доставка фида: шаг 9 раннера релеит ipk + громкие fail'ы (раннер-репо
+  Project-Umbra)** — feed-deploy.sh искал ipk в `dist/`, а goreleaser-сборка
+  кладёт их в `.goreleaser-ipk/`: `set -euo pipefail` + пустой `ls` = тихая
+  смерть rc=2 без единого байта в логе (фид отставал от релизов с эпохи
+  1.12/1.13). Фикс: релей `.goreleaser-ipk/*.ipk` → `dist/` + громкие fail'ы
+  на пустой ls и на недекларированную архитектуру; доставляется в составе
+  поезда v1.19.4 (`fix/feed-step9-ipk-relay`).
+
 ## [1.19.3] - 2026-12-25
 
 ### Fixed
@@ -3750,7 +3802,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.3...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.4...HEAD
+[1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4
 [1.19.3]: https://github.com/Korrnals/kgate/compare/v1.19.2...v1.19.3
 [1.19.2]: https://github.com/Korrnals/kgate/compare/v1.19.1...v1.19.2
 [1.19.1]: https://github.com/Korrnals/kgate/compare/v1.19.0...v1.19.1
