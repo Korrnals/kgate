@@ -41,6 +41,11 @@ const (
 	EnginePath = "/opt/sbin/sing-box"
 	// BackupPath — бэкап последнего объявленного движка (restore-источник).
 	BackupPath = "/opt/etc/kgate/engine-backup/sing-box"
+	// StatePath — файл-щеколда loud-эмиссии гарда (v1.19.5 B3): ключ
+	// последнего ГРОМКОГО mismatch-вердикта, чтобы тик гарда при НЕИЗМЕННОМ
+	// состоянии не клал в kgate.log повторный полный WARN-блок (log-once per
+	// state, re-arm на смене состояния). Пишет только демон; одна строка.
+	StatePath = "/opt/etc/kgate/engine.guard-state"
 )
 
 // RestoreHint — подсказка восстановления (одно действие + рестарт сервиса).
@@ -120,6 +125,53 @@ func ShortSHA(s string) string {
 		return s[:12]
 	}
 	return s
+}
+
+// stateKey — ключ состояния loud-эмиссии: статус + sha пина + sha находки.
+// Sha авторитетнее version-label (Check считает так же); version в ключ не
+// входит — пин с тем же sha и переписанным label не должен перезвонить
+// полным WARN-блоком на каждом тике.
+func (r Result) stateKey() string {
+	return "status=" + string(r.Status) + " pin=" + r.Pin.SHA256 + " found=" + r.FoundSHA
+}
+
+// repeatLine — одна строка-повтор для тика над НЕИЗМЕННЫМ состоянием
+// (v1.19.5 B3: «одна строка на тик гарда»): состояние по-прежнему сломано,
+// restore-подсказка сохраняется — тик обязан остаться наблюдаемым.
+func (r Result) repeatLine() string {
+	return "engine-guard: повтор: полевой движок всё ещё НЕ соответствует пину (" + r.Reason +
+		") — без изменений с прошлой проверки; restore: " + RestoreHint
+}
+
+// LoudTick — строки громкого mismatch-вердикта для ОДНОГО тика гарда с
+// log-once-щеколдой (v1.19.5 B3, поле: restart-окна штормов клали в kgate.log
+// полный 4-строчный WARN-блок повторно на каждый старт демона — гард был
+// stateless). Первое появление состояния или его СМЕНА — полный рендер
+// Loud() + запись ключа в statePath; ПОВТОР того же состояния — одна строка
+// repeatLine(). Причина дубля устранена в источнике — вердикт гарда получает
+// память о последней эмиссии (щеколда), а не фильтр на выводе.
+//
+// Щеколда нечитаема/чужая/битая → трактуется как «истории нет» (полный
+// громкий рендер): громкость предупреждения важнее дедупликации. Ошибка
+// ЗАПИСИ щеколды вердикт не меняет (следующий тик снова громкий — fail-loud
+// в сторону шума). Match/NoPin снимают щеколду через ClearState (re-arm:
+// следующий mismatch снова громкий с первого тика).
+func (r Result) LoudTick(statePath string) []string {
+	key := r.stateKey()
+	if st, err := os.ReadFile(statePath); err == nil && strings.TrimSpace(string(st)) == key {
+		return []string{r.repeatLine()}
+	}
+	_ = os.WriteFile(statePath, []byte(key), 0o644) // ошибка не валит тик (см. доку)
+	return r.Loud()
+}
+
+// ClearState — снять щеколду (re-arm): вызывается при Match/NoPin — состояние
+// больше не mismatch, следующая громкая аномалия обязана прозвенеть полным
+// блоком с первого тика. Отсутствие файла — не ошибка; ошибка удаления
+// (права/ROFS) молча игнорируется: щеколда — оптимизация шума, её провал
+// не может сломать тик гарда.
+func ClearState(statePath string) {
+	_ = os.Remove(statePath)
 }
 
 // ReadPin parses the pin file: one line "version=<v> sha256=<hex>", both

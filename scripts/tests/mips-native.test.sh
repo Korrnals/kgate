@@ -111,7 +111,7 @@ ok "Makefile: SB_DECL_VER наследует объявленный SINGBOX_VER/
 # песочницу, прогоняются три сценария — свежая установка, ЧУЖОЙ движок
 # (класс инцидента 25.12: равная-или-старшая версия пина при другом sha),
 # легитимный апгрейд (decl строго старше пина).
-awk '/# ---- engine-guard \(v1.19.4 P1-2\)/{flag=1} flag' "$T/ca/postinst" > "$T/eg-block.sh" \
+awk '/# ---- engine-guard \(v1.19.4 P1-2\)/{flag=1} /# ---- restart-required/{flag=0} flag' "$T/ca/postinst" > "$T/eg-block.sh" \
   || fail "engine-guard: eg-блок не извлечён из postinst"
 sed -e "s|/opt/etc/kgate/engine.pin|$T/sbx/engine.pin|g" \
     -e "s|/opt/etc/kgate/engine-backup/sing-box|$T/sbx/engine-backup/sing-box|g" \
@@ -153,6 +153,67 @@ grep -q '^version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "upgrade: пин 
 [ "$(cat "$T/sbx/sing-box")" = "NEW declared engine" ] || fail "upgrade: движок затронут при легитимном апгрейде"
 [ "$(cat "$T/sbx/engine-backup/sing-box")" = "NEW declared engine" ] || fail "upgrade: бэкап не refresh-нут на новый объявленный"
 ok "engine-guard upgrade: decl>пин принят, пин и бэкап refresh-нуты"
+
+# ---------- 2e. restart-required маркер postinst (v1.19.5 волна B, B2) ----------
+# Поле 26.12 (k8-F/G): opkg НЕ рестартует демона — прежний процесс продолжает
+# работать старым кодом молча (postinst нес только echo-подсказки). Маркер
+# обязан быть громким в ОБА канала (echo → stdout opkg + logger → syslog/
+# boot.log) и НЕ рестартовать сервис сам (граница брифа: рестарт вне postinst).
+# Структурно:
+grep -q 'RESTART REQUIRED' "$T/ca/postinst" || fail "postinst: нет громкого RESTART REQUIRED маркера (B2)"
+grep -q 'logger -t kgate-postinst' "$T/ca/postinst" || fail "postinst: маркер не идёт в syslog (logger -t kgate-postinst)"
+grep -q 'pidof kgate' "$T/ca/postinst" || fail "postinst: нет best-effort pidof демона"
+grep -q "kg_installed='0.0.0-test-1'" "$T/ca/postinst" || fail "postinst: версия пакета не подставилась в маркер (@KGATE_VER@)"
+grep -q '/opt/etc/init.d/S99kgate restart' "$T/ca/postinst" || fail "postinst: маркер не называет ручку рестарта"
+# Граница брифа: путь S99kgate — ТОЛЬКО внутри текстов сообщений, не в
+# командной позиции (автоперезапуск запрещён).
+if grep -E '^[[:space:]]*/opt/etc/init\.d/S99kgate' "$T/ca/postinst" | grep -q .; then
+  fail "postinst вызывает S99kgate — автоперезапуск запрещён границей B2 (только громкость)"
+fi
+ok "restart-required: структурно — оба канала, pidof, версия, ручка рестарта, без автоперезапуска"
+
+# Поведенчески: rr-блок исполняется по-настоящему (/bin/sh) с шимами
+# pidof/readlink/logger — каналы маркера и rc=0 при провалах каналов.
+awk '/# ---- restart-required/{flag=1} flag' "$T/ca/postinst" > "$T/rr-block.sh" \
+  || fail "restart-required: rr-блок не извлечён из postinst"
+bash -n "$T/ca/postinst" || fail "bash -n: собранный postinst не парсится"
+mkdir -p "$T/shims"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "${FAKE_LOGGER_LOG:?}"\nexit 0\n' > "$T/shims/logger"
+printf '#!/bin/sh\n[ -n "${FAKE_PIDOF:-}" ] && printf "%%s\\n" "$FAKE_PIDOF"\nexit 0\n' > "$T/shims/pidof"
+printf '#!/bin/sh\n[ -n "${FAKE_EXE:-}" ] && printf "%%s\\n" "$FAKE_EXE"\nexit 0\n' > "$T/shims/readlink"
+chmod +x "$T/shims/logger" "$T/shims/pidof" "$T/shims/readlink"
+
+# сценарий A — апгрейд с живым демоном на удалённом (заменённом ipk) образе:
+# echo-маркер с pid + факт старого образа + ручка рестарта; logger получил
+# сообщение (тег kgate-postinst, версия пакета); rc=0
+FAKE_PIDOF="8149" FAKE_EXE="/opt/sbin/kgate (deleted)" FAKE_LOGGER_LOG="$T/logger-a.log" \
+  PATH="$T/shims:$PATH" sh "$T/rr-block.sh" > "$T/rr-a.log" 2>&1 \
+  || fail "restart-required (upgrade-running): rc!=0 — маркер не должен валить postinst"
+grep -q 'RESTART REQUIRED' "$T/rr-a.log" || fail "restart-required: нет echo-маркера в stdout opkg: $(cat "$T/rr-a.log")"
+grep -q 'pid 8149' "$T/rr-a.log" || fail "restart-required: pid демона не в маркере"
+grep -q 'УДАЛЁННЫЙ старый образ' "$T/rr-a.log" || fail "restart-required: факт старого образа (/proc/exe deleted) не отражён"
+grep -q '/opt/etc/init.d/S99kgate restart' "$T/rr-a.log" || fail "restart-required: нет ручки рестарта в маркере"
+grep -q 'kgate-postinst' "$T/logger-a.log" && grep -q 'RESTART REQUIRED' "$T/logger-a.log" \
+  || fail "restart-required: logger-строка не в syslog-канале (тег/текст): $(cat "$T/logger-a.log")"
+grep -q '0.0.0-test-1' "$T/logger-a.log" || fail "restart-required: установленная версия не в logger-строке"
+ok "restart-required upgrade-running: echo + logger, pid/старый-образ/ручка, rc=0"
+
+# сценарий B — свежая установка (демона нет): ветка «демон не запущен»,
+# ручка start вместо restart
+FAKE_PIDOF="" FAKE_EXE="" FAKE_LOGGER_LOG="$T/logger-b.log" \
+  PATH="$T/shims:$PATH" sh "$T/rr-block.sh" > "$T/rr-b.log" 2>&1 \
+  || fail "restart-required (fresh): rc!=0"
+grep -q 'демон не запущен' "$T/rr-b.log" && grep -q '/opt/etc/init.d/S99kgate start' "$T/rr-b.log" \
+  || fail "restart-required (fresh): нет ветки «демон не запущен» с ручкой start: $(cat "$T/rr-b.log")"
+ok "restart-required fresh: ветка «демон не запущен» + ручка start"
+
+# сценарий C — провал каналов (logger/readlink отсутствуют в PATH): rc=0,
+# echo-маркер жив (громкость не зависит от утилит)
+mkdir -p "$T/shims2" && cp "$T/shims/pidof" "$T/shims2/pidof"
+FAKE_PIDOF="8149" PATH="$T/shims2:/usr/bin:/bin" sh "$T/rr-block.sh" > "$T/rr-c.log" 2>&1 \
+  || fail "restart-required (no logger/readlink): rc!=0 — провал каналов не должен валить postinst"
+grep -q 'RESTART REQUIRED' "$T/rr-c.log" || fail "restart-required: echo-маркер пропал при отсутствии logger: $(cat "$T/rr-c.log")"
+ok "restart-required resilience: без logger/readlink — rc=0, echo жив"
 
 # ---------- 3. Makefile-пины ----------
 grep -q '^SB_MIPSLE_VER := ' Makefile || fail "Makefile: нет SB_MIPSLE_VER"

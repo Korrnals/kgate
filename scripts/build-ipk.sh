@@ -161,6 +161,43 @@ EGEOF
 sed -i "s|@SB_DECL_VER@|$EG_DECL_VER|; s|@SB_DECL_SHA@|$EG_DECL_SHA|" "$T/eg-block.sh"
 cat "$T/eg-block.sh" >> "$T/control/postinst"
 
+# ---- restart-required маркер (v1.19.5 волна B, B2): opkg НЕ рестартует ----
+# демона (поле 26.12, ноги k8-F/G: после opkg install/upgrade прежний процесс
+# продолжает обслуживать туннель СТАРЫМ кодом молча — в postinst были только
+# echo-подсказки). Маркер громкий в ОБА канала: echo → stdout opkg (попадает
+# в лог установки) + logger -t kgate-postinst → syslog/boot.log. Границы:
+#   - рестарт САМ postinst НЕ делает (решение архком: рестарт вне postinst) —
+#     только громкость и корректная ручка;
+#   - pid/факт «старый образ» — best-effort (/proc/<pid>/exe → " (deleted)"
+#     после замены бинаря ipk); версия установленного пакета подставляется
+#     сборкой (@KGATE_VER@), версию ИСПОЛНЯЕМОГО кода сознательно не
+#     добываем: это потребовало бы исполнить удалённый (возможно tamper-
+#     класс) инод — ровно то, от чего гард защищает;
+#   - НИКАКОЙ провал маркера (нет pidof/logger/readlink/proc) не валит
+#     установку: opkg абортил install на rc!=0 postinst — последний шаг
+#     блока всегда rc=0.
+cat > "$T/rr-block.sh" <<'RREOF'
+
+# ---- restart-required (v1.19.5 волна B, B2): opkg НЕ рестартует демона ----
+kg_installed='@KGATE_VER@'
+kg_pids=$(pidof kgate 2>/dev/null || true)
+if [ -n "$kg_pids" ]; then
+  kg_first=${kg_pids%% *}
+  kg_stale=""
+  kg_exe=$(readlink "/proc/$kg_first/exe" 2>/dev/null || true)
+  case "$kg_exe" in
+    *" (deleted)"*) kg_stale=" — процесс исполняет УДАЛЁННЫЙ старый образ (/proc/$kg_first/exe: deleted), новый код ещё НЕ работает" ;;
+  esac
+  kg_msg="RESTART REQUIRED — установлен kgate $kg_installed, работает прежний код (pid $(echo "$kg_pids" | tr ' ' ','))$kg_stale; рестарт: /opt/etc/init.d/S99kgate restart"
+else
+  kg_msg="RESTART REQUIRED — установлен kgate $kg_installed, демон не запущен; запуск: /opt/etc/init.d/S99kgate start"
+fi
+echo "kgate-postinst: $kg_msg"
+logger -t kgate-postinst -p daemon.warning "$kg_msg" 2>/dev/null || true
+RREOF
+sed -i "s|@KGATE_VER@|$VER-1|" "$T/rr-block.sh"
+cat "$T/rr-block.sh" >> "$T/control/postinst"
+
 # preinst — write-once бэкап полевого движка ДО распаковки ipk (restore-
 # источник для postinst-детекта). Best-effort: провал не блокирует установку
 # (opkg абортил бы install на ненулевом rc preinst).
@@ -281,5 +318,13 @@ grep -q "^Depends: .\+"           "$ctrl" || { echo "FATAL: control: Depends п�
 [ -x "$T/verify/preinst" ] || { echo "FATAL: preinst не исполняемый внутри control.tar.gz" >&2; exit 1; }
 grep -q "EG_DECL_VER='$EG_DECL_VER'" "$T/verify/postinst" || { echo "FATAL: engine-pin декларации не дошли до postinst (EG_DECL_VER='$EG_DECL_VER')" >&2; exit 1; }
 grep -q "EG_DECL_SHA='$EG_DECL_SHA'" "$T/verify/postinst" || { echo "FATAL: engine-pin sha-декларация не дошла до postinst" >&2; exit 1; }
+grep -q "RESTART REQUIRED" "$T/verify/postinst" || { echo "FATAL: restart-required маркер (волна B, B2) не дошел до postinst" >&2; exit 1; }
+grep -q "kg_installed='$VER-1'" "$T/verify/postinst" || { echo "FATAL: версия пакета не подставилась в restart-required маркер (@KGATE_VER@)" >&2; exit 1; }
+# граница брифа B2: маркер ГРОМКИЙ, но рестарт postinst НЕ делает — путь
+# S99kgate допустим ТОЛЬКО внутри текстов сообщений, не в командной позиции
+if grep -E '^[[:space:]]*/opt/etc/init\.d/S99kgate' "$T/verify/postinst" | grep -q .; then
+  echo "FATAL: postinst вызывает S99kgate — автоперезапуск запрещён границей B2 (только маркер)" >&2
+  exit 1
+fi
 
 echo "IPK: $PKG ($(stat -c%s "$PKG") байт, arch: ${ARCH})"
