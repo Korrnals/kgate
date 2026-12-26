@@ -97,6 +97,9 @@ type Daemon struct {
 	// engineguard.PinPath / BackupPath): /opt/etc в тестах не существует.
 	enginePinPath    string
 	engineBackupPath string
+	// engineStatePath — сеам тестов: путь щеколды log-once громкого WARN
+	// ("" = дефолт engineguard.StatePath; v1.19.5 B3).
+	engineStatePath string
 	// сеамы проб status() (kgate-010; nil = прод-реализация, паттерн ndm()):
 	// тестам нужен детерминированный Status без shell/dial/clash-опроса.
 	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
@@ -1689,6 +1692,15 @@ func (d *Daemon) engineBackupFile() string {
 	return engineguard.BackupPath
 }
 
+// engineStateFile — путь щеколды log-once громкого WARN гарда
+// (v1.19.5 B3): "" в сеаме = прод-константа engineguard.StatePath.
+func (d *Daemon) engineStateFile() string {
+	if d.engineStatePath != "" {
+		return d.engineStatePath
+	}
+	return engineguard.StatePath
+}
+
 // engineGuardBoot — sha/версия-чек полевого движка при старте демона против
 // объявленного пина (engine.pin, пишет ipk-постинст из сборочных деклараций).
 // Цель (инцидент 25.12: релизный ipk 1.19.3 подменил /opt/sbin/sing-box
@@ -1696,8 +1708,14 @@ func (d *Daemon) engineBackupFile() string {
 // не сносит поле МОЛЧА. Механика:
 //   - Mismatch → ГРОМКИЙ WARN (stdout → boot.log + kgate.log через logger)
 //     с restore-подсказкой; туннель НЕ глушим — availability first;
-//   - Match → бэкап refresh (restore-источник = подтверждённый движок);
-//   - NoPin → тихая строка (легаси-инсталляции без ipk ≥ v1.19.4);
+//     log-once-щеколда (v1.19.5 B3, LoudTick): первое состояние/смена —
+//     полный блок, ПОВТОР того же mismatch на следующем старте — одна
+//     строка-повтор (прежний stateless-гард клал полный блок в kgate.log
+//     заново на каждом рестарте, пока состояние не устранено);
+//   - Match → бэкап refresh (restore-источник = подтверждённый движок) +
+//     снятие щеколды (re-arm);
+//   - NoPin → тихая строка (легаси-инсталляции без ipk ≥ v1.19.4) + снятие
+//     щеколды;
 //   - NoEngine/BadPin → громкие аномалии окружения (спавн всё равно упадёт).
 func (d *Daemon) engineGuardBoot(logger func(string)) {
 	engine := engineguard.EnginePath
@@ -1710,12 +1728,14 @@ func (d *Daemon) engineGuardBoot(logger func(string)) {
 		if err := engineguard.EnsureBackup(engine, d.engineBackupFile()); err != nil {
 			logger("engine-guard: бэкап движка НЕ обновлён (" + err.Error() + ") — restore-исходник может отсутствовать")
 		}
+		engineguard.ClearState(d.engineStateFile())
 		logger("engine-guard: движок соответствует пину (" + res.Pin.String() + ")")
 	case engineguard.StatusMismatch:
-		for _, line := range res.Loud() {
+		for _, line := range res.LoudTick(d.engineStateFile()) {
 			logger(line)
 		}
 	case engineguard.StatusNoPin:
+		engineguard.ClearState(d.engineStateFile())
 		logger("engine-guard: пин движка отсутствует (" + d.enginePinFile() + ") — чек пропущен (легаси-инсталляция; пин пишет ipk ≥ v1.19.4)")
 	case engineguard.StatusNoEngine:
 		logger("engine-guard: ГРОМКИЙ WARN: движок " + engine + " не найден — спавн движка упадёт; restore: " + engineguard.RestoreHint)
@@ -2885,9 +2905,11 @@ func (d *Daemon) Run() error {
 	// ENGINE-ГАРД (k8-план v1.19.4 P1-2, инцидент 25.12: ipk 1.19.3 подменил
 	// полевой движок 1.14.11 на 1.14.10): sha/версия /opt/sbin/sing-box против
 	// объявленного пина engine.pin. Расхождение = ГРОМКИЙ WARN (stdout →
-	// boot.log через S99 + kgate.log через logger — оба канала одним вызовом)
-	// + restore-подсказка; туннель НЕ глушим (гард — наблюдаемость, не
-	// kill-switch). Бэкап refresh-ится при совпадении с пином (restore-источник).
+	// boot.log через S99 + kgate.log через logger — оба канала одним вызовом;
+	// v1.19.5 B3: log-once per state — повтор того же mismatch пишет одну
+	// строку-повтор, не полный блок) + restore-подсказка; туннель НЕ глушим
+	// (гард — наблюдаемость, не kill-switch). Бэкап refresh-ится при
+	// совпадении с пином (restore-источник).
 	d.engineGuardBoot(logger)
 
 	// capacity (v1.18.8): мягкий лимит кучи САМОГО демона — debug.SetMemoryLimit
