@@ -119,6 +119,16 @@ Size: 33747146
 Description: VPN-stack supervisor for Netcraze/Keenetic (sing-box + tolerant socks relay + mTLS API)
 
 Package: kgate
+Version: 1.19.4-1
+Architecture: aarch64-3.10
+Maintainer: Korrnals
+Depends: iptables, openssh-server
+Filename: ./kgate_1.19.4-1_aarch64-3.10.ipk
+SHA256sum: c805341d580097d95508cab0fb898000e5f393129fb9595ad4e884d58ab1273d
+Size: 33738040
+Description: VPN-stack supervisor for Netcraze/Keenetic (sing-box + tolerant socks relay + mTLS API)
+
+Package: kgate
 Version: 1.2.0-1
 Architecture: aarch64-3.10
 Maintainer: Korrnals
