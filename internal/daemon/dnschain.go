@@ -42,13 +42,14 @@ import (
 // ---- JSON-структура status.dns_chain (ts — RFC3339 UTC; "" = данных нет) ----
 
 type dnsChainView struct {
-	TickAt    string      `json:"tick_at"` // wall-clock последнего раунда dns-health
-	Stale     string      `json:"stale"`   // ok | stale Ns | never (ни одного тика)
-	DnsIn     dnsInView   `json:"dns_in"`  // LAN-вход цепочки (dns-in :5354)
-	Detour    string      `json:"detour"`  // путь апстримов из декларации
-	Upstreams []dnsUpView `json:"upstreams"`
-	Ndn       dnsNdnView  `json:"ndn"`                // плечо ndnproxy 127.0.0.1:53
-	Failover  *dnsFOView  `json:"failover,omitempty"` // nil = монитор не заведён
+	TickAt    string       `json:"tick_at"` // wall-clock последнего раунда dns-health
+	Stale     string       `json:"stale"`   // ok | stale Ns | never (ни одного тика)
+	DnsIn     dnsInView    `json:"dns_in"`  // LAN-вход цепочки (dns-in :5354)
+	Detour    string       `json:"detour"`  // путь апстримов из декларации
+	Upstreams []dnsUpView  `json:"upstreams"`
+	Ndn       dnsNdnView   `json:"ndn"`                // плечо ndnproxy 127.0.0.1:53
+	Failover  *dnsFOView   `json:"failover,omitempty"` // nil = монитор не заведён
+	Cache     dnsCacheView `json:"cache"`              // параметры кэша/serve-stale рендера (C4b)
 }
 
 type dnsInView struct {
@@ -56,6 +57,28 @@ type dnsInView struct {
 	Mode    string `json:"mode"`    // detour | absent
 	Answers string `json:"answers"` // yes | no | unknown (нет свежих detour-проб) | n/a (не detour-режим)
 	At      string `json:"at"`      // RFC3339 последней пробы по цели dns-in
+	// Listen — «слушает ли dns-in» из tracked-состояния (волна C C4b, вишлист
+	// №4): yes = tracked процесс движка жив И dns-in в конфиге (рендер ставит
+	// direct-inbound на bridge:5354); no = detour-конфиг есть, движок мёртв;
+	// unknown = dns-in нет в конфиге / живость неизвестна. Выводится ТОЛЬКО из
+	// кэша (mgr.aliveRead — tracked-чтение, не dial): живой socket-пробой
+	// статус не врёт (класс b83f0d40). Процесс жив ≠ порт принят соединение —
+	// финальное доказательство слушателя несут свежие пробы Answers.
+	Listen string `json:"listen"`
+}
+
+// dnsCacheView — отрендеренные параметры dns-кэша движка (волна C C4b:
+// «кэш/serve-stale статистика» вишлиста №4). kgate владеет РЕНДЕРОМ
+// (rebuildDNSBlock: cache_capacity/optimistic/strategy в detour-режиме),
+// внутренние hit/miss-счётчики движок наружу не несёт — честная констатация
+// конфигурации + свежесть проб монитора (tick_at/stale выше), а не выдуманные
+// счётчики. Mode: optimistic (serve-stale до 3d включён рендером) | legacy
+// (детур-режима нет — кэш скелета не тронут kgate).
+type dnsCacheView struct {
+	Mode       string `json:"mode"`               // optimistic | legacy
+	Capacity   int    `json:"capacity,omitempty"` // dnsCacheCapacity (4096) в detour-режиме
+	ServeStale string `json:"serve_stale"`        // yes | no
+	Strategy   string `json:"strategy,omitempty"` // ipv4_only в detour-режиме
 }
 
 type dnsUpView struct {
@@ -320,6 +343,16 @@ func (s dnsFOSnap) foView(now time.Time) *dnsFOView {
 	return v
 }
 
+// singboxAliveCached — tracked-живость процесса движка (не dial, не спавн):
+// тот же non-mutating aliveRead, что у Status.SingBox. nil-mgr (тестовые
+// демоны без конструктора) = false.
+func (d *Daemon) singboxAliveCached() bool {
+	if d.mgr == nil || len(d.mgr.procs) == 0 {
+		return false
+	}
+	return d.mgr.aliveRead(d.mgr.procs[0])
+}
+
 // dnsStateAndChain — сборка пары (dns_state, dns_chain) для Status.
 // Единственный источник — кэш мониторов; живых проб НЕТ. now — часы
 // вызова (staleness считается от них; в тестах — фейковый clock).
@@ -340,6 +373,24 @@ func (d *Daemon) dnsStateAndChain(now time.Time) (string, *dnsChainView) {
 		Upstreams: core.ups,
 		Ndn:       core.ndn,
 		Failover:  fo.foView(now),
+	}
+	// C4b (вишлист №4): «слушает ли dns-in» — из tracked-живости движка,
+	// без socket-проб (класс b83f0d40: живой dial лгал DEAD-ом под load).
+	switch {
+	case chain.DnsIn.Mode != "detour":
+		chain.DnsIn.Listen = "unknown" // dns-in нет в конфиге
+	case d.singboxAliveCached():
+		chain.DnsIn.Listen = "yes"
+	default:
+		chain.DnsIn.Listen = "no"
+	}
+	// C4b: параметры кэша/serve-stale — как их отрендерил rebuildDNSBlock
+	// (те же константы/условия; hit/miss-счётчики движок наружу не несёт).
+	// nil-cfg (тестовые демоны Daemon{dnsH: m}) — честная legacy-форма.
+	if d.cfg != nil && model.DetourModeOf(d.cfg.DNS.EffectiveUpstreams()) {
+		chain.Cache = dnsCacheView{Mode: "optimistic", Capacity: dnsCacheCapacity, ServeStale: "yes", Strategy: dnsStrategy}
+	} else {
+		chain.Cache = dnsCacheView{Mode: "legacy", ServeStale: "no"}
 	}
 	return state, chain
 }

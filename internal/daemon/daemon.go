@@ -2418,6 +2418,14 @@ type Status struct {
 	// панельной пробы; кэш гасит частоту). ТОЛЬКО в конце структуры
 	// (совместимость, как OscBudget выше).
 	ExitIP string `json:"exit_ip,omitempty"`
+	// RelayGuard — сводка wave-B guard'ов релея (волна C C4b, вишлист №9,
+	// relayguard.go): «rebirth: N tracked / M в backoff; quiet: K ключей с
+	// событиями» или «quiet (нет активных эпизодов)» — полевой шторм 25.12
+	// (16 730 ретраев мёртвого SNX) был невидим в статусе: rebirth-эпизоды
+	// и тихо-агрегированный шум живут только в логе. Под мьютексами guard'ов
+	// (ин-мемори кэш, b83f0d40-совместимо); чтение не материализует guard
+	// (nil = нет состояния). ТОЛЬКО в конце структуры (совместимость).
+	RelayGuard string `json:"relay_guard"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -2573,6 +2581,8 @@ func (d *Daemon) status() Status {
 	// P3-7: egress IP last (struct-tail discipline); "" omits the key —
 	// probe never succeeded / RelayUpstream undeclared.
 	st.ExitIP = d.exitIPCached()
+	// C4b: сводка rebirth/quiet guard'ов — после ExitIP (struct-tail discipline).
+	st.RelayGuard = d.relayGuardSummary()
 	return st
 }
 
@@ -3552,11 +3562,24 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 		json.NewEncoder(w).Encode(map[string]any{"status": d.status(), "supervisor": rep})
 	})
 	mux.HandleFunc("/api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
-		boot := strings.Replace(d.cfg.Daemon.Log, "kgate.log", "kgate-boot.log", 1)
-		out := sh(fmt.Sprintf("tail -40 %s; echo '--- boot ---'; tail -10 %s",
-			strconv.Quote(d.cfg.Daemon.Log), strconv.Quote(boot)))
-		fmt.Fprintln(w, out)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		// follow-протокол (C4b): размер файла в заголовке ДО тела — клиент
+		// ведёт byte-offset следующего опроса (динамическая ротация .log
+		// исключена на лету: X-Kgate-Log-Size приходит с каждым ответом).
+		body := d.logsAPI(r.URL.Query(), w.Header())
+		fmt.Fprint(w, body)
 	})
+	// C4b (вишлист №9): ручной цикл релея — рестарт accept-листенера БЕЗ
+	// рестарта демона; сессии не рвутся (relay_api.go).
+	mux.Handle("/api/v1/relay/restart", postOnly(func(w http.ResponseWriter, r *http.Request) {
+		rep, err := d.relayRestart(func(s string) { fmt.Println("kgate: " + s) })
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(rep)
+	}))
+	d.registerDNSHandlers(mux, logger) // C4b (вишлист №4/№7): dns view/probe/hosts — dnsapi.go
 	mux.HandleFunc("/api/v1/reboot", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		// СОЗНАТЕЛЬНО мимо шлюза d.ndm() (breaker/budget, ndm_budget.go):
 		// перезагрузка не должна откладываться брейкером — при открытом окне

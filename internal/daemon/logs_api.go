@@ -1,0 +1,129 @@
+package daemon
+
+// logs_api.go — тело GET /api/v1/logs (волна C C4b, вишлист №10, карточка
+// 68a885ef: ночной TL смотрел логи ssh-tail'ом — `kgate logs` не покрывал
+// singbox.log и не умел следить/фильтровать).
+//
+// Контракт:
+//   - БЕЗ параметров — прежний вывод байт-в-байт (kgate.log tail 40 +
+//     '--- boot ---' + boot tail 10): панель и старые клиенты не видят
+//     разницы (surface-декларация, CR-075);
+//   - file=kgate|singbox|boot|all — выбор sink'ов (дефолт kgate);
+//   - lines=N — хвост каждого sink'а (дефолт 40, потолок 500);
+//   - offset=N + ОДИН sink — дельта байт от offset (follow-протокол клиента:
+//     размер файла возвращается в X-Kgate-Log-Size, клиент ведёт offset
+//     следующего опроса; ротация на лету исключена — размер приходит с
+//     каждым ответом).
+//
+// Ловушки поля учтены на КЛИЕНТЕ (internal/client/logs.go): ANSI/CR/NUL
+// вычищаются при выводе (полевые логи несут \x1b[K — grep по сырым байтам
+// молча матчит «binary file»); транспорт чтения — тот же sh с таймаутом
+// (seam shFn для тестов), пути — только из конфига/procManager, не из ввода.
+//
+// b83f0d40-граница не задета: это операторский verb чтения файлов (прецедент
+// прежнего handler'а), не status() — но и здесь ноль ndm-вербов.
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// logSink — один файл лога: метка (заголовок блока) + путь.
+type logSink struct {
+	label string
+	path  string
+}
+
+// logsSinkPath — путь sink'а sing-box: logfile procManager'а (источник,
+// которым пишет сам движок); mgr без procs (тестовые демоны) — поле конфига.
+func (d *Daemon) logsSinkPath() string {
+	if d.mgr != nil && len(d.mgr.procs) > 0 && d.mgr.procs[0].logfile != "" {
+		return d.mgr.procs[0].logfile
+	}
+	return d.cfg.Daemon.SingBoxLog
+}
+
+// logsAPI — сборка тела ответа. hdr — заголовки ответа (follow-размер).
+func (d *Daemon) logsAPI(q url.Values, hdr http.Header) string {
+	lines := 40
+	if raw := q.Get("lines"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			lines = n
+		}
+	}
+	if lines < 1 {
+		lines = 1
+	}
+	if lines > 500 {
+		lines = 500
+	}
+	offset := 0
+	if raw := q.Get("offset"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	file := q.Get("file")
+
+	// ЛЕГАСИ: ни одного параметра — прежние байты (kgate 40 + boot 10).
+	if file == "" && q.Get("lines") == "" && q.Get("offset") == "" {
+		boot := strings.Replace(d.cfg.Daemon.Log, "kgate.log", "kgate-boot.log", 1)
+		return sh(fmt.Sprintf("tail -40 %s; echo '--- boot ---'; tail -10 %s",
+			strconv.Quote(d.cfg.Daemon.Log), strconv.Quote(boot)))
+	}
+
+	boot := strings.Replace(d.cfg.Daemon.Log, "kgate.log", "kgate-boot.log", 1)
+	all := []logSink{
+		{label: "kgate", path: d.cfg.Daemon.Log},
+		{label: "singbox", path: d.logsSinkPath()},
+		{label: "boot", path: boot},
+	}
+	var sinks []logSink
+	switch file {
+	case "", "kgate", "singbox", "boot", "all":
+	default:
+		return fmt.Sprintf("(неизвестный sink %q — file=kgate|singbox|boot|all)", file)
+	}
+	if file == "" || file == "all" {
+		sinks = all
+	} else {
+		for _, s := range all {
+			if s.label == file {
+				sinks = append(sinks, s)
+			}
+		}
+	}
+
+	// follow-дельта: ровно один sink, offset > 0 — байтовый хвост + размер
+	// в заголовке (клиент ведёт offset; мульти-sink дельта не выражается
+	// одним числом — клиенту отказано на этапе валидации следом за этим).
+	if offset > 0 && len(sinks) == 1 {
+		p := sinks[0].path
+		sizeOut := d.shp(fmt.Sprintf("wc -c < %s", shQuote(p)))
+		size, cerr := strconv.Atoi(strings.TrimSpace(sizeOut))
+		if cerr != nil || size < 0 {
+			return fmt.Sprintf("(размер %s не читается: %s)", p, strings.TrimSpace(sizeOut))
+		}
+		hdr.Set("X-Kgate-Log-Size", strconv.Itoa(size))
+		if offset >= size {
+			return "" // новых байт нет — пустое тело честнее повторного хвоста
+		}
+		return d.shp(fmt.Sprintf("tail -c +%d %s", offset+1, shQuote(p)))
+	}
+
+	var b strings.Builder
+	for _, s := range sinks {
+		b.WriteString(fmt.Sprintf("=== %s (%s) ===\n", s.label, s.path))
+		if _, err := os.Stat(s.path); err != nil {
+			b.WriteString("(файла нет — sink ещё не писал)\n")
+			continue
+		}
+		b.WriteString(d.shp(fmt.Sprintf("tail -n %d %s", lines, shQuote(s.path))))
+		b.WriteString("\n")
+	}
+	return b.String()
+}

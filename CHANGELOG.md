@@ -3,31 +3,38 @@
 ### Added
 
 ### Added
+- Router-side supervisor daemon (`kgate serve`): runs sing-box 1.11.15,
+  keeps DNS rules applied, auto-raises the ndm Proxy0 tunnel, and bridges
+  local traffic into the proxy via a tolerant socks relay (tun2socks).
+- mTLS control API (default `:9443`) with an ECDSA P-256 PKI generated at
+  deploy time (10-year certificates); CLI commands `status`, `toggle`,
+  `ruexit`, `reboot` are thin wrappers over the API.
+- `kgate apply` — zero-to-working deployer over SSH: installs the Entware
+  package on the router, generates the PKI, pushes configs, starts the
+  S99 init script.
+- Entware `.ipk` packaging (`aarch64-3.10`): kgate binary, S99 init
+  script, `kgate.yaml` and sing-box config templates, routing rule-sets.
+- Release pipeline: static Linux binaries (arm64 for the router, amd64
+  for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-- **`kgate rollback` — одно-командный откат живого конфига движка на
-  config.json.bak (волна C, нога C4a, вишлист №5 68a885ef)** — полный круг
-  одной командой вместо ssh-восстановления руками по памяти о путях:
-  проверка backup (громкий отказ ДО мутаций, если бэкапа нет — fail-closed) →
-  deploy-маркер deploy.epoch (супервизор/автообновление молчат ≤4.5 мин,
-  FINALLY-снятие по любому вердикту clear-on-done) → intent=up ДО рестарта
-  (stale intent=down пережил бы рестарт, Proxy0 не поднялся бы сам) →
-  атомарный возврат config.json.bak (тот же скрипт, что у авто-отката
-  health-gate; неподтверждённый возврат = рестарт не выполняется) →
-  верифицированный рестарт S99kgate → verify на слое проб deploy-автогейта
-  (окно бута демона → proxy0 up + egress жив, ОДИН автотоггл-ретрай, иначе
-  громкий FAIL с честной атрибуцией причины) → финальная верификация
-  (status/verify). Подтверждение в терминале (--yes для скриптов, --dry-run
-  печатает план). После успешного отката локальная apply-копия подписки
-  синхронизируется с восстановленным конфигом (дисциплина ConfigKept —
-  следующий deploy не упрётся в гейт расхождения копии); сам откат держится:
-  демон-автообновление сверяет фид с state.FeedHash (no-change), а не с живым
-  конфигом.
-- **`kgate update`: UX двухстороннего обновления (волна C, нога C4a, бонус к
-  вишлисту №1 db3185a6)** — ноутбук и роутер несут НЕЗАВИСИМЫЕ копии бинаря;
-  после успешного self-update любой стороны вторая сторона получает громкую
-  инструкцию её легальным путём: на ноутбуке — «kgate deploy --only files»
-  (пуш стека обновлённым бинарем, финальный автогейт деплоя подтвердит
-  туннель), на роутере — «kgate update на ноутбуке».
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.4...HEAD
+[1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4
+[1.19.3]: https://github.com/Korrnals/kgate/compare/v1.19.2...v1.19.3
+[1.19.2]: https://github.com/Korrnals/kgate/compare/v1.19.1...v1.19.2
+[1.19.1]: https://github.com/Korrnals/kgate/compare/v1.19.0...v1.19.1
+[1.19.0]: https://github.com/Korrnals/kgate/compare/v1.18.11...v1.19.0
+[1.18.11]: https://github.com/Korrnals/kgate/compare/v1.18.10...v1.18.11
+[1.18.10]: https://github.com/Korrnals/kgate/compare/v1.18.9...v1.18.10
+[1.18.9]: https://github.com/Korrnals/kgate/compare/v1.18.8...v1.18.9
+[1.18.8]: https://github.com/Korrnals/kgate/compare/v1.18.6...v1.18.8
+[1.18.6]: https://github.com/Korrnals/kgate/compare/v1.18.5...v1.18.6
+[1.15.0]: https://github.com/Korrnals/kgate/compare/v1.14.0...v1.15.0
+[1.14.0]: https://github.com/Korrnals/kgate/compare/v1.13.1...v1.14.0
+[1.13.0]: https://github.com/Korrnals/kgate/compare/v1.12.0...v1.13.0
+[1.12.0]: https://github.com/Korrnals/kgate/compare/v1.11.0...v1.12.0
+[1.11.0]: https://github.com/Korrnals/kgate/compare/v1.10.3...v1.11.0
+[1.1.0]: https://github.com/Korrnals/kgate/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Korrnals/kgate/releases/tag/v1.0.0
 
 ### Added
 - Router-side supervisor daemon (`kgate serve`): runs sing-box 1.11.15,
@@ -75,6 +82,39 @@
 
 First stable release: one utility that supervises the whole home VPN stack
 on Netcraze / Keenetic routers — deploy, run, control.
+
+### Changed
+- Documentation restructured from three monolithic pages (`ADMIN`,
+  `USER`, `API`) into a topic tree: `docs/architecture/`, `docs/admin/`,
+  `docs/user/`, `docs/api/` — 16 pages, including the RU-exit
+  anonymization mechanics (clash_mode rules) and the release/signing
+  procedure.
+- Source comments translated to English across `internal/` and `main.go`.
+
+## [1.0.0] - 2026-11-04
+
+First stable release: one utility that supervises the whole home VPN stack
+on Netcraze / Keenetic routers — deploy, run, control.
+
+### Fixed
+- ipk packaging: `data.tar.gz` is written where `ar` expects it and an
+  empty rulesets directory no longer breaks the build — the package
+  is now reliably installable.
+- Release binaries are built with `CGO_ENABLED=0`, so both the amd64
+  and arm64 builds are fully static ELF executables.
+- Deploy hardening: stages continue on error and report failures at
+  the end, payload root paths corrected, `KGATE_SERVER_IP` passed to
+  the ndm-commands stage, `Proxy0` created if absent, `S99kgate` and
+  `ndm-commands.sh` shipped in the payload, and the ndm route-pin
+  parameterized via the server IP (sanitized example no longer
+  carries a placeholder).
+- Default SSH key for the managed router changed to `kgate-ed25519`
+  (agent-independent).
+
+## [1.1.0] - 2026-11-04
+
+Documentation and onboarding release: a topic docs tree, a one-line
+installer, and English-language source comments.
 
 ### Fixed
 - ipk packaging: `data.tar.gz` is written where `ar` expects it and an
