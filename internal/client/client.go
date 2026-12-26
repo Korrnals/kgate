@@ -527,7 +527,8 @@ func policyFetchList(c *model.Config) (policyListReply, bool) {
 }
 
 // PolicyList: устройства + сегменты + политики одним экраном (kgate policy list).
-// После таблиц — WARN панельных привязок вне декларации (area-6, Т-1Б) в
+// После таблиц — WARN доктринального затенения (явный none наследует сегмент,
+// нога C3/U4 26.12) и WARN панельных привязок вне декларации (area-6, Т-1Б) в
 // stderr: stdout остаётся машинным, rc не меняется (read-only справка).
 func PolicyList(c *model.Config) {
 	rep, ok := policyFetchList(c)
@@ -537,6 +538,7 @@ func PolicyList(c *model.Config) {
 	fmt.Println("политики:", strings.Join(rep.Policies, ", "))
 	policyPrintHosts(rep.Hosts, rep.Segments)
 	policyPrintSegments(rep.Segments)
+	policyShadowWarn(c.Policies.Devices, rep)
 	policyWarnDrift(c)
 }
 
@@ -547,6 +549,7 @@ func PolicyDevices(c *model.Config) {
 		return
 	}
 	policyPrintHosts(rep.Hosts, rep.Segments)
+	policyShadowWarn(c.Policies.Devices, rep)
 }
 
 // PolicySegments: только сегменты (kgate policy segments).
