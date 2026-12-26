@@ -116,7 +116,6 @@ var changelogCitePin = map[string]map[int]string{
 	"relay.go": {
 		73:  `udpCloseIdle    = "idle"`,                                          // словарь причин закрытия UDP-ассоциаций [obs-cli-v119x]
 		203: "func udpCloseReason(err error, peerClosed, ctrlEOF bool) string {", // классификатор: дедлайн × ctrlEOF-матрица [obs-cli-v119x]
-		806: "d.relayUDPSessions.Add(1)",                                         // gauge UDP-ассоциаций от BND-ответа [obs-cli-v119x]
 	},
 }
 
@@ -125,6 +124,14 @@ var changelogCitePin = map[string]map[int]string{
 // цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
+	// ---- переход цикла v1.19.x-train -> волна B (нога B1 wave-b-quiet 26.12,
+	// rebirth-гвард + тихое логирование relay): буллеты B1 в [Unreleased]
+	// БЕЗ цитат .go:N (по прецеденту К6 — без новых активных пинов), скан
+	// остаётся на младшей релизной секции [1.19.4]; вставки ноги B1 в
+	// relayHandle (гейт + тихие ветки исходов) сместили d.relayUDPSessions.Add(1)
+	// +44 -> :850 — токен жив на диске, номер информационный; relay.go:73/:203
+	// и прочие активные пины нога B1 не сдвинула ----
+	"relay.go:806": "цитата цикла v1.19.x-train (frozen в [1.19.4]; gauge UDP-ассоциаций от BND-ответа; строку сместила нога B1 wave-b -> 850)",
 	// ---- срез К5-core (фиксы каскад-ревью, import osc в autogate.go для
 	// матрицы было/стало D-1 + самоверификации отката D-5, +1 строка):
 	// цитаты [1.19.1] autogate.go :95/:120/:287 — токены живы на диске на
