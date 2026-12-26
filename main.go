@@ -33,6 +33,15 @@ var onlyStage string
 var dryRun bool
 var assumeYes bool
 
+// kgate setup (ADR-0004, волна C C1): флаги верба.
+var (
+	setupPath          string
+	setupHost          string
+	setupAdmin         string
+	setupPasswordStdin bool
+	setupPassword      string // не используется: флаг оставлен громкой ошибкой (Д3)
+)
+
 // policy-drift-diff (S2): bulk-разрешение дрейфа policy-привязок + --yes
 // для скриптов (deploy; у destroy свой --yes = assumeYes).
 var (
@@ -620,6 +629,171 @@ func runCerts(dir, routerIP string, offline bool, probe func() (present, reachab
 	return nil
 }
 
+// runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
+// (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
+// тот же OSC-снапшот и автогейт; вторая копия оркестрации не пишется).
+// afterStage — хук стража setup: после каждой мутирующей стадии
+// (files/config/ndm/services); nil = обычный deploy.
+func runDeployStages(c *model.Config, afterStage func(stage string) error) error {
+	after := func(stage string) error {
+		if afterStage == nil {
+			return nil
+		}
+		return afterStage(stage)
+	}
+	switch onlyStage {
+	case "all", "files", "config", "ndm", "services":
+	default:
+		return fmt.Errorf("неизвестное значение --only: %q (разрешены: all, files, config, ndm, services)", onlyStage)
+	}
+	// policy-drift-diff: bulk-разрешение дрейфа; совместность флагов —
+	// ошибка ДО любого ssh (оператор не выразил одно намерение)
+	res, err := deploy.ParsePolicyResolution(driftKeepUser, driftEnforceDeclaration, driftAdoptUser)
+	if err != nil {
+		return err
+	}
+	r := deploy.New(c, dryRun)
+	r.SetConfigPath(cfgPath)
+	r.SetPolicyResolution(res)
+	r.SetAutoYes(deployYes)
+	r.Preflight()
+	// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
+	// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
+	// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
+	// демона — база per-axis матрицы было/стало красного гейта.
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		b, code, err := client.HealthSnapshotRaw(c)
+		if err != nil {
+			return osc.Snapshot{}, err
+		}
+		if code >= 400 {
+			return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+		}
+		return osc.ParseSnapshot(b)
+	})
+	// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
+	// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
+	// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
+	if err := r.OscPreSnapshot(c, deployYes); err != nil {
+		return err
+	}
+	// база матрицы было/стало: egress ДО деплоя (прецедент preAlive
+	// ApplyConfigWithGate); красная база = red→red keep (OSC-6)
+	r.SetOscPreAlive(func() bool {
+		ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+		if err != nil {
+			fmt.Printf("      osc: baseline egress ДО деплоя: %v (красная база — регрессий egress не откатываем)\n", err)
+			return false
+		}
+		fmt.Printf("      osc: baseline egress ДО деплоя: exit-IP %s (зелёная база — регрессия будет откатана)\n", strings.TrimSpace(ip))
+		return true
+	}())
+	only := func(s string) bool { return onlyStage == "all" || onlyStage == s }
+	if only("files") {
+		r.Files()
+	}
+	if only("files") { // legacy migration is part of the files stage
+		r.Migrate()
+	}
+	if err := after("files"); err != nil {
+		return err
+	}
+	if only("config") {
+		r.ConfigAndCerts(c)
+	}
+	if err := after("config"); err != nil {
+		return err
+	}
+	if only("ndm") {
+		r.NDM()
+		r.OscInterStageBindings() // сверка биндингов=HS сразу после NDM (§4: auto-RESTORE громко)
+		r.Policies()              // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
+		r.DNSHosts()              // декларативные dns-записи (после policies: тот же структурный близнец)
+		r.DNSUpstreams()          // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
+	}
+	if err := after("ndm"); err != nil {
+		return err
+	}
+	if only("services") {
+		// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
+		// VPN-устройства переживают рестарт на direct. Идемпотентно;
+		// без VPN-привязок — no-op; dry-run печатает план.
+		r.RideThroughOpen()
+		r.Services()
+	}
+	if err := after("services"); err != nil {
+		return err
+	}
+	// DEPLOY-АВТОГЕЙТ (v1.18.9 б2, wishlist №2 68a885ef): финальный вердикт
+	// ЛЮБОГО недря-деплоя — proxy0 up + egress жив, ОДИН автотоггл-ретрай,
+	// иначе громкий FAIL (прецедент 23.12 21:48Z: rc=0 при Proxy0 down).
+	// Окно ride-through закрывается при ЛЮБОМ исходе гейта — деплой не
+	// меняет policy-стейт молча; крах CLI посреди окна закрывает тик демона.
+	// daemonUp — сеам окна бута (v1.18.10, autogate-wait): одно-
+	// разовая проба mTLS API различает «демон ещё бутится» (skip
+	// недопустим) и «демона нет — staged/partial» (skip громкий).
+	daemonUp := func() bool { return client.PingDaemon(c) }
+	waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
+	probe := func() bool {
+		ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+		if err != nil {
+			fmt.Printf("      egress: %v\n", err)
+			return false
+		}
+		fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+		return true
+	}
+	// повторная проба egress для самоверификации отката (каскад D-5,
+	// OSC-3): тот же socks-пробник, что у гейта
+	r.SetOscEgressProbe(probe)
+	// верификация ПОЛНОГО стека после отката (К7-A, P1): ноги
+	// (а) демон жив (mTLS status) + (б) proxy0 up + (в) stack≠fallback +
+	// (г) dns отвечает — эпизоды rollback-без-демона 24.12 и
+	// fallback-вступления 25.12: ROLLED BACK при деградировавшем поле.
+	r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackHealth(c) })
+	// честный бюджет деплоя до вердикта (К7-A, лег A-2в): полевой
+	// протокол видит длительность ЗАРАНЕЕ (класс rc=143 — обрыв на 120s
+	// без вердикта); при обрыве вердикт доедет в kgate status поле osc
+	fmt.Printf("→ osc: бюджет деплоя до вердикта до ~%s (бут ≤45s + подъём ≤90s + оси PV с settling 90s + egress-окно + откат с ретрай-стартами ×2) — заложи таймаут с запасом\n",
+		deploy.OscDeployGateBudget().Round(time.Second))
+	gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
+	// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
+	// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается
+	// FINALLY, до выноса вердикта и до os.Exit: «деплой кончился =
+	// тик свободен» для flapSelfHeal/subscribeRefresh/entry_failover/
+	// ridethroughTick. Провал снятия — WARN (TTL ≤4.5 мин —
+	// crash-fallback), вердикт не меняет.
+	r.ClearDeployEpoch()
+	r.RideThroughClose()
+	// OSC FINALLY (фаза-1 К2): снятие артефакта osc-state + громкий
+	// конверт вердикта (зелёный = ровно один «✓ PV», не-зелёный =
+	// блок; rc≠0 несут существующие пути failures/gateErr ниже)
+	r.OscFinally()
+	if r.Failures() > 0 {
+		fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
+		os.Exit(1)
+	}
+	if gateErr != nil {
+		// наследник wave-1 MINOR-4: недоказанный туннель невидим для скриптов
+		// быть не должен — гейт всегда оканчивается вердиктом и rc != 0
+		var gf *deploy.DeployGateFailure
+		if errors.As(gateErr, &gf) {
+			fmt.Println("=== DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН ===")
+			fmt.Println(gateErr.Error())
+		} else {
+			fmt.Println("deploy завершён с ошибкой автогейта:", gateErr)
+		}
+		os.Exit(1)
+	}
+	if !dryRun && onlyStage == "all" {
+		fmt.Println("=== туннель подтверждён автогейтом — финальная верификация ===")
+		time.Sleep(3 * time.Second)
+		client.Status(c)
+		client.Verify(c)
+	}
+	return nil
+}
+
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
 		os.Exit(1)
@@ -636,6 +810,7 @@ func newRootCmd() *cobra.Command {
   serve    — демон на роутере: супервизор sing-box, DNS-перехват (iptables),
              авто-подъём туннеля, mTLS API
   deploy   — деплой стека на роутер по ssh (payload встроен; алиас: apply)
+  setup    — первая установка одним шагом: ssh-ключ + базовый конфиг + deploy (ADR-0004)
   destroy  — снять стек с роутера (с подтверждением; --yes для скриптов)
   config   — create/view/path/edit: yaml-конфиг по дефолтному пути
   update   — самобновление бинарника из GitHub Releases
@@ -757,146 +932,7 @@ Read-only диагностика: показывает, что реально в
 		Aliases: []string{"apply"},
 		Short:   "деплой стека на роутер по ssh (с нуля до рабочего состояния)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			switch onlyStage {
-			case "all", "files", "config", "ndm", "services":
-			default:
-				return fmt.Errorf("неизвестное значение --only: %q (разрешены: all, files, config, ndm, services)", onlyStage)
-			}
-			// policy-drift-diff: bulk-разрешение дрейфа; совместность флагов —
-			// ошибка ДО любого ssh (оператор не выразил одно намерение)
-			res, err := deploy.ParsePolicyResolution(driftKeepUser, driftEnforceDeclaration, driftAdoptUser)
-			if err != nil {
-				return err
-			}
-			c := load()
-			r := deploy.New(c, dryRun)
-			r.SetConfigPath(cfgPath)
-			r.SetPolicyResolution(res)
-			r.SetAutoYes(deployYes)
-			r.Preflight()
-			// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
-			// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
-			// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
-			// демона — база per-axis матрицы было/стало красного гейта.
-			r.SetOscAxesFn(func() (osc.Snapshot, error) {
-				b, code, err := client.HealthSnapshotRaw(c)
-				if err != nil {
-					return osc.Snapshot{}, err
-				}
-				if code >= 400 {
-					return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
-				}
-				return osc.ParseSnapshot(b)
-			})
-			// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
-			// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
-			// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
-			if err := r.OscPreSnapshot(c, deployYes); err != nil {
-				return err
-			}
-			// база матрицы было/стало: egress ДО деплоя (прецедент preAlive
-			// ApplyConfigWithGate); красная база = red→red keep (OSC-6)
-			r.SetOscPreAlive(func() bool {
-				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
-				if err != nil {
-					fmt.Printf("      osc: baseline egress ДО деплоя: %v (красная база — регрессий egress не откатываем)\n", err)
-					return false
-				}
-				fmt.Printf("      osc: baseline egress ДО деплоя: exit-IP %s (зелёная база — регрессия будет откатана)\n", strings.TrimSpace(ip))
-				return true
-			}())
-			only := func(s string) bool { return onlyStage == "all" || onlyStage == s }
-			if only("files") {
-				r.Files()
-			}
-			if only("files") { // legacy migration is part of the files stage
-				r.Migrate()
-			}
-			if only("config") {
-				r.ConfigAndCerts(c)
-			}
-			if only("ndm") {
-				r.NDM()
-				r.OscInterStageBindings() // сверка биндингов=HS сразу после NDM (§4: auto-RESTORE громко)
-				r.Policies()              // декларативные hotspot-привязки (после ndm: политики VPN/NO-VPN уже созданы)
-				r.DNSHosts()              // декларативные dns-записи (после policies: тот же структурный близнец)
-				r.DNSUpstreams()          // декларативные dns-апстримы (каскад-2: до старта демона — база ndm раньше remediation)
-			}
-			if only("services") {
-				// RIDE-THROUGH (v1.18.9 б1, snx 3560b9ca): окно ДО остановки стека —
-				// VPN-устройства переживают рестарт на direct. Идемпотентно;
-				// без VPN-привязок — no-op; dry-run печатает план.
-				r.RideThroughOpen()
-				r.Services()
-			}
-			// DEPLOY-АВТОГЕЙТ (v1.18.9 б2, wishlist №2 68a885ef): финальный вердикт
-			// ЛЮБОГО недря-деплоя — proxy0 up + egress жив, ОДИН автотоггл-ретрай,
-			// иначе громкий FAIL (прецедент 23.12 21:48Z: rc=0 при Proxy0 down).
-			// Окно ride-through закрывается при ЛЮБОМ исходе гейта — деплой не
-			// меняет policy-стейт молча; крах CLI посреди окна закрывает тик демона.
-			// daemonUp — сеам окна бута (v1.18.10, autogate-wait): одно-
-			// разовая проба mTLS API различает «демон ещё бутится» (skip
-			// недопустим) и «демона нет — staged/partial» (skip громкий).
-			daemonUp := func() bool { return client.PingDaemon(c) }
-			waitUp := func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) }
-			probe := func() bool {
-				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
-				if err != nil {
-					fmt.Printf("      egress: %v\n", err)
-					return false
-				}
-				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
-				return true
-			}
-			// повторная проба egress для самоверификации отката (каскад D-5,
-			// OSC-3): тот же socks-пробник, что у гейта
-			r.SetOscEgressProbe(probe)
-			// верификация ПОЛНОГО стека после отката (К7-A, P1): ноги
-			// (а) демон жив (mTLS status) + (б) proxy0 up + (в) stack≠fallback +
-			// (г) dns отвечает — эпизоды rollback-без-демона 24.12 и
-			// fallback-вступления 25.12: ROLLED BACK при деградировавшем поле.
-			r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackHealth(c) })
-			// честный бюджет деплоя до вердикта (К7-A, лег A-2в): полевой
-			// протокол видит длительность ЗАРАНЕЕ (класс rc=143 — обрыв на 120s
-			// без вердикта); при обрыве вердикт доедет в kgate status поле osc
-			fmt.Printf("→ osc: бюджет деплоя до вердикта до ~%s (бут ≤45s + подъём ≤90s + оси PV с settling 90s + egress-окно + откат с ретрай-стартами ×2) — заложи таймаут с запасом\n",
-				deploy.OscDeployGateBudget().Round(time.Second))
-			gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
-			// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
-			// автогейта получен (успех/FAIL/ошибка) — deploy.epoch снимается
-			// FINALLY, до выноса вердикта и до os.Exit: «деплой кончился =
-			// тик свободен» для flapSelfHeal/subscribeRefresh/entry_failover/
-			// ridethroughTick. Провал снятия — WARN (TTL ≤4.5 мин —
-			// crash-fallback), вердикт не меняет.
-			r.ClearDeployEpoch()
-			r.RideThroughClose()
-			// OSC FINALLY (фаза-1 К2): снятие артефакта osc-state + громкий
-			// конверт вердикта (зелёный = ровно один «✓ PV», не-зелёный =
-			// блок; rc≠0 несут существующие пути failures/gateErr ниже)
-			r.OscFinally()
-			if r.Failures() > 0 {
-				fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
-				os.Exit(1)
-			}
-			if gateErr != nil {
-				// наследник wave-1 MINOR-4: недоказанный туннель невидим для скриптов
-				// быть не должен — гейт всегда оканчивается вердиктом и rc != 0
-				var gf *deploy.DeployGateFailure
-				if errors.As(gateErr, &gf) {
-					fmt.Println("=== DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН ===")
-					fmt.Println(gateErr.Error())
-				} else {
-					fmt.Println("deploy завершён с ошибкой автогейта:", gateErr)
-				}
-				os.Exit(1)
-			}
-			if !dryRun && onlyStage == "all" {
-				fmt.Println("=== туннель подтверждён автогейтом — финальная верификация ===")
-				time.Sleep(3 * time.Second)
-				client.Status(c)
-				client.Verify(c)
-			}
-			return nil
+			return runDeployStages(load(), nil)
 		},
 	}
 	deployCmd.Flags().StringVar(&onlyStage, "only", "all", "all|files|config|ndm|services")
@@ -909,6 +945,46 @@ Read-only диагностика: показывает, что реально в
 	deployCmd.Flags().BoolVar(&driftAdoptUser, "adopt-user", false, "дрейф policy: усыновить живое в декларацию (все строки — adopt, правка kgate.yaml)")
 	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "глушить вопросы дрейфа (дефолт вне tty — keep-user); bulk-флаг --keep-user/--enforce-declaration/--adopt-user при наличии побеждает")
 	root.AddCommand(deployCmd)
+
+	setupCmd := &cobra.Command{
+		Use:   "setup",
+		Short: "первая установка одним шагом: ssh-ключ + базовый конфиг + deploy (ADR-0004)",
+		Long: `Одноразовый bootstrap канала клиент↔роутер (ADR-0004, архком 26.12):
+
+  подтверждение отпечатка ssh-хоста (SHA256, да/нет ДО пароля, пин per-port)
+  → одноразовый админ-пароль (/dev/tty no-echo; --password-stdin для скриптов;
+    --password ЗАПРЕЩЁН; KGATE_SSH_PASSWORD — repair-only, вычищается из env)
+  → установка ssh-ключа (append-only, строка с маркером «kgate-managed» и
+    опциями no-port-forwarding,no-agent-forwarding; test-connect с фоллбеком)
+  → verify key-auth свежим соединением (ДО любых мутаций)
+  → базовый конфиг из ndm-реалий + Config.Validate
+  → вызов существующего deploy (страж обоих каналов после каждой мутирующей
+    фазы: key-auth жив И пароль-аут включён).
+
+Пути входа: детекция по признакам Entware (test -d /opt/etc/init.d) — роутер
+или клиент (ноутбук); неоднозначность — громкий отказ, путь задаётся флагами
+--path router/--path client. Повторный запуск = «продолжить с места отказа»
+(per-step SKIP, пароль не запрашивается, если key-auth уже жив).`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("password") {
+				return fmt.Errorf("--password ЗАПРЕЩЁН (ADR-0004 Д3): секрет светится в /proc/*/cmdline всем локальным процессам — используй --password-stdin или TTY-промпт")
+			}
+			return deploy.RunSetup(deploy.SetupOptions{
+				PathOverride:  setupPath,
+				Host:          setupHost,
+				AdminUser:     setupAdmin,
+				PasswordStdin: setupPasswordStdin,
+				DeployFn:      runDeployStages,
+				PingFn:        client.PingDaemon,
+			})
+		},
+	}
+	setupCmd.Flags().StringVar(&setupPath, "path", "", "переопределить детекцию пути: router|client")
+	setupCmd.Flags().StringVar(&setupHost, "host", "", "адрес роутера (клиент-путь; иначе промпт или конфиг)")
+	setupCmd.Flags().StringVar(&setupAdmin, "admin", "", "логин firmware ssh :22 для SFTP-фоллбека (дефолт $KGATE_SSH_ADMIN, затем temp)")
+	setupCmd.Flags().BoolVar(&setupPasswordStdin, "password-stdin", false, "читать пароль из stdin (для скриптов; пароль нигде не сохраняется)")
+	setupCmd.Flags().StringVar(&setupPassword, "password", "", "ЗАПРЕЩЁНО (ADR-0004 Д3): секрет в argv — флаг существует только для громкой ошибки")
+	root.AddCommand(setupCmd)
 
 	destroy := &cobra.Command{
 		Use:     "destroy",

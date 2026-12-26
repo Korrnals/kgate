@@ -735,10 +735,12 @@ installer, and English-language source comments.
   в корзину down и получил ГРОМКИЙ FAIL, автотоггл-ретрай — пустой ответ).
   Демонская нога: классификатор strict (полная структура state:/presence-
   маркер; control-байты = garbage, ноль значимых байт = empty) —
-  internal/daemon/ndmread.go:88, ретрающий читатель (до 2 свежих PTY-сессий,
+  internal/policy/quality.go:69 (переехал из daemon в общий лист policy —
+  setup читает ndm поверх ssh-PTY по тем же классам, волна C C1);
+  ретрающий читатель (до 2 свежих PTY-сессий,
   каждая через дверь breaker'а — бюджет не обходится; ERR-поверхность не
   ретраится — её ведёт лестница; read-only вербы, мутации сюда не ходят) —
-  internal/daemon/ndmread.go:143; proxyState переведён на строгое чтение —
+  internal/daemon/ndmread.go:85; proxyState переведён на строгое чтение —
   internal/daemon/daemon.go:1684; в Status.Debug — честный класс последнего
   чтения + pty-счётчики — internal/daemon/daemon.go:2138.
 

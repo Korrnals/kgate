@@ -68,12 +68,9 @@ func tofuCallback(knownPath string) (ssh.HostKeyCallback, error) {
 		// unknown host: TOFU — append "[host]:port algo base64" and proceed.
 		// NB: ssh.Dial passes the FULL addr string as hostname ("host:port"),
 		// so build the known_hosts entry from the remote address, not hostname.
-		host, portStr, _ := net.SplitHostPort(remote.String())
-		entry := host
-		if portStr != "" && portStr != "22" {
-			entry = "[" + host + "]:" + portStr
-		}
-		line := entry + " " + key.Type() + " " + base64.StdEncoding.EncodeToString(key.Marshal())
+		// (per-port entry builder is shared with the Д1 password-session
+		// callback — hostkey.go knownHostsEntry)
+		line := knownHostsEntry(remote, key)
 		if data, err := os.ReadFile(knownPath); err == nil && strings.Contains(string(data), line) {
 			return nil // already recorded (e.g. racing writers) — nothing to do
 		}
@@ -120,7 +117,10 @@ func (s *sshRunner) connect() error {
 	client, err := dial()
 	if err != nil && strings.Contains(err.Error(), "unable to authenticate") {
 		// key not installed on the router yet (fresh setup / keys clobbered):
-		// one-time password bootstrap installs the public key, append-only.
+		// one-time password bootstrap installs the marked key line, append-only.
+		// Д1 (ADR-0004): the password sessions confirm the host key BEFORE the
+		// password leaves the client (SHA256 fingerprint → yes/no → per-port
+		// pin) — the old `return nil` callback was a verified MITM hole.
 		// Chain: password on the main port -> firmware ssh+SFTP (port 22,
 		// KeeneticOS admin user, e.g. temp) — works even when the Entware
 		// keys file is clobbered/missing.
@@ -128,20 +128,20 @@ func (s *sshRunner) connect() error {
 		if perr != nil {
 			return fmt.Errorf("ssh %s@%s: %w; bootstrap недоступен: %v", s.cfg.SSHUser, addr, err, perr)
 		}
-		pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 		fmt.Println("  → bootstrap: установка ssh-ключа на роутер (одноразовый пароль)")
+		hk := PasswordHostKeyCallback(knownPath, confirmHostKeyTTY(addr))
 		var ierr error
-		if ierr = installPubKey(s.cfg, signer, pw); ierr != nil {
+		if ierr = bootstrapInstallKey(s.cfg, signer, pw, hk, knownPath); ierr != nil {
 			admin := strings.TrimSpace(os.Getenv("KGATE_SSH_ADMIN"))
 			if admin == "" {
 				admin = "temp"
 			}
-			ierr = installPubKeyViaFirmwareSftp(s.cfg, admin, pw, pub)
+			ierr = bootstrapInstallKeyViaFirmwareSftp(s.cfg, admin, pw, signer, hk, knownPath)
 		}
 		if ierr != nil {
 			return fmt.Errorf("ssh bootstrap (установка ключа): %w", ierr)
 		}
-		fmt.Println("  [OK] ssh-ключ установлен на роутер")
+		fmt.Println("  [OK] ssh-ключ установлен на роутер (строка с маркером «kgate-managed»)")
 		client, err = dial()
 	}
 	if err != nil {
@@ -157,18 +157,29 @@ func promptPassword(user, host string) (string, error) {
 	if pw := os.Getenv("KGATE_SSH_PASSWORD"); pw != "" {
 		return pw, nil
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return "", errors.New("stdin не терминал — задай KGATE_SSH_PASSWORD или установи ключ вручную")
-	}
-	defer tty.Close()
-	fmt.Fprintf(tty, "пароль %s@%s (один раз, для установки ssh-ключа): ", user, host)
-	b, err := term.ReadPassword(int(tty.Fd()))
-	fmt.Fprintln(tty)
+	b, err := readTTYPassword(fmt.Sprintf("пароль %s@%s (один раз, для установки ssh-ключа): ", user, host))
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// readTTYPassword — no-echo чтение пароля с контролирующего терминала
+// (/dev/tty). Единая механика для deploy-bootstrap и setup (Д3 ADR-0004:
+// пароль никогда не в argv/env/журнал — только auth-payload).
+func readTTYPassword(prompt string) ([]byte, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, errors.New("stdin не терминал — задай KGATE_SSH_PASSWORD (repair-only) или используй --password-stdin")
+	}
+	defer tty.Close()
+	fmt.Fprint(tty, prompt)
+	b, err := term.ReadPassword(int(tty.Fd()))
+	fmt.Fprintln(tty)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // run executes a shell script and returns combined output; a dropped
