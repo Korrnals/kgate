@@ -1337,7 +1337,12 @@ func (d *Daemon) resolveTunSegments(tbl policy.Table) ([]tunSegmentInput, []stri
 				continue // без оверрайда узел покрыт сегментной гранулой
 			}
 			if dev.Policy == policy.PolicyNoVPN || dev.Policy == policy.PolicyNone {
-				continue // исключён из туннеля (ndm fwmark prio 100–105) — правил не нужно
+				// NO-VPN — явный эскейп: ndm fwmark prio 100–105 ведёт узел мимо
+				// tun, персональная гранула не нужна. "none" — НЕ «исключён из
+				// туннеля», а unbind-интент: узел наследует сегментную гранулу
+				// (осей у none-декларации быть не может — decodeDevice запрещает
+				// none × axes), а ru-exit-гранулу рендерит exit-хвост ниже.
+				continue
 			}
 			h := hostByMAC(tbl, dev.MAC)
 			if h == nil || h.IP == "" || net.ParseIP(h.IP) == nil {
@@ -1507,20 +1512,32 @@ func hostByName(tbl policy.Table, name string) *policy.Host {
 // model.deviceByMAC: strings.ToLower(strings.TrimSpace)).
 func normMAC(mac string) string { return strings.ToLower(strings.TrimSpace(mac)) }
 
-// exitDevicePolicy — политика устройства из opt-in списка (config truth, как
-// во всей матрице): явная привязка policies.devices по MAC сильнее, иначе
-// политика сегмента, где host живёт (пустая = не определена — вызывающий
-// отказывается громко, дефолтной догадки нет).
+// exitDevicePolicy — ЭФФЕКТИВНАЯ политика устройства из opt-in списка:
+// доктрина владельца 26.12 (карточка 9092bdce) «явное > сегмент > дефолт»
+// через policy.ResolveDevicePolicy. Явная VPN/NO-VPN декларация устройства
+// старше сегмента; сентинел "none" — это СНЯТИЕ привязки (unbind), устройство
+// наследует политику сегмента, где host живёт; у сегмента политики нет —
+// возврат "" и вызывающий отказывается громко (дефолтной догадки нет).
+//
+// U4/k8-G (улика 26.12, чинится здесь): device-ветка возвращала RAW
+// декларацию, и явный "none" ЗАТЕНЯЛ сегментную политику — пре-пас ru-exit
+// отказывал в грануле с `политика "none"`, тогда как ndm держал host на
+// сегментном VPN (set-none 25.12 = наследование). Гранула возвращается
+// устройству на ближайшей пересборке конфига по новой логике.
 func exitDevicePolicy(p model.Policies, mac, segment string) string {
+	dev := ""
 	for i := range p.Devices {
 		if normMAC(p.Devices[i].MAC) == normMAC(mac) {
-			return p.Devices[i].Policy
+			dev = p.Devices[i].Policy
+			break
 		}
 	}
+	seg := ""
 	if sp, ok := p.SegmentBindings[segment]; ok {
-		return sp.Policy
+		seg = sp.Policy
 	}
-	return ""
+	eff, _ := policy.ResolveDevicePolicy(dev, seg)
+	return eff
 }
 
 // sortSegments/sortDevices — детерминированный порядок гранул (имя сегмента /
