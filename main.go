@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,6 +89,20 @@ func readRUAccount(path string) (string, error) {
 		return "", fmt.Errorf("не прочитал файл учётки: %w", err)
 	}
 	return string(b), nil
+}
+
+// validateDNSHostPin — ранняя валидация пина на CLI-границе (тот же барьер,
+// что повторит демон: hostname-токен + IPv4-литерал). Ошибка ДО mTLS-вызова —
+// роутер не дёргается зря.
+func validateDNSHostPin(host, ip string) error {
+	if !model.ValidEntryToken(host) {
+		return fmt.Errorf("%q — не hostname-токен (буквы/цифры/./-, ≤253)", host)
+	}
+	p := net.ParseIP(strings.TrimSpace(ip))
+	if p == nil || p.To4() == nil {
+		return fmt.Errorf("%q — не IPv4-литерал: dns.hosts несёт IPv4 (ndm-верб ip host)", ip)
+	}
+	return nil
 }
 
 // orDash — пустая строка статуса печатается как «—» (поля state опциональны;
@@ -206,6 +222,48 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// renderRouterState — ПОЛНЫЙ state подписки на роутере в человеко-виде
+// (C4b позиция 2, вишлист №6, карточка 68a885ef: прежний вывод нёс только
+// feed_fp/last_attempt/last_result — feed_hash/resolved-пины/url/nodes/
+// updated_at пришлось доставать cat'ом state по ssh). Pure-функция — тест-поверхность.
+func renderRouterState(rst *subscribe.RouterState) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, "поколение на роутере:")
+	fmt.Fprintf(&b, "  url:          %s\n", orDash(rst.URL))
+	fmt.Fprintf(&b, "  updated_at:   %s\n", orDash(rst.UpdatedAt))
+	nodes := fmt.Sprintf("%d", len(rst.Nodes))
+	if len(rst.Nodes) > 0 {
+		nodes += " (" + strings.Join(rst.Nodes, ", ") + ")"
+	}
+	fmt.Fprintf(&b, "  nodes:        %s\n", nodes)
+	fmt.Fprintf(&b, "  feed_hash:    %s\n", orDash(rst.FeedHash))
+	fmt.Fprintf(&b, "  feed_fp:      %s\n", orDash(rst.FeedFp))
+	if len(rst.Resolved) == 0 {
+		fmt.Fprintln(&b, "  пины:         нет (все узлы IP-литералы или резолв не требовался)")
+	} else {
+		hosts := make([]string, 0, len(rst.Resolved))
+		for h := range rst.Resolved {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		fmt.Fprintf(&b, "  пины (%d):    hostname→IP последнего резолва (bootstrap):", len(hosts))
+		for _, h := range hosts {
+			fmt.Fprintf(&b, "\n    %s → %s", h, rst.Resolved[h])
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "  last_attempt: %s\n", orDash(rst.LastAttempt))
+	fmt.Fprintf(&b, "  last_result:  %s\n", orDash(rst.LastResult))
+	if rst.DivergedPairs > 0 {
+		// ГРОМКИЙ статус конвергенции (п.7): feed=divergent(since, attempts)
+		// + старое поколение активно — вопрос выдаче, не рефетч вслепую.
+		fmt.Fprintf(&b, "  feed=divergent(since=%s, attempts=%d) — выдача не сходится; применённое поколение: feed_fp=%s (старое, активно)\n",
+			orDash(rst.DivergedSince), rst.DivergedPairs, orDash(rst.FeedFp))
+		fmt.Fprintln(&b, "  подозревай ротацию у провайдера — спроси выдачу: была ли ротация; демон сам продолжит пары с backoff")
+	}
+	return b.String()
 }
 
 // printPassthroughReport — отчёт passthrough CLI-пути subscribe apply
@@ -582,7 +640,9 @@ func newRootCmd() *cobra.Command {
   config   — create/view/path/edit: yaml-конфиг по дефолтному пути
   update   — самобновление бинарника из GitHub Releases
   man      — man-страница kgate(1)
-  policy   — политики трафика устройств/сегментов: VPN / NO-VPN / напрямую (policy-v2)
+	policy   — политики трафика устройств/сегментов: VPN / NO-VPN / напрямую (policy-v2)
+	dns      — dns list/pin/unpin/probe: апстримы, статические A-записи, проба цепи
+	relay    — релей: status/restart (рестарт слушателя без демона)
 	status/verify/toggle/ru/ruexit/logs/reboot — mTLS-клиент с ноутбука`,
 		SilenceUsage: true,
 	}
@@ -1225,16 +1285,7 @@ Read-only диагностика: показывает, что реально в
 				fmt.Println("WARN: роутерное состояние нечитаемо:", perr)
 				return nil
 			}
-			fmt.Printf("поколение на роутере: feed_fp=%s last_attempt=%s last_result=%s\n",
-				orDash(rst.FeedFp), orDash(rst.LastAttempt), orDash(rst.LastResult))
-			if rst.DivergedPairs > 0 {
-				// ГРОМКИЙ статус конвергенции (п.7): feed=divergent(since,
-				// attempts) + старое поколение активно — вопрос выдаче, не
-				// рефетч вслепую.
-				fmt.Printf("feed=divergent(since=%s, attempts=%d) — выдача не сходится; применённое поколение: feed_fp=%s (старое, активно)\n",
-					orDash(rst.DivergedSince), rst.DivergedPairs, orDash(rst.FeedFp))
-				fmt.Println("подозревай ротацию у провайдера — спроси выдачу: была ли ротация; демон сам продолжит пары с backoff")
-			}
+			fmt.Print(renderRouterState(rst))
 			return nil
 		},
 	}
@@ -1268,8 +1319,24 @@ Read-only диагностика: показывает, что реально в
 	certsCmd.Flags().Bool("offline", false, "осознанный обход guard'а: генерация без опроса роутера (окружение без деплоя)")
 	root.AddCommand(certsCmd)
 
-	root.AddCommand(&cobra.Command{Use: "status", Short: "статус стека через демона",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }})
+	// status — родитель (дефолтное действие = полный статус, прежний вывод
+	// байт-в-байт) + dedicated dns-view (C4b позиция 1, вишлист №4: цепь
+	// DNS-TUN была невидима в общем статусе).
+	statusCmd := &cobra.Command{Use: "status", Short: "статус стека через демона (status dns — dedicated dns chain-view)",
+		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }}
+	statusCmd.AddCommand(&cobra.Command{
+		Use:   "dns",
+		Short: "dns chain-view: dns-in (слушает/отвечает), detour, апстримы, ndn, кэш/serve-stale, пины",
+		Long: `Dedicated dns-вид (C4b, вишлист №4): вся цепь DNS одним блоком.
+
+dns_state — первичная строка машины; chain-view — dns-in :5354 (отвечает +
+слушает: tracked-живость движка, не socket-проба — контракт b83f0d40),
+путь детура, per-upstream {state, p50, кольцо потерь, backoff}, ndn,
+параметры кэша/serve-stale рендера, пины dns.hosts. Те же данные —
+kgate dns list (таблично).`,
+		RunE: func(cmd *cobra.Command, args []string) error { client.DNSStatus(load()); return nil },
+	})
+	root.AddCommand(statusCmd)
 	root.AddCommand(&cobra.Command{Use: "verify", Short: "батарея проверок (демон + локальный socks-тест)",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Verify(load()); return nil }})
 	root.AddCommand(&cobra.Command{Use: "doctor", Short: "самодиагностика на роутере: версия/туннель/серт/дрейф/панель (read-only)",
@@ -1482,8 +1549,135 @@ Read-only диагностика: показывает, что реально в
 			return nil
 		}}
 	root.AddCommand(ruexit)
-	root.AddCommand(&cobra.Command{Use: "logs", Short: "логи демона",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Logs(load()); return nil }})
+	// logs — C4b позиция 6 (вишлист №10): kgate.log+singbox.log+boot.log,
+	// фильтр и poll-follow. Ловушки поля (ANSI/CR/NUL) вычищаются на клиенте
+	// до печати — grep по сырым байтам молча падал в «binary file matches».
+	logsLines := 0
+	logsGrep := ""
+	logsFollow := false
+	logsCmd := &cobra.Command{
+		Use:   "logs [kgate|singbox|boot|all]",
+		Short: "логи: kgate.log+singbox.log+boot.log (--lines/--grep/--follow)",
+		Long: `Логи всех sink'ов стека (дефолт: kgate + singbox + boot).
+
+  kgate logs                    все три (хвосты по 40 строк)
+  kgate logs singbox --lines 200
+  kgate logs kgate --grep "rebirth"
+  kgate logs singbox --follow   следить (poll по byte-offset, Ctrl-C — выход)
+
+ANSI/CR/NUL вычищаются до печати и фильтра: singbox.log несёт \x1b[K —
+grep по сырым байтам молча матчит «binary file». --follow требует ОДИН
+файл: дельта нескольких файлов одним offset не выражается.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := "all"
+			if len(args) == 1 {
+				target = args[0]
+			}
+			return client.Logs(load(), client.LogsOpts{
+				Target: target,
+				Lines:  logsLines,
+				Grep:   logsGrep,
+				Follow: logsFollow,
+			})
+		},
+	}
+	logsCmd.Flags().IntVar(&logsLines, "lines", 0, "строк хвоста (1..500; 0 = 40)")
+	logsCmd.Flags().StringVar(&logsGrep, "grep", "", "показать только строки с этой подстрокой (регистрозависимо)")
+	logsCmd.Flags().BoolVar(&logsFollow, "follow", false, "следить за файлом (poll каждые 2s по byte-offset; требует один файл)")
+	root.AddCommand(logsCmd)
+	// relay — C4b позиция 5 (вишлист №9): ручной цикл релея без рестарта
+	// демона — полевая ручка диагностики (rebirth-автоматика остаётся).
+	relayCmd := &cobra.Command{
+		Use:   "relay",
+		Short: "релей: status (listening/статистика/guard) | restart (без рестарта демона)",
+		Long: `Состояние и ручной цикл tolerant-SOCKS релея (127.0.0.1:1090).
+
+  kgate relay           состояние: listening (tracked), TCP/UDP сессии и
+                        причины закрытий, сводка rebirth/quiet guard'ов
+  kgate relay restart   закрыть accept-листенер и переподнять БЕЗ рестарта
+                        демона; живые сессии не рвутся; mut-гвард общий с
+                        deploy/toggle (§4)`,
+		RunE: func(cmd *cobra.Command, args []string) error { client.RelayStatusView(load()); return nil },
+	}
+	relayCmd.AddCommand(&cobra.Command{
+		Use:   "restart",
+		Short: "рестарт accept-листенера релея (сессии сохраняются)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rc := client.RelayRestart(load()); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		},
+	})
+	root.AddCommand(relayCmd)
+	// dns — C4b позиция 3 (вишлист №7): DNS-операции одной командой вместо
+	// правок yaml + deploy + ssh-nslookup.
+	dnsCmd := &cobra.Command{
+		Use:   "dns",
+		Short: "dns: list (апстримы+пины+health) | pin/unpin (static A) | probe <домен>",
+		Long: `DNS-операции через mTLS API демона.
+
+  kgate dns list               апстримы+пины+health (таблично)
+  kgate dns status             = kgate status dns (chain-view целиком)
+  kgate dns pin nas.lan 192.168.1.10
+                               static A-запись: ndm-верб ip host + обе декларации
+                               (роутерная — демон, ноутбучная — этот adopt)
+  kgate dns unpin nas.lan      снять запись
+  kgate dns probe ya.ru        проба РЕАЛЬНОГО домена через текущую цепь:
+                               ndn (127.0.0.1:53, весь LAN-путь) всегда;
+                               dns-in bridge:5354 (туннельное плечо) в detour.
+                               rc=0 пока живо хоть одно плечо.`,
+		RunE: func(cmd *cobra.Command, args []string) error { client.DNSList(load()); return nil },
+	}
+	dnsCmd.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "dns chain-view целиком (= kgate status dns)",
+		RunE:  func(cmd *cobra.Command, args []string) error { client.DNSStatus(load()); return nil },
+	})
+	dnsCmd.AddCommand(&cobra.Command{
+		Use:   "pin <host> <ip>",
+		Args:  cobra.ExactArgs(2),
+		Short: "static A-запись (ndm `ip host`) + фиксация в обе декларации",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateDNSHostPin(args[0], args[1]); err != nil {
+				return err
+			}
+			if rc := client.DNSPin(load(), args[0], args[1]); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		},
+	})
+	dnsCmd.AddCommand(&cobra.Command{
+		Use:   "unpin <host>",
+		Args:  cobra.ExactArgs(1),
+		Short: "снять static A-запись",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !model.ValidEntryToken(args[0]) {
+				return fmt.Errorf("%q — не hostname-токен (буквы/цифры/./-, ≤253)", args[0])
+			}
+			if rc := client.DNSUnpin(load(), args[0]); rc != 0 {
+				os.Exit(rc)
+			}
+			return nil
+		},
+	})
+	dnsCmd.AddCommand(&cobra.Command{
+		Use:   "probe <домен>",
+		Args:  cobra.ExactArgs(1),
+		Short: "проба домена через текущую цепь (ndn-плечо + dns-in в detour)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !model.ValidEntryToken(args[0]) {
+				return fmt.Errorf("%q — не домен (hostname-токен: буквы/цифры/./-, ≤253)", args[0])
+			}
+			if rc := client.DNSProbe(load(), args[0]); rc != 0 {
+				os.Exit(rc) // цепь мертва целиком — rc≠0 для скриптов/noc
+			}
+			return nil
+		},
+	})
+	root.AddCommand(dnsCmd)
 	root.AddCommand(&cobra.Command{Use: "reboot", Short: "ребут роутера",
 		RunE: func(cmd *cobra.Command, args []string) error { client.Reboot(load()); return nil }})
 	root.AddCommand(policyCmd())

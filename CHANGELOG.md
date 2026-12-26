@@ -2,6 +2,49 @@
 
 ### Added
 
+- **Наблюдаемость DNS/релея/логов, шесть позиций командного вишлиста (волна
+  C, нога C4b)** — ночные DNS/DNS-TUN/relay-операции без ssh-разведок:
+
+  - `kgate status dns` и `kgate dns status` — dedicated chain-view из
+    нового `GET /api/v1/dns`: dns-in :5354 (отвечает + СЛУШАЕТ — из
+    tracked-живости движка, не socket-проба, контракт b83f0d40), путь
+    детура, per-upstream state/кольцо потерь/p50/backoff, ndn, failover,
+    параметры кэша рендера (optimistic/serve-stale до ~3d, capacity 4096,
+    strategy) и пины dns.hosts. Наблюдаемость целиком из кэша мониторов —
+    ноль живых проб в момент вызова.
+  - `kgate dns list` — та же view таблично (апстримы/путь/состояние/p50/
+    кольцо/backoff + пины).
+  - `kgate dns pin <host> <ip>` / `unpin` — static A-запись через новый
+    `POST /api/v1/dns/hosts`: ndm-верб `ip host`/`no ip host` (PTY-класс +
+    breaker) с идемпотентностью по живому running-config, ndm-save,
+    фиксация в ОБЕ декларации (роутерную пишет демон, ноутбучную —
+    клиент; единый дом internal/decl, K7-B) + in-memory зеркало (диск до
+    памяти). Гвард мутационного круга общий с deploy/toggle (§4).
+  - `kgate dns probe <домен>` — `GET /api/v1/dns/probe`: реальный A-запрос
+    через текущую цепь (ndn 127.0.0.1:53 — весь LAN-путь — всегда; dns-in
+    bridge:5354 — туннельное плечо DNS-TUN — в detour-режиме), rc=0 пока
+    живо хоть одно плечо. Парсер A-ответов со сжатием имён в internal/
+    dnsprobe (ProbeUDPQuery/ParseAIPs).
+  - `kgate doctor` — новая строка `dns: dns-in (tun)` в detour-режиме:
+    canary по мосту bridge:5354 доказывает плечо dns-in→туннель→апстрим
+    end-to-end (хвост слайса v1.18.0); невалидный мост — WARN, легаси —
+    строки нет.
+  - `kgate relay` / `relay restart` — состояние релея (tracked listening,
+    TCP/UDP сессии и причины закрытий, сводка rebirth/quiet guard'ов в
+    новом поле статуса `relay_guard`) и ручной рестарт accept-листенера
+    БЕЗ рестарта демона (`POST /api/v1/relay/restart`; живые сессии не
+    рвутся; сериализация tickMu→relayMu с relayHealthTick; гвард §4).
+  - `kgate logs [kgate|singbox|boot|all]` — все три sink'а (прежний вывод
+    байт-в-байт сохранён при вызове без параметров), `--lines N` (1..500),
+    `--grep` (после вычистки ANSI/CR/NUL на клиенте — grep по сырым байтам
+    молча падал в «binary file matches»), `--follow` — poll по byte-offset
+    (протокол `offset` + заголовок `X-Kgate-Log-Size`), повторов/пропусков
+    ротации нет; follow требует один файл.
+  - `kgate subscribe status` — ПОЛНЫЙ state подписки роутера: url/nodes/
+    updated_at ПЛЮС feed_hash/feed_fp/resolved-пины hostname→IP/
+    last_attempt/last_result/divergent(since,attempts) (cat state по ssh
+    больше не нужен).
+
 - **Rebirth-гвард релея (волна B, нога B1)** — per-destination
   экспоненциальный backoff (база 10 с, ×2, кап 10 мин) + бюджет реальных
   upstream-диалов на назначение в окне (6/мин) на CONNECT-пути

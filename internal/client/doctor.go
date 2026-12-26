@@ -52,6 +52,9 @@ type doctorDeps struct {
 	// (internal/dnsprobe) — read-only, мутаций нет by design.
 	dnsProbe func(up model.DNSUpstream, timeout time.Duration) (time.Duration, error) // udp|dot|doh → латентность
 	ndnProbe func(timeout time.Duration) (time.Duration, error)                       // ndnproxy 127.0.0.1:53
+	// dnsInProbe — canary по dns-in мосту (C4b позиция 4, хвост слайса
+	// v1.18.0): dns-in→туннель→апстрим end-to-end. Адрес — bridge:5354.
+	dnsInProbe func(addr string, timeout time.Duration) (time.Duration, error)
 	// TC-0 / платформа (ADR-0002 п. 8): пробы только-чтение, на живом
 	// роутере мутаций нет by design.
 	procRead   func(path string) (string, error)                 // /proc-файлы (ip6_tables_names)
@@ -160,6 +163,11 @@ func defaultDoctorDeps(c *model.Config) doctorDeps {
 		},
 		ndnProbe: func(timeout time.Duration) (time.Duration, error) {
 			return dnsprobe.ProbeUDP("127.0.0.1:53", timeout)
+		},
+		dnsInProbe: func(addr string, timeout time.Duration) (time.Duration, error) {
+			// Анти-петля dnsprobe соблюдена: dport 5354 ≠ 53 — OUTPUT
+			// SBREDIRECT-правило пробу не матчит (dnsprobe.go шапка).
+			return dnsprobe.ProbeUDP(addr, timeout)
 		},
 		binVersion: func(path string, args ...string) (string, error) {
 			out, err := exec.Command(path, args...).CombinedOutput()
@@ -343,6 +351,34 @@ func dnsChecks(deps doctorDeps, c *model.Config) []checkResult {
 		default:
 			out = append(out, checkResult{name, true,
 				"ответ за " + lat.Round(time.Millisecond).String(), "", false})
+		}
+	}
+
+	// DNS-TUN цепь (C4b позиция 4, вишлист №8 — хвост слайса v1.18.0):
+	// doctor не мерял dns-in→туннель→апстрим. Канарейка в мост bridge:5354
+	// доказывает плечо ЦЕЛИКОМ (LAN-проба ndnproxy выше её не покрывает —
+	// инцидент «цепь DNS-TUN невидима», семья b83f0d40). Только в detour-
+	// режиме (в легаси плеча не существует).
+	if c.DNS.DetourMode() {
+		bridge, berr := c.DNSBridgeHost()
+		if berr != nil {
+			out = append(out, checkResult{"dns: dns-in (tun)", false,
+				"мост ndnproxy→dns-in не разрешён из декларации: " + berr.Error(),
+				"detour заявлен, а host: не годится — туннельного плеча нет; чини декларацию и деплой", true})
+		} else {
+			name := "dns: dns-in (tun) " + model.DNSInboundAddr(bridge)
+			lat, err := deps.dnsInProbe(model.DNSInboundAddr(bridge), timeout)
+			switch {
+			case err != nil:
+				out = append(out, checkResult{name, false, err.Error(),
+					"движок не отвечает на dns-in: туннельное плечо цепи мертво (ndnproxy-плечо при этом может жить) — sing-box жив? конфиг dns-in отрендерен?", !onRouter})
+			case lat >= degraded:
+				out = append(out, checkResult{name, false,
+					"ответ за " + lat.Round(time.Millisecond).String() + " — degraded (порог " + fmt.Sprint(degradedMs) + "ms)", "", true})
+			default:
+				out = append(out, checkResult{name, true,
+					"канарейка dns-in→туннель→апстрим за " + lat.Round(time.Millisecond).String(), "", false})
+			}
 		}
 	}
 	return out
