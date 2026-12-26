@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -78,6 +79,22 @@ var templateMarkers = []string{"203.0.113.10"}
 // tty-гейт destroy-подтверждения.
 func stdinIsTTY() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+// purgeConfirmFn — сеам гейта подтверждения purge (зеркало destroy-подтверждения).
+// Каскад P1: purge-RunE вызывал PurgeConfirm БЕЗУСЛОВНО — флаг --yes был
+// мёртв, скриптовая инвокация всегда падала с «stdin — не терминал».
+var purgeConfirmFn = deploy.PurgeConfirm
+
+// purgeConfirmGate — гейт подтверждения purge: --yes пропускает typed-
+// подтверждение (скриптовая инвокация), иначе — гейт с его отказом без TTY.
+// tty/in — параметры (не глобальный stdin): детерминированный сеам теста
+// (реальный stdin в тест-среде бывает TTY — предсказать нельзя).
+func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	if assumeYes {
+		return true, nil
+	}
+	return purgeConfirmFn(tty, in)
 }
 
 func stdoutIsTTY() bool {
@@ -1079,7 +1096,13 @@ md5-инвариантом чужих строк), файлы инвентаря
 удалений; финальный свип (инвентарь отсутствует, do-not-touch цел) и
 отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
 удаляется ТОЛЬКО если живых чужих ssh-демонов нет (установщики — kgate);
-iptables остаётся всегда. Идемпотентно: чистый роутер = «уже чисто».`,
+iptables остаётся всегда. Идемпотентно: чистый роутер = «уже чисто».
+Аварийная политика: фазы канала :2222, бэкапа, учётки и файлов доводятся
+до конца даже при провале ndm-фазы (итог красится ошибками, полный список
+хвостов — в отчёте); прерывают прогон только полумёртвый стек, неснятые
+kernel-остатки, живой :2222 или несозданный бэкап. Одновременно идёт
+только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
+pid при следующем прогоне).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
@@ -1101,7 +1124,9 @@ iptables остаётся всегда. Идемпотентно: чистый �
 			fmt.Printf("\nживая проба: файлов/каталогов=%d, kernel-остатков=%d, учётка opt=%d/group=%d, :2222 слушает=%v\n",
 				probe.PresentCount(), probe.Kernel, probe.AcctOpt, probe.AcctGroup, probe.ChanList)
 			// typed-подтверждение (прецедент destroy/rollback): без TTY — только --yes
-			ok, cerr := deploy.PurgeConfirm(stdinIsTTY(), os.Stdin)
+			// (каскад P1: гейт вызывается ТОЛЬКО без --yes — флаг скриптового
+			// режима больше не мёртв)
+			ok, cerr := purgeConfirmGate(assumeYes, stdinIsTTY(), os.Stdin)
 			if cerr != nil {
 				return cerr
 			}

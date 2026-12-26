@@ -9,16 +9,24 @@
 // миграции (.disabled). Purge закрывает ПОЛНЫЙ инвентарь (см. purgeRegistry)
 // и НЕИЗМЕННО держит do-not-touch список владельческих поверхностей.
 //
-// Порядок исполнения (мандат C7 §4):
-//  1. стоп стека (verified dead) →
+// Порядок исполнения (мандат C7 §4 + каскад-фикс волна):
+//  0. платформа (OpenWrt → честный отказ) → lease оператора (один прогон
+//     на роутер) → сбор состояния + NVRAM-снапшот в /tmp (recovery при
+//     обрыве) →
+//  1. стоп стека (verified dead, kill только по kgate-cmdline) →
 //  2. kernel: iptables/ip rules чистятся стопом стека — верифицируем,
-//     остатки снимаем явными вербами →
+//     остатки снимаем явными вербами (OUTPUT REDIRECT — по полной
+//     спецификации с --to-ports листенера) →
 //  3. ndm-ревербы (каждый с verify; пины/записи снимаются ТОЛЬКО по
 //     data-driven множеству kgate — NVRAM-статики владельца неприкосновенны,
-//     blanket /32-свип destroy здесь ЗАПРЕЩЁН) →
-//  4. стоп инстанса :2222 → критерий openssh-server (удалить/оставить) →
-//  5. БЭКАП-тар в /tmp (до ЛЮБЫХ удалений, включая passwd/group) →
-//  6. удаление учётки (passwd/group с md5-инвариантом, home, spool) →
+//     blanket /32-свип destroy здесь ЗАПРЕЩЁН) → verify (cleanliness +
+//     атрибуция диффа) → system configuration save ТОЛЬКО при чистом
+//     диффе (иначе skip-save: ребут восстановит NVRAM) →
+//  4. стоп инстанса :2222 → критерий openssh-server (fail-closed на
+//     нечитаемом ps) →
+//  5. БЭКАП-тар в /tmp (до ЛЮБЫХ удалений, 0600 + tar -tzf) →
+//  6. удаление учётки (passwd/group атомарно mv, md5-инвариант, home,
+//     spool) →
 //  7. удаление файлов →
 //  8. финальный свип: каждый элемент инвентаря = отсутствует; каждый
 //     do-not-touch = цел (sha256/tcp/атрибуция диффа running-config).
@@ -36,7 +44,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"kgate/internal/bindings"
 	"kgate/internal/model"
 	"kgate/internal/policy"
 )
@@ -106,8 +116,20 @@ func purgeRegistry() []purgeItem {
 		{ID: "log-xray", Kind: purgeLog, Path: "/opt/var/log/xray.log", Source: "internal/deploy/deploy.go:531,872 (legacy xray эпохи)"},
 		// --- run-state ---
 		{ID: "run-kgate-pid", Kind: purgeRun, Path: "/opt/var/run/kgate.pid", Source: "examples/S99kgate (PIDFILE)"},
-		{ID: "run-kgate-lock", Kind: purgeRun, Path: "/opt/var/run/kgate.init.lock(.broken/.new)", Source: "examples/S99kgate (LOCK) + acquire_lock"},
+		{ID: "run-kgate-lock", Kind: purgeRun, Path: "/opt/var/run/kgate.init.lock{,.broken,.new}", Source: "examples/S99kgate (LOCK) + acquire_lock"},
 		{ID: "run-engine-pids", Kind: purgeRun, Path: "/opt/var/run/{kgate-singbox,kgate-xray,singbox}.pid", Source: "internal/deploy/deploy.go:873"},
+		{ID: "tmp-kgate-migrate", Kind: purgeRun, Path: "/tmp/kgate-migrate.*", Source: "internal/deploy/deploy.go:519 (Migrate; rm-фаза чистит, свип обязан видеть)"},
+		// транзит атомарной правки passwd/group (mv-замена): обрыв посреди фазы
+		// учётки оставляет *.purge — свип обязан видеть, фаза учётки чистит на
+		// ВСЕХ выходах
+		{ID: "acct-passwd-transit", Kind: purgeRun, Path: "/opt/etc/passwd.purge", Source: "internal/deploy/purge.go:purgeAccountScript"},
+		{ID: "acct-group-transit", Kind: purgeRun, Path: "/opt/etc/group.purge", Source: "internal/deploy/purge.go:purgeAccountScript"},
+		// бэкап-тар — СОЗДАЁТСЯ purge (артефакт восстановления владельца), НЕ
+		// удаляется и в свип-остатки не входит намеренно
+		{ID: "tmp-purge-backup", Kind: purgeRun, Path: "/tmp/kgate-purge-backup-*.tar.gz", Source: "internal/deploy/purge.go:purgeBackupScript", Note: "создаётся purge, остаётся для владельца (tmpfs)"},
+		// внутренний lock purge (один оператор на роутер); снимается release-фазой,
+		// stale-takeover при обрыве (pid мёртв) — в свип не входит намеренно
+		{ID: "run-purge-lock", Kind: purgeRun, Path: "/opt/var/run/kgate-purge.lock", Source: "internal/deploy/purge.go:purgeLeaseAcquireScript", Note: "внутренний lock purge; stale-takeover при обрыве"},
 		// --- ndm-объекты (ndm-commands.sh / configgen / daemon) ---
 		{ID: "ndm-proxy0", Kind: purgeNdm, Path: "no interface Proxy0 (socks5 upstream 127.0.0.1:1090, ip global 1200)", Source: "examples/ndm-commands.sh:26-42,110"},
 		{ID: "ndm-standby-route", Kind: purgeNdm, Path: "no ip route 0.0.0.0/0 Proxy0", Source: "examples/ndm-commands.sh:118"},
@@ -179,7 +201,7 @@ ndm-ревербы (каждый с verify; маршруты/записи — Т
 			fmt.Fprintf(&b, "    - %s (%s)%s\n", it.Path, it.Source, note)
 		}
 	}
-	b.WriteString("\nНИКОГДА НЕ ТРОГАЕТСЯ (владельческое):\n")
+	b.WriteString("\nДОПУЩЕНИЕ (доктрина имён): политики фиксированных имён VPN, NO-VPN,\nVPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN удаляются БЕЗУСЛОВНО — эти имена\nпринадлежат kgate по доктрине деплоя (deploy.go:1353-1358); одноимённая\nвладельческая политика не поддерживается — переименуй ДО purge.\n\nНИКОГДА НЕ ТРОГАЕТСЯ (владельческое):\n")
 	for _, s := range purgeDoNotTouch() {
 		fmt.Fprintf(&b, "    - %s\n", s)
 	}
@@ -211,13 +233,75 @@ func PurgeConfirm(stdinTTY bool, in io.Reader) (bool, error) {
 }
 
 // PurgeProbeLive — живая проба состояния (read-only): используется main.go
-// для идемпотентного шортката «уже чисто» ДО запроса подтверждения.
+// для идемпотентного шортката «уже чисто» ДО запроса подтверждения. Кроме
+// файлового probe-скрипта читает running-config (pty-валидированно): файловая
+// проба слепа к ndm-хвостам — «файлы снесены вручную, ndm жив» обязан давать
+// HasWork=true (каскад P2-9).
 func (r *Runner) PurgeProbeLive() (*purgeProbe, error) {
-	out, err := r.ssh.run(purgeProbeScript())
+	out, err := r.ssh.run(purgeProbeScript(purgeRedirectPort(r.c)))
 	if err != nil {
 		return nil, err
 	}
-	return parsePurgeProbe(policy.StripANSI(out)), nil
+	probe := parsePurgeProbe(out) // StripANSI — единая точка внутри парсера
+	rc, ok := r.readStateValidated(`ndmc -c "show running-config"`)
+	if !ok {
+		// недоказуемо ≠ чисто (fail-closed): шорткат работает только на
+		// доказанной чистоте — иначе честный прогон с подтверждением
+		probe.NdmUnknown = true
+	} else {
+		probe.NdmLeft = ndmLeftoverCount(policy.StripANSI(rc), r.serverIPOrFatal())
+	}
+	return probe, nil
+}
+
+// purgeDNSPin — dns-пин kgate (константа множества; прецедент collectPurgeState).
+const purgeDNSPin = "77.88.8.8"
+
+// purgeRedirectPort — порт OUTPUT REDIRECT демона (dns_filter_listen,
+// portOfListen-семантика dnsfilter.go: дефолт ":5399", нечитаемый адрес —
+// 5399). Порт может быть кастомным — точечное удаление/подсчёт правила
+// демона обязаны идти по фактическому порту конфига.
+func purgeRedirectPort(c *model.Config) string {
+	if c != nil && c.Daemon.DNSFilterListen != "" {
+		if _, p, err := net.SplitHostPort(c.Daemon.DNSFilterListen); err == nil && p != "" {
+			if _, aerr := strconv.Atoi(p); aerr == nil {
+				return p
+			}
+		}
+	}
+	return "5399"
+}
+
+// ndmLeftoverCount — ndm-остатки kgate в running-config: Proxy0, политики
+// фиксированных имён, /32-пины из множества kgate (server_ip + dns-пин),
+// мосты :5354. Потребитель — идемпотентный шорткат (HasWork); счётчик
+// консервативен (любая kgate-форма = работа есть).
+func ndmLeftoverCount(rc, serverIP string) int {
+	n := 0
+	for _, l := range strings.Split(rc, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if strings.HasPrefix(l, "interface Proxy0") ||
+			strings.HasPrefix(l, "ip policy VPN") || strings.HasPrefix(l, "ip policy NO-VPN") ||
+			strings.HasPrefix(l, "ip policy VPN-TV") || strings.HasPrefix(l, "ip policy VPN-Laptops-Phones") ||
+			strings.HasPrefix(l, "ip policy DIRECT-NOVPN") ||
+			(strings.Contains(l, "name-server") && strings.Contains(l, ":5354")) {
+			n++
+			continue
+		}
+		if strings.HasPrefix(l, "ip route ") {
+			f := strings.Fields(l)
+			if len(f) >= 3 && strings.HasSuffix(f[2], "/32") {
+				ip := strings.TrimSuffix(f[2], "/32")
+				if ip == serverIP || ip == purgeDNSPin {
+					n++
+				}
+			}
+		}
+	}
+	return n
 }
 
 // ---- live-состояние (probe) ----
@@ -232,14 +316,20 @@ func purgePaths() []string {
 		"/opt/home/kgate", "/opt/var/spool/kgate", "/opt/var/log/kgate",
 		"/opt/etc/init.d/S99routerctl.disabled", "/opt/etc/init.d/S99sing-box.disabled", "/opt/etc/init.d/S24xray.disabled",
 		"/opt/var/run/sshd_kgate.pid",
+		"/opt/var/run/kgate.pid",
+		"/opt/etc/passwd.purge", "/opt/etc/group.purge", // транзит атомарной правки учётки
 	}
 	return append(paths, []string{"/opt/var/log/kgate.log", "/opt/var/log/kgate-boot.log", "/opt/var/log/singbox.log", "/opt/var/log/xray.log"}...)
 }
 
 // purgeProbeScript — ЕДИНЫЙ probe-скрипт живого состояния: маркеры на каждый
-// путь + kernel-остатки + ps + слушание :2222 + openssh-критерий + владельческие
-// sha256. Одна ssh-инвокация обслуживает и живой план, и финальный свип.
-func purgeProbeScript() string {
+// путь + kernel-остатки (включая OUTPUT REDIRECT dport-53 НАШЕГО порта —
+// каскад P1-4: правило не входит в цепочки KILLSWITCH/KGEXITNAT/SBREDIRECT и
+// было невидимо) + ps + слушание :2222 + openssh-критерий + владельческие
+// sha256 + kgate-строки rc.unslung (RCU_LEFT — каскад P1-5: парсер потреблял
+// маркер, прод его не эмитил). Одна ssh-инвокация обслуживает и живой план,
+// и финальный свип.
+func purgeProbeScript(redirectPort string) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, `echo "phase:kgate-purge-probe"
 for p in \`)
@@ -254,13 +344,16 @@ for p in \`)
 	fmt.Fprintln(&b, `# логи kgate*.log (kgate.log, kgate-boot.log) — glob-ветка
 for f in /opt/var/log/kgate*.log; do [ -e "$f" ] && echo "P:1:$f"; done; true
 # run-state файлы
-for f in /opt/var/run/kgate.init.lock /opt/var/run/kgate.init.lock.*.broken /opt/var/run/kgate.init.lock.*.new /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid; do
+for f in /opt/var/run/kgate.init.lock /opt/var/run/kgate.init.lock.*.broken /opt/var/run/kgate.init.lock.*.new /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /tmp/kgate-migrate.*; do
   [ -e "$f" ] && echo "P:1:$f"; done; true
 # kernel-остатки
 L=0
 if [ -x /opt/sbin/iptables ]; then
   N=$(/opt/sbin/iptables -t nat -S 2>/dev/null | grep -cE "KILLSWITCH|KGEXITNAT|SBREDIRECT"); [ -n "$N" ] || N=0; L=$((L+N))
   N=$(/opt/sbin/iptables -t filter -S 2>/dev/null | grep -cE "KILLSWITCH|utkg"); [ -n "$N" ] || N=0; L=$((L+N))
+  # OUTPUT REDIRECT dport-53 — ТОЛЬКО правило демона kgate (по --to-ports
+  # листенера); чужой OUTPUT-редирект владельца остатком НЕ считается
+  N=$(/opt/sbin/iptables -t nat -S OUTPUT 2>/dev/null | grep REDIRECT | grep -F -- "--dport 53" | grep -cF -- "--to-ports `+redirectPort+`"); [ -n "$N" ] || N=0; L=$((L+N))
 fi
 if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   N=$(/opt/sbin/ip6tables -t filter -S 2>/dev/null | grep -cE "KILLSWITCH|utkg"); [ -n "$N" ] || N=0; L=$((L+N))
@@ -273,6 +366,9 @@ if [ -x /opt/sbin/ip ]; then
 fi
 [ -d /sys/class/net/utkg ] && L=$((L+1))
 echo "KERNEL_LEFT=$L"
+# kgate-строки rc.unslung (Migrate-наследие; свип обязан их видеть)
+N=$(grep -c kgate /opt/etc/init.d/rc.unslung 2>/dev/null); [ -n "$N" ] || N=0
+echo "RCU_LEFT=$N"
 # учётка
 O=$(grep -c "^kgate:" /opt/etc/passwd 2>/dev/null); [ -n "$O" ] || O=0
 G=$(grep -c "^kgate:" /opt/etc/group 2>/dev/null); [ -n "$G" ] || G=0
@@ -290,18 +386,23 @@ true`)
 
 // purgeProbe — результат probe-скрипта.
 type purgeProbe struct {
-	present   map[string]bool // путь → существует
-	Kernel    int             // остатки kernel-артефактов
-	rcUnslung int             // kgate-строки в rc.unslung (verify-only)
-	AcctOpt   int             // строк kgate в /opt/etc/passwd
-	AcctGroup int             // строк kgate в /opt/etc/group
-	ChanList  bool            // :2222 слушает
-	SshdLines []string        // строки ssh/dropbear процессов
-	ownerSha  map[string]string
+	present    map[string]bool // путь → существует
+	Kernel     int             // остатки kernel-артефактов
+	rcUnslung  int             // kgate-строки в rc.unslung (verify-only)
+	AcctOpt    int             // строк kgate в /opt/etc/passwd
+	AcctGroup  int             // строк kgate в /opt/etc/group
+	ChanList   bool            // :2222 слушает
+	SshdLines  []string        // строки ssh/dropbear процессов (без PS:-префикса)
+	NdmLeft    int             // ndm-остатки (Proxy0/политики/пины/мосты) — шорткат
+	NdmUnknown bool            // running-config не читался — чистота недоказуема
+	ownerSha   map[string]string
 }
 
-// parsePurgeProbe разбирает вывод purgeProbeScript (после StripANSI).
+// parsePurgeProbe разбирает вывод purgeProbeScript. StripANSI — ЗДЕСЬ
+// (единая точка: все вызовы — живой шорткат, свип, OWNERKEY-чтение — гонят
+// сырой вывод сюда; каскад P2-8: двойные точки с/без StripANSI дрейфуют).
 func parsePurgeProbe(out string) *purgeProbe {
+	out = policy.StripANSI(out)
 	p := &purgeProbe{present: map[string]bool{}, ownerSha: map[string]string{}}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimRight(l, "\r")
@@ -332,8 +433,8 @@ func parsePurgeProbe(out string) *purgeProbe {
 			}
 		case l == "CHAN:listening":
 			p.ChanList = true
-		case strings.HasPrefix(l, "PS:") && (strings.Contains(l, "sshd") || strings.Contains(l, "dropbear")):
-			p.SshdLines = append(p.SshdLines, l)
+		case strings.HasPrefix(l, "PS:"):
+			p.SshdLines = append(p.SshdLines, strings.TrimSpace(strings.TrimPrefix(l, "PS:")))
 		case strings.HasPrefix(l, "RCU_LEFT="):
 			if n, err := strconv.Atoi(strings.TrimPrefix(l, "RCU_LEFT=")); err == nil && n > 0 {
 				p.rcUnslung = n
@@ -348,14 +449,47 @@ func parsePurgeProbe(out string) *purgeProbe {
 	return p
 }
 
+// sshdProcessLines — строки процессов sshd/dropbear из СЫРОГО вывода ps w.
+// Единая точка разбора живого ps: прод-скрипт префиксует строки маркером PS:
+// (их снимает parsePurgeProbe), ps-вызов фазы критерия идёт сюда напрямую.
+// Каскад P1-2: раньше фаза кормила парсеру сырые строки, а парсер ел только
+// PS:-префикс — SshdLines всегда пуст и критерий всегда говорил «чужих нет».
+func sshdProcessLines(raw string) []string {
+	lines := []string{}
+	for _, l := range strings.Split(policy.StripANSI(raw), "\n") {
+		l = strings.TrimSpace(strings.TrimRight(l, "\r"))
+		if strings.Contains(l, "sshd") || strings.Contains(l, "dropbear") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// opkgInstalledHas — grep-семантика «^<pkg> » по выводу opkg list-installed.
+// Go-сторона вместо shell-пайпа (каскад P1-2): эмулятор не исполняет sh —
+// shell-grep делал ветку remove недостижимой в тестах; прод и тесты парсят
+// одинаково.
+func opkgInstalledHas(list, pkg string) bool {
+	for _, l := range strings.Split(policy.StripANSI(list), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), pkg+" ") {
+			return true
+		}
+	}
+	return false
+}
+
 // HasWork — есть ли что удалять (идемпотентность: чистый роутер = false).
+// NdmUnknown/NdmLeft>0 — файловая проба слепа к ndm (P2-9): «файлы снесены
+// вручную, ndm жив» обязан давать работу; нечитаемый running-config =
+// чистота недоказуема = работа есть (fail-closed).
 func (p *purgeProbe) HasWork() bool {
 	for _, present := range p.present {
 		if present {
 			return true
 		}
 	}
-	return p.Kernel > 0 || p.AcctOpt > 0 || p.AcctGroup > 0 || p.ChanList || p.rcUnslung > 0
+	return p.Kernel > 0 || p.AcctOpt > 0 || p.AcctGroup > 0 || p.ChanList || p.rcUnslung > 0 ||
+		p.NdmLeft > 0 || p.NdmUnknown
 }
 
 // PresentCount — сколько путей инвентаря существует (живой план).
@@ -380,7 +514,11 @@ type purgeState struct {
 	rcBefore    string              // running-config до ndm-ревербов
 	routeBefore string              // show ip route до ndm-ревербов
 	ownerSha    map[string]string   // sha256 владельческих authorized_keys до
-	listenPort  string              // dns_filter_listen порт (для отчёта)
+	baseline    bindings.Baseline   // policy-baseline роутера (D∪B множества)
+	hotspotSegs map[string]bool     // сегменты привязок kgate (декларация ∪ baseline)
+	hotspotMACs map[string]bool     // mac-устройств привязок kgate (декларация ∪ baseline)
+	advisories  []string            // проглоченные сужения источников (P2-10 — каждый с громкой строкой)
+	snapPath    string              // /tmp-файл NVRAM-снапшота (P2-16 — recovery при обрыве)
 }
 
 // collectPurgeState — чтение ВСЕХ data-driven источников ДО удаления файлов:
@@ -389,7 +527,8 @@ type purgeState struct {
 // ключей. Мандат: инвентарь из кода + данные роутера определяют, ЧТО снимаем;
 // всё вне множества — владельческое, не трогается.
 func (r *Runner) collectPurgeState() (*purgeState, error) {
-	st := &purgeState{kgateIPs: map[string]bool{"77.88.8.8": true}, kgateHosts: map[string]string{}}
+	st := &purgeState{kgateIPs: map[string]bool{purgeDNSPin: true}, kgateHosts: map[string]string{},
+		hotspotSegs: map[string]bool{}, hotspotMACs: map[string]bool{}}
 	// server_ip валидируется ДО интерполяции в root-shell скрипты (wave-1 B3)
 	st.serverIP = r.serverIPOrFatal()
 	if st.serverIP != "" {
@@ -400,21 +539,20 @@ func (r *Runner) collectPurgeState() (*purgeState, error) {
 	// известная любому из источников, это объект kgate. Целиком-не-парсящийся
 	// роутерный yaml даёт lenient-секции (ru_exit/policies — dns-секций там
 	// нет), локальный источник закрывает дыру (прецедент «deploy теряет
-	// поля»: роутерный yaml мог быть от старой версии).
-	if cur, err := r.routerConfig(); err == nil && cur != nil {
+	// поля»: роутерный yaml мог быть от старой версии). КАЖДОЕ проглоченное
+	// сужение множества — с громкой [WARN]-строкой (каскад P2-10: молча
+	// проглоченный источник = множество уже, «владельческое» шире = cry-wolf
+	// или неснятый kgate-объект; прецедент fetchBaselineForDestroy).
+	if cur, err := r.routerConfig(); err != nil {
+		st.advisories = append(st.advisories, fmt.Sprintf("роутерный kgate.yaml не читается (%v) — dns-декларации только из локального конфига", err))
+		fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
+	} else if cur != nil {
 		for f, ip := range cur.DNS.Hosts {
 			st.kgateHosts[f] = ip
 		}
 		st.upstreams = append(st.upstreams, cur.DNS.Upstreams...)
 		if bh, berr := cur.DNSBridgeHost(); berr == nil {
 			st.bridgeHost = bh
-		}
-		if cur.Daemon.DNSFilterListen != "" {
-			if p := strings.TrimPrefix(cur.Daemon.DNSFilterListen, ":"); p != "" {
-				if _, err := strconv.Atoi(p); err == nil {
-					st.listenPort = p
-				}
-			}
 		}
 	}
 	for f, ip := range r.c.DNS.Hosts {
@@ -424,11 +562,19 @@ func (r *Runner) collectPurgeState() (*purgeState, error) {
 	}
 	st.upstreams = append(st.upstreams, r.c.DNS.Upstreams...)
 	// subscribe-state.json: Resolved пины (hostname→IP) — тоже kgate-объекты
-	if raw, err := r.FetchSubscriptionState(); err == nil && len(raw) > 0 {
+	// (absent/nil = легитимно «пинов не было», НЕ проглоченный источник)
+	raw, subErr := r.FetchSubscriptionState()
+	if subErr != nil {
+		st.advisories = append(st.advisories, fmt.Sprintf("subscribe-state.json не читается (%v) — Resolved-пины не входят в множество (после ручных прав dns смотри остатки)", subErr))
+		fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
+	} else if len(raw) > 0 {
 		var rs struct {
 			Resolved map[string]string `json:"resolved"`
 		}
-		if jerr := json.Unmarshal(raw, &rs); jerr == nil {
+		if jerr := json.Unmarshal(raw, &rs); jerr != nil {
+			st.advisories = append(st.advisories, fmt.Sprintf("subscribe-state.json битый (%v) — Resolved-пины не входят в множество", jerr))
+			fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
+		} else {
 			for h, ip := range rs.Resolved {
 				if net.ParseIP(ip) != nil && model.DNSFqdnOK(h) {
 					st.kgateHosts[h] = ip
@@ -440,15 +586,61 @@ func (r *Runner) collectPurgeState() (*purgeState, error) {
 	// снапшоты для атрибуции диффа (do-not-touch NVRAM) — readStateValidated
 	if rc, ok := r.readStateValidated(`ndmc -c "show running-config"`); ok {
 		st.rcBefore = policy.StripANSI(rc)
+	} else {
+		st.advisories = append(st.advisories, "running-config до ревербов не читался — атрибуция диффа невозможна, save будет пропущен (fail-closed)")
+		fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
 	}
 	if rq, ok := r.readStateValidated(`ndmc -c "show ip route"`); ok {
 		st.routeBefore = policy.StripANSI(rq)
+	} else {
+		st.advisories = append(st.advisories, "show ip route до ревербов не читался — формы пинов снимаются только по legacy-ISP-форме")
+		fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
 	}
 	// владельческие ключи: sha256 до мутаций
-	if out, err := r.ssh.run(`for f in /opt/etc/ssh/authorized_keys /root/.ssh/authorized_keys; do S=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1); echo "OWNERKEY:$f:$S"; done; true`); err == nil {
+	if out, err := r.ssh.run(`for f in /opt/etc/ssh/authorized_keys /root/.ssh/authorized_keys; do S=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1); echo "OWNERKEY:$f:$S"; done; true`); err != nil {
+		st.advisories = append(st.advisories, fmt.Sprintf("владельческие authorized_keys не читались до purge (%v) — свип их не верифицирует", err))
+		fmt.Printf("  %s %s\n", r.warnMark(), st.advisories[len(st.advisories)-1])
+	} else {
 		st.ownerSha = parsePurgeProbe(out).ownerSha
 	}
+	// policy-baseline: D∪B множества для привязок и атрибуции (читается ДО
+	// удаления /opt/etc/kgate; fetchBaselineForDestroy сам красит провал)
+	st.baseline = r.fetchBaselineForDestroy()
+	for seg := range r.c.Policies.Segments {
+		st.hotspotSegs[seg] = true
+	}
+	for seg := range st.baseline.Segments {
+		st.hotspotSegs[seg] = true
+	}
+	for _, d := range r.c.Policies.Devices {
+		if m := strings.ToLower(strings.TrimSpace(d.MAC)); m != "" {
+			st.hotspotMACs[m] = true
+		}
+	}
+	for mac := range st.baseline.Devices {
+		st.hotspotMACs[strings.ToLower(mac)] = true
+	}
 	return st, nil
+}
+
+// persistPurgeSnapshot — NVRAM-recovery снапшот (каскад P2-16): rcBefore/
+// routeBefore персистятся в /tmp ДО фазы ndm-ревербов — обрыв середины фазы
+// оставляет восстановимый след (RAM-only = невосстановимо: ndm-объекты
+// сняты, а что стояло до — неизвестно). Файл 0600 tmpfs (исчезает при
+// ребуте — окно recovery = до ребута).
+func (r *Runner) persistPurgeSnapshot(st *purgeState) {
+	if st.rcBefore == "" && st.routeBefore == "" {
+		return
+	}
+	st.snapPath = fmt.Sprintf("/tmp/kgate-purge-rc-before-%d.txt", time.Now().Unix())
+	script := "umask 077; cat > " + st.snapPath + ` <<'KGATE_SNAP_EOF'
+` + st.rcBefore + "\n" + st.routeBefore + `
+KGATE_SNAP_EOF
+echo "snapshot saved"`
+	if _, err := r.ssh.run(script); err != nil {
+		st.snapPath = ""
+		fmt.Printf("  %s NVRAM-снапшот не записан (%v) — при обрыве середины ndm-фазы состояние до ревербов невосстановимо\n", r.warnMark(), err)
+	}
 }
 
 // ---- фазы исполнения ----
@@ -461,22 +653,30 @@ var purgeTCPAlive = tcpAlive
 
 // purgeStopStackScript — стоп стека с verified-dead ассертом (зеркало
 // destroy-скриптов deploy.go:1254-1272; stop стека снимает kernel-артефакты
-// gracefulRestore/downgrade-путями демона и S99kgate).
+// gracefulRestore/downgrade-путями демона и S99kgate). Kill — ТОЛЬКО по
+// процессам с kgate-путями в cmdline (каскад P3-20: `killall sing-box xray`
+// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах);
+// verified-dead ассерт считает ТОЛЬКО кгate-скоупнутые процессы и смотрит
+// xray тоже (каскад P3-22).
 func purgeStopStackScript() string {
 	return `echo "` + purgePhaseMarker + `stack"
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
-killall -9 kgate sing-box xray 2>/dev/null || true
+KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
+KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
+for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do
+  kill -9 "$p" 2>/dev/null || true
+done
 rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
 i=0
 while [ $i -lt 10 ]; do
-  P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
+  P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
   [ "$P" -eq 0 ] && break
-  killall -9 kgate sing-box 2>/dev/null || true
+  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
   sleep 1
   i=$((i+1))
 done
-P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
+P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
 [ "$P" -eq 0 ] || { echo "FAILED: пережили killall: $P процессов"; exit 1; }
 echo "stack stopped (verified dead)"`
 }
@@ -484,9 +684,24 @@ echo "stack stopped (verified dead)"`
 // purgeKernelCleanScript — снятие остатков kernel-артефактов (стек уже
 // остановлен; остаток = crash/kill -9 эпоха). Идемпотентные -D/-F/-X/del.
 // 16387 НЕ трогается (ndm-таблица ISP).
-func purgeKernelCleanScript() string {
-	return `echo "` + purgePhaseMarker + `kernel"
-if [ -x /opt/sbin/iptables ]; then
+//
+// OUTPUT REDIRECT dport-53 (каскад P1-4 + P3-19): spec читается из
+// `iptables -t nat -S OUTPUT`, фильтруется в Go (filterRedirectSpecs: наш
+// порт из --to-ports) и удаляется ПО ПОЛНОЙ СПЕЦИФИКАЦИИ одной -D-строкой
+// на spec — recipes-вариант `for spec in $(awk ...)` рвал 13-словный spec
+// по словам (правило выживало, вердикт «чисто»), а чужой OUTPUT-редирект
+// (другой --to-ports) не трогается вовсе.
+func (r *Runner) purgeKernelCleanScript(redirectPort string) string {
+	out, err := r.ssh.run(`/opt/sbin/iptables -t nat -S OUTPUT 2>/dev/null`)
+	specs := []string{}
+	if err != nil {
+		fmt.Printf("  %s iptables -S OUTPUT не читается (%v) — точечное снятие OUTPUT REDIRECT невозможно (чужие правила не тронуты; остаток нашего правила поймает re-probe)\n", r.warnMark(), err)
+	} else {
+		specs = filterRedirectSpecs(policy.StripANSI(out), redirectPort)
+	}
+	var b strings.Builder
+	b.WriteString("echo " + purgePhaseMarkerQuote("kernel") + "\n")
+	b.WriteString(`if [ -x /opt/sbin/iptables ]; then
   /opt/sbin/iptables -t filter -D FORWARD -j KILLSWITCH4 2>/dev/null || true
   /opt/sbin/iptables -t filter -F KILLSWITCH4 2>/dev/null || true
   /opt/sbin/iptables -t filter -X KILLSWITCH4 2>/dev/null || true
@@ -497,12 +712,12 @@ if [ -x /opt/sbin/iptables ]; then
   /opt/sbin/iptables -t nat -D PREROUTING -j SBREDIRECT 2>/dev/null || true
   /opt/sbin/iptables -t nat -F SBREDIRECT 2>/dev/null || true
   /opt/sbin/iptables -t nat -X SBREDIRECT 2>/dev/null || true
-  # OUTPUT REDIRECT dport 53 — удаление по точному spec из -S (порт листенера
-  # варьируется 5398/5399/кастом — awk доказан, sed-free дисциплина)
-  for spec in $(/opt/sbin/iptables -t nat -S OUTPUT 2>/dev/null | awk '/--dport 53/ && /REDIRECT/ {sub(/^-A OUTPUT /,""); print}'); do
-    /opt/sbin/iptables -t nat -D OUTPUT $spec 2>/dev/null || true
-  done
-fi
+`)
+	// OUTPUT REDIRECT — по одному -D на ПОЛНЫЙ spec (никакого word-split)
+	for _, spec := range specs {
+		fmt.Fprintf(&b, "  /opt/sbin/iptables -t nat -D OUTPUT %s 2>/dev/null || true\n", spec)
+	}
+	b.WriteString(`fi
 if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   /opt/sbin/ip6tables -t filter -D FORWARD -j KILLSWITCH6 2>/dev/null || true
   /opt/sbin/ip6tables -t filter -F KILLSWITCH6 2>/dev/null || true
@@ -510,19 +725,55 @@ if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   /opt/sbin/ip6tables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null || true
 fi
 if [ -x /opt/sbin/ip ]; then
+  # префы 96/97/7850/7900/8000 — эксклюзивная собственность kgate
+  # (routes.go:83-88, диапазоны поверх ndm-марок и main); idempotent del по префу
   for pref in 96 97 7850 7900 8000; do /opt/sbin/ip rule del pref $pref 2>/dev/null || true; done
   for t in 5401 5402 5403 5404; do /opt/sbin/ip route flush table $t 2>/dev/null || true; done
   /opt/sbin/ip link del utkg 2>/dev/null || true
 fi
-echo "kernel cleanup issued"`
+echo "kernel cleanup issued"
+`)
+	return b.String()
+}
+
+// filterRedirectSpecs — OUTPUT REDIRECT dport-53 specs НАШЕГО порта из вывода
+// `iptables -t nat -S OUTPUT` (каскад P1-4/P3-19). Spec вырезается ЦЕЛИКОМ
+// (13+ слов не рвутся) и только при совпадении --to-ports с листенером
+// dns_filter_listen — чужой OUTPUT-редирект (другой порт) не трогается.
+func filterRedirectSpecs(raw, port string) []string {
+	specs := []string{}
+	for _, l := range strings.Split(raw, "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.HasPrefix(l, "-A OUTPUT ") {
+			continue
+		}
+		if !strings.Contains(l, "--dport 53") || !strings.Contains(l, "REDIRECT") {
+			continue
+		}
+		if port != "" && !strings.Contains(l, "--to-ports "+port) {
+			continue // чужой редирект (другой порт назначения)
+		}
+		specs = append(specs, strings.TrimSpace(strings.TrimPrefix(l, "-A OUTPUT ")))
+	}
+	return specs
 }
 
 // purgeChanStopScript — стоп инстанса :2222 (ревизия): init stop + kill по
-// СВОЕМУ pidfile + assert не-слушания. Владельческие :22/:222 не трогаются.
+// СВОЕМУ pidfile с проверкой cmdline + assert не-слушания. Владельческие
+// :22/:222 не трогаются. Проверка cmdline (каскад P3-20): stale pidfile +
+// PID-reuse — под чужой pid мог попасть процесс владельца; kill только
+// если ps показывает sshd с kgate-конфигом.
 func purgeChanStopScript() string {
 	return `echo "` + purgePhaseMarker + `chan"
 [ -f /opt/etc/init.d/S45sshd-kgate ] && /opt/etc/init.d/S45sshd-kgate stop 2>/dev/null || true
-[ -f /opt/var/run/sshd_kgate.pid ] && { kill "$(cat /opt/var/run/sshd_kgate.pid 2>/dev/null)" 2>/dev/null || true; rm -f /opt/var/run/sshd_kgate.pid; }
+if [ -f /opt/var/run/sshd_kgate.pid ]; then
+  KP=$(cat /opt/var/run/sshd_kgate.pid 2>/dev/null)
+  case "$KP" in *[!0-9]*) KP="";; esac
+  if [ -n "$KP" ] && kill -0 "$KP" 2>/dev/null && ps w | grep -E "^ *$KP " | grep -q "sshd_config_kgate"; then
+    kill "$KP" 2>/dev/null || true
+  fi
+  rm -f /opt/var/run/sshd_kgate.pid
+fi
 sleep 1
 if netstat -tln 2>/dev/null | grep -q ':2222 '; then echo "chan:ERR-still-listening"; exit 1; fi
 echo "chan:stopped-verified"`
@@ -561,7 +812,10 @@ func opensshCriterion(sshdLines []string) (remove bool, reason string) {
 // purgeBackupScript — бэкап-тар в /tmp ДО ЛЮБЫХ удалений (мандат §4: passwd/
 // group уезжают в бэкап до правки учётки; логи — в бэкап, потом удалить).
 // Бинари /opt/sbin НЕ включаются (воспроизводимы из payload; в тар идут
-// конфиги/стейты/логи/учётный мир). Провал тара = fail-loud (удаления
+// конфиги/стейты/логи/учётный мир — в них СЕКРЕТЫ: ключи, церки, passwd —
+// каскад P2-6: umask 077 + chmod 600, не 0644). Целостность проверяется
+// `tar -tzf` (размер>100 не доказывает читаемость архива); частичный файл
+// чистится на ВСЕХ провальных выходах. Провал тара = fail-loud (удаления
 // не начинаются).
 func purgeBackupScript() string {
 	return `echo "` + purgePhaseMarker + `backup"
@@ -578,9 +832,11 @@ for x in /opt/etc/kgate /opt/etc/sing-box /opt/etc/ndm-commands.sh \
   for f in $x; do [ -e "$f" ] && p="$p $f"; done
 done
 if [ -n "$p" ]; then
-  tar -czf "$bk" $p || { echo "PURGE_BACKUP=FAILED"; exit 1; }
+  ( umask 077 && tar -czf "$bk" $p ) || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=FAILED"; exit 1; }
+  chmod 600 "$bk" 2>/dev/null || true
+  tar -tzf "$bk" >/dev/null 2>&1 || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=INTEGRITY (tar -tzf провален)"; exit 1; }
   sz=$(wc -c < "$bk" 2>/dev/null) || sz=0
-  [ "$sz" -gt 100 ] 2>/dev/null || { echo "PURGE_BACKUP=EMPTY"; exit 1; }
+  [ "$sz" -gt 100 ] 2>/dev/null || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=EMPTY"; exit 1; }
   echo "PURGE_BACKUP=$bk size=$sz"
 else
   echo "PURGE_BACKUP=NONE (нечего бэкапить)"
@@ -588,8 +844,12 @@ fi`
 }
 
 // purgeAccountScript — удаление учётки: строки kgate из passwd/group
-// (с md5-инвариантом «ушла ровно kgate-строка»), home и spool. Чужие строки
-// неприкосновенны (байт-инвариант — скриптовый fail-loud).
+// (с md5-инвариантом «ушла ровно kgate-строка», wc-дельта-чеком в ОБОИХ
+// ветках), home и spool. Чужие строки неприкосновенны (байт-инвариант —
+// скриптовый fail-loud). Замена АТОМАРНА — mv поверх файла (каскад P2-12:
+// `cat > file` = truncate-окно, обрыв посреди записи = пустой/битый passwd
+// = lockout). Транзитный *.purge чистится на ВСЕХ выходах (group-ветка
+// раньше оставляла).
 func purgeAccountScript() string {
 	return `echo "` + purgePhaseMarker + `account"
 p=/opt/etc/passwd
@@ -598,12 +858,12 @@ removed=0
 if grep -q "^kgate:" "$p" 2>/dev/null; then
   pre=$(grep -v "^kgate:" "$p" | md5sum | cut -d' ' -f1)
   n1=$(wc -l < "$p")
-  grep -v "^kgate:" "$p" > "$p.purge" || { echo "acct:ERR-filter"; exit 1; }
+  grep -v "^kgate:" "$p" > "$p.purge" || { echo "acct:ERR-filter"; rm -f "$p.purge"; exit 1; }
   n2=$(wc -l < "$p.purge")
   d=$((n1 - n2))
   [ "$d" -le 1 ] || { echo "acct:ERR-multiline (d=$d)"; rm -f "$p.purge"; exit 1; }
-  cat "$p.purge" > "$p"
-  rm -f "$p.purge"
+  chmod 0644 "$p.purge" 2>/dev/null || true
+  mv -f "$p.purge" "$p" || { echo "acct:ERR-mv"; rm -f "$p.purge"; exit 1; }
   post=$(md5sum < "$p" | cut -d' ' -f1)
   [ "$pre" = "$post" ] || { echo "acct:ERR-INVARIANT (чужие строки изменились!)"; exit 1; }
   echo "acct:passwd-removed ($d строк)"
@@ -613,9 +873,13 @@ else
 fi
 if grep -q "^kgate:" "$g" 2>/dev/null; then
   pre=$(grep -v "^kgate:" "$g" | md5sum | cut -d' ' -f1)
-  grep -v "^kgate:" "$g" > "$g.purge" || { echo "acct:ERR-filter-group"; exit 1; }
-  cat "$g.purge" > "$g"
-  rm -f "$g.purge"
+  n1=$(wc -l < "$g")
+  grep -v "^kgate:" "$g" > "$g.purge" || { echo "acct:ERR-filter-group"; rm -f "$g.purge"; exit 1; }
+  n2=$(wc -l < "$g.purge")
+  d=$((n1 - n2))
+  [ "$d" -le 1 ] || { echo "acct:ERR-multiline-group (d=$d)"; rm -f "$g.purge"; exit 1; }
+  chmod 0644 "$g.purge" 2>/dev/null || true
+  mv -f "$g.purge" "$g" || { echo "acct:ERR-mv-group"; rm -f "$g.purge"; exit 1; }
   post=$(md5sum < "$g" | cut -d' ' -f1)
   [ "$pre" = "$post" ] || { echo "acct:ERR-INVARIANT-GROUP"; exit 1; }
   echo "acct:group-removed"
@@ -624,6 +888,7 @@ else
   echo "acct:group-clean"
 fi
 rm -rf /opt/home/kgate /opt/var/spool/kgate
+rm -f "$p.purge" "$g.purge" 2>/dev/null || true
 echo "acct:done removed=$removed"`
 }
 
@@ -638,7 +903,7 @@ rm -f  /opt/etc/ndm-commands.sh /opt/sbin/kgate /opt/sbin/sing-box
 rm -rf /opt/etc/kgate /opt/etc/sing-box /opt/home/kgate /opt/var/spool/kgate /opt/var/log/kgate
 rm -f  /opt/var/log/kgate*.log /opt/var/log/singbox.log /opt/var/log/xray.log
 rm -f  /opt/var/run/kgate.init.lock /opt/var/run/kgate.init.lock.*.broken /opt/var/run/kgate.init.lock.*.new
-rm -f  /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/sshd_kgate.pid
+rm -f  /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/sshd_kgate.pid /opt/var/run/kgate.pid
 rm -rf /tmp/kgate-migrate.* 2>/dev/null || true
 echo "files removed"`
 }
@@ -815,6 +1080,15 @@ func checkPurgeCleanliness(rc, rq string, st *purgeState) purgeCleanliness {
 				}
 			}
 		}
+		// dns-proxy tls/https upstream (dot/doh-апстримы) — та же честность
+		// остатков, что у udp-формы `ip name-server` (атрибуция P2-7 симметрична)
+		if strings.HasPrefix(l, "dns-proxy tls upstream ") || strings.HasPrefix(l, "dns-proxy https upstream ") {
+			for _, up := range st.upstreams {
+				if up.Server != "" && strings.Contains(l, up.Server) {
+					c.nsLeft[up.Server] = l
+				}
+			}
+		}
 	}
 	for _, row := range strings.Split(rq, "\n") {
 		row = strings.TrimSpace(row)
@@ -898,11 +1172,30 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 }
 
 // isKgateRCLine — строка running-config атрибутуемая kgate (по инвентарю).
+// hotspot-привязки и dns-proxy-апстримы — по data-driven множествам
+// (каскад P2-7: корректное снятие привязки `no ip hotspot …` красилось
+// ложным «владельческое исчезло», т.к. атрибуция знала только политики/пины).
 func isKgateRCLine(t string, st *purgeState) bool {
 	if strings.Contains(t, "Proxy0") ||
 		strings.Contains(t, "policy VPN") || strings.Contains(t, "policy NO-VPN") ||
 		strings.Contains(t, "VPN-TV") || strings.Contains(t, "VPN-Laptops-Phones") || strings.Contains(t, "DIRECT-NOVPN") {
 		return true
+	}
+	// hotspot-привязки: `ip hotspot policy <seg>` / `ip hotspot host <mac> policy <seg>`
+	// — сегмент/MAC из декларации ∪ baseline (ровно множество policiesUnbindScript)
+	if strings.HasPrefix(t, "ip hotspot policy ") {
+		f := strings.Fields(t)
+		if len(f) >= 4 {
+			return st.hotspotSegs[f[3]]
+		}
+		return false
+	}
+	if strings.HasPrefix(t, "ip hotspot host ") && strings.Contains(t, " policy ") {
+		f := strings.Fields(t)
+		if len(f) >= 5 {
+			return st.hotspotMACs[strings.ToLower(f[3])]
+		}
+		return false
 	}
 	if strings.HasPrefix(t, "ip host ") {
 		f := strings.Fields(t)
@@ -916,12 +1209,7 @@ func isKgateRCLine(t string, st *purgeState) bool {
 		if strings.Contains(nsLine, ":5354") {
 			return true
 		}
-		for _, up := range st.upstreams {
-			if up.Server != "" && strings.HasPrefix(nsLine, up.Server) {
-				return true
-			}
-		}
-		return false
+		return upstreamAttr(nsLine, st)
 	}
 	if strings.HasPrefix(t, "name-server ") {
 		if strings.Contains(t, ":5354") {
@@ -934,12 +1222,18 @@ func isKgateRCLine(t string, st *purgeState) bool {
 		}
 		return false
 	}
+	// dns-proxy tls/https upstream (dot/doh-апстримы) — по декларации
+	if strings.HasPrefix(t, "dns-proxy tls upstream ") || strings.HasPrefix(t, "dns-proxy https upstream ") {
+		rest := strings.TrimPrefix(t, "dns-proxy tls upstream ")
+		rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
+		return upstreamAttr(rest, st)
+	}
 	if strings.HasPrefix(t, "ip route ") {
 		f := strings.Fields(t)
 		if len(f) >= 3 {
-			if f[2] == "Proxy0" {
-				return true
-			}
+			// f[2] — префикс назначения; «Proxy0» стоит на позиции шлюза (f[3])
+			// и атрибутируется Contains-проверкой выше (st-by-proxy маршрут
+			// содержит Proxy0 целиком); ветка f[2]=="Proxy0" была недостижима
 			ip := strings.TrimSuffix(f[2], "/32")
 			if st.kgateIPs[ip] {
 				return true
@@ -950,15 +1244,73 @@ func isKgateRCLine(t string, st *purgeState) bool {
 	return false
 }
 
+// upstreamAttr — строка апстрима атрибутуемая декларацией: udp-форма
+// `ip name-server 77.88.8.8 …` и tls/https-форма `dns-proxy <proto> upstream …`
+// атрибутируются одним критерием — server из множества декларированных.
+func upstreamAttr(line string, st *purgeState) bool {
+	for _, up := range st.upstreams {
+		if up.Server != "" && strings.HasPrefix(line, up.Server) {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- orchestration ----
 
 // Purge — ПОЛНЫЙ прогон (после подтверждения). dry-run не вызывает Purge
 // (конвенция deploy: dry не связывается с роутером); прямые вызовы с dry —
 // громкий отказ. Шаги репортятся консольной механикой step/ndmStep.
+//
+// Порядок и аварийная политика: провал ndm-фазы НЕ прерывает фазы 4–8
+// (канал/бэкап/учётка/файлы/свип доводятся до конца — итог красится
+// failures, владелец видит полный список хвостов); прерывают прогон только
+// фазы, после которых продолжение опаснее остановки (стек полумёртв,
+// kernel не снят, канал :2222 жив, бэкап не создан).
 func (r *Runner) Purge() error {
 	if r.dry {
 		return errors.New("purge: dry-run не исполняется (конвенция deploy: dry не связывается с роутером); план — kgate purge --dry-run")
 	}
+	// --- фаза 0a: платформа (OpenWrt → честный отказ; прецедент destroy
+	// deploy.go:1236-1247 — rm /opt/* на OpenWrt идёт мимо симлинков) ---
+	out := r.step("детект платформы (OpenWrt → честный отказ)", `[ -f /etc/openwrt_release ] && echo openwrt || echo non-openwrt`)
+	if !platformDetectKnown(out) {
+		r.failures++
+		return fmt.Errorf("purge: не удалось определить платформу роутера: %q — purge отменён (пустой/непарсируемый вывод = сбой транспорта; продолжение вслепую опасно)", strings.TrimSpace(out))
+	}
+	if platformIsOpenWrt(out) {
+		r.failures++
+		return fmt.Errorf("purge на OpenWrt НЕ поддержан (purge описан под Keenetic/Entware — инвентарь, ndm-ревербы и учётка Entware). Удали вручную — см. docs/admin/uninstall.md")
+	}
+
+	// --- фаза 0b: lease (каскад P2-18: два параллельных purge = две пары рук
+	// на одном passwd). Stale-лок (pid мёртв) — takeover; известное ограничение:
+	// PID-reuse = отказ (безопасное направление, прогон повторяется вручную).
+	lockOut, lerr := r.ssh.run(purgeLeaseAcquireScript())
+	if lerr != nil || !strings.Contains(lockOut, "LOCK:ACQUIRED") {
+		r.failures++
+		fmt.Printf("  %s purge не начат: %s (%v) — на роутере уже идёт purge или lock невалиден\n", r.mark(false), strings.TrimSpace(lockOut), lerr)
+		return fmt.Errorf("purge: параллельный прогон (lease не захвачен)")
+	}
+	defer func() {
+		if _, err := r.ssh.run(purgeLeaseReleaseScript()); err != nil {
+			r.failures++
+			fmt.Printf("  %s release lease не удался (%v) — /opt/var/run/kgate-purge.lock остался; следующий прогон сделает takeover по мёртвому pid\n", r.warnMark(), err)
+		}
+	}()
+
+	// --- фаза 0c: состояние + NVRAM-снапшот (ДО любых мутаций; снапшот —
+	// каскад P2-16: обрыв середины ndm-фазы раньше оставлял ndm снятым, а
+	// «что стояло до» — только в RAM) ---
+	st, serr := r.collectPurgeState()
+	if serr != nil {
+		r.failures++
+		fmt.Printf("  %s инвентарное чтение состояния не удалось (%v) — purge прерван (снимать ndm на неизвестных данных запрещено)\n", r.mark(false), serr)
+		return fmt.Errorf("purge: состояние не собрано: %w", serr)
+	}
+	r.persistPurgeSnapshot(st)
+	redirectPort := purgeRedirectPort(r.c)
+
 	// --- фаза 1: стоп стека (verified dead) ---
 	fmt.Println("→ purge: стоп стека")
 	if out, err := r.ssh.run(purgeStopStackScript()); err != nil || !strings.Contains(out, "stack stopped (verified dead)") {
@@ -970,7 +1322,7 @@ func (r *Runner) Purge() error {
 
 	// --- фаза 2: kernel-остатки (probe → cleanup → re-probe) ---
 	fmt.Println("→ purge: kernel-артефакты (iptables/ip rules/utkg)")
-	if err := r.purgeKernelPhase(); err != nil {
+	if err := r.purgeKernelPhase(redirectPort); err != nil {
 		r.failures++
 		fmt.Printf("  %s %v\n", r.mark(false), err)
 		return fmt.Errorf("purge: kernel-остатки не сняты: %w", err)
@@ -978,18 +1330,11 @@ func (r *Runner) Purge() error {
 
 	// --- фаза 3: ndm-ревербы (data-driven; каждый с verify) ---
 	fmt.Println("→ purge: ndm-ревербы")
-	st, serr := r.collectPurgeState()
-	if serr != nil {
-		r.failures++
-		fmt.Printf("  %s инвентарное чтение состояния не удалось (%v) — purge прерван (снимать ndm на неизвестных данных запрещено)\n", r.mark(false), serr)
-		return fmt.Errorf("purge: состояние не собрано: %w", serr)
-	}
 	// привязки политик (D∪B) — ДО удаления политик (ndm-контракт: ndm
-	// отказывается удалять политику с активными привязками); baseline читается
-	// ДО удаления /opt/etc/kgate (фаза 7) — один вызов, результат в переменной
-	baseline := r.fetchBaselineForDestroy()
-	if policiesDeclared(r.c.Policies) || !baseline.Empty() {
-		r.step("снятие policies-привязок kgate (декларация ∪ baseline)", policiesUnbindScript(r.c.Policies, baseline))
+	// отказывается удалять политику с активными привязками); baseline прочитан
+	// в collectPurgeState ДО удаления /opt/etc/kgate
+	if policiesDeclared(r.c.Policies) || !st.baseline.Empty() {
+		r.step("снятие policies-привязок kgate (декларация ∪ baseline)", policiesUnbindScript(r.c.Policies, st.baseline))
 	}
 	r.step("снятие маршрутов kgate (data-driven множество, verify по show ip route)", st.purgePinsScript())
 	r.step("снятие декларированных dns-объектов (hosts/upstreams/мост)", st.purgeDnsScript())
@@ -997,18 +1342,15 @@ func (r *Runner) Purge() error {
 	// destroy deploy.go:1327-1342); ДО удаления политик, порядок destroy
 	r.purgeBridgeSweep()
 	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript())
-	// save фиксирует удаление (без save объекты воскресают при ребуте)
-	if so, err := r.ssh.run(`ndmc -c "system configuration save" && echo saved`); err != nil || ndmcSaveFailed(policy.StripANSI(so)) {
-		r.failures++
-		fmt.Printf("  %s system configuration save — удаление НЕ зафиксировано (воскреснет при ребуте)\n", r.mark(false))
-	}
 	// verify: остатки считаются ТОЛЬКО по kgate-множеству
 	rcAfter, okRC := r.readStateValidated(`ndmc -c "show running-config"`)
 	rqAfter, okRQ := r.readStateValidated(`ndmc -c "show ip route"`)
+	diffClean := false
 	if !okRC || !okRQ {
 		r.failures++
 		fmt.Printf("  %s running-config/ip route не читаются после ревербов — свип-вердикт невозможен (fail-closed)\n", r.mark(false))
 	} else {
+		diffClean = true
 		clean := checkPurgeCleanliness(policy.StripANSI(rcAfter), policy.StripANSI(rqAfter), st)
 		if !clean.clean() {
 			r.failures++
@@ -1020,6 +1362,7 @@ func (r *Runner) Purge() error {
 		if st.rcBefore != "" {
 			if bad := attributeRemovedLines(st.rcBefore, policy.StripANSI(rcAfter), st); len(bad) > 0 {
 				r.failures++
+				diffClean = false
 				fmt.Printf("  %s do-not-touch: исчезли НЕатрибутуемые kgate строки running-config (%d) — владельческие объекты повреждены!\n", r.mark(false), len(bad))
 				for i, l := range bad {
 					if i >= 5 {
@@ -1030,7 +1373,20 @@ func (r *Runner) Purge() error {
 			} else {
 				fmt.Printf("  %s do-not-touch: все исчезнувшие строки running-config атрибутуемы kgate (владельческое цело)\n", r.mark(true))
 			}
+		} else {
+			diffClean = false
 		}
+	}
+	// save — ПОСЛЕ верификации и ТОЛЬКО при чистом диффе (каскад P1-3: save
+	// до проверки закреплял бы и чужие повреждения; skip-save безопасен —
+	// ребут восстановит NVRAM-состояние до purge)
+	if !diffClean {
+		fmt.Printf("  %s save пропущен — ребут восстановит NVRAM (дифф нечист/нечитаем: неатрибутуемые исчезновения или show-провал); снапшот до ревербов: %s\n", r.warnMark(), st.snapPathOr("нет"))
+	} else if so, err := r.ssh.run(`ndmc -c "system configuration save" && echo saved`); err != nil || ndmcSaveFailed(policy.StripANSI(so)) {
+		r.failures++
+		fmt.Printf("  %s system configuration save — удаление НЕ зафиксировано (воскреснет при ребуте)\n", r.mark(false))
+	} else {
+		fmt.Printf("  %s system configuration save (дифф верифицирован чистым — фиксируем)\n", r.mark(true))
 	}
 
 	// --- фаза 4: инстанс :2222 + критерий openssh-server ---
@@ -1041,20 +1397,25 @@ func (r *Runner) Purge() error {
 		return fmt.Errorf("purge: канал :2222 не остановлен")
 	}
 	fmt.Printf("  %s канал :2222 остановлен (verified: не слушает)\n", r.mark(true))
-	psOut, _ := r.ssh.run("ps w 2>/dev/null")
-	remove, reason := opensshCriterion(parsePurgeProbe(psOut).SshdLines)
-	opkgHas := func() bool {
-		out, err := r.ssh.run(`opkg list-installed 2>/dev/null | grep -q "^openssh-server " && echo yes || echo no`)
-		return err == nil && strings.TrimSpace(out) == "yes"
-	}
-	switch {
-	case remove && opkgHas():
-		r.step("opkg remove openssh-server (критерий: тянул только kgate)", `opkg remove openssh-server && opkg list-installed | grep -q "^openssh-server " && { echo "PKG-STILL-INSTALLED"; exit 1; } || echo "openssh-server removed"`)
-		fmt.Printf("  %s openssh-server удалён (%s)\n", r.mark(true), reason)
-	case remove:
-		fmt.Printf("  %s openssh-server не установлен — удалять нечего (%s)\n", r.mark(true), reason)
-	default:
-		fmt.Printf("  %s openssh-server ОСТАВЛЕН (%s)\n", r.warnMark(), reason)
+	psOut, psErr := r.ssh.run("ps w 2>/dev/null")
+	if psErr != nil || strings.TrimSpace(policy.StripANSI(psOut)) == "" {
+		// fail-closed (каскад P1-2): непоучительное чтение процессов ≠
+		// «чужих нет» — молчаливый пустой ps раньше удалял пакет вслепую
+		r.failures++
+		fmt.Printf("  %s ps w не читается (%v) — критерий openssh-server недоказуем, пакет ОСТАВЛЕН (fail-closed); проверь руками: opkg remove openssh-server\n", r.warnMark(), psErr)
+	} else {
+		remove, reason := opensshCriterion(sshdProcessLines(psOut))
+		opkgOut, opkgErr := r.ssh.run(`opkg list-installed 2>/dev/null`)
+		opkgHas := opkgErr == nil && opkgInstalledHas(opkgOut, "openssh-server")
+		switch {
+		case remove && opkgHas:
+			r.step("opkg remove openssh-server (критерий: тянул только kgate)", purgeOpensshRemoveScript())
+			fmt.Printf("  %s openssh-server удалён (%s)\n", r.mark(true), reason)
+		case remove:
+			fmt.Printf("  %s openssh-server не установлен — удалять нечего (%s)\n", r.mark(true), reason)
+		default:
+			fmt.Printf("  %s openssh-server ОСТАВЛЕН (%s)\n", r.warnMark(), reason)
+		}
 	}
 
 	// --- фаза 5: бэкап-тар (ДО любых удалений) ---
@@ -1066,7 +1427,7 @@ func (r *Runner) Purge() error {
 			bkLine = strings.TrimSpace(l)
 		}
 	}
-	if err != nil || strings.Contains(bkOut, "PURGE_BACKUP=FAILED") || strings.Contains(bkOut, "PURGE_BACKUP=EMPTY") {
+	if err != nil || strings.Contains(bkOut, "PURGE_BACKUP=FAILED") || strings.Contains(bkOut, "PURGE_BACKUP=EMPTY") || strings.Contains(bkOut, "PURGE_BACKUP=INTEGRITY") {
 		r.failures++
 		fmt.Printf("  %s бэкап не создан (%v): %s — удаления ОТМЕНЕНЫ (fail-loud: без бэкапа файлы не трогаем)\n", r.mark(false), err, strings.TrimSpace(bkOut))
 		return fmt.Errorf("purge: бэкап не создан")
@@ -1095,13 +1456,60 @@ func (r *Runner) Purge() error {
 	return r.purgeSweep(st, bkLine)
 }
 
+// purgeOpensshRemoveScript — удаление пакета ЯВНЫМ if/else (каскад P2-13:
+// `A && B || C` глотал провал — `opkg remove` провален → `|| echo removed`
+// печатал успех). Маркеры PKG-REMOVE-FAILED / PKG-STILL-INSTALLED — fail-loud.
+func purgeOpensshRemoveScript() string {
+	return `opkg remove openssh-server
+rc=$?
+if [ $rc -ne 0 ]; then echo "PKG-REMOVE-FAILED rc=$rc"; exit 1; fi
+if opkg list-installed 2>/dev/null | grep -q "^openssh-server "; then echo "PKG-STILL-INSTALLED"; exit 1; fi
+echo "openssh-server removed"`
+}
+
+// purgeLeaseAcquireScript — lease оператора: O_EXCL-запись pid (noclobber),
+// BUSY при живом pid владельца лока, takeover при stale (pid мёртв — лок,
+// брошенный обрывом, не должен кирпичить purge). Известное ограничение
+// (осознано, каскад P2-18): PID-reuse — чужой pid под локом = BUSY-отказ,
+// безопасное направление.
+func purgeLeaseAcquireScript() string {
+	return `echo "phase:kgate-purge-lock"
+LF=/opt/var/run/kgate-purge.lock
+if [ -e "$LF" ]; then
+  OP=$(cat "$LF" 2>/dev/null)
+  case "$OP" in *[!0-9]*) OP="";; esac
+  if [ -n "$OP" ] && kill -0 "$OP" 2>/dev/null; then
+    echo "LOCK:BUSY pid=$OP — purge уже идёт"; exit 1
+  fi
+  rm -f "$LF"
+fi
+( set -o noclobber; echo $$ > "$LF" ) 2>/dev/null || { echo "LOCK:RACE"; exit 1; }
+echo "LOCK:ACQUIRED pid=$$"`
+}
+
+// purgeLeaseReleaseScript — снятие lease в конце прогона (в т.ч. по error-
+// выходам — defer).
+func purgeLeaseReleaseScript() string {
+	return `rm -f /opt/var/run/kgate-purge.lock
+echo "LOCK:RELEASED"`
+}
+
+// snapPathOr — путь снапшота для отчётов (fallback-текст, если не записан).
+func (st *purgeState) snapPathOr(fallback string) string {
+	if st.snapPath == "" {
+		return fallback
+	}
+	return st.snapPath
+}
+
 // purgeKernelPhase — probe → cleanup при остатках → re-probe (verify).
-func (r *Runner) purgeKernelPhase() error {
+func (r *Runner) purgeKernelPhase(redirectPort string) error {
 	probe := func() (int, error) {
 		out, err := r.ssh.run(`L=0
 if [ -x /opt/sbin/iptables ]; then
   N=$(/opt/sbin/iptables -t nat -S 2>/dev/null | grep -cE "KILLSWITCH|KGEXITNAT|SBREDIRECT"); [ -n "$N" ] || N=0; L=$((L+N))
   N=$(/opt/sbin/iptables -t filter -S 2>/dev/null | grep -cE "KILLSWITCH|utkg"); [ -n "$N" ] || N=0; L=$((L+N))
+  N=$(/opt/sbin/iptables -t nat -S OUTPUT 2>/dev/null | grep REDIRECT | grep -F -- "--dport 53" | grep -cF -- "--to-ports ` + redirectPort + `"); [ -n "$N" ] || N=0; L=$((L+N))
 fi
 if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   N=$(/opt/sbin/ip6tables -t filter -S 2>/dev/null | grep -cE "KILLSWITCH|utkg"); [ -n "$N" ] || N=0; L=$((L+N))
@@ -1128,7 +1536,7 @@ echo "KERNEL_LEFT=$L"`)
 		return nil
 	}
 	fmt.Printf("  %s kernel-остатки после стопа: %d — явная чистка (kgate stop чистит штатно; остаток = crash/kill -9 эпоха)\n", r.warnMark(), left)
-	r.step("явное снятие kernel-остатков (KILLSWITCH/KGEXITNAT/SBREDIRECT/ip rules/tables/utkg)", purgeKernelCleanScript())
+	r.step("явное снятие kernel-остатков (KILLSWITCH/KGEXITNAT/SBREDIRECT/ip rules/tables/utkg)", r.purgeKernelCleanScript(redirectPort))
 	left, err = probe()
 	if err != nil {
 		return fmt.Errorf("kernel re-probe не выполнился: %w", err)
@@ -1166,11 +1574,11 @@ func (r *Runner) purgeBridgeSweep() {
 // каждый do-not-touch = цел. Верdict печатается, failures красятся.
 func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	probe, err := func() (*purgeProbe, error) {
-		out, perr := r.ssh.run(purgeProbeScript())
+		out, perr := r.ssh.run(purgeProbeScript(purgeRedirectPort(r.c)))
 		if perr != nil {
 			return nil, perr
 		}
-		return parsePurgeProbe(policy.StripANSI(out)), nil
+		return parsePurgeProbe(out), nil
 	}()
 	if err != nil {
 		r.failures++
@@ -1209,11 +1617,17 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	fmt.Println("→ purge: do-not-touch верификация")
 	dtFail := false
 	// (1) владельческие authorized_keys — sha256 байт-инвариант
+	// (каскад P2-8: УДАЛЕНИЕ ключа тоже нарушение — раньше «now == ""»
+	// молча проходило, файл исчез = инвариант «цел» без файла)
 	for f, before := range st.ownerSha {
 		now := probe.ownerSha[f]
 		if before != "" && now != "" && before != now {
 			dtFail = true
 			fmt.Printf("  %s do-not-touch: %s ИЗМЕНИЛСЯ после purge (sha256 %s… → %s…)!\n", r.mark(false), f, shortSha(before), shortSha(now))
+		}
+		if before != "" && now == "" {
+			dtFail = true
+			fmt.Printf("  %s do-not-touch: %s ИСЧЕЗ после purge (до: sha256 %s…)!\n", r.mark(false), f, shortSha(before))
 		}
 	}
 	if len(st.ownerSha) == 0 {
@@ -1250,6 +1664,9 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	fmt.Println("НЕ ТРОНУТО (владельческое): NVRAM-статики (атрибуция диффа — см. шаг ndm), authorized_keys (sha256-инвариант), :22/:222 (tcp-пробы), чужие пакеты, всё вне инвентаря")
 	if backupLine != "" && !strings.Contains(backupLine, "NONE") {
 		fmt.Println("БЭКАП: " + backupLine + " (tmpfs — исчезнет при ребуте; перенеси, если нужен дольше)")
+	}
+	if st.snapPath != "" {
+		fmt.Println("NVRAM-СНАПШОТ (recovery): " + st.snapPath + " — состояние running-config/route ДО ревербов (tmpfs — исчезнет при ребуте; восстановление руками, если save был пропущен)")
 	}
 	return nil
 }

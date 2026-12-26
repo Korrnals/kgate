@@ -247,6 +247,49 @@ func TestPurgeFlagWired(t *testing.T) {
 			t.Errorf("help purge без %q", want)
 		}
 	}
+	// каскад P3-24: HELP раскрывает аварийную политику (что продолжается при
+	// провале ndm-фазы и что прерывает прогон)
+	for _, want := range []string{"Аварийная политика", "доводятся", "бэкап"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help purge без аварийной политики %q (каскад P3-24)", want)
+		}
+	}
+}
+
+// TestPurgeYesSkipsConfirm — каскад P1: purge-RunE вызывал PurgeConfirm
+// БЕЗУСЛОВНО, флаг --yes был мёртв (скриптовый прогон всегда падал с
+// «stdin — не терминал»). Гейт обязан вызываться ТОЛЬКО без --yes.
+func TestPurgeYesSkipsConfirm(t *testing.T) {
+	saved := purgeConfirmFn
+	defer func() { purgeConfirmFn = saved }()
+	called := false
+	purgeConfirmFn = func(bool, io.Reader) (bool, error) {
+		called = true
+		return false, nil
+	}
+	// --yes ⇒ гейт не вызывается, прогон разрешён (не-TTY не мешает)
+	ok, err := purgeConfirmGate(true, false, strings.NewReader("y\n"))
+	if err != nil || !ok {
+		t.Fatalf("--yes обязан пропускать confirm: ok=%v err=%v", ok, err)
+	}
+	if called {
+		t.Fatal("purgeConfirm вызван при --yes — флаг скриптового режима мёртв (каскад P1)")
+	}
+	// без --yes ⇒ гейт вызывается; решение — за гейтом (stub: отказ ⇒
+	// прогон не начинается). Не-TTY-отказ реального PurgeConfirm покрыт
+	// в deploy TestPurge_ConfirmGate — здесь проверяется ВИРИНГ флага.
+	ok, err = purgeConfirmGate(false, false, strings.NewReader("y\n"))
+	if err != nil || ok {
+		t.Fatalf("без --yes прогон не должен начинаться без подтверждения гейта: ok=%v err=%v", ok, err)
+	}
+	if !called {
+		t.Fatal("гейт подтверждения не вызван без --yes")
+	}
+	// без --yes с TTY ⇒ решение за гейтом (stub говорит «нет» — отмена)
+	ok, err = purgeConfirmGate(false, true, strings.NewReader("n\n"))
+	if err != nil || ok {
+		t.Fatalf("typed-отказ гейта должен пробиваться: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestSetupRotateFlagWired(t *testing.T) {
