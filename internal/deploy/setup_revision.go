@@ -59,10 +59,6 @@ const (
 	KgateUserName = "kgate"
 	// kgateHomeDir — домашний каталог учётки (sshd chdir-цель), 0700.
 	kgateHomeDir = "/opt/home/kgate"
-	// kgateKeysFile — ключи канала учётки: ROOT-OWNED (расщепление владения:
-	// украденный клиентский ключ не может дописать/стереть файл — ротация
-	// дешевле, residual ревизии).
-	kgateKeysFile = "/opt/etc/kgate/kgate_authorized_keys"
 	// kgateSSHDConfigPath — конфиг выделенного openssh-инстанса :2222
 	// (kgate-скоп: recovery восстанавливает его, владельческий
 	// /opt/etc/ssh/sshd_config не трогается никогда).
@@ -89,6 +85,13 @@ const (
 // kgateChannelPort — порт выделенного канала учётки (утверждён владельцем
 // 26.12). Переменная — шов тестов (прецедент firmwareSSHPort).
 var kgateChannelPort = 2222
+
+// kgateKeysFile — ключи канала учётки: ROOT-OWNED (расщепление владения:
+// украденный клиентский ключ не может дописать/стереть файл — ротация
+// дешевле, residual ревизии). Переменная — шов тестов SFTP-пути ротации C2
+// (настоящий pkg/sftp в тестах пишет временный файл; прецедент
+// kgateChannelPort/firmwareSSHPort).
+var kgateKeysFile = "/opt/etc/kgate/kgate_authorized_keys"
 
 // ---- журнал-имена ревизионных шагов (план setup, router-путь) ----
 
@@ -355,9 +358,10 @@ rm -f %[3]s
 // ---- verify / пробы канала учётки ----
 
 // kgateTarget — цель канала учётки: тот же host, порт :2222, логин kgate,
-// КЛИЕНТСКИЙ ключ (канал заперт до единственного системного ключа).
+// ключ КАНАЛА УЧЁТКИ (выделенный после ротации C2 — resolveKgateKeyPath;
+// до первой ротации — клиентский ключ, C1b-семантика).
 func (s *setupRun) kgateTarget() *model.Config {
-	return &model.Config{Host: s.cfg.Host, SSHPort: kgateChannelPort, SSHUser: KgateUserName, SSHKey: s.cfg.SSHKey}
+	return &model.Config{Host: s.cfg.Host, SSHPort: kgateChannelPort, SSHUser: KgateUserName, SSHKey: resolveKgateKeyPath(s.cfg)}
 }
 
 // verifyKgateChannel — свежее соединение ТОЛЬКО с ключом на :2222
@@ -640,7 +644,15 @@ func (s *setupRun) stepRevisionChannel() error {
 // провале — restore kgate-скопа (бэкапы) + рестарт + повторный verify;
 // повторный провал = громкий отказ (владельческое не трогалось).
 func (s *setupRun) stepRevisionKey() error {
-	line := markedAuthorizedLine(s.signer, true)
+	// ключ канала учётки: выделенный (после ротации C2, файл существует) или
+	// основной клиентский (C1b-семантика) — resolveKgateKeyPath решает по
+	// факту файла; recovery после ротации переустанавливает ВЫДЕЛЕННЫЙ ключ
+	// (идемпотентно), не откатывая ротацию к клиентскому ключу
+	kgSigner, kerr := ensureKeyPair(resolveKgateKeyPath(s.cfg))
+	if kerr != nil {
+		return fmt.Errorf("ключ канала учётки: %w", kerr)
+	}
+	line := markedAuthorizedLine(kgSigner, true)
 	out, err := s.runner.run(kgateKeyInstallScript(line))
 	if err != nil || !(strings.Contains(out, "key:installed") || strings.Contains(out, "key:present")) {
 		return fmt.Errorf("установка ключа учётки (%v): %s", err, strings.TrimSpace(out))
@@ -649,7 +661,7 @@ func (s *setupRun) stepRevisionKey() error {
 	// опциями; при отказе — фоллбек на маркер без опций (прецедент Д2)
 	if verr := verifyKgateChannel(s.kgateTarget(), s.knownPath); verr != nil {
 		fmt.Printf("  [WARN] test-connect :%d не прошёл СО СТРОКОЙ-С-ОПЦИЯМИ (%s) — фоллбек: маркер без опций\n", kgateChannelPort, kgateKeyOptions)
-		line = markedAuthorizedLine(s.signer, false)
+		line = markedAuthorizedLine(kgSigner, false)
 		out, err = s.runner.run(kgateKeyInstallScript(line))
 		if err != nil || !(strings.Contains(out, "key:installed") || strings.Contains(out, "key:present")) {
 			return fmt.Errorf("установка ключа учётки (фоллбек) (%v): %s", err, strings.TrimSpace(out))

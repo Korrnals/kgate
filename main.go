@@ -39,6 +39,7 @@ var (
 	setupHost          string
 	setupAdmin         string
 	setupPasswordStdin bool
+	setupRotate        bool
 	setupPassword      string // не используется: флаг оставлен громкой ошибкой (Д3)
 )
 
@@ -982,10 +983,33 @@ Read-only диагностика: показывает, что реально в
 Пути входа: детекция по признакам Entware (test -d /opt/etc/init.d) — роутер
 или клиент (ноутбук); неоднозначность — громкий отказ, путь задаётся флагами
 --path router/--path client. Повторный запуск = «продолжить с места отказа»
-(per-step SKIP, пароль не запрашивается, если key-auth уже жив).`,
+(per-step SKIP, пароль не запрашивается, если key-auth уже жив).
+
+Ротация ключа учётки (--rotate, recovery-класс — управляемый ответ на
+«украденный ключ» по утверждённой модели владельца «ключ — единственный вход»):
+генерирует принудительно НОВУЮ пару ключа учётки (выделенный файл рядом с
+клиентским, суффикс -kgate; ключ root-канала не заменяется), включает
+verify-окно (оба ключа валидны — окна недоступности нет), проверяет :2222
+свежим dial с НОВЫМ ключом ДО удаления старого и только затем заменяет
+kgate_authorized_keys одной маркерной строкой (старый ключ уходит вместе с
+заменой файла, не append; непустое прошлое — в .bak; never-clobber: пустая/
+безмаркерная запись запрещена, отказ громко с restore-подсказкой из .bak).
+Запись требует root-сессии: админ-пароль один раз (Д3) через root-канал :222
+(пароль-аут — канал самовосстановления) прежде firmware SFTP :22.
+Владельческие authorized_keys (root, firmware) не читаются и не пишутся;
+громкий лог «ротация ключа учётки: старый …отпечаток → новый …отпечаток»
+(SHA256-отпечатки, материалы не печатаются).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("password") {
 				return fmt.Errorf("--password ЗАПРЕЩЁН (ADR-0004 Д3): секрет светится в /proc/*/cmdline всем локальным процессам — используй --password-stdin или TTY-промпт")
+			}
+			if setupRotate {
+				return deploy.RunRotate(deploy.SetupOptions{
+					PathOverride:  setupPath,
+					Host:          setupHost,
+					AdminUser:     setupAdmin,
+					PasswordStdin: setupPasswordStdin,
+				})
 			}
 			return deploy.RunSetup(deploy.SetupOptions{
 				PathOverride:  setupPath,
@@ -1001,6 +1025,7 @@ Read-only диагностика: показывает, что реально в
 	setupCmd.Flags().StringVar(&setupHost, "host", "", "адрес роутера (клиент-путь; иначе промпт или конфиг)")
 	setupCmd.Flags().StringVar(&setupAdmin, "admin", "", "логин firmware ssh :22 для SFTP-фоллбека (дефолт $KGATE_SSH_ADMIN, затем temp)")
 	setupCmd.Flags().BoolVar(&setupPasswordStdin, "password-stdin", false, "читать пароль из stdin (для скриптов; пароль нигде не сохраняется)")
+	setupCmd.Flags().BoolVar(&setupRotate, "rotate", false, "ротация ключа учётки :2222 (recovery-класс: новый ключ заменяет старый атомарно, never-clobber; админ-пароль запрашивается один раз)")
 	setupCmd.Flags().StringVar(&setupPassword, "password", "", "ЗАПРЕЩЁНО (ADR-0004 Д3): секрет в argv — флаг существует только для громкой ошибки")
 	root.AddCommand(setupCmd)
 

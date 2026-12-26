@@ -227,3 +227,23 @@ func TestSetupPointerSingleText(t *testing.T) {
 		t.Errorf("указатель называет вход %d раз (ожидается один): %s", n, txt)
 	}
 }
+
+// Спутник ноги C2: `kgate setup --rotate` существует, help описывает ротацию
+// (recovery-класс: новый ключ, verify-окно, never-clobber, админ-пароль один
+// раз) — флаг без описанной семантики = недокументированный деструктив.
+func TestSetupRotateFlagWired(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"setup"})
+	if err != nil || cmd == nil || cmd.RunE == nil {
+		t.Fatalf("kgate setup отсутствует или не исполним: %v", err)
+	}
+	f := cmd.Flags().Lookup("rotate")
+	if f == nil {
+		t.Fatal("нет флага --rotate (C2: ротация ключа учётки)")
+	}
+	for _, want := range []string{"--rotate", "не append", "never-clobber", "root-канал :222"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help setup без %q", want)
+		}
+	}
+}
