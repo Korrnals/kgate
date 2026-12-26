@@ -168,6 +168,24 @@ func load() *model.Config {
 	return c
 }
 
+// setupEntryPointer — ЕДИНЫЙ громкий указатель на setup (спутник ревизии
+// ADR-0004; прецедент fatal-строк client.go «— сначала …»): статус/деплой
+// без конфига = установка не выполнялась, единственный вход — setup, а не
+// Connection refused из глубины клиента.
+func setupEntryPointer(cfgFile string) string {
+	return fmt.Sprintf("FAIL: конфиг %s не найден — kgate ещё не установлен.\nЗапустите `kgate setup` — первая установка одним глаголом (ADR-0004): ssh-ключ клиента, учётка и канал роутера, стек и конфиг.\n", cfgFile)
+}
+
+// loadOrSetupPointer — load() с гвардом входа ревизии: конфига нет →
+// единый указатель на setup и rc=1.
+func loadOrSetupPointer() *model.Config {
+	if _, err := os.Stat(cfgPath); err != nil {
+		fmt.Print(setupEntryPointer(cfgPath))
+		os.Exit(1)
+	}
+	return load()
+}
+
 // defaultCfgPath resolves the default config location: $KGATE_CONFIG, then
 // ~/.kgate/kgate.yaml (canonical), falling back to ./kgate.yaml for a
 // repo-local checkout that predates the canonical path, and to the
@@ -932,7 +950,7 @@ Read-only диагностика: показывает, что реально в
 		Aliases: []string{"apply"},
 		Short:   "деплой стека на роутер по ssh (с нуля до рабочего состояния)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDeployStages(load(), nil)
+			return runDeployStages(loadOrSetupPointer(), nil)
 		},
 	}
 	deployCmd.Flags().StringVar(&onlyStage, "only", "all", "all|files|config|ndm|services")
@@ -1501,7 +1519,7 @@ Read-only диагностика: показывает, что реально в
 	// байт-в-байт) + dedicated dns-view (C4b позиция 1, вишлист №4: цепь
 	// DNS-TUN была невидима в общем статусе).
 	statusCmd := &cobra.Command{Use: "status", Short: "статус стека через демона (status dns — dedicated dns chain-view)",
-		RunE: func(cmd *cobra.Command, args []string) error { client.Status(load()); return nil }}
+		RunE: func(cmd *cobra.Command, args []string) error { client.Status(loadOrSetupPointer()); return nil }}
 	statusCmd.AddCommand(&cobra.Command{
 		Use:   "dns",
 		Short: "dns chain-view: dns-in (слушает/отвечает), detour, апстримы, ndn, кэш/serve-stale, пины",
@@ -1512,7 +1530,7 @@ dns_state — первичная строка машины; chain-view — dns-i
 путь детура, per-upstream {state, p50, кольцо потерь, backoff}, ndn,
 параметры кэша/serve-stale рендера, пины dns.hosts. Те же данные —
 kgate dns list (таблично).`,
-		RunE: func(cmd *cobra.Command, args []string) error { client.DNSStatus(load()); return nil },
+		RunE: func(cmd *cobra.Command, args []string) error { client.DNSStatus(loadOrSetupPointer()); return nil },
 	})
 	root.AddCommand(statusCmd)
 	root.AddCommand(&cobra.Command{Use: "verify", Short: "батарея проверок (демон + локальный socks-тест)",

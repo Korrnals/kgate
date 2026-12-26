@@ -60,6 +60,10 @@ type doctorDeps struct {
 	procRead   func(path string) (string, error)                 // /proc-файлы (ip6_tables_names)
 	binVersion func(path string, args ...string) (string, error) // версии инструментов (/opt/sbin/*)
 	linkTarget func(path string) (string, error)                 // разрешение симлинков (Entware vs системный путь)
+	// fileRead — чтение текстового файла (У9 ревизии ADR-0004: тройка
+	// «учётка есть, пароль заперт, ключ на месте» — read-only fs-факты
+	// миров passwd и ключей канала учётки).
+	fileRead func(path string) (string, error)
 }
 
 type checkResult struct {
@@ -182,6 +186,13 @@ func defaultDoctorDeps(c *model.Config) doctorDeps {
 			return "", nil
 		},
 		linkTarget: filepath.EvalSymlinks,
+		fileRead: func(path string) (string, error) {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			return string(b), nil
+		},
 	}
 }
 
@@ -384,6 +395,82 @@ func dnsChecks(deps doctorDeps, c *model.Config) []checkResult {
 	return out
 }
 
+// kgateAccountChecks — У9 ревизии ADR-0004 (C1b): тройка «учётка есть,
+// пароль заперт, ключ на месте» + один passwd-мир. Read-only fs-факты
+// (файлы миров passwd и ключей канала учётки); дрейф — FAIL с подсказкой
+// recovery (повторный kgate setup трогает только kgate-скоп).
+func kgateAccountChecks(deps doctorDeps) []checkResult {
+	const (
+		optPasswd = "/opt/etc/passwd"
+		fwPasswd  = "/etc/passwd"
+		keysFile  = "/opt/etc/kgate/kgate_authorized_keys"
+	)
+	optPw, optErr := deps.fileRead(optPasswd)
+	fwPw, fwErr := deps.fileRead(fwPasswd)
+	keys, keysErr := deps.fileRead(keysFile)
+
+	findKgate := func(content string) (string, bool) {
+		for _, l := range strings.Split(content, "\n") {
+			if strings.HasPrefix(l, deploy.KgateUserName+":") {
+				return l, true
+			}
+		}
+		return "", false
+	}
+	recoveryHint := "повторите kgate setup — recovery восстанавливает ТОЛЬКО kgate-скоп (учётку, ключи канала, конфиг :2222), владельческие ключи и firmware-строки не трогает"
+
+	acctLine, hasAcct := findKgate(optPw)
+	if isNotExist(optErr) && isNotExist(keysErr) {
+		// не роутер или ревизия ещё не применялась — degrade, не провал
+		return []checkResult{{"учётка kgate (У9)", false,
+			"нет " + optPasswd + " и " + keysFile + " — не роутер или ревизия не применена",
+			"первая установка: kgate setup (учётка+канал :2222 создаются им)", true}}
+	}
+	if optErr != nil {
+		return []checkResult{{"учётка kgate (У9)", false, optPasswd + " не читается: " + optErr.Error(), recoveryHint, false}}
+	}
+	var out []checkResult
+	// (1) учётка существует
+	if !hasAcct {
+		out = append(out, checkResult{"учётка kgate (У9)", false,
+			"строки kgate нет в " + optPasswd, recoveryHint, false})
+		return out
+	}
+	// (2) пароль заперт (born-locked: поле «!», пароля не существует)
+	field := strings.Split(acctLine, ":")[1]
+	if !strings.HasPrefix(field, "!") {
+		out = append(out, checkResult{"учётка kgate (У9)", false,
+			"поле пароля учётки «" + field + "» НЕ заперто (ожидалось «!») — замок снят, парольный вход возможен", recoveryHint, false})
+	} else {
+		out = append(out, checkResult{"учётка kgate (У9)", true, "учётка есть, поле пароля «!» (born-locked)", "", false})
+	}
+	// (3) один passwd-мир (kgate отсутствует в firmware /etc/passwd)
+	if fwErr == nil {
+		if _, inFw := findKgate(fwPw); inFw {
+			out = append(out, checkResult{"passwd-мир (У9)", false,
+				"kgate есть и в firmware /etc/passwd — ВТОРОЙ passwd-мир",
+				"убери строку kgate из /etc/passwd руками (firmware tmpfs) — ревизия держит один мир", false})
+		} else {
+			out = append(out, checkResult{"passwd-мир (У9)", true, "kgate только в /opt/etc/passwd (один мир Entware)", "", false})
+		}
+	} else if !isNotExist(fwErr) {
+		out = append(out, checkResult{"passwd-мир (У9)", false, "/etc/passwd не читается: " + fwErr.Error(), "", true})
+	}
+	// (4) ключ на месте (root-owned файл канала непуст и несёт маркер)
+	switch {
+	case keysErr == nil && strings.Contains(keys, deploy.KgateKeyMarker):
+		out = append(out, checkResult{"ключ канала (У9)", true, keysFile + " на месте (маркер «" + deploy.KgateKeyMarker + "»)", "", false})
+	case keysErr == nil:
+		out = append(out, checkResult{"ключ канала (У9)", false,
+			keysFile + " без маркера «" + deploy.KgateKeyMarker + "» — содержимое не канон", recoveryHint, false})
+	case isNotExist(keysErr):
+		out = append(out, checkResult{"ключ канала (У9)", false, keysFile + " отсутствует", recoveryHint, false})
+	default:
+		out = append(out, checkResult{"ключ канала (У9)", false, keysFile + ": " + keysErr.Error(), recoveryHint, false})
+	}
+	return out
+}
+
 // firstLine — первая строка вывода инструмента (однострочный стиль doctor).
 func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -493,6 +580,11 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	tc0Start := len(results)
 	results = append(results, tc0Checks(deps)...)
 
+	// h. SSH-канал учётки (У9 ревизии ADR-0004): тройка «учётка есть, пароль
+	// заперт, ключ на месте» + один passwd-мир — read-only fs-факты
+	revStart := len(results)
+	results = append(results, kgateAccountChecks(deps)...)
+
 	fmt.Fprintln(w, "=== kgate doctor ===")
 	okAll, warnN := true, 0
 	for i, r := range results {
@@ -501,6 +593,9 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 		}
 		if i == tc0Start {
 			fmt.Fprintln(w, "--- TC-0 / платформа ---")
+		}
+		if i == revStart {
+			fmt.Fprintln(w, "--- SSH-канал учётки (ревизия ADR-0004) ---")
 		}
 		mark, cls := "OK  ", ""
 		if !r.ok {

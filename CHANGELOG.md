@@ -50,6 +50,41 @@
   script, `kgate.yaml` and sing-box config templates, routing rule-sets.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
+- **`kgate setup` — ревизия ADR-0004: учётка kgate born-locked + выделенный
+  канал :2222 (C1b; ревизия архкома под доктрину владельца, утверждена
+  владельцем 26.12 — фазировка A + порт 2222)** — на роутер-пути после
+  bootstrap root-ключа setup создаёт учётку `kgate` прямой append-only
+  записью в `/opt/etc/passwd`: поле пароля `!` — ЗАПЕРТО ПРИ СОЗДАНИИ,
+  пароля не существует никогда (окна disable-after нет by construction;
+  busybox adduser сознательно не используется), UID/GID авто-выдел,
+  группа в `/opt/etc/group`, home `/opt/home/kgate` 0700; расщепление
+  владения: учётке — только спул/логи (kgate-читаемые каталоги), конфиги/
+  ключи root-owned 0600. Канал учётки — выделенный openssh-server инстанс
+  :2222 (opkg install — прецедент deploy-стадии): отдельный конфиг
+  `PasswordAuthentication no` + `KbdInteractiveAuthentication no` +
+  `PermitRootLogin no` + `AllowUsers kgate` + свой
+  `AuthorizedKeysFile /opt/etc/kgate/kgate_authorized_keys` +
+  `Subsystem sftp internal-sftp` + ListenAddress = LAN-адрес (br0),
+  init-скрипт автостарта; двойное запирание = конфиг-запрет + запертое
+  поле. Ключ клиента кладётся в root-owned `kgate_authorized_keys` (бэкап
+  непустого прошлого содержимого перед записью, idемпотентно по точной
+  строке), key-auth на :2222 верифицируется свежим dial ДО любых
+  дальнейших мутаций; после каждой мутирующей фазы — четырёхпунктный
+  страж: ключ kgate работает / пароль kgate отвергается (born-locked
+  проверяем открыто) / владельческий root-канал :222 жив / firmware :22
+  отвечает. У9: эмпирическая проба passwd-мира в setup (учётка ровно в
+  /opt/etc/passwd, отсутствует в firmware /etc/passwd, живые пробы ключа
+  и пароля) + doctor-ассерт тройки «учётка есть, пароль заперт, ключ на
+  месте» с одним passwd-миром (дрейф → подсказка recovery). Recovery:
+  повторный setup восстанавливает ТОЛЬКО kgate-скоп файлы (бэкап перед
+  записью + verify свежим dial), владельческие authorized_keys и
+  firmware-строки не читаются и не перезаписываются никогда. Спутник:
+  `status`/`deploy` без конфига печатают единый громкий указатель
+  «запустите `kgate setup`» вместо Connection refused. Попутный фикс:
+  `sshRunner.exec` — раздельные буферы stdout/stderr (общий bytes.Buffer
+  для обоих потоков = data race двух copy-горутин x/crypto/ssh, вывод
+  мог теряться). Вне среза: `--rotate` (нога C2), API-deploy ре-хост
+  (v1.x).
 
 [Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.4...HEAD
 [1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4

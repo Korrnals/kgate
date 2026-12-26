@@ -203,3 +203,27 @@ func TestPrintPassthroughReport_Form(t *testing.T) {
 		t.Fatalf("Kept-строка напечатана при пустом Kept: %q", onlyUnchanged)
 	}
 }
+
+// Спутник ревизии ADR-0004 (C1b): status/status dns/deploy без конфига
+// обязаны печатать ЕДИНЫЙ громкий указатель на `kgate setup` (прецедент
+// fatal-строк client.go), а не Connection refused из глубины клиента.
+// Текст — одна функция (setupEntryPointer); оба верба грузят конфиг только
+// через loadOrSetupPointer → гвард.
+func TestSetupPointerSingleText(t *testing.T) {
+	root := newRootCmd()
+	for _, path := range [][]string{{"status"}, {"deploy"}} {
+		cmd, _, err := root.Find(path)
+		if err != nil || cmd == nil || cmd.RunE == nil {
+			t.Fatalf("верб %v отсутствует или не исполним: %v", path, err)
+		}
+	}
+	txt := setupEntryPointer("/opt/etc/kgate/kgate.yaml")
+	for _, want := range []string{"kgate setup", "ADR-0004", "/opt/etc/kgate/kgate.yaml", "FAIL"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("указатель без %q:\n%s", want, txt)
+		}
+	}
+	if n := strings.Count(txt, "kgate setup"); n != 1 {
+		t.Errorf("указатель называет вход %d раз (ожидается один): %s", n, txt)
+	}
+}
