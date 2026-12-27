@@ -773,6 +773,25 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	// error при живом вербе) — молчаливый пропуск здесь = ложный успех.
 	pending := 0
 	for _, up := range adds {
+		if up.Proto == model.DNSProtoDOH && up.SNI != "" {
+			// Поле 27.12 (error[7405602]): у ndm `dns-proxy https upstream`
+			// нет токена sni (SNI DoH = host URL; CLI-синтаксис NDM-2040,
+			// 3.8) — заявленный sni в верб физически не переносится и остаётся
+			// probe-hint-ом проб/движка. Эхо громкое, log-once: плечо
+			// ставится без него, пин spki переносится.
+			m.warnOnce("doh-sni:"+up.ID(), "remediation: "+up.ID()+" — заявленный sni в ndm-верб не идёт (у https-верба нет токена sni — поле 27.12 error[7405602]); spki переносится, sni работает как probe-hint")
+		}
+		if m.manageBad[up.Proto] {
+			// Синтакс-отказ детерминирован (верб такой ФОРМЫ устройство не
+			// принимает): переиздавать заведомо отклоняемый верб каждый
+			// раунд/рестарт = churn (урок 27.12). Семейство остаётся manage
+			// unsupported (успех верба семейства снимает пометку); раунда
+			// это плечо держит в pending — снятия остаются отложены
+			// (replace-before-remove без подтверждённой постановки смертельно).
+			m.warnOnce("bad:"+up.Proto, "remediation: семейство "+up.Proto+" помечено manage unsupported — вербы постановки не переиздаются (плечо остаётся под пробами монитора; снятия отложены)")
+			pending++
+			continue
+		}
 		out := m.verbFn(up.AddVerb())
 		switch {
 		case ndmSyntaxRejected(out):
