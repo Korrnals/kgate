@@ -86,6 +86,14 @@ preflight, files, migrate, config, ndm, services).
 \fB\-\-dry\-run\fR (план без изменений).
 Обратная операция — \fBdestroy\fR.
 .br
+Взаимное исключение с reinstall (≥1.19.6, durable\-штампы в \fI/opt/etc/kgate\fR
+между командами — lease\-pid мёртв между свежими ssh\-сессиями): ЖИВОЙ штамп
+окна reinstall \fIreinstall.window\fR отказывает deploy до первой мутации;
+чужая/битая форма и нечитаемый штамп/транспорт — тоже отказ (fail\-closed);
+протухшее окно — пропуск с громким WARN (сторож дозакроет окно сам).
+\fBsetup\fR делегирует deploy и накрывается тем же гейтом. Идущий purge
+(lease\-лок с живым pid) — отказ.
+.br
 Дрейф policy\-привязок: перед стадией ndm \fBdeploy\fR сверяет декларацию
 (kgate.yaml) с baseline (что kgate записала при прошлом успешном деплое)
 и живыми ndm\-биндингами; расхождения показываются таблицей с колонкой
@@ -345,8 +353,14 @@ client\-kit по \fB:222\fR до закрытия окна; цель ≤60 с, �
 снос не выполняется (авто\-возврат, zero\-teardown). Потерянное окно закрывает
 survivor\-гард на роутере (фаза P3): TTL жёстко в коде, тайм\-аут — локальный
 откат к blue, single\-shot hash\-гвард штампа окна
-\fI/opt/etc/kgate/reinstall.window\fR. Конкурирующий purge — отказ по
-lease\-локу. НЕ трогаются: \fIconfig.json\fR и \fIkgate.yaml\fR (конфиг — не
+\fI/opt/etc/kgate/reinstall.window\fR. Взаимное исключение двустороннее, по
+durable\-штампам в \fI/opt/etc/kgate\fR (≥1.19.6, фикс\-волна 4A: lease\-pid
+недоказуем между командами — транспорт несёт свежий ssh\-сеанс на каждую):
+живой \fIreinstall.window\fR отказывает и второй reinstall, и purge
+(fail\-closed и на нечитаемый штамп), и deploy/setup до первой мутации;
+живой \fIdeploy.epoch\fR (окно деплоя/мутирующего круга, TTL 4.5 мин)
+отказывает reinstall до захвата lease. В пределах операции жив и lease\-лок
+\fI/opt/var/run/kgate\-purge.lock\fR. НЕ трогаются: \fIconfig.json\fR и \fIkgate.yaml\fR (конфиг — не
 поколение), серты, kernel/iptables, владельческие authorized_keys, путь
 управления \fB:22\fR/\fB:222\fR.
 .SH OPTIONS
