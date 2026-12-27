@@ -176,6 +176,18 @@ var reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) er
 	if !strings.Contains(policyStrip(probeOut), "REINSTALL_WINDOW:PRESENT") {
 		return fmt.Errorf("штамп окна после взвода НЕ виден на роутере (read-back: ABSENT при armed rc=0) — окно НЕ открывается (false-armed, фикс-волна 5A design F1)")
 	}
+	// Фикс-волна 5C security P2: presence («PRESENT») — не класс. Тело уже
+	// в выводе пробы (вторая сессия не открывается): обрезанное/чужое тело
+	// при mv-успехе давало бы «окно взведено» без survivor-гарда (класс
+	// ADR-0005). Read-back проверяет class==strict тем же парсером, что
+	// гейты (CLI↔демон паритет классов — TestReinstallWindowBodyClassParityWithDaemon).
+	body, ok := reinstallWindowStampBodyFromProbe(policyStrip(probeOut))
+	if !ok {
+		return fmt.Errorf("штамп окна после взвода НЕ читается как тело (PRESENT без извлекаемого тела при armed rc=0) — окно НЕ открывается (фикс-волна 5C security P2)")
+	}
+	if _, class := ClassifyReinstallWindowBody(body); class != WindowClassStrict {
+		return fmt.Errorf("штамп окна после взвода имеет класс %q, а не strict (тело: %q) — взвод НЕ подтверждён, окно НЕ открывается (фикс-волна 5C security P2: presence ≠ строгая форма; чужая/битая форма под видом окна — false-armed)", class, strings.TrimSpace(body))
+	}
 	return nil
 }
 
@@ -217,12 +229,17 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 // security P3-1, конвергентно; класс инцидента ADR-0005): прежний хвост
 // `mv …; echo armed` давал rc=0 и «armed» при EROFS/ENOSPC/EACCES —
 // мутирующее окно открывалось БЕЗ survivor-гарда (слепые гейты
-// deploy/purge). Теперь: mv&&armed, провал — rm tmp, печать FAILED, rc=1;
-// caller дополнительно сверяет PRESENT read-back'ом (см. seam ниже).
+// deploy/purge). Теперь: mv&&armed, провал — rm tmp, печать FAILED, rc=1.
+// Фикс-волна 5C security P2: та же форма применена к ЗАПИСИ тела —
+// `cat > "$T"` при ENOSPC в середине записи оставляет обрезанное тело,
+// mv переносит его успешно, и прежний сценарий печатал «armed» rc=0
+// (окно «взведено» с неполным штампом). Теперь провал cat = rm tmp,
+// печать FAILED, rc=1 — та же дисциплина, что у mv. Caller дополнительно
+// сверяет read-back (см. seam ниже).
 func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
 T=%s.tmp.$$
-cat > "$T" <<'KGREWEOF'
+cat > "$T" <<'KGREWEOF' || { rm -f "$T"; echo "reinstall window stamp arm FAILED"; exit 1; }
 opened=%d
 op=%s
 blue=%s

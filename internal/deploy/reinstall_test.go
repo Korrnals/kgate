@@ -84,6 +84,10 @@ type reinstallRouter struct {
 	// F1): текст «armed» напечатан, штамп на диске НЕ появился (EROFS/ENOSPC
 	// под mv); caller read-back обязан это поймать.
 	armFakeOk bool
+	// armCatFails — эмуляция ENOSPC mid-write (фикс-волна 5C security P2):
+	// cat обрезает тело, mv переносит обрезок успешно («armed» rc=0) —
+	// read-back обязан отказать по классу, не по presence.
+	armCatFails bool
 	// --- фикс-волна 4A design P2-1: симметричный гейт deploy.epoch ---
 	deployEpochBody string // тело штампа deploy.epoch, видимое пробе ("" = нет)
 	failEpochprobe  bool   // ошибка транспорта пробы deploy.epoch (fail-open пин)
@@ -507,6 +511,11 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		// нет) — на нём caller-assert обязан отказывать.
 		if !rr.armFakeOk {
 			rr.windowStampBody = reinstallArmScriptBody(script)
+			// фикс-волна 5C security P2: обрезанное cat-тело (ENOSPC mid-write)
+			// — mv переносит обрезок, проба видит PRESENT с неполным телом.
+			if rr.armCatFails {
+				rr.windowStampBody = "opened=1700000000\nop=reinsta"
+			}
 		}
 		return "reinstall window stamp armed", nil
 
@@ -1087,6 +1096,66 @@ func TestReinstall_WindowStampArm_FakeArmed_ReadBackRefuses(t *testing.T) {
 	}
 	if rr.windowStampBody != "" {
 		t.Error("отказанное окно не должно публиковать штамп")
+	}
+}
+
+// TestReinstallWindowArm_CatPartialWriteFails — фикс-волна 5C security P2.
+// Две линии: (прод-скрипт) cat > tmp при ENOSPC mid-write обязан рвать rc
+// (rm tmp + FAILED + exit 1) — раньше обрезанное тело переносилось mv,
+// «armed» печатался с rc=0, и caller смотрел только presence (PRESENT),
+// не класс. (caller) PRESENT с обрезанным/битым телом read-back обязан
+// ОТКАЗАТЬ — тело уже в выводе пробы, вторая сессия не открывается.
+// Red до фикса: sh-ветка даёт rc=0+armed с обрезанным штампом; caller с
+// presence-проверкой возвращает nil.
+func TestReinstallWindowArm_CatPartialWriteFails(t *testing.T) {
+	// — линия скрипта: эмуляция ENOSPC mid-write — потребитель heredoc
+	//   пишет первый байт и рвётся с rc=1. Прежний скрипт: cat НЕ проверен
+	//   → mv переносит обрезок → «armed» rc=0 (red). Фикс: тот же хвост
+	//   `|| { rm -f "$T"; echo FAILED; exit 1; }`, что у mv → rc=1, FAILED,
+	//   штамп не издан, tmp убран.
+	script := strings.ReplaceAll(
+		reinstallWindowStampScript(1700000000, "/tmp/kgate-reinstall-blue-1"),
+		`cat > "$T" <<'KGREWEOF'`,
+		`( dd bs=1 count=1; exit 1 ) >"$T" <<'KGREWEOF'`)
+	dir := t.TempDir()
+	s := strings.ReplaceAll(script, "/opt/etc/kgate", dir)
+	f := filepath.Join(dir, "arm.sh")
+	if err := os.WriteFile(f, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if testing.Short() {
+		t.Skip("sh-зонд")
+	}
+	out, err := exec.Command("sh", f).CombinedOutput()
+	stripped := policyStrip(string(out))
+	if err == nil {
+		t.Errorf("red (до фикса): cat-провал не отражён rc — скрипт вернул 0 и «armed» при обрезанном теле:\n%s", out)
+	}
+	if strings.Contains(stripped, "reinstall window stamp armed") {
+		t.Errorf("false-armed: «armed» напечатан при обрезанном теле:\n%s", out)
+	}
+	if !strings.Contains(stripped, "FAILED") {
+		t.Errorf("провал арма обязан печататься громко (FAILED): %s", out)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "reinstall.window")); serr == nil {
+		t.Error("обрезанное тело издано (mv прошёл) — окно открыто без полной формы")
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.tmp.*")); len(leftovers) > 0 {
+		t.Errorf("мусорный tmp не убран: %v", leftovers)
+	}
+
+	// — линия caller: PRESENT, но тело битое (class != strict) → отказ.
+	//   Прежний caller проверял наличие PRESENT — обрезанное тело
+	//   проходило как «окно взведено» (false-armed того же класса).
+	rr := newReinstallRouter(t)
+	rr.armCatFails = true
+	r := &Runner{color: false, ssh: rr}
+	err = reinstallArmWindowStampFn(r, 1700000000, "/tmp/kgate-reinstall-blue-1")
+	if err == nil {
+		t.Fatal("битое тело при PRESENT read-back не отвергнуто — presence ≠ strict-класс (5C security P2)")
+	}
+	if !strings.Contains(err.Error(), "класс") {
+		t.Errorf("отказ обязан называть класс read-back, не presence: %v", err)
 	}
 }
 
