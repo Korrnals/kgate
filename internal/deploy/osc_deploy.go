@@ -1138,7 +1138,11 @@ func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyRe
 // отката), red→red keep-факты и недоказуемые оси (sentinel ndm). Оси без
 // pre-значения (старый демон на роутере — preAxes не снялись) трактуют
 // красный post как регрессию (fail-closed, OSC-5), кроме биндингов: их pre —
-// сам HS-захват, красная ось = снос против pre.
+// сам HS-захват, красная ось = снос против pre. Оси с маркером «health-
+// snapshot не получен» (err-ветка исчерпанного ретрая — снапшот НЕ снимался)
+// — отдельный честный класс по причине продюсера, вне классификации по pre:
+// осевых показаний нет, ось не верифицирована, fail-closed голос отката
+// (аудит D1-3); bindings из той же ветки — «снос недоказан» (0d257b7).
 func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (regress, kept, unprov []string) {
 	preOf := func(name string) (osc.Axis, bool) {
 		if !r.osc.preAxesKnown {
@@ -1191,6 +1195,21 @@ func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (re
 				continue
 			}
 			regress = append(regress, fmt.Sprintf("ось %s: снос против pre-HS (%s)", ax.Name, firstLine(ax.Detail)))
+			continue
+		}
+		if oscAxesNotReceived(ax.Detail) {
+			// ось ndm/dns-in/ndnproxy из err-ветки исчерпанного ретрая (та же
+			// продюсерская ветка oscGateAxes, что и честная bindings-ось
+			// выше): снапшот НЕ снимался — осевых показаний НЕТ, и
+			// классификация по pre утверждала измерения, которых не было
+			// («было зелёным, стало красным» при зелёном pre, «red→red» при
+			// красном, «pre неизвестен» без слова об отсутствии данных —
+			// аудит D1-3). HS-unavailable — свой класс по причине продюсера:
+			// ось НЕ ВЕРИФИЦИРОВАНА, голос отката СОХРАН (fail-closed,
+			// зеркало bindings-образца и «осей не выполнялись»; исход
+			// вердикта прежний — err-ветка метит все оси, bindings уже
+			// голосует за откат).
+			regress = append(regress, fmt.Sprintf("ось %s: HS не получен — осевых показаний нет, ось не верифицирована; fail-closed голос отката (%s)", ax.Name, firstLine(ax.Detail)))
 			continue
 		}
 		if pre, ok := preOf(ax.Name); ok {
