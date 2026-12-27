@@ -18,6 +18,7 @@ import (
 
 	"kgate/internal/build"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 )
 
 func httpc(c *model.Config) *http.Client {
@@ -404,6 +405,23 @@ func socksFetchIP(c *model.Config) (string, error) {
 // решает вызывающий, паттерн apiRaw).
 func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 	return apiRaw(c, "GET", "/api/v1/health-snapshot", nil, 0)
+}
+
+// HealthSnapshot — типизированный забор осей демона (GET /api/v1/health-
+// snapshot): транспорт → HTTP-код → разбор КОНВЕРТА {schema, snapshot}
+// (osc.ParseSnapshotEnvelope). Голый ParseSnapshot на конверте — ловушка
+// «оси пустые» (v1.19.5): schema-чек проходил по верхнему полю конверта,
+// оси молча терялись в zero-value → ложный маркер OSC-2 с атрибуцией
+// «ndmc-таймаут». Потребитель: сеам осей деплоя (main.go), pre-оси там же.
+func HealthSnapshot(c *model.Config) (osc.Snapshot, error) {
+	b, code, err := HealthSnapshotRaw(c)
+	if err != nil {
+		return osc.Snapshot{}, err
+	}
+	if code >= 400 {
+		return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+	}
+	return osc.ParseSnapshotEnvelope(b)
 }
 
 // ToggleOscWait — окно ожидания OSC-круга toggle (фаза-1 К2, TL §8.1):
