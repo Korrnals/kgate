@@ -11,6 +11,11 @@
 //	               «restore без digest запрещён навсегда»);
 //	whitelist    — absolute/«..»-член = отказ ДО любой распаковки; члены вне
 //	               whitelist (логи/home/spool) — честный skip, не отказ;
+//	digest-форма — digest стейта строго [0-9a-f]{64} (SEC P3-1): повреждённый
+//	               digest-стейт = отказ до всякого sh (интерполяция в скрипты);
+//	umask/форма  — обе restore-копии открывает umask 077 (SEC P3-2); recheck
+//	               до первого извлечения у каждой копии; в file-скрипте нет
+//	               top-level `continue` (P3-POSIX, busybox ash);
 //	хирургия     — restore учётной строки kgate: чужие строки passwd/group
 //	               байт-инвариантны (md5), mv-атомарность, ЦЕЛАЯ замена
 //	               passwd/group = veto-отказ;
@@ -124,6 +129,62 @@ func TestBackup_RestoreScriptShapeVetoes(t *testing.T) {
 			t.Errorf("из тара берётся только строка kgate (%q отсутствует)", want)
 		}
 	}
+	// порядок (QA P2-1, зеркало file-пина): recheck стоит ДО первого
+	// извлечения из тара, а не «где-то в скрипте»
+	iRe := strings.Index(s, "BK_DIGEST=RECHECK-MISMATCH")
+	iEx := strings.Index(s, "tar -xzOf")
+	if iRe < 0 || iEx < 0 || iEx < iRe {
+		t.Error("TOCTOU recheck не ПЕРЕД первым tar -xzOf — извлечение началось бы без сверки (F5)")
+	}
+	// SEC P3-2 (каскад волна-2): первой строкой umask 077 — транзиты .restore
+	// несут passwd/group-хэши (под дефолтным 022 рождались world-readable до
+	// chmod); итоговый chmod 0644 живых учётных файлов при этом НЕ меняется
+	if !strings.HasPrefix(s, "umask 077\n") {
+		t.Error("account-скрипт не начинается с umask 077 — секретный транзит под дефолтным umask")
+	}
+}
+
+// TestBackup_FilesRestoreScriptShapeTOCTOU — зеркальный shape-пин file-
+// скрипта (QA P2-1): свой RECHECK стоит строго до первого tar -xzOf (прежде
+// пин был только у account-скрипта, и мутант «вырезать recheck из file-
+// скрипта» проходил); umask 077 первой строкой (SEC P3-2); НИ одного
+// top-level `continue` (P3-POSIX, design-pre: блоки членов развёрнуты вне
+// цикла, busybox ash — синтаксическая ошибка, restore мёртв на поле, тот же
+// класс F1); классы отчёта ERR-extract/ERR-empty/ERR-mv/restored и chmod по
+// классу сохранены.
+func TestBackup_FilesRestoreScriptShapeTOCTOU(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	tar := "/opt/etc/kgate-backup/x.tar.gz"
+	s := backupFilesRestoreScript(tar, digest,
+		[]string{"/opt/etc/kgate"},
+		[]string{"opt/etc/kgate/ca.crt", "opt/etc/init.d/S99kgate"})
+	recheck := `[ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }`
+	for _, want := range []string{
+		`sha256sum '` + tar + `'`, recheck,
+		"mkdir -p '/opt/etc/kgate'", "BK_DIR=created:/opt/etc/kgate",
+		"tar -xzOf '" + tar + "' 'opt/etc/kgate/ca.crt'",
+		"BK_FILE=ERR-extract:opt/etc/kgate/ca.crt",
+		"BK_FILE=ERR-empty:opt/etc/kgate/ca.crt",
+		"BK_FILE=ERR-mv:opt/etc/kgate/ca.crt",
+		"BK_FILE=restored:opt/etc/kgate/ca.crt",
+		"chmod 0600 '/opt/etc/kgate/ca.crt.new'", // конфиг-класс — секрет
+		"chmod 0755 '/opt/etc/init.d/S99kgate.new'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("file-restore скрипт без %q:\n%s", want, s)
+		}
+	}
+	iRe := strings.Index(s, recheck)
+	iEx := strings.Index(s, "tar -xzOf")
+	if iRe < 0 || iEx < 0 || iEx < iRe {
+		t.Error("TOCTOU recheck file-скрипта не перед первым tar -xzOf (F5)")
+	}
+	if !strings.HasPrefix(s, "umask 077\n") {
+		t.Error("file-скрипт не начинается с umask 077 — транзитные .new и whitelist-каталоги под дефолтным umask (SEC P3-2)")
+	}
+	if strings.Contains(s, "continue") {
+		t.Error("file-скрипт содержит `continue` вне цикла — busybox ash: syntax error, весь restore мёртв (P3-POSIX)")
+	}
 }
 
 // ---- digest-пин: happy + mismatch ----
@@ -221,10 +282,14 @@ func TestRestore_NoDigestStateRefusedForever(t *testing.T) {
 	}
 }
 
-// TestRestore_RecheckDigestTOCTOU — волна-2 F5: тар, заменённый МЕЖДУ Go-
-// сверкой digest и распаковкой (TOCTOU-окно), рвётся повторной сверкой В
-// restore-скрипте (RECHECK-MISMATCH) — veto-отказ без мутаций. Вторая линия
-// обороны: file-шаг под тем же recheck.
+// TestRestore_RecheckDigestTOCTOU — волна-2 F5 + QA P2-1 (фикс-подсрез):
+// тар, заменённый МЕЖДУ Go-сверкой digest и распаковкой (TOCTOU-окно),
+// рвётся повторной сверкой В restore-скрипте (RECHECK-MISMATCH) — veto-отказ
+// без мутаций. У окна ДВА независимых recheck'а (учётка и файлы) — значит
+// подмены две, независимые, и отказ обязан назвать ШАГ («учётки» vs
+// «файлов»): прежний общий ассерт «повторной сверке» оставлял зелёным
+// мутант «вырезать recheck из file-скрипта» (убит также shape-пином
+// TestBackup_FilesRestoreScriptShapeTOCTOU).
 func TestRestore_RecheckDigestTOCTOU(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -245,22 +310,112 @@ func TestRestore_RecheckDigestTOCTOU(t *testing.T) {
 		t.Fatalf("стейт не парсится: %v", perr)
 	}
 
-	rr.tamperAtRecheck = true // подмена тара между сверкой и распаковкой
+	// подмена №1 — окно УЧЁТКИ: recheck account-скрипта рвёт до извлечения,
+	// file-шаг до отказного account не начинается вовсе
+	rr.tamperAtRecheck = true
 	err := r.RestorePersistentBackup()
 	var refused *BackupRestoreRefused
 	if !errors.As(err, &refused) {
-		t.Fatalf("ожидался veto-отказ TOCTOU, got %T: %v", err, err)
+		t.Fatalf("ожидался veto-отказ TOCTOU (учётка), got %T: %v", err, err)
 	}
-	if !strings.Contains(err.Error(), "повторной сверке") {
-		t.Fatalf("отказ обязан назвать повторную TOCTOU-сверку: %v", err)
+	if !strings.Contains(err.Error(), "повторной сверке ПЕРЕД распаковкой учётки") {
+		t.Fatalf("отказ обязан назвать шагом учётную ветку, а не сверку вообще: %v", err)
 	}
 	if got := rr.files["/opt/etc/passwd"]; got != pwAfterPurge {
 		t.Error("учётка мутировала при TOCTOU-отказе — распаковка началась до recheck")
 	}
-	// вторая линия обороны: прямой вызов file-шага под тем же recheck
-	err = r.restoreBackupFiles(st.Tar, st.Digest, []string{"opt/etc/kgate/ca.crt"}, nil)
-	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "повторной сверке") {
-		t.Fatalf("file-шаг обязан рвать TOCTOU тем же вето: %v", err)
+	if rr.saw("restore-files") {
+		t.Fatalf("file-шаг при отказной учётке начат быть не может: %v", rr.events)
+	}
+	rr.tamperAtRecheck = false
+
+	// подмена №2 — независимая: учётка чиста, рвёт СВОЙ recheck file-шаг
+	// (вторая линия обороны). Учётка при этом легитимно восстановлена —
+	// отказ касается только распаковки файлов.
+	rr.tamperFilesRecheck = true
+	err = r.RestorePersistentBackup()
+	if !errors.As(err, &refused) {
+		t.Fatalf("ожидался veto-отказ TOCTOU (файлы), got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "повторной сверке ПЕРЕД распаковкой файлов") {
+		t.Fatalf("отказ обязан назвать шагом файловую ветку (а не учётку): %v", err)
+	}
+	// ни один whitelisted-файл не материализован: recheck стоит ДО первого tar
+	for _, p := range []string{"/opt/etc/kgate/ca.crt", "/opt/etc/kgate/kgate.yaml", "/opt/etc/sing-box/config.json"} {
+		if _, ok := rr.files[p]; ok {
+			t.Errorf("файл %s восстановлен вопреки RECHECK-MISMATCH file-шага — распаковка пошла до сверки", p)
+		}
+	}
+	rr.tamperFilesRecheck = false
+
+	// прямой вызов file-шага под окном (листинг мог измениться между шагами) —
+	// то же вето без оркестратора, и контрольный зелёный прогон после снятия
+	if err := r.restoreBackupFiles(st.Tar, st.Digest, []string{"opt/etc/kgate/ca.crt"}, nil); err != nil {
+		t.Fatalf("без подмены прямой file-шаг обязан проходить (контроль корректности фейка): %v", err)
+	}
+	if got := rr.files["/opt/etc/kgate/ca.crt"]; got == "" {
+		t.Fatal("контрольный file-restore не восстановил ca.crt — тест некорректен")
+	}
+	rr.tamperFilesRecheck = true
+	if err := r.restoreBackupFiles(st.Tar, st.Digest, []string{"opt/etc/kgate/ca.crt"}, nil); err == nil || !strings.Contains(err.Error(), "ПЕРЕД распаковкой файлов") {
+		t.Fatalf("file-шаг обязан рвать TOCTOU своим recheck: %v", err)
+	}
+}
+
+// TestRestore_DigestStateCorruptedRefused — SEC P3-1 (каскад волна-2, фикс-
+// подсрез): прежняя проверка digest «по длине !=64» пропускала 64-символьные
+// строки с кавычкой/`;`/backtick — digest интерполируется в одинарно-квоченные
+// sh-литералы обоих restore-скриптов (`[ "$S" = '…' ]`), выход из кавычения
+// был возможен. Теперь форма строгая: [0-9a-f]{64}; стейт чужой формы —
+// «digest-стейт повреждён», отказ на parseBackupState ДО всякого sh (в
+// интеграции — не исполняется даже скрипт чтения digest/листинга).
+func TestRestore_DigestStateCorruptedRefused(t *testing.T) {
+	for _, evil := range []string{
+		strings.Repeat("a", 63) + "'",    // ровно 64: закрывает одинарную кавычку
+		strings.Repeat("a", 62) + "';#",  // кавычка + разделитель команд
+		strings.Repeat("a", 60) + "`id`", // command substitution
+		strings.Repeat("a", 60) + "||x:", // логический взлом проверки
+		strings.Repeat("A", 64),          // верхний регистр — sha256sum так не печатает
+		strings.Repeat("g", 60) + "1234", // вне hex-алфавита
+		strings.Repeat("0", 63),          // короткая (старая проверка и её ловила)
+	} {
+		state := "format=" + backupStateFormat + "\ntar=" + backupPersistentDir + "/x.tar.gz\ndigest=" + evil + "\n"
+		_, err := parseBackupState(state)
+		if err == nil {
+			t.Errorf("digest %q (%d) прошёл форму — дыра в [0-9a-f]{64}", evil, len(evil))
+			continue
+		}
+		if !strings.Contains(err.Error(), "digest-стейт повреждён") {
+			t.Errorf("отказ обязан честно назвать повреждённый digest-стейт: %v", err)
+		}
+	}
+	// валидный sha256-hex проходит (страховка от перекоса проверки)
+	good := strings.Repeat("ab", 32)
+	st, err := parseBackupState("format=" + backupStateFormat + "\ntar=" + backupPersistentDir + "/x.tar.gz\ndigest=" + good + "\n")
+	if err != nil || st == nil || st.Digest != good {
+		t.Fatalf("валидный digest отвергнут: %v", err)
+	}
+
+	// интеграция: стейт на флеше с digest-кавычкой — restore отказывает на
+	// чтении стейта; ни один sh restore-цепочки (включая скрипт сверки, куда
+	// digest уходит литералом) не исполняется
+	savedVer := backupEngineVersionFn
+	backupEngineVersionFn = func() string { return "1.19.6" }
+	defer func() { backupEngineVersionFn = savedVer }()
+	rr := newPurgeRouter(t)
+	rr.files[backupStatePath] = "format=" + backupStateFormat + "\ntar=" + backupPersistentDir + "/x.tar.gz\ndigest=" + strings.Repeat("a", 63) + "'" + "\n"
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	err = r.RestorePersistentBackup()
+	if !errors.As(err, new(*BackupRestoreRefused)) {
+		t.Fatalf("ожидался BackupRestoreRefused, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "digest-стейт повреждён") {
+		t.Fatalf("отказ обязан назвать повреждённый digest-стейт: %v", err)
+	}
+	for _, ev := range []string{"restore-digest-read", "restore-members-read", "restore-account", "restore-files"} {
+		if rr.saw(ev) {
+			t.Errorf("при повреждённом digest-стейте исполнен sh-шаг %q (отказ обязан быть до скриптов): %v", ev, rr.events)
+		}
 	}
 }
 

@@ -79,12 +79,13 @@ type purgeRouter struct {
 	rcUnslung           int             // kgate-строки в rc.unslung (0 = чисто)
 	noRm                map[string]bool // пути, сопротивляющиеся удалению (свип-фейк)
 	// --- P4 персистентный бэкап (backup.go; фейк-тар — Go-зеркало эффектов) ---
-	backups          map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
-	staleBackupPaths []string                  // «просроченные lifetime» тары — retention сносит
-	corruptBackup    bool                      // тар подменён ПОСЛЕ создания (digest-mismatch)
-	evilTarMembers   []string                  // traversal/charset-члены в листинге (whitelist-гвард)
-	crashRestoreMv   bool                      // обрыв посреди mv хирургического restore
-	tamperAtRecheck  bool                      // тар заменён МЕЖДУ digest-чеком и распаковкой (TOCTOU-гвард F5, волна-2)
+	backups            map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
+	staleBackupPaths   []string                  // «просроченные lifetime» тары — retention сносит
+	corruptBackup      bool                      // тар подменён ПОСЛЕ создания (digest-mismatch)
+	evilTarMembers     []string                  // traversal/charset-члены в листинге (whitelist-гвард)
+	crashRestoreMv     bool                      // обрыв посреди mv хирургического restore
+	tamperAtRecheck    bool                      // тар подменён МЕЖДУ digest-чеком и распаковкой: рвёт recheck УЧЁТКИ (TOCTOU-гвард F5, волна-2)
+	tamperFilesRecheck bool                      // независимая подмена: account-шаг чист, рвёт СВОЙ recheck file-шаг (QA P2-1 — два самостоятельных окна, два флага)
 }
 
 // fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
@@ -1102,8 +1103,9 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-backup-restore-account"):
 		rr.event("restore-account")
-		// TOCTOU-гвард (F5): tamper-флаг = тар заменён между первым digest-
-		// чеком и распаковкой → повторная сверка в скрипте рвёт RECHECK
+		// TOCTOU-гвард (F5): tamperAtRecheck = тар подменён между первым
+		// digest-чеком и распаковкой УЧЁТКИ → повторная сверка в скрипте рвёт
+		// RECHECK (окно file-шага — отдельный флаг tamperFilesRecheck ниже)
 		if rr.tamperAtRecheck {
 			return "BK_DIGEST=RECHECK-MISMATCH", fmt.Errorf("digest recheck failed")
 		}
@@ -1172,8 +1174,10 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-backup-restore-files"):
 		rr.event("restore-files")
-		// TOCTOU-гвард (F5): тот же recheck на второй линии обороны
-		if rr.tamperAtRecheck {
+		// TOCTOU-гвард (F5): тот же recheck на второй линии обороны — СВОИМ
+		// флагом, независимой подменой (QA P2-1: мутант «вырезать recheck из
+		// file-скрипта» обязан краснеть на файловом окне, а не на учёткином)
+		if rr.tamperFilesRecheck {
 			return "BK_DIGEST=RECHECK-MISMATCH", fmt.Errorf("digest recheck failed")
 		}
 		b := scriptSingleQuotedAfter(script, "tar -xzOf '")
