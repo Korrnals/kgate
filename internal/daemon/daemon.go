@@ -3118,6 +3118,26 @@ func (d *Daemon) exitIPCached() string {
 	return d.exitIP
 }
 
+// uptimeStatusField — поле uptime статуса из рендера `cat /proc/uptime`
+// (фикс-волна 4A, quality P3, паника): прежний `strings.Fields(up)[0]+"s"`
+// падал index-out-of-range на пустом рендере — sh()/seam возвращает "" по
+// таймауту/отколу (тот же источник, что уже защищён для pins через «err»),
+// а status() живёт в HTTP-хендлерах /api/v1/status и /api/v1/verify:
+// паника здесь = смерть опроса стека (production-требование «статус не
+// должен умирать»). Пустой/нечитаемый (не-числовой) рендер = честное
+// «err» (стиль pins-поверхности выше), валидный — прежнее «<секунды>s»
+// (байт-пин daemon_test.go:929).
+func uptimeStatusField(raw string) string {
+	f := strings.Fields(raw)
+	if len(f) == 0 {
+		return "err"
+	}
+	if _, err := strconv.ParseFloat(f[0], 64); err != nil {
+		return "err"
+	}
+	return f[0] + "s"
+}
+
 func (d *Daemon) status() Status {
 	// pins/debugRaw — через ndm-seam, НЕ через sh с вложенным /bin/ndmc:
 	// wedged core вешал CombinedOutput навсегда (у sh() таймаута не было) и
@@ -3194,7 +3214,7 @@ func (d *Daemon) status() Status {
 		DNSRules:    strings.TrimSpace(dns),
 		AAAA:        aaaaMode,
 		Mode:        d.clashState(),
-		Uptime:      strings.Fields(up)[0] + "s",
+		Uptime:      uptimeStatusField(up),
 		Debug:       d.debugStatusField(debugRaw, proxyRead),
 		Tun:         tunState,
 		KillSwitch:  killSwitch,
