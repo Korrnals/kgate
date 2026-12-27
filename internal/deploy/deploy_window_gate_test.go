@@ -200,6 +200,77 @@ func TestDeployWindowRefusal_StaleStrictBlueProbeTransportFailClosed(t *testing.
 	}
 }
 
+// ---- фикс-волна 5A design F4: обратная дыра mutual exclusion на apply/rollback ----
+
+// windowGateRespond — маршрутизатор для гейт-тестов apply/rollback: явный
+// ответ на вход winprobe/синий зонд, остальное — inner.
+func windowGateRespond(winprobe string, inner func(string) (string, error)) func(string) (string, error) {
+	return func(script string) (string, error) {
+		if strings.Contains(script, reinstallPhaseMarker+"winprobe") {
+			if winprobe == "" {
+				return "REINSTALL_WINDOW:ABSENT", nil
+			}
+			return winprobe + "\nREINSTALL_WINDOW:PRESENT", nil
+		}
+		if strings.Contains(script, "REINSTALL_BLUE:") {
+			return "REINSTALL_BLUE:ABSENT", nil
+		}
+		if inner != nil {
+			return inner(script)
+		}
+		return "", nil
+	}
+}
+
+// TestApplyConfigWithGate_ReinstallWindowRefusesBeforeMutations — живой
+// reinstall.window обязан отказывать CLI-apply ДО первой мутации: apply
+// пишет deploy.epoch и перезапускает движок (мутирующий круг без
+// survivor-окна), а прежний гейт жил только на deploy-входе — apply
+// входил в чужое окно неотказуемым (обратная дыра семейства, 5A design F4).
+// Отказ = ровно одна read-only проба в журнале; ни deploy.epoch, ни swap,
+// ни сеамы не тронуты. Красный до фикса (гейта не было).
+func TestApplyConfigWithGate_ReinstallWindowRefusesBeforeMutations(t *testing.T) {
+	live := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-90\n", time.Now().Unix()-60)
+	r := gateTestRunner(t, windowGateRespond(live, nil))
+	seamCalls := 0
+	seam := func() bool { seamCalls++; return true }
+	err := r.ApplyConfigWithGate([]byte(`{"outbounds":[]}`), []byte(`{}`), seam, seam, seam, confirmAlive)
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
+		t.Fatalf("ожидался отказ по живому окну reinstall, got: %v", err)
+	}
+	tr := r.ssh.(*fakeTransport)
+	if len(tr.scripts) != 1 || !strings.Contains(tr.scripts[0], reinstallPhaseMarker+"winprobe") {
+		t.Fatalf("отказ произошёл не на первой read-only пробе: %d скриптов", len(tr.scripts))
+	}
+	if seamCalls != 0 {
+		t.Error("сеамы вызваны до отказа — мутации/пробы под чужим окном")
+	}
+	if r.Failures() == 0 {
+		t.Error("отказ не поднят в failures (честность счётчика)")
+	}
+}
+
+// TestRollbackConfig_ReinstallWindowRefusesBeforeMutations — тот же choke
+// на операторском откате: живой reinstall.window → отказ ДО pre-probe… нет:
+// гейт стоит ПЕРВЫМ скриптом (до даже read-only pre-probe backup), отказ —
+// ровно одна проба в журнале, ни intent, ни restore, ни рестарт. Красный
+// до фикса.
+func TestRollbackConfig_ReinstallWindowRefusesBeforeMutations(t *testing.T) {
+	live := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-91\n", time.Now().Unix()-60)
+	r := gateTestRunner(t, windowGateRespond(live, nil))
+	err := r.RollbackConfig(seamUp, seamUp, seamUp)
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
+		t.Fatalf("ожидался отказ по живому окну reinstall, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "откат") {
+		t.Errorf("текст отказа обязан называть операцию (откат), got: %v", err)
+	}
+	tr := r.ssh.(*fakeTransport)
+	if len(tr.scripts) != 1 || !strings.Contains(tr.scripts[0], reinstallPhaseMarker+"winprobe") {
+		t.Fatalf("отказ произошёл не на первой read-only пробе: %d скриптов", len(tr.scripts))
+	}
+}
+
 // TestReinstallWindowClassParitySurface — smoke-пин собственного разбора
 // (классификация тела; кросс-пакетное равенство с демоном пинится на
 // стороне daemon/reinstall_survivor_test.go, test-only импорт deploy).

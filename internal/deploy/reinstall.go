@@ -578,30 +578,56 @@ func windowClassNote(class string) string {
 // именно эту асимметрию. Фикс-волна 5A design F2 сужает пропуск: для
 // strict-штампа протухание НЕ снимает обязанность гарда откатить (ADR §3),
 // поэтому живой blue-асайд (материал на диске) — отказ; пуст/LEGACY —
-// WARN-pass. Ошибка транспорта — отказ (fail-closed).
-// Реализация — общий read-only конвейер readReinstallWindowGate + политика
-// вердиктов этого семейства (фикс-волна 5A quality P3-2; тексты байтово
+// WARN-pass. Ошибка транспорта — отказ (fail-closed). Реализация — общее
+// ядро windowGate (фикс-волна 5A quality P3-2 + design F4: та же политика
+// теперь и на входах apply/rollback; тексты для noun «деплой» байтово
 // сохранены, пины 4A живы).
-func (r *Runner) DeployWindowRefusal() error {
+func (r *Runner) DeployWindowRefusal() error { return r.windowGate(deployWindowOp) }
+
+// windowGateOp — слоты текста гейта семьи мутирующих операций
+// (фикс-волна 5A design F4): политики вердиктов у деплой/apply/откат
+// ОДНА (windowGate ниже), различаются только название операции в текстах,
+// хинт команды и имя инварианта исключения.
+type windowGateOp struct {
+	noun string
+	cmd  string
+	pair string
+}
+
+var (
+	deployWindowOp   = windowGateOp{noun: "деплой", cmd: "kgate deploy", pair: "deploy↔reinstall"}
+	applyWindowOp    = windowGateOp{noun: "apply", cmd: "kgate subscribe apply", pair: "apply↔reinstall"}
+	rollbackWindowOp = windowGateOp{noun: "откат", cmd: "kgate rollback", pair: "rollback↔reinstall"}
+)
+
+// windowGate — общее ядро отказа семьи мутирующих входов (деплой/apply/
+// откат) по штампу reinstall.window (фикс-волна 5A design F4 замыкает
+// обратную дыру: apply/rollback пишут deploy.epoch и под ними reinstall
+// отказывался, а живой reinstall.window ИМ не отказывал — хотя владеет
+// ndm/файлами стека; честнее отказ, чем carve-out). Транспорт — fail-closed;
+// живой/битый штамп — отказ; протухший strict с живым материалом — отказ
+// (5A design F2, см. комментарий в теле); протухший без материала/LEGACY —
+// громкий WARN-pass. dry не контактирует.
+func (r *Runner) windowGate(op windowGateOp) error {
 	if r.dry {
 		return nil
 	}
 	f := r.readReinstallWindowGate()
 	if f.transportErr != nil {
 		r.failures++
-		return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деплой отказан (fail-closed, форма purgeWindowRefusal, фикс-волна 4A design P2-1): повтори kgate deploy после восстановления транспорта", f.transportErr)
+		return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, %s отказан (fail-closed, форма purgeWindowRefusal, фикс-волна 4A design P2-1): повтори %s после восстановления транспорта", f.transportErr, op.noun, op.cmd)
 	}
 	if f.absent {
 		return nil
 	}
 	if f.class == WindowClassBroken {
 		r.failures++
-		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно reinstall может владеть машиной, деплой отказан (фикс-волна 4A design P2-1); разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно reinstall может владеть машиной, %s отказан (фикс-волна 4A design P2-1); разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, op.noun, reinstallWindowStampPath)
 	}
 	if f.age < ReinstallWindowTTL {
 		r.failures++
-		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно reinstall владеет файлами стека и ndm, деплой отказан ДО первой мутации (взаимное исключение deploy↔reinstall, фикс-волна 4A design P2-1): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
-			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно reinstall владеет файлами стека и ndm, %s отказан ДО первой мутации (взаимное исключение %s, фикс-волна 4A design P2-1): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class), op.noun, op.pair)
 	}
 	// ПРОТУХШЕЕ окно пропускается НЕ безусловно (фикс-волна 5A design F2):
 	// strict-штамп несёт blue — если материал отката ещё жив в асайде,
@@ -614,17 +640,17 @@ func (r *Runner) DeployWindowRefusal() error {
 		bout, berr := r.ssh.run(reinstallBlueAsideProbeScript(f.blue))
 		if berr != nil {
 			r.failures++
-			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, деплой отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
-				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, berr)
+			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, %s отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, berr, op.noun)
 		}
 		if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
 			r.failures++
-			return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), деплой отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
-				f.age.Round(time.Second), ReinstallWindowTTL, f.blue)
+			return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), %s отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, op.noun)
 		}
 	}
-	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, blue-асайд пуст или LEGACY без пути (материала отката нет), деплой продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
-		r.warnMark(), f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
+	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, blue-асайд пуст или LEGACY без пути (материала отката нет), %s продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
+		r.warnMark(), f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class), op.noun)
 	return nil
 }
 

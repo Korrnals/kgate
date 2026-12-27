@@ -174,6 +174,14 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp
 	}
 	preAlive := false
 	if !r.dry {
+		// фикс-волна 5A design F4: живой reinstall.window отказывает apply ДО
+		// первой мутации. Обратная дыра семейства mutual exclusion: apply
+		// пишет deploy.epoch (под ним reinstall отказывается), но окно
+		// reinstall — ndm/файлы стека — apply не отказывало вовсе; то же
+		// ядро, что на входе деплоя (windowGate), тексты операции — apply.
+		if err := r.windowGate(applyWindowOp); err != nil {
+			return err
+		}
 		// deploy-маркер ДО рестарта движка (P1 ре-ревью d28ee5d2): окно
 		// deployInFlight ≤4.5 мин покрывает худший путь (штатно ~60-100с:
 		// boot-wait ≤45s + waitUp ≤90s + boot-tolerant пробы ≤115s — сумма

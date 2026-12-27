@@ -71,8 +71,10 @@ func TestRollbackConfig_NoBackup_RefusesBeforeMutations(t *testing.T) {
 		t.Fatalf("отсутствие бэкапа обязано громко отказывать ДО мутаций: %v", err)
 	}
 	tr := r.ssh.(*fakeTransport)
-	if len(tr.scripts) != 1 {
-		t.Fatalf("до отказа — только pre-probe, журналов %d: %v", len(tr.scripts), tr.scripts)
+	// 5A design F4: первым — read-only гейт reinstall.window (ABSENT), затем
+	// pre-probe backup; мутаций ноль.
+	if len(tr.scripts) != 2 || !strings.Contains(tr.scripts[0], reinstallPhaseMarker+"winprobe") || !strings.Contains(tr.scripts[1], "KGATE_BAK") {
+		t.Fatalf("до отказа — гейт-проба + pre-probe, журналов %d: %v", len(tr.scripts), tr.scripts)
 	}
 }
 
@@ -83,8 +85,10 @@ func TestRollbackConfig_BackupProbeGarbage_RefusesBeforeMutations(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "не прочитано достоверно") {
 		t.Fatalf("мусорный probe обязан отказывать ДО мутаций: %v", err)
 	}
-	if len(r.ssh.(*fakeTransport).scripts) != 1 {
-		t.Fatalf("до отказа — только pre-probe, журналов %d", len(r.ssh.(*fakeTransport).scripts))
+	// гейт-проба (ABSENT) + мусорный pre-probe = два read-only журнала,
+	// мутаций ноль (5A design F4 сдвинул счётчик с 1 на 2).
+	if len(r.ssh.(*fakeTransport).scripts) != 2 {
+		t.Fatalf("до отказа — гейт + pre-probe, журналов %d", len(r.ssh.(*fakeTransport).scripts))
 	}
 }
 
