@@ -1,6 +1,8 @@
 // purge_test.go — тесты kgate purge (C7 + каскад-фикс волна): полнота плана
 // по инвентарю, confirm-гейт (TTY/--yes), dry-run отказ, идемпотентность,
-// байт-инварианты do-not-touch, бэкап-до-удалений (0600+integrity), свип-
+// байт-инварианты do-not-touch, бэкап-до-стопа/удалений (P1 ADR-0005:
+// порядок-тест тар/снапшот-до-разрушений + abort нулевых вербов;
+// 0600+integrity), свип-
 // вердикт, критерий openssh-server (fail-closed, живой ps), kernel-чистка
 // (OUTPUT REDIRECT по полной спецификации), атрибуция диффа running-config
 // (hotspot ∪ dns-proxy множества), save-после-верификации, lease-лок,
@@ -31,6 +33,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -75,6 +78,20 @@ type purgeRouter struct {
 	redirectPorts       []string        // порты OUTPUT REDIRECT (зеркало purgeRedirectPorts: роутер ∪ локальный)
 	rcUnslung           int             // kgate-строки в rc.unslung (0 = чисто)
 	noRm                map[string]bool // пути, сопротивляющиеся удалению (свип-фейк)
+	// --- P4 персистентный бэкап (backup.go; фейк-тар — Go-зеркало эффектов) ---
+	backups          map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
+	staleBackupPaths []string                  // «просроченные lifetime» тары — retention сносит
+	corruptBackup    bool                      // тар подменён ПОСЛЕ создания (digest-mismatch)
+	evilTarMembers   []string                  // traversal-члены в листинге (whitelist-гвард)
+	crashRestoreMv   bool                      // обрыв посреди mv хирургического restore
+}
+
+// fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
+// ПО ЧТЕНИЮ (fakeTarDigest — детерминированная сериализация), как это делает
+// sha256sum на реальном файле: подмена контента после записи стейта = mismatch.
+type fakeBackupTar struct {
+	Members []string          // форма листинга tar -tzf: opt/etc/kgate/ca.crt
+	Data    map[string]string // member → содержимое
 }
 
 func newPurgeRouter(t *testing.T) *purgeRouter {
@@ -85,6 +102,7 @@ func newPurgeRouter(t *testing.T) *purgeRouter {
 		noRm:          map[string]bool{},
 		ipTables:      map[string][]string{},
 		redirectPorts: []string{"5399"},
+		backups:       map[string]*fakeBackupTar{},
 	}
 }
 
@@ -703,6 +721,37 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		if rr.failBackupIntegrity {
 			return "PURGE_BACKUP=INTEGRITY (tar -tzf провален)", fmt.Errorf("tar -tzf failed")
 		}
+		// P4 retention (Go-зеркало; слепая зона: реальная mtime-логика shell не
+		// исполняется — staleBackupPaths задаёт «просроченные» сверх lifetime)
+		expired, removed := 0, 0
+		for _, p := range rr.staleBackupPaths {
+			if _, ok := rr.backups[p]; ok {
+				delete(rr.backups, p)
+				expired++
+			}
+			if _, ok := rr.files[p]; ok {
+				delete(rr.files, p)
+			}
+		}
+		// квота: новейший предыдущий остаётся, старшие сносятся (лексика пути
+		// = хронология: ts в имени)
+		prev := ""
+		for p := range rr.backups {
+			if prev == "" || p > prev {
+				if prev != "" {
+					delete(rr.backups, prev)
+					removed++
+				}
+				prev = p
+			} else {
+				delete(rr.backups, p)
+				removed++
+			}
+		}
+		if prev == "" {
+			// state без тара — мёртвый артефакт, скрипт сносит его до нового
+			delete(rr.files, backupStatePath)
+		}
 		any := false
 		for p := range rr.files {
 			if strings.HasPrefix(p, "/opt/etc/kgate") || strings.HasPrefix(p, "/opt/etc/sing-box") ||
@@ -714,7 +763,22 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		if !any {
 			return "PURGE_BACKUP=NONE (нечего бэкапить)", nil
 		}
-		return "PURGE_BACKUP=/tmp/kgate-purge-backup-20261227-000000.tar.gz size=20480", nil
+		members, data := snapshotBackupInventory(rr)
+		bk := backupPersistentDir + "/kgate-backup-20261227-000000.tar.gz"
+		rr.dirs[backupPersistentDir] = true
+		rr.backups[bk] = &fakeBackupTar{Members: members, Data: data}
+		digest := fakeTarDigest(rr.backups[bk])
+		rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s\n", backupStateFormat, backupFormatFloor, bk, digest)
+		rr.event("backup-state")
+		if rr.corruptBackup {
+			// подмена тара ПОСЛЕ записи стейта — sha256sum на реальном роутере
+			rr.backups[bk].Data["opt/etc/kgate/ca.crt"] = "TAMPERED-AFTER-PIN"
+		}
+		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
+		if removed > 0 || expired > 0 {
+			line += fmt.Sprintf("\nBK_RETENTION=kept=1 removed=%d expired=%d", removed, expired)
+		}
+		return line, nil
 
 	case strings.Contains(script, purgePhaseMarker+"account"):
 		// волна-2 P3-13: обрыв посреди атомарной записи — filter выполнен
@@ -847,27 +911,37 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		delProxy0 = strings.Contains(script, "no interface Proxy0")
 		out := []string{}
-		inProxy0 := false
+		inRemoved := false // удаляемый kgate-блок (политика/Proxy0): тело и его `!` уходят с ним
 		for _, l := range rr.runningCfg {
 			t := strings.TrimSpace(l)
-			if strings.HasPrefix(t, "ip policy ") {
-				f := strings.Fields(t)
-				if policies[f[2]] {
+			indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+			if !indented {
+				if t == "!" {
+					if inRemoved {
+						continue // `!` удаляемого блока уходит с блоком (полевой рендер golden)
+					}
+					inRemoved = false
+					out = append(out, l)
 					continue
 				}
-			}
-			if strings.HasPrefix(t, "interface Proxy0") {
-				inProxy0 = true
-				if delProxy0 {
+				switch {
+				case strings.HasPrefix(t, "interface Proxy0"):
+					inRemoved = delProxy0
+				case strings.HasPrefix(t, "ip policy "):
+					f := strings.Fields(t)
+					inRemoved = len(f) >= 3 && policies[f[2]]
+				default:
+					inRemoved = false
+				}
+				if inRemoved {
 					continue
 				}
+				out = append(out, l)
+				continue
 			}
-			if inProxy0 && (strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")) {
-				if delProxy0 {
-					continue
-				}
+			if inRemoved {
+				continue // отступное тело (description/permit) уходит с блоком — полевой рендер golden
 			}
-			inProxy0 = false
 			out = append(out, l)
 		}
 		rr.runningCfg = out
@@ -1000,9 +1074,182 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		return b.String(), nil
 
+	// --- P4 restore (backup.go): digest-стейт/digest/листинг/хирургия/файлы ---
+	case strings.Contains(script, "phase:kgate-backup-restore-state"):
+		rr.event("restore-state-read")
+		if st, ok := rr.files[backupStatePath]; ok {
+			return st, nil
+		}
+		return "BK_STATE=absent", nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-digest"):
+		rr.event("restore-digest-read")
+		tar := scriptSingleQuotedAfter(script, "sha256sum '")
+		bk, ok := rr.backups[tar]
+		if !ok {
+			// state указывает на тар, которого нет на флеше (снесён вручную)
+			return "BK_DIGEST=unreadable", nil
+		}
+		return "BK_DIGEST=" + fakeTarDigest(bk), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-members"):
+		rr.event("restore-members-read")
+		bk := rr.backups[scriptSingleQuotedAfter(script, "tar -tzf '")]
+		if bk == nil {
+			return "BK_MEMBERS=unreadable", fmt.Errorf("tar broken")
+		}
+		listing := append(append([]string(nil), bk.Members...), rr.evilTarMembers...)
+		return strings.Join(listing, "\n"), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-account"):
+		rr.event("restore-account")
+		tar := scriptSingleQuotedAfter(script, "tar -xzOf '")
+		bk := rr.backups[tar]
+		if bk == nil {
+			return "acct:ERR-NOLINE-passwd (в таре нет строки kgate — restore учётки невозможен, разбирай тар руками)", fmt.Errorf("tar missing")
+		}
+		// passwd-ветка (зеркало surgical-скрипта: ровно одна строка kgate)
+		kline := ""
+		for _, l := range strings.Split(bk.Data["opt/etc/passwd"], "\n") {
+			if strings.HasPrefix(l, "kgate:") {
+				kline = l
+				break
+			}
+		}
+		if kline == "" {
+			return "acct:ERR-NOLINE-passwd (в таре нет строки kgate — restore учётки невозможен, разбирай тар руками)", fmt.Errorf("no kgate line")
+		}
+		var out strings.Builder
+		restored := 0
+		pw := rr.files["/opt/etc/passwd"]
+		if strings.Contains(pw, "\nkgate:") || strings.HasPrefix(pw, "kgate:") {
+			out.WriteString("acct:passwd-present (строка уже есть — идемпотентно, не тронуто)\n")
+		} else if rr.crashRestoreMv {
+			rr.files["/opt/etc/passwd.restore"] = pw + "\n" + kline
+			out.WriteString("acct:ERR-mv\n")
+			return out.String(), fmt.Errorf("mv interrupted (torn write)")
+		} else {
+			sep := ""
+			if pw != "" && !strings.HasSuffix(pw, "\n") {
+				sep = "\n"
+			}
+			rr.files["/opt/etc/passwd"] = pw + sep + kline + "\n"
+			out.WriteString("acct:passwd-restored\n")
+			restored++
+		}
+		// group-ветка (член может отсутствовать — честный пропуск)
+		gline := ""
+		for _, l := range strings.Split(bk.Data["opt/etc/group"], "\n") {
+			if strings.HasPrefix(l, "kgate:") {
+				gline = l
+				break
+			}
+		}
+		if gline == "" {
+			out.WriteString("acct:group-absent-in-tar (группа в таре отсутствует — пропущено)\n")
+		} else {
+			gw := rr.files["/opt/etc/group"]
+			if strings.Contains(gw, "\nkgate:") || strings.HasPrefix(gw, "kgate:") {
+				out.WriteString("acct:group-present (идемпотентно)\n")
+			} else {
+				sep := ""
+				if gw != "" && !strings.HasSuffix(gw, "\n") {
+					sep = "\n"
+				}
+				rr.files["/opt/etc/group"] = gw + sep + gline + "\n"
+				out.WriteString("acct:group-restored\n")
+				restored++
+			}
+		}
+		delete(rr.files, "/opt/etc/passwd.restore")
+		delete(rr.files, "/opt/etc/group.restore")
+		out.WriteString(fmt.Sprintf("acct-restore:done restored=%d", restored))
+		return out.String(), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-files"):
+		rr.event("restore-files")
+		b := scriptSingleQuotedAfter(script, "tar -xzOf '")
+		var out strings.Builder
+		for _, m := range extractRestoreMembers(script) {
+			bk := rr.backups[b]
+			content, ok := "", false
+			if bk != nil {
+				content, ok = bk.Data[m]
+			}
+			if !ok {
+				out.WriteString(fmt.Sprintf("BK_FILE=ERR-extract:%s\n", m))
+				continue
+			}
+			rr.files["/"+m] = content
+			out.WriteString(fmt.Sprintf("BK_FILE=restored:%s\n", m))
+		}
+		out.WriteString("BK_FILES=done")
+		return out.String(), nil
+
 	}
 	rr.t.Fatalf("эмулятор: неизвестный скрипт (первые 120 байт): %.120q", script)
 	return "", nil
+}
+
+// scriptSingleQuotedAfter — первый одинарно-квоченный аргумент после маркера
+// (путь тара в restore-скриптах — Go-валидированный литерал).
+func scriptSingleQuotedAfter(script, marker string) string {
+	i := strings.Index(script, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := script[i+len(marker):]
+	if j := strings.Index(rest, "'"); j >= 0 {
+		return rest[:j]
+	}
+	return ""
+}
+
+// extractRestoreMembers — члены file-restore-скрипта (пары tar -xzOf 'tar' 'member' > target).
+func extractRestoreMembers(script string) []string {
+	out := []string{}
+	for _, l := range strings.Split(script, "\n") {
+		if !strings.Contains(l, "tar -xzOf '") {
+			continue
+		}
+		m := scriptSingleQuotedAfter(l, "' '")
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// snapshotBackupInventory — члены/контент тара из текущих файлов роутера
+// (инвентарь purgeBackupScript: конфиги/стейты/логи/учётный мир; бинарей нет).
+func snapshotBackupInventory(rr *purgeRouter) ([]string, map[string]string) {
+	members := []string{}
+	data := map[string]string{}
+	for p, c := range rr.files {
+		ok := strings.HasPrefix(p, "/opt/etc/kgate/") || strings.HasPrefix(p, "/opt/etc/sing-box/") ||
+			p == "/opt/etc/ndm-commands.sh" || strings.HasPrefix(p, "/opt/etc/init.d/") ||
+			strings.HasPrefix(p, "/opt/var/log/") || p == "/opt/etc/passwd" || p == "/opt/etc/group"
+		if !ok {
+			continue
+		}
+		members = append(members, strings.TrimPrefix(p, "/"))
+		data[strings.TrimPrefix(p, "/")] = c
+	}
+	sort.Strings(members)
+	return members, data
+}
+
+// fakeTarDigest — детерминированный sha256 сериализации членов (модель
+// sha256sum тар-файла: подмена контента = другой digest).
+func fakeTarDigest(t *fakeBackupTar) string {
+	h := sha256.New()
+	for _, m := range t.Members {
+		h.Write([]byte(m))
+		h.Write([]byte{0})
+		h.Write([]byte(t.Data[m]))
+		h.Write([]byte{0x1e})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (rr *purgeRouter) run(script string) (string, error) {
@@ -1255,9 +1502,12 @@ func TestPurge_FullRun(t *testing.T) {
 	if r.Failures() != 0 {
 		t.Fatalf("failures=%d, ожидался чистый прогон", r.Failures())
 	}
-	// порядок: бэкап ДО учётки и файлов; стоп стека после сбора состояния и
-	// снапшота; save — после ревербов, до стопа канала
+	// порядок (P1 ADR-0005): бэкап ДО стопа стека и удалений; стоп стека
+	// после сбора состояния и снапшота; save — после ревербов, до стопа канала
 	backup := rr.eventIndex("backup")
+	if backup > rr.eventIndex("stack-stop") {
+		t.Fatalf("бэкап обязан идти ДО стопа стека (P1 ADR-0005): events=%v", rr.events)
+	}
 	if backup > rr.eventIndex("acct:done") || backup > rr.eventIndex("files-rm") {
 		t.Fatalf("бэкап обязан идти до удалений: events=%v", rr.events)
 	}
@@ -1583,6 +1833,52 @@ func TestPurge_KernelRedirectNotCountedAsForeign(t *testing.T) {
 }
 
 // TestPurge_BackupFailAborts — провал бэкапа останавливает purge ДО удалений.
+// purgeDestructiveEvents — события эмулятора, означающие СТОП/ndm-верб/
+// удаление (всё, чего при abort-е бэкапа не должно быть ни одного).
+var purgeDestructiveEvents = []string{
+	"stack-stop", "kernel-clean",
+	"policy-bindings-revert", "pins-revert", "dns-revert", "bridge-sweep",
+	"ndm-objects-revert", "ndm-save",
+	"chan-stop", "chan-stop-clean", "openssh-remove",
+	"acct:passwd", "acct:group", "acct:done",
+	"kgate-remove", "files-rm",
+}
+
+// assertBackupAbortClean — abort-семантика P1 (ADR-0005): провал бэкапа на
+// новой позиции (фаза 1, до стопа стека) обязан прервать purge с НУЛЁВЫМ
+// числом стопов/ndm-вербов/удалений — ни стек, ни туннель (Proxy0), ни
+// файлы не тронуты; lease снят defer'ом.
+func assertBackupAbortClean(t *testing.T, rr *purgeRouter) {
+	t.Helper()
+	for _, e := range purgeDestructiveEvents {
+		if rr.saw(e) {
+			t.Fatalf("abort бэкапа (P1): разрушающий верб %q исполнен — события: %v", e, rr.events)
+		}
+	}
+	if _, ok := rr.files["/opt/etc/kgate/kgate.yaml"]; !ok {
+		t.Error("файлы удалены при провальном бэкапе!")
+	}
+	if got := rr.files["/opt/etc/passwd"]; !strings.Contains(got, "kgate:") {
+		t.Error("passwd изменён при провальном бэкапе (строка kgate исчезла до фазы учётки)")
+	}
+	proxy0Alive := false
+	for _, l := range rr.runningCfg {
+		if strings.Contains(l, "interface Proxy0") {
+			proxy0Alive = true
+			break
+		}
+	}
+	if !proxy0Alive {
+		t.Error("Proxy0 снесён при провальном бэкапе — abort НЕ до разрушений (P1 нарушен)")
+	}
+	if !rr.saw("lock-released") {
+		t.Error("lease не снят после abort бэкапа")
+	}
+}
+
+// TestPurge_BackupFailAborts — провал тара на позиции P1 (фаза 1, ДО стопа
+// стека) = честный ABORT: ноль стопов/ndm-вербов/удалений, туннель жив
+// (сегодня-до-P1 abort приходил после сноса Proxy0 — в этом смысл P1).
 func TestPurge_BackupFailAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -1595,16 +1891,12 @@ func TestPurge_BackupFailAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("провал бэкапа обязан прервать purge (fail-loud)")
 	}
-	if rr.saw("acct:done") || rr.saw("files-rm") {
-		t.Fatalf("удаления начались при провальном бэкапе: %v", rr.events)
-	}
-	if _, ok := rr.files["/opt/etc/kgate/kgate.yaml"]; !ok {
-		t.Error("файлы удалены при провальном бэкапе!")
-	}
+	assertBackupAbortClean(t, rr)
 }
 
 // TestPurge_BackupIntegrityFailAborts — провал tar -tzf (integrity) тоже
-// останавливает удаления (каскад P2-6: size>100 не доказывает читаемость).
+// останавливает удаления (каскад P2-6: size>100 не доказывает читаемость)
+// и на позиции P1 даёт ту же чистую abort-семантику.
 func TestPurge_BackupIntegrityFailAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -1617,8 +1909,47 @@ func TestPurge_BackupIntegrityFailAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("провал integrity бэкапа обязан прервать purge")
 	}
-	if rr.saw("acct:done") || rr.saw("files-rm") {
-		t.Fatalf("удаления начались при провальном integrity: %v", rr.events)
+	assertBackupAbortClean(t, rr)
+}
+
+// TestPurge_BackupAndSnapshotBeforeAnyDestruction — ТЕСТ ПОРЯДКА P1
+// (ADR-0005): на полном прогоне бэкап-тар и NVRAM-снапшот стоят строго ДО
+// первого стопа (стек/канал), первого ndm-верба (привязки/пины/dns/мосты/
+// политики/Proxy0/save) и первых удалений (учётка/пакеты/файлы).
+func TestPurge_BackupAndSnapshotBeforeAnyDestruction(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v (failures=%d)", err, r.Failures())
+	}
+	// прогон полон — порядок проверяем на настоящей последовательности фаз
+	for _, e := range []string{"backup", "snapshot-persist", "stack-stop", "ndm-objects-revert", "chan-stop", "files-rm"} {
+		if !rr.saw(e) {
+			t.Fatalf("полнота прогона: события %q нет: %v", e, rr.events)
+		}
+	}
+	backup := rr.eventIndex("backup")
+	snap := rr.eventIndex("snapshot-persist")
+	firstDestructive := -1
+	firstName := ""
+	for i, e := range rr.events {
+		if slices.Contains(purgeDestructiveEvents, e) {
+			firstDestructive = i
+			firstName = e
+			break
+		}
+	}
+	if firstDestructive < 0 {
+		t.Fatalf("разрушающих событий нет вовсе — прогон неполный: %v", rr.events)
+	}
+	if backup > firstDestructive || snap > firstDestructive {
+		t.Fatalf("P1 порядок нарушен: %q (idx %d) раньше бэкапа (idx %d) или снапшота (idx %d): %v",
+			firstName, firstDestructive, backup, snap, rr.events)
 	}
 }
 
@@ -1927,6 +2258,144 @@ func TestPurge_AttributeRemovedLines(t *testing.T) {
 	}
 }
 
+// TestPurge_PolicyBodyAttribution — тела блоков ДОКТРИНАЛЬНЫХ политик kgate
+// (description/permit полевого рендера: `ip policy VPN` + отступное тело +
+// `!`, golden running-config) атрибутируются kgate при исчезновении блока.
+// Поле 27.12 (purge 3): 10 «исчезновений» = метаданные+описания снятых
+// политик (по 2 на политику: description + ISP-сторона permit), do-not-touch
+// дифф красил их как «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» → diffClean=false → skip-save +
+// ложные «ПОСЛЕДСТВИЯ СВЯЗНОСТИ». Исчезновение тела ВЛАДЕЛЬЧЕСКОГО блока —
+// по-прежнему нарушение (гвард от перерасширения атрибуции).
+func TestPurge_PolicyBodyAttribution(t *testing.T) {
+	st := &purgeState{
+		kgateIPs:    map[string]bool{"203.0.113.77": true},
+		kgateHosts:  map[string]string{},
+		upstreams:   []model.DNSUpstream{},
+		hotspotSegs: map[string]bool{},
+		hotspotMACs: map[string]bool{},
+	}
+	before := strings.Join([]string{
+		"ip route 185.98.80.138 ISP", // владельческий SNX-статик
+		"ip policy VPN",
+		"    description \"Туннель - весь трафик идет через VPN\"",
+		"    permit global Proxy0",
+		"    no permit global ISP",
+		"!",
+		"ip policy NO-VPN",
+		"    description \"Напрямую - весь трафик идет через провайдера, минуя VPN\"",
+		"    permit global ISP",
+		"    no permit global Proxy0",
+		"!",
+		"ip policy OwnPol",
+		"    description \"владельческая политика\"",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"!",
+	}, "\n")
+	// корректный after: kgate-политики ушли ЦЕЛИКОМ (с телами и `!`),
+	// владельческие блоки на месте
+	after := strings.Join([]string{
+		"ip route 185.98.80.138 ISP",
+		"ip policy OwnPol",
+		"    description \"владельческая политика\"",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"!",
+	}, "\n")
+	if bad := attributeRemovedLines(before, after, st); len(bad) != 0 {
+		t.Fatalf("тела kgate-политик покрашены как владельческие потери (false-positive атрибуции, поле 27.12): %v", bad)
+	}
+	// повреждение: тело владельческого блока исчезло — обязано быть нарушением
+	afterBad := strings.Join([]string{
+		"ip route 185.98.80.138 ISP",
+		"interface Bridge0",
+		"!",
+	}, "\n")
+	bad := attributeRemovedLines(before, afterBad, st)
+	found := false
+	for _, l := range bad {
+		if strings.Contains(l, "владельческая политика") || strings.Contains(l, "Домашняя сеть") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("исчезновение тела владельческого блока не поймано: %v", bad)
+	}
+}
+
+// TestPurge_FullRunBlockFormPolicies — полный прогон на БЛОЧНОЙ форме
+// полевого рендера (golden running-config): тела политик уходят с `no ip
+// policy` вербами, do-not-touch дифф обязан остаться чистым (не красить
+// описания/permit как владельческие потери), save исполняется. Однострочные
+// формы seedInstalled — слепая зона эмулятора (класс волны-3 P1).
+func TestPurge_FullRunBlockFormPolicies(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.runningCfg = []string{
+		"ip host owner-static.example 10.10.0.9", // владельческая запись
+		"ip name-server 8.8.8.8",                 // владельческий name-server
+		"ip hotspot policy ownseg OWNER-POL",     // владельческая привязка
+		"ip route 185.98.80.138 ISP",             // SNX-статик владельца
+		"ip policy VPN",
+		"    description \"Туннель - весь трафик идет через VPN\"",
+		"    permit global Proxy0",
+		"    no permit global ISP",
+		"!",
+		"ip policy NO-VPN",
+		"    description \"Напрямую - весь трафик идет через провайдера, минуя VPN\"",
+		"    permit global ISP",
+		"    no permit global Proxy0",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"    include AccessPoint_0",
+		"!",
+		"interface Proxy0",
+		"    description \"HYST VPN (sing-box)\"",
+		"    proxy protocol socks5",
+		"!",
+	}
+	rr.routeRows = []string{
+		"0.0.0.0/0 192.168.1.254 ISP",
+		"185.98.80.138/32 0.0.0.0 ISP", // SNX-статик владельца
+	}
+
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge() вернул ошибку: %v (failures=%d)", err, r.Failures())
+	}
+	if r.Failures() != 0 {
+		t.Fatalf("failures=%d — блочные тела политик kgate покрашены как владельческие потери (false-positive атрибуции, поле 27.12)", r.Failures())
+	}
+	if !rr.saw("ndm-save") {
+		t.Fatalf("save не исполнен — дифф покрашен нечистым (skip-save по ложным исчезновениям): events=%v", rr.events)
+	}
+	rc := strings.Join(rr.runningCfg, "\n")
+	for _, gone := range []string{
+		"Туннель - весь трафик идет через VPN", "Напрямую - весь трафик идет через провайдера",
+		"permit global Proxy0", "ip policy VPN", "ip policy NO-VPN", "interface Proxy0",
+	} {
+		if strings.Contains(rc, gone) {
+			t.Errorf("kgate-строка %q осталась после purge", gone)
+		}
+	}
+	for _, ownerLine := range []string{
+		"ip host owner-static.example", "ip name-server 8.8.8.8",
+		"ip hotspot policy ownseg OWNER-POL", "185.98.80.138",
+		"interface Bridge0", "Домашняя сеть", "include AccessPoint_0",
+	} {
+		if !strings.Contains(rc, ownerLine) {
+			t.Errorf("владельческая строка %q исчезла (do-not-touch!)", ownerLine)
+		}
+	}
+}
+
 // TestPurge_CleanlinessCounting — счётчики остатков считают ТОЛЬКО kgate-
 // атрибутуемые строки (SNX-статик владельца не считается остатком);
 // dns-proxy tls-апстрим считается (симметрия атрибуции).
@@ -2096,8 +2565,9 @@ func TestPurge_LeaseLock(t *testing.T) {
 	}
 }
 
-// TestPurge_FailStackAborts — процессы пережили killall ⇒ abort ДО бэкапа и
-// удалений (каскад P2-17).
+// TestPurge_FailStackAborts — процессы пережили killall ⇒ abort ДО удалений
+// (каскад P2-17). Бэкап на позиции P1 (до стопа) к этому моменту уже создан —
+// это норма (тар до разрушений); канарейка abort-а — события УДАЛЕНИЙ.
 func TestPurge_FailStackAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -2110,15 +2580,16 @@ func TestPurge_FailStackAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("полумёртвый стек обязан прервать purge")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при непроверенном стопе: %s в %v", e, rr.events)
 		}
 	}
 }
 
-// TestPurge_FailChanStopAborts — :2222 продолжает слушать ⇒ abort ДО бэкапа
-// и удалений (каскад P2-17).
+// TestPurge_FailChanStopAborts — :2222 продолжает слушать ⇒ abort ДО
+// удалений (каскад P2-17). Бэкап на позиции P1 (до стопа) уже создан —
+// канарейка abort-а — события УДАЛЕНИЙ.
 func TestPurge_FailChanStopAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -2131,7 +2602,7 @@ func TestPurge_FailChanStopAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("живой :2222 обязан прервать purge")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при живом канале: %s в %v", e, rr.events)
 		}
@@ -2474,9 +2945,11 @@ func TestPurge_RegistryScriptParity(t *testing.T) {
 	accountCovered := map[string]bool{
 		"acct-passwd-line": true, "acct-group-line": true, // grep/mv фазы учётки
 		"acct-passwd-transit": true, "acct-group-transit": true, // rm на всех выходах учётки
-		"run-purge-lock":    true, // lifecycle lease (acquire/release, takeover)
-		"tmp-purge-backup":  true, // СОЗДАЁТСЯ purge, не удаляется (артефакт владельца)
-		"legacy-rc-unslung": true, // verify-only: kgate-строки должны отсутствовать
+		"run-purge-lock":                  true, // lifecycle lease (acquire/release, takeover)
+		"persistent-backup-tar":           true, // СОЗДАЁТСЯ purge (P4 персистентный), retention сносит только старые
+		"persistent-backup-state":         true, // digest-стейт тара, живёт вместе с таром
+		"persistent-backup-state-transit": true, // mv-транзит стейта (чистит сам бэкап-скрипт)
+		"legacy-rc-unslung":               true, // verify-only: kgate-строки должны отсутствовать
 	}
 	for _, it := range purgeRegistry() {
 		if accountCovered[it.ID] {
@@ -2798,7 +3271,9 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 	if r.Failures() == 0 {
 		t.Fatal("failures=0 при отсутствующем netstat")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	// бэкап на позиции P1 (до стопа) уже создан — канарейка abort-а — события
+	// УДАЛЕНИЙ (учётка/пакет/файлы)
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при непроверенном :2222 (нет netstat): %s в %v", e, rr.events)
 		}

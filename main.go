@@ -86,15 +86,56 @@ func stdinIsTTY() bool {
 // мёртв, скриптовая инвокация всегда падала с «stdin — не терминал».
 var purgeConfirmFn = deploy.PurgeConfirm
 
+// purgeOutageBannerFn — сеам печати banner громкого предупреждения confirm-
+// пути purge (волна D, фаза P0 контракта ADR-0005 / архком KGATE/P3). Ночная
+// фактура 27.12: purge с --yes обесточил туннель на ~5 часов — оператор не
+// видел предупреждения, поэтому banner печатается ВСЕГДА, включая --yes, ДО
+// решения гейта. Он информационный: решение гейта, flow и rc не меняет
+// (liveness-гейт: recovery-путь операции не блокируется). Строки — только
+// deploy.PurgeOutageBannerLines (сеам для help-тестов/пинов, литеральных
+// копий нет).
+var purgeOutageBannerFn = func() {
+	for _, l := range deploy.PurgeOutageBannerLines() {
+		fmt.Println(l)
+	}
+}
+
 // purgeConfirmGate — гейт подтверждения purge: --yes пропускает typed-
 // подтверждение (скриптовая инвокация), иначе — гейт с его отказом без TTY.
 // tty/in — параметры (не глобальный stdin): детерминированный сеам теста
 // (реальный stdin в тест-среде бывает TTY — предсказать нельзя).
 func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	purgeOutageBannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P0)
 	if assumeYes {
 		return true, nil
 	}
 	return purgeConfirmFn(tty, in)
+}
+
+// reinstallConfirmFn — сеам гейта подтверждения reinstall (зеркало purgeConfirmFn).
+var reinstallConfirmFn = deploy.ReinstallConfirm
+
+// reinstallOutageBannerFn — сеам печати banner громкого предупреждения confirm-
+// пути reinstall (волна D, фаза P2 контракта ADR-0005 / архком KGATE/P3).
+// Banner печатается ВСЕГДА, включая --yes, ДО решения гейта; он информационный:
+// решение гейта, flow и rc не меняет (liveness-гейт: recovery-путь операции
+// не блокируется). Строки — только deploy.ReinstallOutageBannerLines (сеам для
+// пинов, литеральных копий нет).
+var reinstallOutageBannerFn = func() {
+	for _, l := range deploy.ReinstallOutageBannerLines() {
+		fmt.Println(l)
+	}
+}
+
+// reinstallConfirmGate — гейт подтверждения reinstall: banner всегда (обе
+// ветки, --yes тоже, до решения), затем --yes или typed-подтверждение
+// (зеркало purgeConfirmGate).
+func reinstallConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	reinstallOutageBannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P2)
+	if assumeYes {
+		return true, nil
+	}
+	return reinstallConfirmFn(tty, in)
 }
 
 func stdoutIsTTY() bool {
@@ -1103,15 +1144,17 @@ kgate_authorized_keys одной маркерной строкой (старый
 data-driven множества kgate: NVRAM-статики владельца не трогаются),
 kernel-артефакты (KILLSWITCH/KGEXITNAT/SBREDIRECT, ip rules, таблицы),
 канал учётки :2222 (ревизия), учётка kgate (passwd/group/home/spool с
-md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар в /tmp ДО ЛЮБЫХ
-удалений; финальный свип (инвентарь отсутствует, do-not-touch цел) и
+md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар в /tmp ДО стопа
+стека и любых удалений (P1: провал тара = abort до разрушений); финальный
+свип (инвентарь отсутствует, do-not-touch цел) и
 отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
 удаляется ТОЛЬКО если живых чужих ssh-демонов нет (установщики — kgate);
 iptables остаётся всегда. Идемпотентно: чистый роутер = «уже чисто».
-Аварийная политика: фазы канала :2222, бэкапа, учётки и файлов доводятся
+Аварийная политика: фазы канала :2222, учётки и файлов доводятся
 до конца даже при провале ndm-фазы (итог красится ошибками, полный список
-хвостов — в отчёте); прерывают прогон только полумёртвый стек, неснятые
-kernel-остатки, живой :2222 или несозданный бэкап. Одновременно идёт
+хвостов — в отчёте); прерывают прогон только несозданный бэкап (тар идёт
+ДО стопа стека — abort безопасен), полумёртвый стек, неснятые
+kernel-остатки или живой :2222. Одновременно идёт
 только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
 pid при следующем прогоне). Lease межкомандный: deploy и destroy при
 живом lease purge отказываются стартовать (две пары рук на одни
@@ -1160,6 +1203,91 @@ pid при следующем прогоне). Lease межкомандный: d
 	purge.Flags().BoolVar(&assumeYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
 	purge.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений (роутер не контактируется)")
 	root.AddCommand(purge)
+
+	reinstall := &cobra.Command{
+		Use:   "reinstall",
+		Short: "переустановка поколения стека на живом шлюзе без разрыва туннеля (overlap-окно / swap-after-confirm; ADR-0005 P2; подтверждение обязательно)",
+		Long: `ПЕРЕУСТАНОВКА поколения стека kgate на ЖИВОМ шлюзе (ADR-0005 P2, формула
+overlap-окно / swap-after-confirm): прежнее поколение (blue) сносится ТОЛЬКО
+после подтверждённого подъёма замены (green).
+
+ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений): read-only пробы (живой стек, версии,
+место), MustReuse CA (комплект сертов роутера читается ДО любых удалений,
+расхождение/отсутствие = отказ; генерация сертов на этом пути невозможна —
+certs.Ensure не вызывается), бэкап-тар + NVRAM-снапшот, staging payload в /tmp;
+ndm-commands.sh записывается на диск КАК ФАЙЛ (zero-delta ndm зелёной фазы —
+исполнение только в окне).
+
+ОКНО ПЕРЕКЛЮЧЕНИЯ (цель ≤60с, полный вердикт гейта ≤10мин — числа приёмки
+ADR-0005, печатаются измеренными в отчёте): ndm-дельты → стоп стека
+(verified dead) → swap (blue в /tmp aside, green на диск) → старт → гейт
+автогейта (proxy0 up + egress жив + оси OSC) → снос blue-aside →
+system configuration save → client-kit по :222 до закрытия окна.
+
+СЛОМАННАЯ ЗАМЕНА (гейт красный): blue восстанавливается из aside и
+верифицируется, честный fail-loud, снос не выполняется. Watchdog потерянного
+окна — фаза P3 (survivor на роутере), не здесь.
+
+НЕ трогается: sing-box config.json и kgate.yaml (конфиг — не поколение),
+серты (MustReuse), kernel/iptables, владельческие authorized_keys, путь
+управления (:22/:222). Конкурирующий purge блокируется lease-локом.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			fmt.Println(deploy.ReinstallPlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
+			if dryRun {
+				fmt.Println("DRY-RUN — изменений не будет (план не сверялся с живым состоянием роутера).")
+				return nil
+			}
+			r := deploy.New(c, false)
+			r.Preflight()
+			// typed-подтверждение (прецедент purge): banner ВСЕГДА включая --yes,
+			// до решения гейта; без TTY — только --yes
+			ok, cerr := reinstallConfirmGate(assumeYes, stdinIsTTY(), os.Stdin)
+			if cerr != nil {
+				return cerr
+			}
+			if !ok {
+				return nil // «отменено» уже напечатано гейтом
+			}
+			// сеамы гейта — те же прод-замыкания, что у deploy (client импортирует
+			// deploy, обратной зависимости нет)
+			probe := func() bool {
+				ip, err := client.FetchExitIP(fmt.Sprintf("%s:1080", c.Host))
+				if err != nil {
+					fmt.Printf("      egress: %v\n", err)
+					return false
+				}
+				fmt.Printf("      egress: exit-IP %s\n", strings.TrimSpace(ip))
+				return true
+			}
+			r.SetOscAxesFn(func() (osc.Snapshot, error) { return client.HealthSnapshot(c) })
+			r.SetOscDaemonUp(func() bool { return client.PingDaemon(c) })
+			r.SetOscEgressProbe(probe)
+			r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackHealth(c) })
+			err := r.Reinstall(deploy.ReinstallOptions{
+				Yes:      assumeYes,
+				DaemonUp: func() bool { return client.PingDaemon(c) },
+				WaitUp:   func() bool { return client.WaitProxyUp(c, deploy.GateWaitUpTimeout) },
+				Probe:    probe,
+			})
+			// OSC FINALLY (прецедент deploy): снятие артефакта osc-state + конверт
+			r.OscFinally()
+			if err != nil {
+				var gf *deploy.ReinstallGateFailure
+				if errors.As(err, &gf) {
+					fmt.Println("=== REINSTALL: ЗАМЕНА НЕ ПОДТВЕРЖДЕНА — BLUE ВОССТАНОВЛЕН (zero-teardown) ===")
+					fmt.Println(gf.Err.Error())
+				} else {
+					fmt.Printf("reinstall ПРЕРВАН: %v\n", err)
+				}
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	reinstall.Flags().BoolVar(&assumeYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
+	reinstall.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений (роутер не контактируется)")
+	root.AddCommand(reinstall)
 
 	manCmd := &cobra.Command{
 		Use:   "man",
