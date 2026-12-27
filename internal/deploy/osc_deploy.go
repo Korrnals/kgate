@@ -756,6 +756,15 @@ const oscAxesNotExecutedMark = "оси не выполнялись"
 
 func oscAxesNotExecuted(detail string) bool { return strings.Contains(detail, oscAxesNotExecutedMark) }
 
+// oscAxesNotReceivedMark — маркер «снапшот не снимался» в деталях осей
+// err-ветки исчерпанного ретрая (единый источник: err-ветка oscGateAxes
+// строит reason из него, матрица по нему узнаёт красную bindings, у которой
+// измерений не было — re-review A1: без распознавания она попадала в
+// special-case «снос против pre-HS» при снапшоте, который не снимался).
+const oscAxesNotReceivedMark = "health-snapshot не получен"
+
+func oscAxesNotReceived(detail string) bool { return strings.Contains(detail, oscAxesNotReceivedMark) }
+
 // oscAxesNotReadyVerdict — fail-closed вердикт при исчерпанных бюджетах
 // API-first пробы: оси не выполнялись (окно не открывалось) — красные оси
 // «не выполнялись» идут в OscPostGateVerdict с tunnelUp=true (proxy0+egress
@@ -869,7 +878,7 @@ func (r *Runner) oscGateAxes() (bool, osc.VerifyResult) {
 			// guard-кейса «оси пустые» (v1.19.5) демон ОТВЕТИЛ — «нет данных
 			// (API демона не ответил)» было ложью, а причина (refused/таймаут/
 			// пустое тело) обязана быть видна на каждой строке оси полевого лога.
-			reason := "health-snapshot не получен: " + firstLine(err.Error())
+			reason := oscAxesNotReceivedMark + ": " + firstLine(err.Error())
 			probed = []oscAxisProbe{
 				{osc.AxisNDM, false, false, reason},
 				{osc.AxisDNSIn, false, false, reason},
@@ -924,9 +933,29 @@ func (r *Runner) oscBindingsProbe(snap osc.Snapshot) oscAxisProbe {
 		return oscAxisProbe{osc.AxisBindings, true, false,
 			"окно ride-through открыто — временные NO-VPN, сверка отложена закрытию окна"}
 	}
-	if snap.BindingsError != "" || snap.Bindings == nil {
+	switch {
+	case snap.BindingsError != "":
+		// захват не удался — красная с причиной (как раньше); sentinel-текст
+		// breaker'а матрица распознаёт первой (AxisSentinel до special-case
+		// биндингов), остальное — честный fail-closed голос отката.
+		// Non-nil карта при заявленной ошибке — противоречивый снапшот,
+		// диагностика обязательна (re-review A2: иначе «N ключей» молча
+		// терялись за вердиктом «захват недоступен»).
+		diag := ""
+		if snap.Bindings != nil {
+			diag = fmt.Sprintf(" (при этом Bindings: %d ключей — противоречивый снапшот)", len(snap.Bindings))
+		}
 		return oscAxisProbe{osc.AxisBindings, false, false,
-			"HS-захват демона недоступен (" + oscDash(snap.BindingsError) + ") — сверка не доказуема"}
+			"HS-захват демона недоступен (" + oscDash(snap.BindingsError) + ") — сверка не доказуема" + diag}
+	case snap.Bindings == nil:
+		// nil при ПУСТОЙ ошибке = нарушенный контракт провода (до v1.19.6
+		// omitempty выбрасывал пустой захват из JSON — полевой класс (б):
+		// мир реально 0 привязок читался как «захват недоступен» → ложный
+		// откат) или несанкционированный производитель снапшота. Мир мог
+		// быть реально пуст — КРАСНОЙ НЕ СЧИТАТЬ: WARN-unprov зеркалом
+		// ветки bindErr, с честной нотой K7-B (bindings_note).
+		return oscAxisProbe{osc.AxisBindings, true, true,
+			"НЕДОКАЗУЕМА: живой захват nil при пустой BindingsError — нарушен контракт провода (omitempty до v1.19.6) или чужой производитель снапшота; сверка отложена (bindings_note: " + oscDash(snap.BindingsNote) + ")"}
 	}
 	wiped, extra := diffOscBindings(r.osc.bindings, snap.Bindings)
 	switch {
@@ -1145,8 +1174,22 @@ func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (re
 			continue
 		}
 		if ax.Name == osc.AxisBindings {
-			// pre оси биндингов = сам HS-захват: красная post-ось = снос
-			// против pre — всегда регрессия (restore-источник был)
+			// pre оси биндингов = сам HS-захват. Красная post-ось вне сноса
+			// больше не подписывается «снос против pre-HS» (полевой фикс №3
+			// v1.19.6: красной она бывает и по ошибке захвата «HS-захват
+			// недоступен» — снос тогда НЕДОКАЗАН); формулировка честная,
+			// голос отката СОХРАН (fail-closed, распределение прежнее).
+			if oscAxesNotReceived(ax.Detail) {
+				// второй продюсер красной bindings: ось из err-ветки
+				// исчерпанного ретрая — снапшот НЕ снимался, сноса быть
+				// не могло; честная формулировка, голос отката СОХРАН
+				regress = append(regress, fmt.Sprintf("ось %s: HS не получен — снос недоказан; fail-closed голос отката (%s)", ax.Name, firstLine(ax.Detail)))
+				continue
+			}
+			if strings.Contains(ax.Detail, "HS-захват демона недоступен") {
+				regress = append(regress, fmt.Sprintf("ось %s: захват HS недоступен — снос недоказан; fail-closed голос отката (%s)", ax.Name, firstLine(ax.Detail)))
+				continue
+			}
 			regress = append(regress, fmt.Sprintf("ось %s: снос против pre-HS (%s)", ax.Name, firstLine(ax.Detail)))
 			continue
 		}

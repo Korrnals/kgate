@@ -51,7 +51,10 @@ type UpstreamAxis struct {
 // (б) отката (формат Bindings = захват ride-through: mac → VPN|none —
 // тот же формат, что у policy.RideThroughState.Captured). Порядок полей —
 // контракт golden-схемы (internal/osc/testdata/golden-snapshot.json):
-// менять поле = обновлять golden осознанно.
+// менять поле = обновлять golden осознанно. Golden-фикстура несёт НАСЕЛЁННЫЙ
+// bindings — снятие omitempty (v1.19.6) меняет только провод ПУСТОГО захвата
+// ("bindings":{} вместо отсутствия ключа), байты golden не меняются
+// (пересмотр осознанный, пустой провод запиннен osc_bindings_wire_test).
 type Snapshot struct {
 	Schema  string `json:"schema"`   // всегда SnapshotSchema (ParseSnapshot проверяет)
 	Cmd     string `json:"cmd"`      // имя мутирующей команды (toggle|deploy|…), "api" для read-only ноги
@@ -74,8 +77,11 @@ type Snapshot struct {
 	NDM Axis `json:"ndm"`
 	// Bindings — живой захват VPN-принадлежности (policy.CaptureRideThrough:
 	// running-config host-биндинги ∪ рендер hotspot): mac → VPN|none.
-	// Источник отката (в) «re-bind из HS-захвата» (§2 toggle).
-	Bindings map[string]string `json:"bindings,omitempty"`
+	// Источник отката (в) «re-bind из HS-захвата» (§2 toggle). omitempty
+	// ЗАПРЕЩЁН (полевой фикс №3 v1.19.6, класс (б)): пустой захват — валидный
+	// мир «0 привязок», omit съедал ключ из JSON → клиент nil → «HS-захват
+	// недоступен (—)» → матрица «снос против pre-HS» → откат пустого мира.
+	Bindings map[string]string `json:"bindings"`
 	// BindingsError — захват не удался (ndm не ответил на show-пары):
 	// снапшот обязателен, биндинги честно «неизвестны» — потребитель
 	// (pre-flight) решает: отказ или --yes-эскейп (TL §8.4).
