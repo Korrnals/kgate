@@ -7,6 +7,21 @@
 // NVRAM-снапшот, fault-injection, parity реестр↔скрипты. Роутер — in-memory
 // эмулятор purgeRouter (транспортный сеам; консольная механика Runner
 // продовая — прецедент revRouter/setup_revision_test.go).
+//
+// РЕЕСТР СЛЕПЫХ ЗОН ЭМУЛЯТОРА (волна-3 P3-1 QA) — что эти тесты НЕ доказывают:
+//  1. Shell-грэпы kernel-счётчика (purgeKernelCountScript: grep -cE
+//     `--to-ports <p>( |$)` / `--dport 53( |$)`) верифицированы ПИНАМИ
+//     (TestPurge_KernelCountParity — байт-в-байт паритет Go↔shell), НЕ
+//     исполнением shell: dispatch исполняет Go-зеркало kernelLeftCount, и
+//     именно ОНО авторитет в поведенческих тестах; дефект в самом
+//     shell-грэпе эмулятор не поймает.
+//  2. Netstat-гвард: rr.noNetstat — ветка фейка по маркеру
+//     chan:ERR-no-netstat; реальный вывод `netstat -tln` не парсится
+//     (listening2222 — булево поле).
+//  3. Pty-канал: ptyRun == run (pty-нюансы рендера ndmc не моделируются).
+//  4. Обрывы ssh-транспорта ПОСРЕДИ скрипта не эмулируются (fault-injection
+//     только по фазовым маркерам: failBackup/failStack/failChanStop/
+//     failOpkgRemove/failKgateRemove/crashAccountMv/noRm).
 package deploy
 
 import (
@@ -14,6 +29,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -310,7 +326,7 @@ func (rr *purgeRouter) kernelLeftCount(ports ...string) int {
 		if dp, ok := iptablesOptionValue(t, "--dport"); !ok || dp != "53" {
 			continue
 		}
-		if tp, ok := iptablesOptionValue(t, "--to-ports"); ok && portIn(tp, ports) {
+		if tp, ok := iptablesOptionValue(t, "--to-ports"); ok && slices.Contains(ports, tp) {
 			n++
 		}
 	}
@@ -328,16 +344,6 @@ func (rr *purgeRouter) kernelLeftCount(ports ...string) int {
 		n++
 	}
 	return n
-}
-
-// portIn — точная проверка принадлежности порта множеству.
-func portIn(p string, ports []string) bool {
-	for _, x := range ports {
-		if x == p {
-			return true
-		}
-	}
-	return false
 }
 
 // probeOutput — вывод purgeProbeScript.
@@ -426,11 +432,17 @@ func removeRow(list []string, match func(string) bool) []string {
 	return out
 }
 
-// outputDelSpecs — specs из -D-строк kernel-скрипта (зеркало production-
-// генерации purgeKernelCleanScript; spec приходит в одинарных кавычках —
-// shellSingleQuote, волна-2 P3-6 — зеркало снимает их).
-func outputDelSpecs(script string) []string {
-	specs := []string{}
+// outputDelArgv — argv каждой -D OUTPUT-строки kernel-скрипта (зеркало
+// production-генерации purgeKernelCleanScript): сегмент после
+// «-t nat -D OUTPUT » разбирается ПО shell-семантике одинарных кавычек.
+// Волна-3 урок: прежний outputDelSpecs СНИМАЛ кавычки целиком и маскировал
+// P1-регрессию слитого spec — эмулятор кавычки НЕ снимает, а РАЗДЕЛЯЕТ как
+// sh. Слитый spec (одна пара кавычек на весь spec) = ОДИН argv-элемент:
+// xtables такой аргумент отвергает («Bad rule»), -D не срабатывает —
+// dispatch обязан это моделировать, иначе дефект прод-квотирования невидим.
+// Экранированная кавычка идиомы `'\”` — литерал '.
+func outputDelArgv(script string) [][]string {
+	argvs := [][]string{}
 	for _, l := range strings.Split(script, "\n") {
 		i := strings.Index(l, "-t nat -D OUTPUT ")
 		if i < 0 {
@@ -440,15 +452,56 @@ func outputDelSpecs(script string) []string {
 		if j := strings.Index(rest, " 2>/dev/null"); j >= 0 {
 			rest = rest[:j]
 		}
-		rest = strings.TrimSpace(rest)
-		if len(rest) >= 2 && strings.HasPrefix(rest, "'") && strings.HasSuffix(rest, "'") {
-			rest = rest[1 : len(rest)-1]
-		}
-		if s := strings.TrimSpace(rest); s != "" {
-			specs = append(specs, s)
+		if argv := shellArgv(strings.TrimSpace(rest)); len(argv) > 0 {
+			argvs = append(argvs, argv)
 		}
 	}
-	return specs
+	return argvs
+}
+
+// shellArgv — минимальный sh-токенизатор одинарных кавычек для генератов
+// purge-скриптов (shellQuoteFields/shellSingleQuote): «'a' 'b c'» → [a, «b c»]
+// (два argv), «'a b c'» → [«a b c»] (ОДИН argv — форма P1-дефекта волны 3).
+func shellArgv(segment string) []string {
+	argv := []string{}
+	cur := ""
+	inTok := false
+	for i := 0; i < len(segment); {
+		c := segment[i]
+		switch {
+		case c == '\'' && i+1 < len(segment):
+			j := strings.IndexByte(segment[i+1:], '\'')
+			if j < 0 {
+				// незакрытая кавычка в генератах не бывает — литерал до конца
+				cur += segment[i+1:]
+				inTok = true
+				i = len(segment)
+				break
+			}
+			cur += segment[i+1 : i+1+j]
+			inTok = true
+			i += j + 2
+		case c == '\\' && i+1 < len(segment) && segment[i+1] == '\'':
+			// `\'` между кавычками (кусок идиомы '\'') — литеральная кавычка
+			cur += "'"
+			inTok = true
+			i += 2
+		case c == ' ' || c == '\t':
+			if inTok {
+				argv = append(argv, cur)
+				cur, inTok = "", false
+			}
+			i++
+		default:
+			cur += string(c)
+			inTok = true
+			i++
+		}
+	}
+	if inTok {
+		argv = append(argv, cur)
+	}
+	return argv
 }
 
 // dispatch — семантика каждого скрипта purge на эмуляторе.
@@ -492,8 +545,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, purgePhaseMarker+"kernel"):
 		// зеркальная семантика purgeKernelCleanScript: цепочки демона сносятся
-		// целиком, OUTPUT-specs — ТОЛЬКО явно перечисленные -D (чужие выживают)
-		del := outputDelSpecs(script)
+		// целиком, OUTPUT-specs — по -D argv ПОСЛЕ shell-разбора (см.
+		// outputDelArgv). Слитый argv (одна пара кавычек на весь spec —
+		// P1-дефект волны 3) xtables отвергает: правило ВЫЖИВАЕТ, re-probe
+		// красит — эмулятор моделирует отказ, а не притворяется успешным -D.
+		delArgv := outputDelArgv(script)
 		nat := []string{}
 		for _, s := range rr.ipt4nat {
 			t := strings.TrimSpace(s)
@@ -503,8 +559,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			if strings.HasPrefix(t, "-A OUTPUT ") {
 				spec := strings.TrimSpace(strings.TrimPrefix(t, "-A OUTPUT "))
 				drop := false
-				for _, d := range del {
-					if d == spec {
+				for _, argv := range delArgv {
+					if len(argv) == 1 {
+						continue // слитый spec одним argv — «Bad rule», -D не сработал
+					}
+					if strings.Join(argv, " ") == spec {
 						drop = true
 						break
 					}
@@ -1334,6 +1393,10 @@ func TestPurge_OpkgRemoveFailLoud(t *testing.T) {
 	}
 	if r.Failures() == 0 {
 		t.Fatal("провал opkg remove обязан красить failures")
+	}
+	// ровно ОДИН краской (волна-3 P3: без дубль-инкремента ветки маркера)
+	if r.Failures() != 1 {
+		t.Fatalf("failures=%d — ровно один шаг отказал (дубль-инкремент вернулся?)", r.Failures())
 	}
 	if rr.saw("openssh-remove") {
 		t.Fatal("эмулятор удалил пакет при failOpkgRemove")
@@ -2477,6 +2540,12 @@ func TestPurge_KgateRemoveFailLoud(t *testing.T) {
 	if r.Failures() == 0 {
 		t.Fatal("провал opkg remove kgate обязан красить failures")
 	}
+	// РОВНО ДВА реальных дефекта = две краски (волна-3 P3: дубль-инкремент
+	// ветки маркера убран — провал remove красит шаг, а ВЫЖИВШИЕ метаданные
+	// пакета красит финальный свип; прежде третья краска была дублем)
+	if r.Failures() != 2 {
+		t.Fatalf("failures=%d — ожидались 2 (провал remove + остаток на свипе; дубль-инкремент вернулся или свип ослеп)", r.Failures())
+	}
 	if rr.saw("kgate-remove") {
 		t.Fatal("эмулятор снял пакет при failKgateRemove")
 	}
@@ -2508,8 +2577,18 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 		t.Fatalf("CHAN:unknown обязан давать HasWork=true (fail-closed): chanUnknown=%v hasWork=%v", probe.ChanUnknown, probe.HasWork())
 	}
 	r := newPurgeTestRunner(t, rr, seedClientConfig())
-	if err := r.Purge(); err == nil {
+	var purgeErr error
+	out := captureStdout(t, func() { purgeErr = r.Purge() })
+	if purgeErr == nil {
 		t.Fatal("нечитаемая верификация :2222 (нет netstat) обязана абортить purge")
+	}
+	// ветка ERR-no-netstat ПЕРЕД generic (волна-3 P3): инстанс уже остановлен,
+	// врёт «продолжает слушать» и не даёт оператору точного действия
+	if !strings.Contains(out, "не-слушание недоказуемо (нет netstat): opkg install netstat") {
+		t.Fatalf("нет dedicated netstat-строки в выводе фазы канала:\n%s", out)
+	}
+	if strings.Contains(out, "продолжает слушать") {
+		t.Fatalf("generic-текст «продолжает слушать» при ERR-no-netstat (врёт про состояние):\n%s", out)
 	}
 	if r.Failures() == 0 {
 		t.Fatal("failures=0 при отсутствующем netstat")
@@ -2672,7 +2751,10 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 	if New(c, true).PurgeLeaseBusy() {
 		t.Fatal("dry-runner контактирует (PurgeLeaseBusy обязан быть false при dry)")
 	}
-	// wiring: destroy проверяет lease ДО мутатора (opkg remove kgate)
+	// wiring: destroy проверяет lease ДО мутатора (opkg remove kgate).
+	// show-чтения отвечают ВАЛИДНЫМИ образцами (маркер NDMC_RC=0 + секция/
+	// строка маршрута): пустой ответ = провал попытки readStateValidated →
+	// бэкофф 2s/4s ×3 на команду — тест тянул 18s ретраев (волна-3 P3).
 	var leaseIdx, opkgIdx = -1, -1
 	tr := &fakeTransport{respond: func(s string) (string, error) {
 		switch {
@@ -2681,7 +2763,11 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		case strings.Contains(s, "PURGE_LEASE"):
 			return "PURGE_LEASE:FREE", nil
 		case strings.Contains(s, "show running-config"):
-			return "NDMC_RC=0\n", nil
+			// валидный конфиг-образец: ≥1 ndm-секция (ndmSectionSig), владельческий контент
+			return "NDMC_RC=0\nip name-server 8.8.8.8\n", nil
+		case strings.Contains(s, "show ip route"):
+			// валидный табличный образец: ≥1 bare-IP строка (ndmRouteRowSig)
+			return "NDMC_RC=0\n0.0.0.0/0 192.168.1.254 ISP\n", nil
 		}
 		return "", nil
 	}}
@@ -2774,5 +2860,191 @@ func TestPurge_AccountCrashAtomicity(t *testing.T) {
 	}
 	if _, ok := rr.files["/opt/etc/passwd.purge"]; ok {
 		t.Fatal("транзит passwd.purge не почищен повтором")
+	}
+}
+
+// TestPurge_KernelSpecShellTokenization — P1-фикс волны 3: -D spec квотируется
+// ПО-ПОЛЮ (shellQuoteFields). Волна-2 квотировала ВЕСЬ spec одной парой —
+// shell передавал его xtables ОДНИМ argv («Bad rule»), -D падал всегда под
+// || true, kernel-фаза была мёртвой (re-probe красил остатки, purge абортит).
+// Контракт: полный 13-словный spec проходит shell-разбор РОВНО на свои токены.
+func TestPurge_KernelSpecShellTokenization(t *testing.T) {
+	spec := "-p udp -d 127.0.0.1 --dport 53 ! --sport 5398 -j REDIRECT --to-ports 5399"
+	c := &model.Config{}
+	c.Host = "192.0.2.1"
+	r := New(c, false)
+	r.ssh = &fakeTransport{respond: func(s string) (string, error) {
+		if strings.Contains(s, "iptables -t nat -S OUTPUT") {
+			return "-P OUTPUT ACCEPT\n-A OUTPUT " + spec + "\n", nil
+		}
+		return "", nil
+	}}
+	script := r.purgeKernelCleanScript([]string{"5399"})
+	line := ""
+	for _, l := range strings.Split(script, "\n") {
+		if strings.Contains(l, "-t nat -D OUTPUT ") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("kernel-скрипт без -D OUTPUT-строки:\n%s", script)
+	}
+	// токен-квотирование: слова spec видны КАК ОТДЕЛЬНЫЕ кавыченные argv
+	if !strings.Contains(line, "'-p' 'udp'") || !strings.Contains(line, "'--dport' '53'") || !strings.Contains(line, "'--to-ports' '5399'") {
+		t.Fatalf("-D spec не квотирован по-полю:\n%s", line)
+	}
+	// слитой формы (весь spec в одной паре кавычек) быть не должно
+	if strings.Contains(line, "'"+spec+"'") {
+		t.Fatalf("ВЕСЬ spec в одной паре кавычек — P1-регрессия волны 3 вернулась:\n%s", line)
+	}
+	// shell-разбор сегмента -D: ровно 13 argv, join == spec
+	argvs := outputDelArgv(script)
+	if len(argvs) != 1 {
+		t.Fatalf("одна -D строка ожидалась, got %d:\n%s", len(argvs), script)
+	}
+	if len(argvs[0]) != 13 {
+		t.Fatalf("13-словный spec разобран в %d argv (shell-семантика сломана): %v", len(argvs[0]), argvs[0])
+	}
+	if strings.Join(argvs[0], " ") != spec {
+		t.Fatalf("shell-разбор исказил spec:\n got: %q\nwant: %q", strings.Join(argvs[0], " "), spec)
+	}
+	// форма дефекта (одна пара кавычек на весь spec) распознаётся токенизатором
+	// как ОДИН argv — именно её эмулятор обязан трактовать как отказ xtables
+	if merged := shellArgv(shellSingleQuote(spec)); len(merged) != 1 || merged[0] != spec {
+		t.Fatalf("слитая форма не распознана одним argv: %v", merged)
+	}
+}
+
+// TestPurge_KernelDelArgvRemovesCrashEraRedirect — интеграция P1-фикса волны 3
+// через dispatch эмулятора: наш crash-era REDIRECT dport-53 удаляется -D по
+// shell-разобранным argv, ЧУЖОЙ (--to-ports 9999) выживает, re-probe == 0.
+// Форма дефекта (слитый argv) моделируется эмулятором как отказ xtables —
+// правило выживает и re-probe его красит (волна-1 урок: прежний outputDelSpecs
+// снимал кавычки и маскировал дефект — новый тест НЕ снимает, а разделяет).
+func TestPurge_KernelDelArgvRemovesCrashEraRedirect(t *testing.T) {
+	ourSpec := "-p udp -d 127.0.0.1 --dport 53 ! --sport 5398 -j REDIRECT --to-ports 5399"
+	foreign := "-A OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports 9999"
+	solo := func(ipt []string) *purgeRouter {
+		rr := newPurgeRouter(t)
+		rr.ipt4nat = ipt
+		rr.ipt4filter, rr.ipt6filter, rr.ipRules, rr.utkg = nil, nil, nil, false
+		rr.ipTables = map[string][]string{}
+		return rr
+	}
+	kernelScript := func() string {
+		c := &model.Config{}
+		c.Host = "192.0.2.1"
+		r := New(c, false)
+		r.ssh = &fakeTransport{respond: func(s string) (string, error) {
+			if strings.Contains(s, "iptables -t nat -S OUTPUT") {
+				return "-P OUTPUT ACCEPT\n-A OUTPUT " + ourSpec + "\n", nil
+			}
+			return "", nil
+		}}
+		return r.purgeKernelCleanScript([]string{"5399"})
+	}
+
+	// прод-форма: -D по shell-разобранным argv — наше правило снято, чужое цело
+	rr := solo([]string{"-A OUTPUT " + ourSpec, foreign})
+	if _, err := rr.dispatch(kernelScript()); err != nil {
+		t.Fatalf("dispatch kernel-скрипта: %v", err)
+	}
+	for _, s := range rr.ipt4nat {
+		if strings.Contains(s, "--to-ports 5399") {
+			t.Fatalf("наш crash-era REDIRECT выжил при прод-квотировании: %q", s)
+		}
+	}
+	if !strings.Contains(strings.Join(rr.ipt4nat, "\n"), "--to-ports 9999") {
+		t.Fatal("чужой OUTPUT REDIRECT удалён (do-not-touch)")
+	}
+	if n := rr.kernelLeftCount("5399"); n != 0 {
+		t.Fatalf("re-probe kernel != 0: %d", n)
+	}
+
+	// форма дефекта волны 3 (весь spec одной парой кавычек): xtables отвергает
+	// слитый argv — правило ВЫЖИВАЕТ, re-probe красит (маскировка недопустима)
+	rr2 := solo([]string{"-A OUTPUT " + ourSpec})
+	mergedScript := strings.Replace(kernelScript(), shellQuoteFields(ourSpec), shellSingleQuote(ourSpec), 1)
+	if _, err := rr2.dispatch(mergedScript); err != nil {
+		t.Fatalf("dispatch слитой формы: %v", err)
+	}
+	survived := false
+	for _, s := range rr2.ipt4nat {
+		if strings.Contains(s, "--to-ports 5399") {
+			survived = true
+		}
+	}
+	if !survived {
+		t.Fatal("слитый argv НЕ должен был сняться — эмулятор маскирует дефект квотирования")
+	}
+	if n := rr2.kernelLeftCount("5399"); n == 0 {
+		t.Fatal("re-probe 0 при выжившем слитом -D — эмулятор врёт о чистоте")
+	}
+}
+
+// TestPurge_ServerTokenBoundary — общий токен-критерий апстримов (волна-3 P3):
+// декларирован 8.8.8.8 — владельческий 8.8.8.80 НЕ матчится (HasPrefix
+// атрибутировал консервативно: ложный остаток в шорткате и ложная атрибуция
+// kgate в диффе do-not-touch). Критерий ОДИН у обоих счётчиков и атрибуции.
+func TestPurge_ServerTokenBoundary(t *testing.T) {
+	st := declState("", nil, []model.DNSUpstream{{Server: "8.8.8.8"}})
+	owner := "ip name-server 8.8.8.80"
+	if n := ndmLeftoverCount(owner, st); n != 0 {
+		t.Fatalf("владельческий 8.8.8.80 посчитан остатком шортката (%d)", n)
+	}
+	if c := checkPurgeCleanliness(owner, "", st); !c.clean() {
+		t.Fatalf("владельческий 8.8.8.80 посчитан остатком cleanliness: %s", c.describe())
+	}
+	if isKgateRCLine(owner, st) {
+		t.Fatal("владельческий 8.8.8.80 атрибутирован kgate (его исчезновение осталось бы незамеченным)")
+	}
+	// декларированный сервер по-прежнему остаток в ОБОИХ счётчиках (все формы)
+	for _, line := range []string{
+		"ip name-server 8.8.8.8",
+		"name-server 8.8.8.8",
+		"dns-proxy tls upstream 8.8.8.8 853",
+	} {
+		if n := ndmLeftoverCount(line, st); n != 1 {
+			t.Fatalf("декларированный сервер невидим шорткату (%d): %q", n, line)
+		}
+		if c := checkPurgeCleanliness(line, "", st); c.clean() {
+			t.Fatalf("декларированный сервер невидим cleanliness: %q", line)
+		}
+	}
+	// doh-URL, содержащий IP как подстроку, — НЕ декларированный токен
+	// (Contains раньше атрибутировал: «https://8.8.8.8/dns-query» ⊃ «8.8.8.8»)
+	if n := ndmLeftoverCount("dns-proxy https upstream https://8.8.8.8/dns-query", st); n != 0 {
+		t.Fatal("URL с вложенным IP атрибутирован декларацией (substring-класс вернулся)")
+	}
+}
+
+// TestPurge_RedirectPortsUnit — прямой юнит purgeRedirectPorts (волна-3 P3-2
+// QA): объединение роутер ∪ локальный, дедуп, сорт, дефолт 5399.
+func TestPurge_RedirectPortsUnit(t *testing.T) {
+	mkc := func(listen string) *model.Config {
+		c := &model.Config{}
+		c.Daemon.DNSFilterListen = listen
+		return c
+	}
+	if got := purgeRedirectPorts(nil, nil); !slices.Equal(got, []string{"5399"}) {
+		t.Fatalf("нет источников — дефолт 5399 (dnsfilter portOfListen): %v", got)
+	}
+	if got := purgeRedirectPorts(nil, mkc(":5599")); !slices.Equal(got, []string{"5599"}) {
+		t.Fatalf("локальный источник потерян: %v", got)
+	}
+	if got := purgeRedirectPorts(nil, mkc("")); !slices.Equal(got, []string{"5399"}) {
+		t.Fatalf("пустой локальный адрес — дефолт: %v", got)
+	}
+	if got := purgeRedirectPorts(nil, mkc("не-адрес")); !slices.Equal(got, []string{"5399"}) {
+		t.Fatalf("нечитаемый адрес — дефолт (parseListenPort «»): %v", got)
+	}
+	// объединение без дублей, по сорту (адреса listen-формы «host:port» —
+	// голое число адресом не является: parseListenPort даёт «»)
+	if got := purgeRedirectPorts(mkc(":5399"), mkc("127.0.0.1:5599")); !slices.Equal(got, []string{"5399", "5599"}) {
+		t.Fatalf("merge/dedup/сорт сломан: %v", got)
+	}
+	if got := purgeRedirectPorts(mkc(":5599"), mkc("0.0.0.0:5599")); !slices.Equal(got, []string{"5599"}) {
+		t.Fatalf("дубль порта не склеен: %v", got)
 	}
 }

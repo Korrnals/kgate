@@ -665,6 +665,11 @@ func runCerts(dir, routerIP string, offline bool, probe func() (present, reachab
 	return nil
 }
 
+// deployLeaseBusyFn — сеам wiring-теста dispatch-порядка (волна-3 P3, зеркало
+// destroy-ветки): продовая реализация — Runner.PurgeLeaseBusy; тест подменяет
+// детерминированным ответом и доказывает «reject ДО любых стадий».
+var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() }
+
 // runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
 // (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
 // тот же OSC-снапшот и автогейт; вторая копия оркестрации не пишется).
@@ -696,7 +701,7 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// межкомандный lease purge (каскад волна-2 P3): deploy во время идущего
 	// purge = две пары рук на одни файлы/ndm. Доказанный BUSY = громкий
 	// отказ до любых стадий (dry-run не контактирует — PurgeLeaseBusy false).
-	if r.PurgeLeaseBusy() {
+	if deployLeaseBusyFn(r) {
 		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — deploy во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
 	}
 	// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot

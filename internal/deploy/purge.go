@@ -340,9 +340,15 @@ func ndmLeftoverCount(rc string, st *purgeState) int {
 		if l == "" {
 			continue
 		}
+		// политики kgate фиксированных имён (мандат C7): VPN, VPN-TV,
+		// VPN-Laptops-Phones, NO-VPN, DIRECT-NOVPN. Формы рендера `ip policy
+		// VPN*` — префикс «policy VPN» покрывает VPN/VPN-TV/VPN-Laptops-Phones
+		// целиком (волна-3 P3: отдельные Contains("VPN-TV")/
+		// Contains("VPN-Laptops-Phones") были subsumed/мёртвы); привязка
+		// `ip hotspot policy <seg> <policy>` атрибутируется data-driven
+		// веткой hotspot ниже.
 		if strings.Contains(l, "Proxy0") ||
 			strings.Contains(l, "policy VPN") || strings.Contains(l, "policy NO-VPN") ||
-			strings.Contains(l, "VPN-TV") || strings.Contains(l, "VPN-Laptops-Phones") ||
 			strings.Contains(l, "DIRECT-NOVPN") {
 			n++
 			continue
@@ -831,8 +837,9 @@ echo "stack stopped (verified dead)"`
 // ПОЛНОЙ СПЕЦИФИКАЦИИ одной -D-строкой на spec — recipes-вариант
 // `for spec in $(awk ...)` рвал 13-словный spec по словам (правило
 // выживало, вердикт «чисто»), а чужой OUTPUT-редирект (другой --to-ports)
-// не трогается вовсе. Spec интерполируется в одинарных кавычках
-// (shellSingleQuote — волна-2 P3).
+// не трогается вовсе. Spec интерполируется по-полю в одинарных кавычках
+// (shellQuoteFields — волна-3 P1; волна-2 P3 квотировала весь spec одной
+// парой — shell отдавал его xtables одним argv, -D падал всегда).
 func (r *Runner) purgeKernelCleanScript(redirectPorts []string) string {
 	out, err := r.ssh.run(`/opt/sbin/iptables -t nat -S OUTPUT 2>/dev/null`)
 	specs := []string{}
@@ -855,11 +862,15 @@ func (r *Runner) purgeKernelCleanScript(redirectPorts []string) string {
   /opt/sbin/iptables -t nat -F SBREDIRECT 2>/dev/null || true
   /opt/sbin/iptables -t nat -X SBREDIRECT 2>/dev/null || true
 `)
-	// OUTPUT REDIRECT — по одному -D на ПОЛНЫЙ spec (никакого word-split),
-	// spec в одинарных кавычках (волна-2 P3: без кавычек спецсимволы spec
-	// интерпретировались бы shell'ом)
+	// OUTPUT REDIRECT — по одному -D на ПОЛНЫЙ spec (никакого word-split по
+	// нашей вине), spec квотируется ПО-ПОЛЮ (каскад волна-3 P1: одиночная
+	// пара кавычек на весь spec передавала его xtables ОДНИМ argv —
+	// «Bad protocol/rule», -D всегда падал под || true, kernel-фаза была
+	// мёртвой, re-probe красил остатки, purge абортит всегда). Токены в
+	// одинарных кавычках (волна-2 P3: без кавычек спецсимволы spec
+	// интерпретировались бы shell'ом), shell отдаёт xtables ровно слова spec.
 	for _, spec := range specs {
-		fmt.Fprintf(&b, "  /opt/sbin/iptables -t nat -D OUTPUT %s 2>/dev/null || true\n", shellSingleQuote(spec))
+		fmt.Fprintf(&b, "  /opt/sbin/iptables -t nat -D OUTPUT %s 2>/dev/null || true\n", shellQuoteFields(spec))
 	}
 	b.WriteString(`fi
 if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
@@ -926,9 +937,24 @@ func iptablesOptionValue(spec, opt string) (string, bool) {
 
 // shellSingleQuote — sh-одинарные кавычки с экранированием (каскад волна-2
 // P3: spec из `iptables -S` интерполировался в скрипт без кавычек —
-// спецсимволы spec интерпретировались бы shell'ом).
+// спецсимволы spec интерпретировались бы shell'ом). Для МНОГОСЛОВНОГО spec
+// используй shellQuoteFields — одиночная пара кавычек на весь spec есть
+// P1-регрессия волны 3 (один argv, xtables отвергает).
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellQuoteFields — каждое слово строки отдельным одинарно-кавыченным
+// argv-токеном (каскад волна-3 P1): `'-p' 'udp' '--dport' '53' …` — shell
+// передаёт xtables ровно слова spec, слитого аргумента нет. Инвариант
+// волна-2 P3 сохранён: спецсимволы каждого токена не интерпретируются.
+func shellQuoteFields(s string) string {
+	toks := strings.Fields(s)
+	q := make([]string, len(toks))
+	for i, t := range toks {
+		q[i] = shellSingleQuote(t)
+	}
+	return strings.Join(q, " ")
 }
 
 // purgeStepOk — шаг с маркером успеха удалён ТОЛЬКО при доказанном маркере в
@@ -1236,9 +1262,11 @@ func checkPurgeCleanliness(rc, rq string, st *purgeState) purgeCleanliness {
 		if l == "" {
 			continue
 		}
+		// политики kgate — свернутый критерий ndmLeftoverCount (волна-3 P3:
+		// «policy VPN» покрывает VPN/VPN-TV/VPN-Laptops-Phones, см. комментарий там)
 		if strings.Contains(l, "Proxy0") ||
 			strings.Contains(l, "policy VPN") || strings.Contains(l, "policy NO-VPN") ||
-			strings.Contains(l, "VPN-TV") || strings.Contains(l, "VPN-Laptops-Phones") || strings.Contains(l, "DIRECT-NOVPN") {
+			strings.Contains(l, "DIRECT-NOVPN") {
 			c.policyLeft++
 		}
 		if strings.Contains(l, ":5354") && strings.Contains(l, "name-server") {
@@ -1250,26 +1278,24 @@ func checkPurgeCleanliness(rc, rq string, st *purgeState) purgeCleanliness {
 			}
 		}
 		if nsLine, ok := strings.CutPrefix(l, "ip name-server "); ok {
-			// running-config renders `ip name-server ...` top-level
-			for _, up := range st.upstreams {
-				if up.Server != "" && strings.HasPrefix(nsLine, up.Server) {
-					c.nsLeft[up.Server] = l
-				}
+			// running-config renders `ip name-server ...` top-level;
+			// критерий — ОБЩИЙ matchedUpstream со шорткатом (волна-3 P3:
+			// дрейф HasPrefix/Contains двух счётчиков убит)
+			if srv, ok := matchedUpstream(nsLine, st); ok {
+				c.nsLeft[srv] = l
 			}
 		} else if strings.HasPrefix(l, "name-server ") {
-			for _, up := range st.upstreams {
-				if up.Server != "" && strings.Contains(l, up.Server) {
-					c.nsLeft[up.Server] = l
-				}
+			if srv, ok := matchedUpstream(strings.TrimPrefix(l, "name-server "), st); ok {
+				c.nsLeft[srv] = l
 			}
 		}
 		// dns-proxy tls/https upstream (dot/doh-апстримы) — та же честность
 		// остатков, что у udp-формы `ip name-server` (атрибуция P2-7 симметрична)
 		if strings.HasPrefix(l, "dns-proxy tls upstream ") || strings.HasPrefix(l, "dns-proxy https upstream ") {
-			for _, up := range st.upstreams {
-				if up.Server != "" && strings.Contains(l, up.Server) {
-					c.nsLeft[up.Server] = l
-				}
+			rest := strings.TrimPrefix(l, "dns-proxy tls upstream ")
+			rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
+			if srv, ok := matchedUpstream(rest, st); ok {
+				c.nsLeft[srv] = l
 			}
 		}
 	}
@@ -1361,7 +1387,7 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 func isKgateRCLine(t string, st *purgeState) bool {
 	if strings.Contains(t, "Proxy0") ||
 		strings.Contains(t, "policy VPN") || strings.Contains(t, "policy NO-VPN") ||
-		strings.Contains(t, "VPN-TV") || strings.Contains(t, "VPN-Laptops-Phones") || strings.Contains(t, "DIRECT-NOVPN") {
+		strings.Contains(t, "DIRECT-NOVPN") { // политики kgate: VPN/VPN-TV/VPN-Laptops-Phones под «policy VPN» (волна-3 P3)
 		return true
 	}
 	// hotspot-привязки: `ip hotspot policy <seg>` / `ip hotspot host <mac> policy <seg>`
@@ -1398,12 +1424,9 @@ func isKgateRCLine(t string, st *purgeState) bool {
 		if strings.Contains(t, ":5354") {
 			return true
 		}
-		for _, up := range st.upstreams {
-			if up.Server != "" && strings.Contains(t, up.Server) {
-				return true
-			}
-		}
-		return false
+		// тот же общий токен-критерий, что у шортката/cleanliness (волна-3
+		// P3: своя Contains-копия дрейфовала — 8.8.8.80 матчило под 8.8.8.8)
+		return upstreamAttr(strings.TrimPrefix(t, "name-server "), st)
 	}
 	// dns-proxy tls/https upstream (dot/doh-апстримы) — по декларации
 	if strings.HasPrefix(t, "dns-proxy tls upstream ") || strings.HasPrefix(t, "dns-proxy https upstream ") {
@@ -1428,15 +1451,34 @@ func isKgateRCLine(t string, st *purgeState) bool {
 }
 
 // upstreamAttr — строка апстрима атрибутуемая декларацией: udp-форма
-// `ip name-server 77.88.8.8 …` и tls/https-форма `dns-proxy <proto> upstream …`
-// атрибутируются одним критерием — server из множества декларированных.
+// `ip name-server 77.88.8.8 …`, интерфейс-форма `name-server <server>` и
+// tls/https-форма `dns-proxy <proto> upstream …` атрибутируются ОДНИМ
+// критерием — server присутствует в строке ЦЕЛЫМ токеном (matchedUpstream;
+// каскад волна-3 P3: счётчик шортката матчил HasPrefix, cleanliness —
+// Contains — дрейф-дубликаты одного критерия в двух счётчиках).
 func upstreamAttr(line string, st *purgeState) bool {
+	_, ok := matchedUpstream(line, st)
+	return ok
+}
+
+// matchedUpstream — server декларации, чей ЦЕЛЫЙ whitespace-токен присутствует
+// в строке апстрима: точное совпадение поля закрывает и класс P3-безопасности
+// волны 3 (декларирован 8.8.8.8, владельческий 8.8.8.80 — HasPrefix
+// атрибутировал его консервативно: ложный остаток в шорткате, опаснее —
+// ложная атрибуция kgate в isKgateRCLine при диффе do-not-touch). Мост-форма
+// `host:5354` атрибутируется веткой :5354, не здесь.
+func matchedUpstream(line string, st *purgeState) (string, bool) {
 	for _, up := range st.upstreams {
-		if up.Server != "" && strings.HasPrefix(line, up.Server) {
-			return true
+		if up.Server == "" {
+			continue
+		}
+		for _, f := range strings.Fields(line) {
+			if f == up.Server {
+				return up.Server, true
+			}
 		}
 	}
-	return false
+	return "", false
 }
 
 // ---- orchestration ----
@@ -1581,7 +1623,15 @@ func (r *Runner) Purge() error {
 	fmt.Println("→ purge: инстанс :2222 (ревизия ADR-0004)")
 	if out, err := r.ssh.run(purgeChanStopScript()); err != nil || !strings.Contains(out, "chan:stopped-verified") {
 		r.failures++
-		fmt.Printf("  %s канал :2222 не остановлен/продолжает слушать (%v): %s\n", r.mark(false), err, strings.TrimSpace(out))
+		// netstat-гвард отдельной строкой (волна-3 P3): инстанс УЖЕ остановлен,
+		// отказ только в доказательстве не-слушания — у оператора есть точное
+		// действие (поставить netstat и перепрогнать), generic-текст тут врал
+		// «продолжает слушать»
+		if strings.Contains(policy.StripANSI(out), "chan:ERR-no-netstat") {
+			fmt.Printf("  %s :2222 остановлен, но не-слушание недоказуемо (нет netstat): opkg install netstat и перепрогони purge\n", r.mark(false))
+		} else {
+			fmt.Printf("  %s канал :2222 не остановлен/продолжает слушать (%v): %s\n", r.mark(false), err, strings.TrimSpace(out))
+		}
 		return fmt.Errorf("purge: канал :2222 не остановлен")
 	}
 	fmt.Printf("  %s канал :2222 остановлен (verified: не слушает)\n", r.mark(true))
@@ -1599,11 +1649,13 @@ func (r *Runner) Purge() error {
 		case remove && opkgHas:
 			out := r.step("opkg remove openssh-server (критерий: тянул только kgate)", purgeOpensshRemoveScript())
 			// success только по доказанному маркеру (каскад волна-2 P3:
-			// строка печаталась безусловно после step — провал выглядел
-			// успехом)
+			// строка печаталась безуслов��о после step — провал выглядел
+			// успехом). failures ЗДЕСЬ НЕ растёт (волна-3 P3: шаг при провале
+			// уже инкрементировал — дубль красил одну ошибку дважды);
+			// ветка маркера только поясняет. Инвариант скриптов remove:
+			// rc=0 ⟹ маркер (PKG-REMOVE-FAILED/STILL-INSTALLED — exit 1).
 			if !purgeStepOk(out, "openssh-server removed") {
-				r.failures++
-				fmt.Printf("  %s opkg remove openssh-server НЕ подтверждён маркером — пакет может остаться (проверь: opkg list-installed | grep openssh)\n", r.mark(false))
+				fmt.Printf("  %s opkg remove openssh-server НЕ подтверждён маркером — пакет может остаться (проверь: opkg list-installed | grep openssh)\n", r.warnMark())
 			} else {
 				fmt.Printf("  %s openssh-server удалён (%s)\n", r.mark(true), reason)
 			}
@@ -1652,9 +1704,10 @@ func (r *Runner) Purge() error {
 		fmt.Printf("  %s opkg list-installed не читается (%v) — opkg-пакет kgate не проверен (свип поймает /opt/lib/opkg/info/kgate.*)\n", r.warnMark(), lerr)
 	} else if opkgInstalledHas(lst, "kgate") {
 		out := r.step("opkg remove kgate (стек ставился ipk-пакетом)", purgeKgateRemoveScript())
+		// без дубль-инкремента (волна-3 P3: провал уже покрашен шагом;
+		// инвариант rc=0 ⟹ маркер — см. комментарий в фазе openssh)
 		if !purgeStepOk(out, "kgate removed") {
-			r.failures++
-			fmt.Printf("  %s opkg remove kgate НЕ подтверждён маркером — пакет/метаданные могут остаться (свип красит)\n", r.mark(false))
+			fmt.Printf("  %s opkg remove kgate НЕ подтверждён маркером — пакет/метаданные могут остаться (свип красит)\n", r.warnMark())
 		}
 	}
 	r.step("удаление файлов инвентаря (бинари, init, конфиги, логи, run-state)", purgeFilesScript())

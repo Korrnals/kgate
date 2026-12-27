@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"kgate/internal/deploy"
 	"kgate/internal/model"
 	"kgate/internal/subscribe"
 )
@@ -306,5 +308,45 @@ func TestSetupRotateFlagWired(t *testing.T) {
 		if !strings.Contains(cmd.Long, want) {
 			t.Errorf("help setup без %q", want)
 		}
+	}
+}
+
+// TestDeployLeaseRejectBeforeStages — deploy при BUSY-lease purge отклоняется
+// ДО любых стадий, свободный lease стадии пропускает (wiring dispatch-порядка
+// runDeployStages; волна-3 P3 — wiring не был тестирован; зеркало destroy-
+// ветки purge_test.go). Сухой прогон (конвенция deploy: dry не контактирует) —
+// детерминированно и без сети; lease-сеам подменён детерминированным ответом.
+func TestDeployLeaseRejectBeforeStages(t *testing.T) {
+	savedBusy, savedDry, savedOnly := deployLeaseBusyFn, dryRun, onlyStage
+	defer func() { deployLeaseBusyFn, dryRun, onlyStage = savedBusy, savedDry, savedOnly }()
+
+	c := &model.Config{}
+	c.Host = "emulated-router"
+	dryRun = true
+	onlyStage = "all"
+	stages := []string{}
+	rec := func(stage string) error {
+		stages = append(stages, stage)
+		return nil
+	}
+
+	deployLeaseBusyFn = func(*deploy.Runner) bool { return true }
+	err := runDeployStages(c, rec)
+	if err == nil || !strings.Contains(err.Error(), "kgate purge") {
+		t.Fatalf("deploy при BUSY-lease обязан быть отклонён с lease-ошибкой до стадий: err=%v stages=%v", err, stages)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("стадии начались при BUSY-lease: %v", stages)
+	}
+
+	// свободный lease: dispatch доходит до стадий (все четыре мутирующие
+	// стадии исполняются dry-печатями) и lease-верб не отклоняет
+	deployLeaseBusyFn = func(*deploy.Runner) bool { return false }
+	stages = nil
+	if err := runDeployStages(c, rec); err != nil {
+		t.Fatalf("dry-деплой при свободном lease не должен падать: %v", err)
+	}
+	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
+		t.Fatalf("стадии после свободного lease: got %v want %v", got, want)
 	}
 }
