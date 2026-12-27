@@ -90,7 +90,7 @@ preflight, files, migrate, config, ndm, services).
 между командами — lease\-pid мёртв между свежими ssh\-сессиями): ЖИВОЙ штамп
 окна reinstall \fIreinstall.window\fR отказывает deploy до первой мутации;
 чужая/битая форма и нечитаемый штамп/транспорт — тоже отказ (fail\-closed);
-протухшее окно — пропуск с громким WARN (сторож дозакроет окно сам).
+протухшее окно: strict с живым/нечитаемым blue-асайдом — отказ; пуст/LEGACY — пропуск с громким WARN (сторож дозакроет окно сам).
 \fBsetup\fR делегирует deploy и накрывается тем же гейтом. Идущий purge
 (lease\-лок с живым pid) — отказ.
 .br
@@ -357,7 +357,8 @@ survivor\-гард на роутере (фаза P3): TTL жёстко в код
 durable\-штампам в \fI/opt/etc/kgate\fR (≥1.19.6, фикс\-волна 4A: lease\-pid
 недоказуем между командами — транспорт несёт свежий ssh\-сеанс на каждую):
 живой \fIreinstall.window\fR отказывает и второй reinstall, и purge
-(fail\-closed и на нечитаемый штамп), и deploy/setup до первой мутации;
+(fail\-closed и на нечитаемый штамп), и deploy/setup/subscribe apply/rollback
+до первой мутации;
 живой \fIdeploy.epoch\fR (окно деплоя/мутирующего круга, TTL 4.5 мин)
 отказывает reinstall до захвата lease. В пределах операции жив и lease\-лок
 \fI/opt/var/run/kgate\-purge.lock\fR. НЕ трогаются: \fIconfig.json\fR и \fIkgate.yaml\fR (конфиг — не
