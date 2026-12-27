@@ -2257,22 +2257,22 @@ func TestPurge_AttributeRemovedLines(t *testing.T) {
 		hotspotSegs: map[string]bool{},
 		hotspotMACs: map[string]bool{},
 	}
-	if isKgateRCLine("ip hotspot policy ownseg OWNER-POL", st2) {
+	if isKgateRCLine("ip hotspot policy ownseg OWNER-POL", st2, "") {
 		t.Fatal("чужая hotspot-привязка атрибутирована как kgate")
 	}
-	if !isKgateRCLine("ip hotspot policy lan VPN", st) {
+	if !isKgateRCLine("ip hotspot policy lan VPN", st, "") {
 		t.Fatal("kgate hotspot-привязка не атрибутирована (cry-wolf)")
 	}
-	if !isKgateRCLine("ip hotspot host aa:bb:cc:dd:ee:01 policy NO-VPN", st) {
+	if !isKgateRCLine("ip hotspot host aa:bb:cc:dd:ee:01 policy NO-VPN", st, "") {
 		t.Fatal("kgate host-привязка не атрибутирована (cry-wolf)")
 	}
-	if !isKgateRCLine("dns-proxy tls upstream 1.1.1.1 853 sni dns.google", st) {
+	if !isKgateRCLine("dns-proxy tls upstream 1.1.1.1 853 sni dns.google", st, "") {
 		t.Fatal("tls-апстрим из декларации не атрибутирован")
 	}
-	if isKgateRCLine("dns-proxy tls upstream 9.9.9.9 853", st) {
+	if isKgateRCLine("dns-proxy tls upstream 9.9.9.9 853", st, "") {
 		t.Fatal("чужой tls-апстрим атрибутирован как kgate")
 	}
-	if !isKgateRCLine("ip route 0.0.0.0/0 Proxy0", st) {
+	if !isKgateRCLine("ip route 0.0.0.0/0 Proxy0", st, "") {
 		t.Fatal("standby-маршрут через Proxy0 не атрибутирован")
 	}
 }
@@ -2446,7 +2446,7 @@ func TestPurge_CleanlinessCounting(t *testing.T) {
 	if n := ndmLeftoverCount("ip policy VPN-TV", st); n != 1 {
 		t.Fatalf("legacy-политика VPN-TV не посчитана остатком (%d)", n)
 	}
-	if !isKgateRCLine("ip policy VPN-TV", st) {
+	if !isKgateRCLine("ip policy VPN-TV", st, "") {
 		t.Fatal("legacy-политика VPN-TV не атрибутирована kgate (исчезновение осталось бы незамеченным)")
 	}
 }
@@ -3695,7 +3695,7 @@ func TestPurge_ServerTokenBoundary(t *testing.T) {
 	if c := checkPurgeCleanliness(owner, "", st); !c.clean() {
 		t.Fatalf("владельческий 8.8.8.80 посчитан остатком cleanliness: %s", c.describe())
 	}
-	if isKgateRCLine(owner, st) {
+	if isKgateRCLine(owner, st, "") {
 		t.Fatal("владельческий 8.8.8.80 атрибутирован kgate (его исчезновение осталось бы незамеченным)")
 	}
 	// декларированный сервер по-прежнему остаток в ОБОИХ счётчиках (все формы)
@@ -3745,5 +3745,103 @@ func TestPurge_RedirectPortsUnit(t *testing.T) {
 	}
 	if got := purgeRedirectPorts(mkc(":5599"), mkc("0.0.0.0:5599")); !slices.Equal(got, []string{"5599"}) {
 		t.Fatalf("дубль порта не склеен: %v", got)
+	}
+}
+
+// ---- F4 (волна D7): блочная форма dns-proxy (5.01.C) в purge-сканерах ----
+
+// fieldBlock51c — ВЕРБАТИМ-дубль daemon/dnshealth_ndm51c_test.go (полевая
+// фикстура KN-1810; spki — плейсхолдер). Тройка-близнец (канон «близнецы в
+// одном коммите», D7 F4): purge/dnsupstreams/dnshealth — фикстура обязана
+// держать форму рендера синхронно во всех троих.
+const fieldBlock51c = `service dns-proxy
+dns-proxy
+    rebind-protect auto
+    tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki <pin-b64>
+    tls upstream 8.8.8.8 853 sni dns.google spki <pin-b64>
+    https upstream https://dns.google/dns-query dnsm spki <pin-b64>
+    filter engine public
+!
+ip name-server 77.88.8.8`
+
+// Красный до фикса D7 F4: сканеры (ndmLeftoverCount / checkPurgeCleanliness /
+// attributeRemovedLines) матчали ТОЛЬКО плоский префикс `dns-proxy tls/https
+// upstream ` → блочные члены 5.01.C невидимы: ложный green чистоты при
+// оставшемся блоке, HasWork-шорткат пропускает работу, исчезнувшие
+// kgate-члены красятся «владельческое».
+func TestPurge_DnsProxyBlockFormScanners(t *testing.T) {
+	st := declState("203.0.113.77", nil, []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT},
+		{Server: "8.8.8.8", Proto: model.DNSProtoDOT},
+		{Server: "https://dns.google/dns-query", Proto: model.DNSProtoDOH},
+		{Server: "77.88.8.8", Proto: model.DNSProtoUDP},
+	})
+
+	// 1) шорткат HasWork: 3 блочных члена + 1 плоский udp = 4 остатка.
+	if n := ndmLeftoverCount(fieldBlock51c, st); n != 4 {
+		t.Fatalf("ndmLeftoverCount на блочной форме: n=%d, хочу 4 (3 tls/https-члена блока + udp) — сканер слеп к блоку", n)
+	}
+	var probe purgeProbe
+	probe.NdmLeft = ndmLeftoverCount(fieldBlock51c, st)
+	if !probe.HasWork() {
+		t.Fatal("блочный dns-proxy остаток не дал HasWork (ложный «уже чисто»)")
+	}
+
+	// 2) cleanliness: nsLeft обязан нести ВСЕ четыре декларации-записи.
+	c := checkPurgeCleanliness(fieldBlock51c, "", st)
+	if c.clean() {
+		t.Fatal("checkPurgeCleanliness посчитала сохранившийся блок чистым (ложный green)")
+	}
+	if len(c.nsLeft) != 4 {
+		t.Fatalf("checkPurgeCleanliness: nsLeft=%d, хочу 4: %v", len(c.nsLeft), c.nsLeft)
+	}
+
+	// 3) атрибуция: легитимный purge снял декларированные члены, секция с
+	// владельческим телом (rebind-protect/filter engine) осталась — bad пуст.
+	after := "service dns-proxy\n" +
+		"dns-proxy\n" +
+		"    rebind-protect auto\n" +
+		"    filter engine public\n" +
+		"!\n"
+	if bad := attributeRemovedLines(fieldBlock51c, after, st); len(bad) != 0 {
+		t.Fatalf("блочные kgate-члены окрашены владельческими (cry-wolf → skip-save): %v", bad)
+	}
+
+	// 4) коллапс секции целиком (kgate-блок не нес владельческого тела):
+	// заголовок + ! + члены ушли — атрибуция обязана остаться kgate-чистой.
+	rcPure := "dns-proxy\n" +
+		"    tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki <pin-b64>\n!\n" +
+		"ip name-server 198.51.100.1\n" // владелец-udp вне декларации — не считается
+	afterPure := "ip name-server 198.51.100.1\n"
+	if n := ndmLeftoverCount(rcPure, st); n != 1 {
+		t.Fatalf("solo-блок: leftoverCount=%d, хочу 1 (только декларированный член)", n)
+	}
+	if bad := attributeRemovedLines(rcPure, afterPure, st); len(bad) != 0 {
+		t.Fatalf("коллапс kgate-секции окрашен владельческим: %v", bad)
+	}
+}
+
+// Дисциплина секции сохраняется: bare-члены в ЧУЖИХ секциях и недекларированные
+// серверы не считаются и не атрибутуется (ложных остатков фикс не добавляет).
+func TestPurge_DnsProxyBlockFormForeignScoped(t *testing.T) {
+	st := declState("203.0.113.77", nil, []model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT},
+	})
+	rc := "interface eth3\n" +
+		"    tls upstream 1.1.1.1 853\n" + // чужая секция — не dns-proxy
+		"!\n" +
+		"dns-proxy\n" +
+		"    tls upstream 9.9.9.9 853\n" + // dns-proxy, но НЕ декларация
+		"!\n" +
+		"service dns-proxy\n"
+	if n := ndmLeftoverCount(rc, st); n != 0 {
+		t.Fatalf("чужие/недекларированные блочные строки посчитаны работой: %d", n)
+	}
+	c := checkPurgeCleanliness(rc, "", st)
+	if !c.clean() || len(c.nsLeft) != 0 {
+		t.Fatalf("чужие блочные строки покрасили остатки: %+v", c.nsLeft)
+	}
+	if bad := attributeRemovedLines(rc, "service dns-proxy\n", st); len(bad) == 0 {
+		t.Fatalf("удаление ЧУЖОЙ dns-proxy-секции (без kgate-членов) атрибутовано как kgate — do-not-touch ослеп: %v", bad)
 	}
 }
