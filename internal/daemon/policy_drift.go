@@ -20,7 +20,6 @@ package daemon
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"kgate/internal/bindings"
@@ -42,6 +41,10 @@ func (d *Daemon) policyDriftSnapshot() (map[string]any, error) {
 		"baseline_error": "",
 		"rejected":       bindings.Snapshot{},
 		"result_error":   "",
+		// нестандартный SourcePath: демону state виден в своём каталоге,
+		// деплой пишет константами — клиент/оператор обязан это видеть
+		// (аудит 1.19.6 D1-5: слепота drift/UB/K1 больше не молчаливая)
+		"state_dir_warn": d.stateDirDivergence(),
 	}
 	b, known, baseErrMsg, rejected, resultErrMsg := d.readBaselineAndResult()
 	out["baseline_known"] = known
@@ -79,10 +82,10 @@ func (d *Daemon) readBaselineAndResult() (b bindings.Baseline, known bool, baseE
 		}
 		b, known = pb, true
 	}
-	// deploy.result лежит рядом с baseline (та же дисциплина путей:
-	// каталог SourcePath на роутере = /opt/etc/kgate, совпадает с
-	// deploy-константами bindings.DeployResultPath).
-	resultRaw, resErr := os.ReadFile(filepath.Join(filepath.Dir(d.policyBaselineFilePath()), filepath.Base(bindings.DeployResultPath)))
+	// deploy.result лежит рядом с baseline (ЕДИНЫЙ источник путей state:
+	// policyDeployResultPath, аудит 1.19.6 D1-5 — инлайн-конкатенаций больше
+	// нет; расхождение каталога с деплой-константами кричит state_dir_warn).
+	resultRaw, resErr := os.ReadFile(d.policyDeployResultPath())
 	if resErr != nil {
 		return b, known, baseErrMsg, nil, ""
 	}
@@ -120,6 +123,9 @@ func (d *Daemon) bootPolicyDrift(logger func(string)) {
 		decl = bindings.DeclaredSnapshot(d.cfg.Policies)
 	}
 	b, known, baseErrMsg, rejected, _ := d.readBaselineAndResult()
+	if w := d.stateDirDivergence(); w != "" {
+		logger("boot-drift: " + w) // D1-5: нестандартный SourcePath — слепота к деплой-файлам кричит, не молчит
+	}
 	rows := bindings.Classify(bindings.Snapshots{
 		D:             decl,
 		B:             b.Snapshot(),

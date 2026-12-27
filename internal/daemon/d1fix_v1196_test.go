@@ -10,9 +10,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"kgate/internal/bindings"
 	"kgate/internal/ruexit"
 )
 
@@ -96,5 +98,67 @@ func TestRespondRUDevices_Err500(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), fakeURI) || strings.Contains(rec.Body.String(), "SEKRIT-PASS") {
 		t.Fatalf("тело 500 светит URI/креду учётки: %s", rec.Body.String())
+	}
+}
+
+// TestStatePaths_EqualityWithBindings — единый источник путей state-файлов
+// (аудит 1.19.6 D1-5): на роутерном раскладе (SourcePath = /opt/etc/kgate/
+// kgate.yaml или пуст) пути демона совпадают с deploy-константами БУКВАЛЬНО
+// (deploy пишет константами bindings.* — policies.go); при кастомном
+// SourcePath пути производны, а расхождение каталогов кричит
+// stateDirDivergence (слепота drift/UB/K1 больше не молчаливая).
+func TestStatePaths_EqualityWithBindings(t *testing.T) {
+	// роутерный расклад: буквальное равенство с константами deploy
+	d, _ := testDaemon(t, "203.0.113.10")
+	d.cfg.SourcePath = "/opt/etc/kgate/kgate.yaml"
+	if got := d.policyBaselineFilePath(); got != bindings.BaselinePath {
+		t.Fatalf("baseline путь = %q, deploy пишет %q — два разных множества state", got, bindings.BaselinePath)
+	}
+	if got := d.policyDeployResultPath(); got != bindings.DeployResultPath {
+		t.Fatalf("deploy.result путь = %q, deploy пишет %q", got, bindings.DeployResultPath)
+	}
+	if w := d.stateDirDivergence(); w != "" {
+		t.Fatalf("роутерный расклад не должен предупреждать о расхождении: %s", w)
+	}
+	// SourcePath пуст — прод-константы как дефолт
+	d2, _ := testDaemon(t, "203.0.113.10")
+	d2.cfg.SourcePath = ""
+	if d2.policyBaselineFilePath() != bindings.BaselinePath || d2.policyDeployResultPath() != bindings.DeployResultPath {
+		t.Fatalf("пустой SourcePath обязан давать прод-константы: %q / %q", d2.policyBaselineFilePath(), d2.policyDeployResultPath())
+	}
+	// кастомный SourcePath: производные пути + честный WARN
+	d3, _ := testDaemon(t, "203.0.113.10")
+	d3.cfg.SourcePath = filepath.Join(t.TempDir(), "kgate.yaml")
+	if got, want := d3.policyBaselineFilePath(), filepath.Join(filepath.Dir(d3.cfg.SourcePath), "policy-baseline.json"); got != want {
+		t.Fatalf("кастомный SourcePath: baseline = %q, want %q", got, want)
+	}
+	if got, want := d3.policyDeployResultPath(), filepath.Join(filepath.Dir(d3.cfg.SourcePath), "deploy.result"); got != want {
+		t.Fatalf("кастомный SourcePath: deploy.result = %q, want %q", got, want)
+	}
+	if w := d3.stateDirDivergence(); w == "" || !strings.Contains(w, "деплой пишет константами") {
+		t.Fatalf("кастомный SourcePath обязан кричать о расхождении каталогов, got: %q", w)
+	}
+}
+
+// TestPolicyDriftSnapshot_StateDirWarn — drift-снапшот несёт state_dir_warn:
+// кастомный SourcePath → непустой WARN в ответе (оператор видит слепоту K1);
+// роутерный расклад → пустой.
+func TestPolicyDriftSnapshot_StateDirWarn(t *testing.T) {
+	d, fake, _ := driftTestDaemon(t) // SourcePath = temp → расхождение
+	fake.responses = map[string]string{"show running-config": driftFixtureRunningConfig}
+	out, err := d.policyDriftSnapshot()
+	if err != nil {
+		t.Fatalf("policyDriftSnapshot: %v", err)
+	}
+	if w, _ := out["state_dir_warn"].(string); w == "" {
+		t.Fatalf("кастомный SourcePath: state_dir_warn пуст — слепота снова молчаливая")
+	}
+	d.cfg.SourcePath = "/opt/etc/kgate/kgate.yaml"
+	out2, err := d.policyDriftSnapshot()
+	if err != nil {
+		t.Fatalf("policyDriftSnapshot (роутерный): %v", err)
+	}
+	if w, _ := out2["state_dir_warn"].(string); w != "" {
+		t.Fatalf("роутерный расклад: лишний WARN: %s", w)
 	}
 }
