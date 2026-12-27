@@ -373,3 +373,75 @@ func TestOscMatrix_AxesNotExecuted_HonestWordingAndVote(t *testing.T) {
 		t.Fatalf("pre красный: голос отката сохранён (прежнее распределение rollback): regress=%v kept=%v", regressRed, keptRed)
 	}
 }
+
+// ---- F3 (QA): бэкофф-математика ступени 1 ----
+
+// Последовательность пауз ступени 1: старт = oscAxesBootPause (инжект 1ms —
+// прод-значение time.Second не пиннится напрямую, сеам тестовый), удвоение
+// 1,2,4,8,16…, кламп на gateBootPollCap достигается в окне (хвостовая пауза =
+// cap) — паттерн waitDaemonBoot.
+func TestWaitOscAxesAPI_BackoffSequence(t *testing.T) {
+	oldWait, oldPause, oldSleep := oscAxesBootWait, oscAxesBootPause, oscAxesBootSleep
+	oscAxesBootWait, oscAxesBootPause = 20*time.Millisecond, time.Millisecond
+	var pauses []time.Duration
+	oscAxesBootSleep = func(d time.Duration) { pauses = append(pauses, d) }
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
+	t.Cleanup(func() {
+		oscAxesBootWait, oscAxesBootPause, oscAxesBootSleep = oldWait, oldPause, oldSleep
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+	r := ndmTestRunner(t, &fakeTransport{})
+	if r.waitOscAxesAPI(func() bool { return false }) {
+		t.Fatal("мёртвый API обязан исчерпать окно ступени 1 (false)")
+	}
+	want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 8 * time.Millisecond, 16 * time.Millisecond}
+	if len(pauses) < len(want)+1 {
+		t.Fatalf("пауз %d, хочу > %d (окно 20ms при no-op сне накручивает удвоения до cap)", len(pauses), len(want))
+	}
+	for i, w := range want {
+		if pauses[i] != w {
+			t.Fatalf("пауза[%d]=%v, хочу %v (удвоение от стартовой)", i, pauses[i], w)
+		}
+	}
+	for _, p := range pauses {
+		if p > gateBootPollCap {
+			t.Fatalf("пауза %v превысила cap %v", p, gateBootPollCap)
+		}
+	}
+	if pauses[len(pauses)-1] != gateBootPollCap {
+		t.Fatalf("хвостовая пауза %v, хочу cap %v (кламп обязан достигаться в окне)", pauses[len(pauses)-1], gateBootPollCap)
+	}
+}
+
+// ---- F4 (QA): старый путь — osc.taken=true при НЕподанном сеаме осей ----
+
+// Прод main.go всегда подаёт SetOscAxesFn; ветка защитная, но обязана
+// остаться громкой и прежней по семантике: API-first ступени нет (daemonUp
+// ни разу не зван — короткое замыкание до пробы), oscGateAxes громко
+// пропускает оси, гейт решают proxy0+egress.
+func TestPostDeployGate_OscAxesNilSeam_OldPathLoud(t *testing.T) {
+	oscAPIFirstSeams(t)
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: up", "state: up")))
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	probes := 0
+	var err error
+	var out string
+	out = captureStdout(t, func() {
+		err = r.PostDeployGate(func() bool { probes++; return true }, seamUp, seamUp)
+	})
+	if err != nil {
+		t.Fatalf("nil-сеам осей обязан пройти прежним путём (proxy0+egress): %v", err)
+	}
+	if probes != 0 {
+		t.Fatalf("API-first проб %d, хочу 0 (защитная ветка замыкает до пробы)", probes)
+	}
+	if !strings.Contains(out, "сеам осей не подан") {
+		t.Fatalf("ветка обязана остаться громкой:\n%s", out)
+	}
+	if proxyCalls != 1 {
+		t.Fatalf("proxy0 пробован %d раз, хочу 1 (без toggle)", proxyCalls)
+	}
+}
