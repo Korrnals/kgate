@@ -8,6 +8,7 @@ package daemon
 // bootAutoupRetryPause; реальной сети, :1080 и sleep'ов нет.
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,10 @@ func autoupDaemon(t *testing.T, bootFlag *bool) (*Daemon, *fakeNDM, func()) {
 	t.Helper()
 	old := bootAutoupRetryPause
 	bootAutoupRetryPause = 0
+	// already-up egress-гейт (поле 27.12): окна пауз — сеамы (прод: пробы 5s,
+	// состояния Proxy0 5s/15s с шагом 1s); в тестах все паузы нулевые.
+	oldGate := gateSeams{bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause}
+	bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause = 0, 0, 0, 0
 	// П.6: лестница — сеам (прод-значения 1/2/5/10/20м). Реальных пауз в
 	// тестах нет; длина остаётся ровно 5 шагов (пин «ровно 5» в wedge-тесте).
 	oldLadder := autoupLadder
@@ -33,7 +38,11 @@ func autoupDaemon(t *testing.T, bootFlag *bool) (*Daemon, *fakeNDM, func()) {
 	fake := &fakeNDM{failOn: map[string]bool{}}
 	d.ndmcFn = fake.run
 	d.intentPath = filepath.Join(dir, "intent")
-	return d, fake, func() { bootAutoupRetryPause = old; autoupLadder = oldLadder }
+	return d, fake, func() {
+		bootAutoupRetryPause = old
+		autoupLadder = oldLadder
+		bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause = oldGate[0], oldGate[1], oldGate[2], oldGate[3]
+	}
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -330,5 +339,322 @@ func TestBootAutoup_IntentFlipDuringRetry_Aborts(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), "между попытками") {
 		t.Fatalf("лог обязан назвать причину прерывания (между попытками): %v", lines)
+	}
+}
+
+// ---- already-up egress-гейт (поле 27.12, KN-1810 mipsel, kgate 1.19.5) ----
+//
+// Полевой прецедент: ndm поднял Proxy0 при буте ДО готовности движка, autoup
+// увидел «state: up» и не сделал ничего — egress мёртв до ручного S99kgate
+// restart. Ветка обязана гейтиться РЕАЛЬНЫМ запросом через туннель, а не
+// operational-флагом ndm. Сеам egressProbeFn (nil = вердикта нет, ветка как
+// прежде — TestBootAutoup_AlreadyUp_NoVerb); ниже сеам подключён явно.
+
+// gateSeams — снимок пауз гейта для restore (autoupDaemon).
+type gateSeams [4]time.Duration
+
+// verbCount — сколько раз fake получил ровно этот верб.
+func verbCount(f *fakeNDM, cmd string) int {
+	n := 0
+	for _, c := range f.cmds {
+		if c == cmd {
+			n++
+		}
+	}
+	return n
+}
+
+// verbOrder — true, если first встречается в журнале fake РАНЬШЕ second.
+func verbOrder(f *fakeNDM, first, second string) bool {
+	for _, c := range f.cmds {
+		switch c {
+		case first:
+			return true
+		case second:
+			return false
+		}
+	}
+	return false
+}
+
+// wireEgress — подключить сеам egress-пробы (прод-подключение — New(): probe
+// через relay) и адрес релея, как после fillDefaults.
+func wireEgress(d *Daemon, probe func(addr string) error) {
+	d.cfg.Daemon.RelayListen = "127.0.0.1:1090"
+	d.egressProbeFn = probe
+}
+
+// proxy0Stateful — fakeNDM с живым state: принятый down-верб опускает Proxy0,
+// принятый up-верб поднимает; чтение возвращает текущее состояние (переподъём
+// тестируется как последовательность состояний: «state: down» после down-верба
+// обязаны увидеть и waitProxyState, и последующие чтения). Отклонённый верб
+// состояние не меняет.
+func proxy0Stateful(fake *fakeNDM, d *Daemon, state string) {
+	st := state
+	fake.responses = nil
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "interface Proxy0 down", "interface Proxy0 up":
+			out := fake.run(cmd)
+			if !ndmcFailed(out) {
+				st = strings.TrimPrefix(cmd, "interface Proxy0 ")
+			}
+			return out
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		}
+		return fake.run(cmd)
+	}
+}
+
+// reraiseTestDaemon — уже-up Proxy0 + мёртвая egress-проба, которая зеленеет
+// после ПРИНЯТОГО up-верба (туннель живёт, только когда Proxy0 поднят после
+// готовности движка — полевой эталон ручного restart).
+func reraiseTestDaemon(t *testing.T, redAlways bool) (*Daemon, *fakeNDM, func(), *[]string) {
+	t.Helper()
+	d, fake, done := autoupDaemon(t, nil)
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	raised := false
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		out := inner(cmd)
+		if cmd == "interface Proxy0 up" && !ndmcFailed(out) {
+			raised = true
+		}
+		return out
+	}
+	wireEgress(d, func(string) error {
+		if redAlways || !raised {
+			return errors.New("EOF") // релей/движок отвечают отказом: туннель не проносит
+		}
+		return nil
+	})
+	var lines []string
+	return d, fake, done, &lines
+}
+
+func runAutoup(d *Daemon, lines *[]string) {
+	d.bootAutoup(func(s string) { *lines = append(*lines, s) })
+}
+
+// already-up + egress жив → ноль вербов (прежнее поведение), результат пробы
+// в логе; проба идёт через relay — socks5-upstream Proxy0 в ndm.
+func TestBootAutoup_AlreadyUp_EgressOK_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	wireEgress(d, func(addr string) error {
+		if addr != "127.0.0.1:1090" {
+			t.Errorf("проба обязана идти через relay (socks5-upstream Proxy0), получила %q", addr)
+		}
+		return nil
+	})
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: egress жив — переподъём недопустим", got)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"уже up — стартовый верб не нужен", "зелёная"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
+
+// already-up + egress мёртв → ровно один down, затем ровно один up (штатной
+// дисциплиной: intent=up ДО верба, markSelfToggle), повторная проба зелёная,
+// результат в логе, статус ok.
+func TestBootAutoup_AlreadyUp_EgressDead_ReraiseOnce(t *testing.T) {
+	d, fake, done, lines := reraiseTestDaemon(t, false)
+	defer done()
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("переподъём: down=%d up=%d, хочу ровно 1/1 (один переподъём на вызов, без цикла)", dn, up)
+	}
+	if !verbOrder(fake, "interface Proxy0 down", "interface Proxy0 up") {
+		t.Fatalf("порядок вербов нарушен (down обязан идти раньше up): %v", fake.cmds)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "up" {
+		t.Fatalf("intent=up обязан быть записан ДО up-верба: %q (%v)", b, err)
+	}
+	if st := d.autoupStatusField(); !strings.Contains(st, "ok") {
+		t.Fatalf("переподъём с живым egress обязан дать статус ok: %q", st)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"переподнимаю", "egress подтверждён"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+	if strings.Contains(joined, "ГРОМКО") {
+		t.Fatalf("успешный переподъём не обязан шуметь FAIL-строками: %v", *lines)
+	}
+}
+
+// already-up + egress мёртв + off-клик владельца В ОКНЕ ПРОБ → ноль вербов:
+// intent=down уважается до down-верба (паттерн 42f51a52 — окно проб это тоже
+// окно ожидания).
+func TestBootAutoup_AlreadyUp_EgressDead_IntentDown_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	wireEgress(d, func(string) error {
+		// off-клик владельца пришёл, пока гейт собирал красные пробы
+		if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("EOF")
+	})
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: intent=down в окне проб — Proxy0 не трогаем", got)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("intent=down владельца затёрт: %q (%v)", b, err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "intent=down") {
+		t.Fatalf("лог обязан назвать причину отмены (intent=down): %v", lines)
+	}
+}
+
+// already-up + egress мёртв + off-клик МЕЖДУ down и up → up-верба нет (intent
+// владельца не затирается), Proxy0 честно остаётся внизу, down ровно один.
+func TestBootAutoup_AlreadyUp_EgressDead_IntentFlipDuringReraise_NoUp(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		out := inner(cmd)
+		if cmd == "interface Proxy0 down" {
+			// владелец щёлкнул off сразу после нашего down
+			if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 0 {
+		t.Fatalf("вербы down=%d up=%d, хочу 1/0: off-клик после down обязан прервать подъём", dn, up)
+	}
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("intent=down владельца затёрт up-вербом: %q (%v)", b, err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "после down") {
+		t.Fatalf("лог обязан назвать место прерывания (после down): %v", lines)
+	}
+}
+
+// egress-проба не вызывается, пока движок не готов: мёртвый движок — ноль проб
+// за весь путь (окно бута + лестница дожитания), ноль вербов.
+func TestBootAutoup_EngineDead_NoEgressProbe(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return false }
+	fake.responses = map[string]string{"show interface Proxy0": "        state: up"}
+	probes := 0
+	wireEgress(d, func(string) error { probes++; return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if probes != 0 {
+		t.Fatalf("egress-проб %d, хочу 0: движок не готов — пробовать нечего", probes)
+	}
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, хочу 0 при мёртвом движке", got)
+	}
+}
+
+// Живой движок: каждая egress-проба строго ПОСЛЕ waitPort (уже-up ветка
+// выполняется только за готовым движком — верб переподъёма уходит не раньше).
+func TestBootAutoup_EgressProbe_AfterWaitPort(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	ready := false
+	d.waitPortFn = func(string, time.Duration) bool { ready = true; return true }
+	proxy0Stateful(fake, d, "up")
+	probes := 0
+	wireEgress(d, func(string) error {
+		probes++
+		if !ready {
+			t.Error("egress-проба вызвана ДО готовности движка")
+		}
+		return errors.New("EOF")
+	})
+	var lines []string
+	runAutoup(d, &lines)
+	if probes == 0 {
+		t.Fatal("egress-проб не вызвана ни разу за уже-up веткой")
+	}
+}
+
+// already-up + egress мёртв и ПОСЛЕ переподъёма → громкая строка с remedy,
+// ровно один down+up на вызов (второго переподъёма и цикла нет).
+func TestBootAutoup_AlreadyUp_EgressDead_StillDead_LoudNoLoop(t *testing.T) {
+	d, fake, done, lines := reraiseTestDaemon(t, true)
+	defer done()
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, хочу ровно 1/1: второй переподъём недопустим", dn, up)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"ГРОМКО", "второй переподъём не делаю", "S99kgate restart"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+}
+
+// already-up + egress мёртв + ndmc отклонил down → переподъём не начат:
+// up-верба нет (поднимать нечего — интерфейс как был up), строка с remedy.
+func TestBootAutoup_AlreadyUp_EgressDead_NdmRejectsDown_NoUp(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	fake.failOn["interface Proxy0 down"] = true
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 0 {
+		t.Fatalf("вербы down=%d up=%d, хочу 1/0: отклонённый down не должен переходить в up", dn, up)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "ndmc отклонил down") {
+		t.Fatalf("лог обязан назвать отказ (ndmc отклонил down): %v", lines)
+	}
+}
+
+// Лестница дожитания: движок ожил ПОЗЖЕ окна бута, Proxy0 всё это время был
+// up (поднят ndm при буте) — тот же класс «раннего up»: egress мёртв → ровно
+// один переподъём внутри шага лестницы, повторная проба зелёная, маркер снят.
+func TestBootAutoup_EngineDown_LadderAlreadyUp_EgressDead_Reraise(t *testing.T) {
+	d, fake, done, lines := reraiseTestDaemon(t, false)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool { calls++; return calls > 1 } // окно бута мёртв, шаг 1 лестницы — ожил
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("переподъём в окне дожития: down=%d up=%d, хочу ровно 1/1", dn, up)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"переподнимаю", "окно дожитания", "egress подтверждён"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+	if _, err := os.Stat(d.autoupMarkerFile()); !os.IsNotExist(err) {
+		t.Fatalf("маркер autoup-failed обязан быть снят после переподъёма: %v", err)
+	}
+	if st := d.autoupStatusField(); !strings.Contains(st, "ok") {
+		t.Fatalf("статус autoup после переподъёма в окне дожитания обязан быть ok: %q", st)
 	}
 }
