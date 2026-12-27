@@ -900,6 +900,38 @@ done
 // роутер/снятый TTL — не ошибка.
 const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 
+// deployEpochStampScript — взвод штампа деплоя (фикс-волна 5C design P2-1):
+// honest-форма, как arm-скрипт окна reinstall (5A design F1 / 5C security
+// P2): провал записи/подтверждения — rm + FAILED + rc=1, «успех» печатается
+// только после видимого числа в файле. Прежний вход деплоя штампа НЕ имел
+// (строка `date +%s > …` жила только в Services) — стадии files/config/ndm
+// шли минуты с пустым g1/g2, и reinstall входил параллельно.
+const deployEpochStampScript = `date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+
+// StampDeployEpoch — взвод deploy.epoch на ВХОДЕ деплоя, сразу за
+// window/lease choke'ом и до первой мутации (фикс-волна 5C design P2-1;
+// инвариант ADR-0005 §3 класса «взвод до мутации»): живой штамп отказывает
+// reinstall (g1/g2, DeployEpochRefusal) на всём протяжении стадий, а не
+// только с момента Services. Провал взвода = деплой ОТКАЗАН до первой
+// мутации (незаложированный вход без координации опаснее отказа).
+// Снятие — без изменений: clear-on-done (ClearDeployEpoch по любому
+// вердикту, main.go) + TTL-зеркало демона как crash-fallback. Services
+// перезабивает штамп перед рестартом движка (TTL-refresh: долгий деплой
+// не «протухает» в момент остановки стека).
+func (r *Runner) StampDeployEpoch() error {
+	if r.dry {
+		return nil
+	}
+	if err := r.stepErr("deploy.epoch: взвод окна деплоя (до первой мутации, 5C design P2-1)", deployEpochStampScript); err != nil {
+		return err
+	}
+	// FINALLY-снятие (ClearDeployEpoch) привязано к факту записи, а не к
+	// достижению Services: отказ/крах наfiles-стадии не оставляет висеть
+	// живого штампа без владельца.
+	r.deployEpochStamped = true
+	return nil
+}
+
 // ClearDeployEpoch — FINALLY-снятие deploy-маркера по любому вердикту CLI
 // (v1.19.0 leg-1, архком 23.12 п.3b): «деплой кончился = тик свободен».
 // Вызывается после пост-своп/автогейт-вердикта; внутренняя точка — defer в

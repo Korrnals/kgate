@@ -728,6 +728,14 @@ var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() 
 // детерминированным ответом и доказывает порядок «lease → окно → стадии».
 var deployWindowRefusalFn = func(r *deploy.Runner) error { return r.DeployWindowRefusal() }
 
+// deployEpochStampFn — сеам взвода deploy.epoch на входе деплоя
+// (фикс-волна 5C design P2-1): штамп ставится СРАЗУ за window/lease
+// choke'ом, до OscPreSnapshot и первой мутации — стадии files/config/ndm
+// идут минуты, и с пустым штампом reinstall входил параллельно
+// («две пары рук на ndm»). Wiring-тест пиняет порядок
+// lease → window → epoch → стадии; прод — Runner.StampDeployEpoch.
+var deployEpochStampFn = func(r *deploy.Runner) error { return r.StampDeployEpoch() }
+
 // runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
 // (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
 // тот же OSC-снапшот и автогейт; вторая копия оркестрации не пишется).
@@ -768,6 +776,11 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// lease-гейта, до OscPreSnapshot и первой мутации; setup делегирует
 	// deploy (DeployFn) и накрывается этим же choke'ом.
 	if err := deployWindowRefusalFn(r); err != nil {
+		return err
+	}
+	// фикс-волна 5C design P2-1: взвод deploy.epoch до первой мутации
+	// (см. сеам выше; провал = отказ деплоя, окно деплоя не заявлено).
+	if err := deployEpochStampFn(r); err != nil {
 		return err
 	}
 	// сеам осей финального PV: health-snapshot демона (HealthSnapshot

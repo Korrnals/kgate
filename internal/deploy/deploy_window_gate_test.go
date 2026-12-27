@@ -333,3 +333,84 @@ func TestReinstallWindowGate_StaleBlue_ExplicitAbsent_StillPasses(t *testing.T) 
 		t.Fatalf("явный ABSENT обязан проходить (WARN-pass 5A F2): %v", err)
 	}
 }
+
+// ---- фикс-волна 5C design P2-1: deploy.epoch на входе, до первой мутации ----
+
+// TestDeployEpoch_StampedAtEntry_RefusesReinstallBeforeMutations — взвод
+// штампа на входе: (а) скрипт-форма honest (rc/read-back, как 5C security
+// P2); (б) reinstall на том же роутере отказывает по ЖИВОМУ deploy.epoch
+// уже на этом моменте — не с Services, как раньше (файлы/конфиг/ndm шли
+// минуты с пустым g1/g2 → «две пары рук на ndm»); (в) мутаций у взвода
+// ноль; (г) FINALLY-снятие привязано к факту записи.
+func TestDeployEpoch_StampedAtEntry_RefusesReinstallBeforeMutations(t *testing.T) {
+	rr := newReinstallRouter(t)
+	r := &Runner{color: false, ssh: rr}
+	if err := r.StampDeployEpoch(); err != nil {
+		t.Fatalf("взвод epoch на входе: %v", err)
+	}
+	if !r.deployEpochStamped {
+		t.Fatal("штамп записан, но флаг снятия не выставлен — ClearDeployEpoch пропустит rm, reinstall останется кирпичом до TTL")
+	}
+	// порядок/состав событий: только координационная запись, ни одной мутации
+	for _, e := range rr.events {
+		switch e {
+		case "epoch-stamp":
+		default:
+			t.Errorf("взвод epoch не обязан трогать %q (только запись штампа): %v", e, rr.events)
+		}
+	}
+	// симметричный гейт reinstall (g1/g2): живой штамп виден пробе → отказ
+	if err := r.DeployEpochRefusal(); err == nil || !strings.Contains(err.Error(), "ЖИВОЙ штамп deploy.epoch") {
+		t.Fatalf("reinstall под ранним деплоем обязан отказывать по живому epoch: %v", err)
+	}
+	if !rr.saw("epoch-probe") {
+		t.Errorf("проба epoch не выполнена: %v", rr.events)
+	}
+	// clear-on-done по факту записи: снятие + флаг сброшен
+	r.ClearDeployEpoch()
+	if !rr.saw("epoch-clear") {
+		t.Errorf("FINALLY-снятие не выполнено: %v", rr.events)
+	}
+	if r.deployEpochStamped {
+		t.Error("после ClearDeployEpoch флаг обязан быть сброшен (идемпотентность повторного вызова)")
+	}
+	if err := r.DeployEpochRefusal(); err != nil {
+		t.Errorf("после снятия reinstall не должен отказывать: %v", err)
+	}
+}
+
+// Форма скрипта — честный rc/печать (5A F1 / 5C P2 дисциплина) и
+// зеркалируемый путь; dry не контактирует; провал не выставляет флаг.
+func TestDeployEpoch_StampScriptFormAndDryAndFail(t *testing.T) {
+	for _, want := range []string{
+		"date +%s > /opt/etc/kgate/deploy.epoch",
+		`grep -q '[0-9]' /opt/etc/kgate/deploy.epoch`,
+		`echo "deploy epoch stamped"`,
+		`rm -f /opt/etc/kgate/deploy.epoch`,
+		`echo "deploy epoch stamp FAILED"`,
+		`exit 1`,
+	} {
+		if !strings.Contains(deployEpochStampScript, want) {
+			t.Errorf("в скрипте взвода epoch нет %q:\n%s", want, deployEpochStampScript)
+		}
+	}
+	// dry — ноль обращений
+	rr := newReinstallRouter(t)
+	dry := &Runner{color: false, ssh: rr, dry: true}
+	if err := dry.StampDeployEpoch(); err != nil {
+		t.Fatalf("dry не контактирует: %v", err)
+	}
+	if len(rr.events) != 0 {
+		t.Errorf("dry произвёл события: %v", rr.events)
+	}
+	// провал транспорта пробы взвода — отказ, флаг НЕ выставлен
+	rr2 := newReinstallRouter(t)
+	rr2.failEpochstamp = true
+	r2 := &Runner{color: false, ssh: rr2}
+	if err := r2.StampDeployEpoch(); err == nil {
+		t.Fatal("провал записи штампа обязан отказывать вход (незаложированный вход без координации опаснее отказа)")
+	}
+	if r2.deployEpochStamped {
+		t.Error("при провале взвода флаг снятия выставлен быть не может")
+	}
+}

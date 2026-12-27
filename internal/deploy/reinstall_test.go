@@ -96,6 +96,7 @@ type reinstallRouter struct {
 	// --- фикс-волна 4A design P2-1: симметричный гейт deploy.epoch ---
 	deployEpochBody string // тело штампа deploy.epoch, видимое пробе ("" = нет)
 	failEpochprobe  bool   // ошибка транспорта пробы deploy.epoch (fail-open пин)
+	failEpochstamp  bool   // ошибка транспорта взвода epoch (5C design P2-1: провал = отказ входа)
 }
 
 func newReinstallRouter(t *testing.T) *reinstallRouter {
@@ -346,7 +347,10 @@ var reinstallWindowOpenedRe = regexp.MustCompile(`(?m)^opened=(\d+)$`)
 // reinstallArmHeredocRe — тело штампа из heredoc скрипта арма (Go-зеркало
 // эффекта `cat > "$T" <<'KGREWEOF' … KGREWEOF` для эмулятора; фикс-волна 5A
 // design F1 — read-back проба после взвода видит ровно это тело).
-var reinstallArmHeredocRe = regexp.MustCompile(`(?s)<<'KGREWEOF'\n(.*)\nKGREWEOF`)
+// 5C security P2: после маркера может идти хвост `|| { rm …; exit 1; }`
+// (heredoc читается до строки-терминатора независимо от хвоста) — `[^\n]*`
+// в начале строки-терминатора.
+var reinstallArmHeredocRe = regexp.MustCompile(`(?s)<<'KGREWEOF'[^\n]*\n(.*)\nKGREWEOF`)
 
 func reinstallArmScriptBody(script string) string {
 	if m := reinstallArmHeredocRe.FindStringSubmatch(script); m != nil {
@@ -585,10 +589,24 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "date +%s > /opt/etc/kgate/deploy.epoch"):
 		rr.event("epoch-stamp")
+		// фикс-волна 5C design P2-1: взвод на входе деплоя обязан уметь
+		// падать честно (провал = отказ входа ДО мутаций).
+		if rr.failEpochstamp && strings.Contains(script, "deploy epoch stamped") {
+			return "deploy epoch stamp FAILED", fmt.Errorf("transport: no space left on device")
+		}
+		// фикс-волна 5C design P2-1: запись честна — штамп виден следующей
+		// пробе (реальная ФС; прежде write-case публиковал только событие,
+		// и пин «reinstall под ранним деплоем» был бы самообманом).
+		if strings.Contains(script, "deploy epoch stamped") {
+			rr.deployEpochBody = fmt.Sprintf("%d", time.Now().Unix())
+		}
 		return "", nil
 
 	case strings.Contains(script, "rm -f /opt/etc/kgate/deploy.epoch"):
 		rr.event("epoch-clear")
+		// реальная ФС: снятие убирает штамп — следующий probe видит ABSENT
+		// (фикс-волна 5C design P2-1: пин «reinstall прошёл после снятия»).
+		rr.deployEpochBody = ""
 		return "", nil
 
 	case strings.Contains(script, "gate-toggle-ok"):

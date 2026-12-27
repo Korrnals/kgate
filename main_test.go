@@ -527,9 +527,9 @@ func TestDeployLeaseRejectBeforeStages(t *testing.T) {
 // Порядок диспатча пинится детерминированно: lease-проба идёт раньше
 // window-гейта, window-гейт — раньше первой мутации; при отказе стадий ноль.
 func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
-	savedBusy, savedWin, savedDry, savedOnly := deployLeaseBusyFn, deployWindowRefusalFn, dryRun, onlyStage
+	savedBusy, savedWin, savedEpoch, savedDry, savedOnly := deployLeaseBusyFn, deployWindowRefusalFn, deployEpochStampFn, dryRun, onlyStage
 	defer func() {
-		deployLeaseBusyFn, deployWindowRefusalFn, dryRun, onlyStage = savedBusy, savedWin, savedDry, savedOnly
+		deployLeaseBusyFn, deployWindowRefusalFn, deployEpochStampFn, dryRun, onlyStage = savedBusy, savedWin, savedEpoch, savedDry, savedOnly
 	}()
 
 	c := &model.Config{}
@@ -552,6 +552,10 @@ func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
 		calls = append(calls, "window")
 		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall — деплой отказан ДО первой мутации (фикс-волна 4A design P2-1)")
 	}
+	deployEpochStampFn = func(*deploy.Runner) error {
+		calls = append(calls, "epoch")
+		return nil
+	}
 	err := runDeployStages(c, rec)
 	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
 		t.Fatalf("деплой при живом окне обязан быть отклонён до стадий: err=%v stages=%v", err, stages)
@@ -560,16 +564,40 @@ func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
 		t.Fatalf("стадии начались под живым окном reinstall: %v", stages)
 	}
 	if len(calls) != 2 || calls[0] != "lease" || calls[1] != "window" {
-		t.Fatalf("порядок гейтов сломан (lease → window → стадии): %v", calls)
+		t.Fatalf("порядок гейтов сломан (lease → window → стадии; epoch при отказе окна не взводится): %v", calls)
 	}
 
-	// свободное окно: гейт не мешает диспатчу всех стадий
+	// свободное окно: гейт не мешает диспатчу всех стадий; взвод epoch идёт
+	// ПОСЛЕ window-гейта и ДО первой стадии (фикс-волна 5C design P2-1:
+	// прежде штамп ставился только в Services, и минуты файлов/конфига/ndm
+	// шли с пустым g1/g2 → reinstall входил параллельно).
 	deployWindowRefusalFn = func(*deploy.Runner) error { return nil }
 	stages = nil
+	calls = nil
+	deployEpochStampFn = func(*deploy.Runner) error {
+		calls = append(calls, fmt.Sprintf("epoch@stages=%d", len(stages)))
+		return nil
+	}
 	if err := runDeployStages(c, rec); err != nil {
 		t.Fatalf("dry-деплой при свободном окне не должен падать: %v", err)
 	}
 	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
 		t.Fatalf("стадии после чистого window-гейта: got %v want %v", got, want)
+	}
+	if len(calls) != 2 || calls[0] != "lease" || calls[1] != "epoch@stages=0" {
+		t.Fatalf("взвод epoch обязан идти сразу за choke'ом и до первой стадии: %v", calls)
+	}
+
+	// провал взвода epoch = отказ ДО стадий (инвариант «взвод до мутации»):
+	// незаложированный вход без координации опаснее отказа.
+	deployEpochStampFn = func(*deploy.Runner) error {
+		return fmt.Errorf("deploy epoch stamp FAILED")
+	}
+	stages = nil
+	if err := runDeployStages(c, rec); err == nil || !strings.Contains(err.Error(), "deploy epoch stamp FAILED") {
+		t.Fatalf("провал взвода epoch обязан отклонять деплой: %v", err)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("стадии начались при непринятом штампе epoch: %v", stages)
 	}
 }
