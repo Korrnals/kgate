@@ -64,6 +64,21 @@ type Daemon struct {
 	// оператору, intent переписывался в down — туннель висел вниз до
 	// ручного toggle).
 	proxyUpSeen atomic.Bool
+	// daemonStartedAt — момент запуска ЭТОГО процесса демона (New). Читатель —
+	// early-up детекция already-up гейта (каскад 1.19.6 P1-2): Proxy0 поднят
+	// ПОЗЖЕ этого момента ⇒ подъём принадлежит текущему буту (не ride-through
+	// предыдущего раннера). Нулевое значение (прямые сборки в тестах) =
+	// детекция выключена, поведение как прежде.
+	daemonStartedAt time.Time
+	// autoupReraiseActive — переподъём раннего up В ПОЛЁТЕ: наш down-верб уже
+	// мог уйти, штатный подъём ещё не подтверждён (каскад 1.19.6 P1-1).
+	// flapSelfHeal обязан ранне-return'ить, как на deployInFlight: без флага
+	// пауза лестницы (1м+) переживает grace selfToggleFresh (30с), а
+	// already-up ветка вооружает proxyUpSeen ещё ДО down — супервизор читает
+	// НАШ down как «веб-тумблер» и угоняет intent=down при статусе ok
+	// (field 27.12 KN-1810 репро-разбор). Сброс — при выходе из функции,
+	// ведущей переподъём (принятый up / все терминалы ветки).
+	autoupReraiseActive atomic.Bool
 	// autoup-машинка статуса (п.6-г): "" (не запускался/пропущен) → pending →
 	// ok | failed(reason, ts). Поле отдаётся в Status.Aditive: клиенты
 	// ≤1.18.11 новый ключ игнорируют. neverUpWarned — log-once adoption-
@@ -418,11 +433,12 @@ func New(cfg *model.Config) *Daemon {
 	daemonTZ = cfg.Daemon.LogTZ
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}}
 	d.ndmBr = ndmBreaker{armed: true, left: ndmBudgetPerTick, nowFn: time.Now}
-	d.ndmcFn = d.ndmc                  // тесты подменяют ndmcFn/resolveFn фейками
-	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
-	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
-	d.egressProbeFn = d.egressProbe    // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
-	d.singboxStartedAt = time.Now()    // движок стартует вместе с демоном
+	d.ndmcFn = d.ndmc                      // тесты подменяют ndmcFn/resolveFn фейками
+	d.resolveFn = tcpLookupIP              // endpoint-пины: DNS-over-TCP (анти- poisoning)
+	d.singboxAliveFn = procScanSingbox     // web-switch adoption: жив ли движок (тесты подменяют)
+	d.egressProbeFn = d.egressProbe        // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
+	d.singboxStartedAt = time.Now()        // движок стартует вместе с демоном
+	d.daemonStartedAt = d.singboxStartedAt // граница «подъём этого бута» для early-up детекции (P1-2)
 	d.shFn = sh
 	d.clashModeFn = d.clashMode
 	d.ifaceFn = interfaceState
@@ -1524,6 +1540,16 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 	if d.deployInFlight() {
 		return // deploy-окно (рестарт движка): adoption/heal молчат — autoup рулит
 	}
+	if d.autoupReraiseActive.Load() {
+		// Переподъём раннего up в полёте (P1-1): уже-up ветка вооружила
+		// proxyUpSeen ДО своего down-верба; штатный подъём ещё не подтверждён,
+		// а пауза лестницы (1м) переживает grace selfToggleFresh (30с) при
+		// возрасте демона >90с. Без этого return НАШ down читался бы как
+		// «веб-тумблер» → writeIntent(down) при статусе ok — угон intent
+		// собственного переподъёма. Внешний down после выхода из ветки
+		// (флаг снят) принимается как прежде — флаг окно держит, не тумблер.
+		return
+	}
 	state := d.proxyState()
 	if strings.Contains(state, "state: down") {
 		if d.intentDown() {
@@ -1638,6 +1664,19 @@ func (d *Daemon) clearAutoupMarker(logger func(string)) {
 // различим как операторский (adoption включается), маркер autoup-failed
 // снят («успешный up любым путём»), статус ok. На горячих тиках (уже
 // видели, уже ok) — без fs-сисколлов.
+//
+// P3-4 (каскад-ревью 1.19.6), ОСОЗНАННАЯ семантика — выбран вариант
+// «комментируем», не «переносим после подтверждения»: сигнал здесь — ФАКТ
+// наблюдения «state: up» (строгий рендер ndm), а не вердикт egress.
+// Поэтому already-up ветка гейта вооружает adoption ДО своего down-верба:
+// up когда-либо наблюдался — значит переход up→down различим, и never-up
+// ветка не должна маскировать реальный веб-down владельца. Риск угона intent
+// собственным down, который из раннего вооружения растёт, глушится флагом
+// autoupReraiseActive (P1-1), а НЕ откладыванием вооружения: отложенное
+// вооружение потеряло бы настоящий операторский off-click в окне переподъёма
+// (adoption не принял бы внешний down до подтверждения нашего переподъёма).
+// Тесты-синхронизаторы семантики: TestBootAutoup_ReraiseInFlight_FlapSelfHealSkips,
+// TestBootAutoup_ReraiseDone_ExternalDownStillAdopted.
 func (d *Daemon) markProxyUp(logger func(string)) {
 	first := !d.proxyUpSeen.Swap(true)
 	d.autoupMu.Lock()
@@ -1794,6 +1833,54 @@ func (d *Daemon) deployInFlight() bool {
 // файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
 func (d *Daemon) deployEpochPath() string {
 	return filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
+}
+
+// operationWindowOwns — живой операционный окно-владелец машины (P2-2,
+// каскад-ревью 1.19.6): штамп deploy.epoch в TTL (деплой/круг мутации) или
+// окно reinstall.window. already-up гейт обязан пропустить свой down-верб,
+// пока чужое окно открыто: оно само сносит/поднимает стек в правильном
+// порядке (движок раньше подъёма).
+func (d *Daemon) operationWindowOwns() (who string, owns bool) {
+	if d.deployInFlight() {
+		return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
+	}
+	return d.reinstallWindowLive()
+}
+
+// reinstallWindowLive — живое окно reinstall по штампу reinstall.window
+// (тот же файл/парсер, что у survivor-гарда; TTL — константа гарда).
+// FAIL-CLOSED для мутационного пути: нечитаемый (не-ENOENT), чужой/битой
+// формы или свежий штамп = окно считается живым — down не шлю (цена лишнего
+// пропуска переподъёма на следующем тике/буте ниже цены сноса Proxy0 внутри
+// чужой операции). Отрицательный возраст (часы писателя впереди) — тоже
+// живое. Протухший (≥TTL) = закрытое: survivor выстрелил/окно потеряно,
+// машина свободна, переподъём легитимен.
+func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
+	raw, err := os.ReadFile(d.reinstallWindowStampPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		return "штамп reinstall.window не читается (" + err.Error() + ")", true
+	}
+	st, perr := parseReinstallWindowStamp(raw)
+	if perr != nil {
+		// Не strict-форма: survivor-семья различает legacy (свой промежуточный
+		// формат) и «чужая/битая» — обе живые формы глушат наш down; протухший
+		// legacy закрыт.
+		opened, legacy := legacyReinstallWindowStampBody(raw)
+		if !legacy {
+			return "штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()), true
+		}
+		if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
+			return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
+		}
+		return "", false
+	}
+	if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
+		return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
+	}
+	return "", false
 }
 
 // beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
@@ -2038,12 +2125,18 @@ func (d *Daemon) waitPort(addr string, timeout time.Duration) bool {
 // переживает мёртвый аплинк socks5-клиента интерфейса; проверять можно только
 // реальным запросом через туннель.
 
-// bootEgressProbeAttempts — окно egress-проб гейта: «мёртв» = ВСЕ пробы окна
-// красные; первая зелёная закрывает гейт без пауз (зелёный путь = один
-// запрос). Буфер от прогрева data-plane движка после открытия порта —
-// одиночная красная вердиктом не является (зеркало окон healthgate/автогейта
-// деплоя: стрик, не одна проба). Потолок красного пути ≈ attempts×5s (таймаут
-// пробника) + (attempts-1)×pause ≈ 25s.
+// bootEgressProbeAttempts — окно egress-проб гейта (P3-2, каскад-ревью
+// 1.19.6: формулировка приведена в соответствие с реализацией; выбран честный
+// комментарий, не 2-зелёный стрик — меньший риск для бута). КРАСНАЯ сторона —
+// окно (стрик, не одна проба): одиночная красная сразу после открытия порта —
+// штатный прогрев data-plane движка, а не вердикт; это и есть зеркало
+// стрик-логики healthgate/автогейта деплоя. ЗЕЛЁНАЯ сторона — ОДИН запрос по
+// дизайну: первая зелёная доказывает пронос туннеля НА СЕЙЧАС (proof-of-
+// transit: стрик к доказанному ничего не добавляет) и держит бут-экономику —
+// ride-through стоит гейту ровно один пробник без пауз, лишний зелёный стрик
+// платил бы 5s таймаутом на каждом рестарте демона при живом туннеле (частый
+// путь). «мёртв» = ВСЕ пробы окна красные. Потолок красного пути ≈ attempts×5s
+// (таймаут пробника) + (attempts-1)×pause ≈ 25s; зелёного — одна проба ≤5s.
 const bootEgressProbeAttempts = 3
 
 // bootEgressProbePause — пауза между красными пробами; var — сеам тестов.
@@ -2053,11 +2146,16 @@ var bootEgressProbePause = 5 * time.Second
 // потолок = громкая строка, не цикл). bootProxySettleWait — down после
 // down-верба (ndm должен успеть свернуть socks5-клиента интерфейса),
 // bootProxyRaiseWait — up после up-верба; bootProxyStatePause — шаг опроса.
-// var — сеамы тестов.
+// var — сеамы тестов. Шаг 2с (P3-3, каскад-ревью 1.19.6), не 1с: каждый тик
+// опроса — строгое чтение ndm (до 3 PTY-сессий на garbage/empty), а весь
+// переподъём живёт внутри окна тика с бюджетом ndmBudgetPerTick=32 — при
+// шаге 1с только ожидание up съедало бы до половины бюджета и толкало
+// соседние пути (status/route-pin) к budget-sentinel. 2с даёт ≤8 чтений на
+// 15-секундный потолок при той же разрешающей способности вердиктов.
 var (
 	bootProxySettleWait = 5 * time.Second
 	bootProxyRaiseWait  = 15 * time.Second
-	bootProxyStatePause = time.Second
+	bootProxyStatePause = 2 * time.Second
 )
 
 // autoupStaleUpMsg — громкая строка уже-up ветки при мёртвом egress (полевая
@@ -2119,6 +2217,108 @@ func (d *Daemon) alreadyUpEgressDead(logger func(string)) bool {
 	return true
 }
 
+// ---- P1-2 (каскад-ревью 1.19.6): доказанный ранний up по данным ndm ----
+//
+// Ограничение egress-пробы: цепочка пробы relay(:1090) → движок → туннель
+// проверяет ПУТЬ ВЫХОДА, но НЕ состояние socks5-клиента интерфейса Proxy0 —
+// а root-cause KN-1810 именно он («мёртвый аплинк клиента интерфейса»).
+// Полевой таймлайн (relay зелёный 17:00:05, вердикт already-up 17:00:32,
+// device-egress мёртв до ручного restart) допускает ЗЕЛЁНУЮ пробу при
+// мёртвом туннеле устройств — тогда одна только проба фикс не совершила бы.
+// Наблюдаемо в том же рендере «show interface Proxy0» (поле test2/3/4
+// v1.19.5): uptime: N (секунд с подъёма интерфейса), link: up|down,
+// connected: yes|no, summary.layer (conf/link/ipv4/ctrl) — в proxyState()
+// исторически парсится ТОЛЬКО state:. Здесь парсуется uptime как порядок
+// событий бута: ранний up ДОКАЗАН, когда интерфейс поднят после старта
+// этого демона (значит НЕ подъём предыдущего раннера — ride-through живёт)
+// и до готовности движка. Доказанный ранний up — достаточный сигнал
+// переподъёма независимо от пробы; проба остаётся (наблюдаемость + красный
+// путь верб-ветки). Остаток честности: подъём ДО daemonStartedAt в том же
+// буте от ride-through по данным ndm не отличим — см. поле-верификацию
+// (docs-недокументированный остаток, отчёт ноги).
+
+// parseProxy0Uptime — возраст подъёма Proxy0 из рендера «show interface
+// Proxy0»: поле «uptime: <секунды>». Отсутствие поля/нечитаемое значение =
+// false (вердикта нет — интерфейс НЕ трогаем по этому сигналу).
+func parseProxy0Uptime(render string) (time.Duration, bool) {
+	for _, ln := range strings.Split(render, "\n") {
+		ln = strings.TrimSpace(ln)
+		if !strings.HasPrefix(ln, "uptime:") {
+			continue
+		}
+		v := strings.TrimSpace(strings.TrimPrefix(ln, "uptime:"))
+		secs, err := strconv.ParseFloat(v, 64)
+		if err != nil || secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs * float64(time.Second)), true
+	}
+	return 0, false
+}
+
+// proxy0RenderDiag — диагвостик строки переподъёма: связка link:/connected:
+// из того же рендера (не триггер — только наблюдаемость: поле test2 при
+// залипшем клиенте давала «link: down / connected: no» поверх state: up).
+func proxy0RenderDiag(render string) string {
+	fields := map[string]string{}
+	for _, ln := range strings.Split(render, "\n") {
+		ln = strings.TrimSpace(ln)
+		for _, k := range []string{"link:", "connected:"} {
+			if strings.HasPrefix(ln, k) {
+				fields[k] = strings.TrimSpace(strings.TrimPrefix(ln, k))
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, k := range []string{"link:", "connected:"} { // детерминированный порядок
+		if v, ok := fields[k]; ok {
+			b.WriteString(" " + strings.TrimSuffix(k, ":") + "=" + v)
+		}
+	}
+	return b.String()
+}
+
+// alreadyUpReraiseNeeded — вердикт already-up ветки: переподъём НУЖЕН, если
+// egress мёртв по окну проб ИЛИ ранний up ДОКАЗАН по данным ndm (P1-2).
+// Парсит единственный строгий рендер r (состояние уже проверено вызывающим)
+// — второй PTY-сессии нет. where — суффикс строки (шаг лестницы). Громкая
+// строка с словом «переподнимаю» (полевая метка) печатается на both-ветках.
+func (d *Daemon) alreadyUpReraiseNeeded(where string, r ifaceRead, engineReadyAt time.Time, logger func(string)) bool {
+	early := false
+	var raisedAt time.Time
+	var age time.Duration
+	if !d.daemonStartedAt.IsZero() && !engineReadyAt.IsZero() {
+		// Нет границ бута (прямая сборка в тестах / движок ещё не слушал) —
+		// ранний up недоказуем, остаётся только проба (поведение ea638cf).
+		if a, ok := parseProxy0Uptime(r.Render); ok {
+			age = a
+			raisedAt = time.Now().Add(-age)
+			// ride-through-гейт: подъём до старта этого демона — работа прежнего
+			// раннера (легитимный живой туннель), НЕ ранний up этого бута;
+			// подъём после готовности движка — штатный порядок.
+			early = !raisedAt.Before(d.daemonStartedAt) && raisedAt.Before(engineReadyAt)
+		}
+	}
+	dead := d.alreadyUpEgressDead(logger)
+	switch {
+	case early:
+		logger(fmt.Sprintf("autoup: Proxy0 уже up, РАННИЙ UP ДОКАЗАН по данным ndm: интерфейс поднят %v назад (%s), этот демон запущен %v назад, движок слушает с %s — подъём принадлежит буту и лежит ДО готовности движка; переподнимаю после готовности (ровно один; egress-проба: %s — она идёт relay→движок→туннель и не покрывает socks5-клиент интерфейса Proxy0)%s",
+			age.Round(time.Second), raisedAt.Format("15:04:05"),
+			time.Since(d.daemonStartedAt).Round(time.Second),
+			engineReadyAt.Format("15:04:05"),
+			map[bool]string{true: "красная", false: "зелёная или без вердикта"}[dead],
+			proxy0RenderDiag(r.Render)) + where)
+		return true
+	case dead:
+		logger("autoup: " + autoupStaleUpMsg + where)
+		return true
+	}
+	return false
+}
+
 // reraiseStillWanted — off-клик владельца и стоп-сигнал уважаются по ОБЕ
 // стороны down-верба переподъёма (паттерн 42f51a52: окно проб/пауза — те же
 // окна ожидания, что и waitPort): до down Proxy0 не трогаем, после down —
@@ -2138,25 +2338,57 @@ func (d *Daemon) reraiseStillWanted(logger func(string), where string) bool {
 // autoupDropStaleUp — снять РАННИЙ up Proxy0 (поднят ndm до готовности
 // движка): первый шаг переподъёма; сам подъём делает вызывающий ШТАТНОЙ
 // дисциплиной (intent=up ДО верба, bounded-ретрай, лестница) — не второй
-// копией цикла. true = down-верб принят (state down не подтверждён за
+// копией цикла. proceed=true = down-верб принят (state down не подтверждён за
 // bootProxySettleWait — верб up всё равно уйдёт: оставить Proxy0 внизу хуже,
-// чем поднять поверх). false = переподъём не начат (ndmc отклонил down —
-// Proxy0 как был) либо прерван после down (стоп-сигнал/off-клик).
-func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
+// чем поднять поверх). proceed=false — переподъём не начат/прерван; stillUp
+// различает исходы для вызывающего (P3-1, сайт C): true = интерфейс НЕ
+// опущен (живое окно владеет, ndmc/budget отклонили down, off-клик/стоп ДО
+// верба — внешнее поднятие остаётся закрытым исходом лестницы), false =
+// прерван ПОСЛЕ принятого down (Proxy0 честно внизу — стоп/off-клик).
+func (d *Daemon) autoupDropStaleUp(logger func(string)) (proceed, stillUp bool) {
 	if !d.reraiseStillWanted(logger, "до down (Proxy0 не трогаю)") {
-		return false
+		return false, true
 	}
+	// P2-2 (каскад-ревью 1.19.6): гейт не имеет права дропать Proxy0 внутри
+	// чужого открытого окна — деплой/reinstall уже владеют машиной и своим
+	// порядком «stop → старт → подъём после готовности движка». Дроп здесь
+	// ломал бы их гейт-логику (ReinstallWindowRefusal-семья) и добавлял бы
+	// лишний down-верб в чужую последовательность. Живое окно → громкая
+	// строка, вербов нет;
+	// переподъём вернётся на следующем буте/шаге, когда окно закроется.
+	if who, owns := d.operationWindowOwns(); owns {
+		logger("autoup: ГРОМКО: окно владеет, гейт пропускает переподъём — " + who + ", down Proxy0 не шлю (штатный порядок окна не рвём)")
+		return false, true
+	}
+	// P1-1: с этой строки наш down может уйти, а штатный подъём ещё не
+	// подтверждён — супервизор глушится флагом до выхода вызывающей функции
+	// (defer autoupReraiseActive.Store(false) на сайтах A/B/C).
+	d.autoupReraiseActive.Store(true)
 	out := d.toggle("down")
 	d.markSelfToggle()
 	if ndmcFailed(out) {
-		logger("autoup: переподъём не начат — ndmc отклонил down Proxy0: " + strings.TrimSpace(out) + "; Proxy0 оставляю как есть, remedy: kgate toggle on")
-		return false
+		// P3-3 (каскад-ревью 1.19.6): budget/breaker-сентинелы — НЕ отказ живого
+		// core: вызов зарезан до спавна, core не спрашивали. Прежняя строка
+		// «ndmc отклонил down» при отказе-от-бюджета лжёт атрибуцией (класс
+		// ndm-rejected) и советует ручной remedy там, где достаточно окна.
+		switch {
+		case strings.Contains(out, "ndm budget исчерпан"):
+			logger("autoup: переподъём не начат — down Proxy0 НЕ ВЫПОЛНЯЛСЯ: бюджет ndm-вызовов на окно тика исчерпан (core не спрашивали); состояние Proxy0 не тронуто, окно бюджета отпустит на следующем тике/шаге")
+		case strings.Contains(out, "circuit-breaker открыт"):
+			logger("autoup: переподъём не начат — down Proxy0 НЕ ВЫПОЛНЯЛСЯ: ndm core недоступен (circuit-breaker открыт, core не спрашивали); состояние Proxy0 не тронуто")
+		default:
+			logger("autoup: переподъём не начат — ndmc отклонил down Proxy0: " + strings.TrimSpace(out) + "; Proxy0 оставляю как есть, remedy: kgate toggle on")
+		}
+		return false, true
 	}
 	if !d.waitProxyState("down", bootProxySettleWait) {
 		logger("autoup: переподъём: state down не подтверждён за " + bootProxySettleWait.String() +
 			" (" + strings.TrimSpace(d.proxyState()) + ") — верб up уйдёт всё равно")
 	}
-	return d.reraiseStillWanted(logger, "после down (Proxy0 остаётся внизу)")
+	if d.reraiseStillWanted(logger, "после down (Proxy0 остаётся внизу)") {
+		return true, false
+	}
+	return false, false
 }
 
 // autoupConfirmReraise — подтверждение переподъёма: state up в окне
@@ -2228,11 +2460,15 @@ var engineWaitWindow = 60 * time.Second
 //     рестарт-цикла (bootAutoupAttempts); intent re-check ПОСЛЕ waitPort и
 //     МЕЖДУ попытками (P2 follow-up 42f51a52: off-клик владельца в окне
 //     ожидания/ретрая не затирается вербом up);
-//   - Proxy0 уже up → egress-гейт (поле 27.12, KN-1810): РЕАЛЬНАЯ проба через
-//     туннель жива — верба нет (лишняя ndm-запись/моментум ни к чему); мёртв
-//     (ndm поднял интерфейс раньше движка) — ровно один переподъём после
-//     готовности движка: down здесь, up — штатной дисциплиной ниже, повторная
-//     проба — в лог; вердикта нет (сеам/адрес) — как прежде, без вербов;
+//   - Proxy0 уже up → egress-гейт (поле 27.12, KN-1810) двумя сигналами
+//     (P1-2, каскад 1.19.6): ранний up, ДОКАЗАННЫЙ по данным ndm (uptime
+//     рендера: подъём принадлежит буту и лежит до готовности движка —
+//     переподъём независимо от пробы, ride-through при этом не тронут:
+//     подъём до старта демона не считается), и окно egress-проб; проба жива
+//     И ранний up не доказан — верба нет (лишняя ndm-запись/моментум ни к
+//     чему); мёртв — ровно один переподъём после готовности движка: down
+//     здесь, up — штатной дисциплиной ниже, повторная проба — в лог;
+//     вердикта нет (сеам/адрес/uptime) — как прежде, без вербов;
 //   - daemon.boot_autoup — СМЕНА ДЕФОЛТА (model *bool, fillDefaults: недекларированный
 //     = true): поле ×2 молчало именно потому, что zero-value false глушил подъём.
 //     Явный `boot_autoup: false` (yaml/env) остаётся легитимным OFF-knob'ом —
@@ -2300,6 +2536,10 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	if d.stopping.Load() {
 		return // сигнал получен, пока ждали движок — мутаций нет (Code-F3)
 	}
+	// Граница готовности движка для early-up детекции (P1-2, каскад 1.19.6):
+	// waitPort вернул true только что (шаг опроса 1с — граница ±1с, окно
+	// раннего up измеряется десятками секунд, погрешность несущественна).
+	engineReadyAt := time.Now()
 	// Re-check intent ПОСЛЕ окна ожидания движка (P2 follow-up приёмки L4,
 	// чекпойнт 42f51a52): off-клик владельца в 60с окне waitPort иначе
 	// затирался бы writeIntent("up") ниже — тумблер обязан уважаться.
@@ -2310,18 +2550,20 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	// already-up Proxy0: «state: up» — operational-флаг ndm, он переживает мёртвый
 	// аплинк (поле 27.12: ndm поднял Proxy0 при буте РАНЬШЕ движка — socks5-клиент
 	// интерфейса остался на нерабочем upstream, egress был мёртв до ручного
-	// S99kgate restart). Ветка гейтится РЕАЛЬНЫМ запросом через туннель: мёртв —
-	// ровно один переподъём после готовности движка (снятие раннего up здесь,
-	// подъём — штатной дисциплиной ниже); жив/вердикта нет — как прежде, без вербов.
+	// S99kgate restart). Ветка гейтится ДВУМЯ сигналами (P1-2): ранний up,
+	// ДОКАЗАННЫЙ по данным ndm (uptime рендера — порядок событий бута), и окно
+	// egress-проб; любой из них — ровно один переподъём после готовности
+	// движка (снятие раннего up здесь, подъём — штатной дисциплиной ниже);
+	// проба зелёная И ранний up не доказан / вердикта нет — как прежде, без вербов.
 	stale := false // ранний up снят — успешный верб ниже обязан подтвердить egress
-	if strings.Contains(d.proxyState(), "state: up") {
+	if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 		d.markProxyUp(logger) // п.6: up наблюдён — adoption включается, маркера нет
-		if !d.alreadyUpEgressDead(logger) {
+		if !d.alreadyUpReraiseNeeded("", r, engineReadyAt, logger) {
 			logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 			return
 		}
-		logger("autoup: " + autoupStaleUpMsg)
-		if !d.autoupDropStaleUp(logger) {
+		defer d.autoupReraiseActive.Store(false) // P1-1: флаг живёт до конца переподъёма (любой терминал функции)
+		if ok, _ := d.autoupDropStaleUp(logger); !ok {
 			return
 		}
 		stale = true
@@ -2365,7 +2607,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	logger("autoup: " + reject + " — маркер " + filepath.Base(d.autoupMarkerFile()) +
 		" записан (reason=" + autoupReasonRejected + ", ts=" + strconv.FormatInt(ts.Unix(), 10) +
 		"), запускаю лестницу ретраев из " + strconv.Itoa(len(autoupLadder)) + " шагов (≤38 мин)")
-	if d.autoupRetryLadder(logger) {
+	if d.autoupRetryLadder(logger, engineReadyAt) {
 		return
 	}
 	if d.stopping.Load() || d.intentDown() {
@@ -2391,6 +2633,11 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 // ни вербов, ни переворота intent (протокол v1.19.0 п.6), статус остаётся
 // failed(engine-down-60s), remedy: kgate toggle on.
 func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
+	// stale — ранний up снят для переподъёма (поле 27.12). Поднят над циклом
+	// (P3-1 консистентность): если down этого шага принят, а подъём отклонён,
+	// успех на ЛЮБОМ следующем шаге остаётся stale-путём и обязан подтвердить
+	// egress, а не печатать обычную строку подъёма.
+	stale := false
 	for i, wait := range autoupLadder {
 		if d.stopping.Load() {
 			return
@@ -2405,17 +2652,20 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 				d.autoupOperatorOff(logger)
 				return
 			}
-			stale := false // ранний up снят для переподъёма (поле 27.12, already-up egress-гейт)
-			if strings.Contains(d.proxyState(), "state: up") {
+			// Граница готовности движка — момент возврата waitPort этого шага
+			// (early-up детекция P1-2: подъём ndm в мёртвое движком окно бута
+			// лежит ДО этой границы и ПОСЛЕ старта демона).
+			engineReadyAt := time.Now()
+			if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 				d.markProxyUp(logger)
-				if !d.alreadyUpEgressDead(logger) {
+				where := " (окно дожитания, шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")"
+				if !d.alreadyUpReraiseNeeded(where, r, engineReadyAt, logger) {
 					logger("autoup: Proxy0 поднят внешним действием в окне дожития — лестница остановлена на шаге " +
 						strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)))
 					return
 				}
-				logger("autoup: " + autoupStaleUpMsg + " (окно дожитания, шаг " +
-					strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")")
-				if !d.autoupDropStaleUp(logger) {
+				defer d.autoupReraiseActive.Store(false) // P1-1: сброс на любом выходе лестницы — флаг держит и оставшиеся шаги после отклонённого верба
+				if ok, _ := d.autoupDropStaleUp(logger); !ok {
 					return
 				}
 				stale = true
@@ -2463,8 +2713,14 @@ var autoupLadder = []time.Duration{
 }
 
 // autoupRetryLadder ведёт лестницу; true — туннель поднят (наш верб либо
-// внешнее действие), false — остановлена (сигнал/off-клик) либо исчерпана.
-func (d *Daemon) autoupRetryLadder(logger func(string)) bool {
+// внешнее действие), false — остановлена (сигнал/off-клик/чужое окно владеет)
+// либо исчерпана. Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
+// (поле 27.12): гейтится alreadyUpReraiseNeeded на общих основаниях (P3-1,
+// каскад-ревью 1.19.6 — претензия commit message ea638cf «covers both»
+// веткой не выполнялась: третий already-up-branch обходился без вердикта).
+// engineReadyAt — граница готовности движка стартового reconcile (P1-2).
+func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) bool {
+	staleStep := false // ранний up снят лестницей — успех шага обязан подтвердить egress
 	for i, wait := range autoupLadder {
 		time.Sleep(wait)
 		if d.stopping.Load() {
@@ -2476,16 +2732,30 @@ func (d *Daemon) autoupRetryLadder(logger func(string)) bool {
 			d.autoupOperatorOff(logger)
 			return false
 		}
-		if strings.Contains(d.proxyState(), "state: up") {
-			logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
-			d.markProxyUp(logger)
-			return true
+		if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
+			d.markProxyUp(logger) // п.6: up наблюдён — факт (P3-4)
+			if !d.alreadyUpReraiseNeeded(" (шаг лестницы ретраев "+strconv.Itoa(i+1)+"/"+strconv.Itoa(len(autoupLadder))+")", r, engineReadyAt, logger) {
+				logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
+				return true
+			}
+			defer d.autoupReraiseActive.Store(false) // P1-1: флаг до конца переподъёма (любой выход лестницы)
+			if proceed, stillUp := d.autoupDropStaleUp(logger); !proceed {
+				if stillUp {
+					return true // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
+				}
+				return false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
+			}
+			staleStep = true
 		}
 		out := d.toggle("up")
 		d.markSelfToggle()
 		if !ndmcFailed(out) {
-			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
 			d.markProxyUp(logger)
+			if staleStep {
+				d.autoupConfirmReraise(logger) // поле 27.12: state up + повторная egress-проба, результат в лог
+				return true
+			}
+			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
 			return true
 		}
 		logger("autoup: шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +

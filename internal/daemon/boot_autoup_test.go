@@ -9,6 +9,7 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -836,5 +837,555 @@ func TestBootAutoup_AlreadyUp_RaiseUnconfirmed_LoudNoEgressRecheck(t *testing.T)
 	}
 	if strings.Contains(joined, "state down не подтверждён") {
 		t.Fatalf("окно down здесь подтверждено (залипание — на up), ветка :2156 не должна сработать: %v", lines)
+	}
+}
+
+// ---- P1-1 (каскад-ревью 1.19.6): adoption-угон intent собственным down ----
+//
+// Полевой класс: already-up ветка вооружает proxyUpSeen ДО своего down-верба;
+// при отвергнутых подъёмах пауза лестницы переживает grace selfToggleFresh
+// (30с) при возрасте демона >90с → flapSelfHeal читает НАШ down как
+// веб-тумблер → writeIntent(down) при статусе ok. Флаг autoupReraiseActive
+// глушит супервизор на всё время переподъёма; внешний down вне флага — как
+// прежде (регресс отдельным тестом).
+
+// tFlapSelfHealMid — тик супервизора МЕЖДУ принятым down и подъёмом:
+// ненулевой bootAutoupRetryPause + ненулевой первый шаг лестницы (сеамы),
+// flapSelfHeal вызывается детерминированно из обработчика первого up-верба
+// (тот же тред — окно между down и результатом up).
+func TestBootAutoup_ReraiseInFlight_FlapSelfHealSkips(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	// ненулевые паузы (сеамы) — окно гонки реально, а не только в модели
+	bootAutoupRetryPause = 20 * time.Millisecond
+	autoupLadder = []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond}
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute) // >90с — adoption-ветка «движок жив давно» открыта
+	fake.failOn["interface Proxy0 up"] = true             // переподъём отвергнут — лестница идёт с паузами
+	var midLogs []string
+	upTried := 0
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 up" {
+			upTried++
+			if upTried == 1 {
+				// тик ровно между нашим down и результатом первого up
+				d.flapSelfHeal(func(s string) { midLogs = append(midLogs, s) })
+				if !d.autoupReraiseActive.Load() {
+					t.Error("флаг переподъёма обязан быть поднят между down и принятым up")
+				}
+			}
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "up" {
+		t.Fatalf("intent угнан нашим down-вербом: %q (%v); mid-логи: %v", b, err, midLogs)
+	}
+	for _, l := range midLogs {
+		if strings.Contains(l, "веб-тумблер") || strings.Contains(l, "flap self-heal") {
+			t.Fatalf("flapSelfHeal в окне переподъёма обязан молчать: %v", midLogs)
+		}
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе bootAutoup (defer)")
+	}
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1", dn)
+	}
+}
+
+// Регресс: флаг НЕ глушит внешний down вне окна переподъёма — off-клик
+// пользователя после исчерпания пути (флаг снят defer'ом) по-прежнему
+// принимается adoption-веткой (intent=down, без подъёма).
+func TestBootAutoup_ReraiseDone_ExternalDownStillAdopted(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute)
+	fake.failOn["interface Proxy0 up"] = true
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("после выхода из bootAutoup флаг обязан быть сброшен — супервизор разблокирован")
+	}
+	// grace собственных вербов не должен подменять внешний down: сдвигаем
+	// lastSelfToggle в прошлое (имитация «прошло >30с после последнего верба»).
+	d.lastSelfToggleMu.Lock()
+	d.lastSelfToggle = time.Now().Add(-time.Hour)
+	d.lastSelfToggleMu.Unlock()
+	// состояние: Proxy0 down (наш принятый down + отвергнутые подъёмы) —
+	// «внешний тумблер» читается точно так же, вооружённый proxyUpSeen живёт.
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("adoption внешнего down обязан работать после флага: intent=%q (%v) логи: %v", b, err, logs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "веб-тумблер") {
+		t.Fatalf("ожидалась строка принятия веб-тумблера: %v", logs)
+	}
+}
+
+// ---- P1-2 (каскад-ревью 1.19.6): доказанный ранний up по данным ndm ----
+//
+// Ограничение egress-пробы: relay→движок→туннель не покрывает socks5-клиент
+// интерфейса Proxy0 — полевой таймлайн допускал зелёную пробу при мёртвом
+// device-egress. Рендер «show interface Proxy0» (поле test2/3/4 v1.19.5)
+// несёт uptime/link/connected; возраст подъёма отличает ранний up ТЕКУЩЕГО
+// бута (после старта демона, до готовности движка) от ride-through (до
+// старта демона — работа прежнего раннера, не трогать).
+
+// proxy0StatefulAge — как proxy0Stateful, но рендер несёт поля полевого
+// рендера: uptime <ageSec> ("" = поля нет — ранний up недоказуем),
+// link/connected — диагвостик. age — статичный сценарий теста.
+func proxy0StatefulAge(fake *fakeNDM, d *Daemon, state, ageSec string) {
+	st := state
+	fake.responses = nil
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "interface Proxy0 down", "interface Proxy0 up":
+			out := fake.run(cmd)
+			if !ndmcFailed(out) {
+				st = strings.TrimPrefix(cmd, "interface Proxy0 ")
+			}
+			return out
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			render := "        state: " + st
+			if ageSec != "" {
+				render += "\n           link: up\n      connected: yes\n          uptime: " + ageSec
+			}
+			return render
+		}
+		return fake.run(cmd)
+	}
+}
+
+// Ранний up ДОКАЗАН (интерфейс поднят 1с назад; демон живёт 2мин; движок
+// только что ожил) → переподъём даже при ЗЕЛЁНОЙ пробе: проба не покрывает
+// клиент интерфейса. Ровно один down+up, громкая строка «ДОКАЗАН», статус ok.
+func TestBootAutoup_AlreadyUp_EarlyUpProven_GreenProbe_StillReraise(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { time.Sleep(10 * time.Millisecond); return true }
+	proxy0StatefulAge(fake, d, "up", "1")
+	wireEgress(d, func(string) error { return nil }) // проба зелёная — веритъ только early-up
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: доказанный ранний up обязан вызвать переподъём вопреки зелёной пробе (ровно один)", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
+
+// Ride-through (строгое ограничение P1-2): рестарт демона при живом туннеле —
+// Proxy0 поднят ПРЕЖНИМ раннером (uptime больше возраста демона), egress
+// зелёный → НОЛЬ вербов, ранний up не вычисляется.
+func TestBootAutoup_AlreadyUp_RideThrough_OldUptime_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StatefulAge(fake, d, "up", "3600") // интерфейс жил до этого демона — ride-through
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: рестарт демона при живом туннеле НЕ имеет права рвать его переподъёмом", got)
+	}
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "ДОКАЗАН") || strings.Contains(joined, "переподнимаю") {
+		t.Fatalf("ride-through не должен давать вердикта раннего up: %v", lines)
+	}
+	if !strings.Contains(joined, "стартовый верб не нужен") {
+		t.Fatalf("ожидалась прежняя зелёная строка already-up: %v", lines)
+	}
+}
+
+// Нет поля uptime в рендере (парсер ndm его не отдал / легаси-форма) —
+// ранний up недоказуем: только проба (поведение ea638cf). Зелёная → ноль вербов.
+func TestBootAutoup_AlreadyUp_NoUptimeField_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StatefulAge(fake, d, "up", "") // uptime наблюдаем не можем
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: без uptime-поля ранний up недоказуем, проба зелёная", got)
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "ДОКАЗАН") {
+		t.Fatalf("строка ДОКАЗАН без uptime-поля невозможна: %v", lines)
+	}
+}
+
+// Граница «подъём ПОСЛЕ готовности движка»: uptime ~0 (интерфейс поднялся
+// только что, движок уже слушает) — внешний подъём штатного порядка, ранний
+// up не вычисляется; зелёная проба → ноль вербов.
+func TestBootAutoup_AlreadyUp_RaisedAfterEngineReady_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { time.Sleep(20 * time.Millisecond); return true }
+	proxy0StatefulAge(fake, d, "up", "0") // поднят прямо сейчас — уже готовому движку
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: подъём после готовности движка — штатный внешний up", got)
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "ДОКАЗАН") {
+		t.Fatalf("ранний up не доказан при raisedAt >= engineReadyAt: %v", lines)
+	}
+}
+
+// Тот же сигнал на лестнице дожитания (сайт B): движок ожил позже окна бута,
+// Proxy0 поднят ndm в мёртвое движком окно этого бута → доказанный ранний up
+// даёт переподъём при зелёной пробе.
+func TestBootAutoup_EngineDown_LadderAlreadyUp_EarlyUpProven_Reraises(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	first := true
+	d.waitPortFn = func(string, time.Duration) bool {
+		if first {
+			first = false
+			return false // окно бута: движок мёртв
+		}
+		time.Sleep(10 * time.Millisecond)
+		return true // ожил на шаге лестницы
+	}
+	proxy0StatefulAge(fake, d, "up", "1")
+	wireEgress(d, func(string) error { return nil }) // зелёная проба — ведёт только доказанный ранний up
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1 на лестнице дожитания", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "окно дожитания"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
+
+// ---- P2-2 (каскад-ревью 1.19.6): down-верб гейта против живых окон ----
+//
+// Переподъём не должен дропать Proxy0 внутри чужого открытого окна
+// (deploy.epoch / reinstall.window): окно само сносит и поднимает стек в
+// правильном порядке. Живое окно → громкая строка «окно владеет, гейт
+// пропускает», ноль вербов; протухшие штампы не глушат гейт.
+
+// redProbeDaemon — уже-up + гарантированно красная проба (решение о down
+// созрело) с управляемыми штампами окон.
+func redProbeReraiseDaemon(t *testing.T) (*Daemon, *fakeNDM, func(), *[]string) {
+	t.Helper()
+	d, fake, done := autoupDaemon(t, nil)
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	return d, fake, done, &lines
+}
+
+func TestBootAutoup_AlreadyUp_DeployWindowAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	if err := os.WriteFile(d.deployEpochPath(), []byte(fmt.Sprint(time.Now().Unix())), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живой deploy.epoch владеет машиной — down шлю нельзя", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"окно владеет, гейт пропускает", "deploy.epoch"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+}
+
+func TestBootAutoup_AlreadyUp_ReinstallWindowAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живое окно reinstall владеет машиной", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"окно владеет, гейт пропускает", "reinstall"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+}
+
+// Протухшие штампы (TTL позади) окно не владеют — переподъём идёт как usual
+// (регресс против «вечной блокировки мусорным файлом»).
+func TestBootAutoup_AlreadyUp_ExpiredWindowStamps_ReraiseProceeds(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+
+	// оба штампа — за TTL (deployInFlightWindow и reinstallSurvivorTTL позади)
+	if err := os.WriteFile(d.deployEpochPath(), []byte(fmt.Sprint(time.Now().Add(-time.Hour).Unix())), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: протухшие штампы не должны глушить гейт", dn, up)
+	}
+	if strings.Contains(strings.Join(*lines, "\n"), "окно владеет") {
+		t.Fatalf("строка владения окном при протухших штампах ложна: %v", *lines)
+	}
+}
+
+// Битая/чужая форма штампа — fail-closed: окно считаем живым, down не шлю.
+func TestBootAutoup_AlreadyUp_GarbageReinstallStamp_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte("op=purge\nwhat=???\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: чужая форма штампа — fail-closed, мутацию не начинаем", got)
+	}
+	if !strings.Contains(strings.Join(*lines, "\n"), "чужой/битой формы") {
+		t.Fatalf("лог обязан назвать причину (чужая/битая форма): %v", *lines)
+	}
+}
+
+// ---- P3-1 (каскад-ревью 1.19.6): третий already-up-branch (лестница ретраев) ----
+//
+// autoupRetryLadder останавливался на «Proxy0 уже поднят (внешнее действие)»
+// без egress-вердикта — тот же класс раннего up, что и сайты A/B (претензия
+// commit message ea638cf «covers both» без этой ветки не выполняется).
+
+func TestBootAutoup_RetryLadderAlreadyUp_EgressDead_ReraiseOnce(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries <= bootAutoupAttempts {
+				return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" // стартовый цикл отвергнут
+			}
+			st = "up" // на лестнице верб принят
+			return ""
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		}
+		return fake.run(cmd)
+	}
+	// Внешний подъём (ndm/веб) — между стартовым циклом и шагом 1 лестницы.
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		out := inner(cmd)
+		if cmd == "interface Proxy0 up" && upTries == bootAutoupAttempts {
+			st = "up"
+		}
+		return out
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") }) // мёртвый egress — и до, и после
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1: ровно один переподъём на ветке лестницы", dn)
+	}
+	if upTries != bootAutoupAttempts+1 {
+		t.Fatalf("up-вербов %d, want %d (отклонённый цикл + принятый переподъём, без второго переподъёма)", upTries, bootAutoupAttempts+1)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"уже up, но egress мёртв", "шаг лестницы ретраев", "второй переподъём не делаю"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "лестница остановлена") {
+		t.Fatalf("ветка с мёртвым egress не имеет права останавливать лестницу «как внешним действием»: %v", lines)
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе лестницы")
+	}
+}
+
+// Регрессия сайта C: внешний up с ЖИВОЙ egress-пробой (и недоказуемым
+// ранним up) — прежнее поведение: лестница останавливается без вербов.
+func TestBootAutoup_RetryLadderAlreadyUp_EgressOK_StopsWithoutVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries >= bootAutoupAttempts {
+				return "        state: up" // внешнее действие после отказа стартового цикла
+			}
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return nil }) // egress жив
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 0 {
+		t.Fatalf("down %d, want 0: живый egress на ветке лестницы — переподъём недопустим", dn)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "лестница остановлена") {
+		t.Fatalf("ожидалась прежняя строка остановки лестницы внешним up: %v", lines)
+	}
+}
+
+// Консистентность (P3-1, сайт B): down принят на шаге лестницы, верб up
+// отвергнут — успех на СЛЕДУЮЩЕМ шаге остаётся stale-путём и подтверждает
+// egress (переменная stale поднята над циклом).
+func TestBootAutoup_EngineDownLadder_DropThenNextStepUp_ConfirmReraise(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool {
+		calls++
+		return calls > 1 // окно бута мёртво, шаг 1 лестницы — ожил
+	}
+	st := "up"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == 1 {
+				return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" // шаг 1: подъём отвергнут
+			}
+			st = "up"
+			return "" // шаг 2: принят
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1", dn)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"окно дожитания", "второй переподъём не делаю"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q (подтверждение stale-пути на отложенном шаге): %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "поднят в окне дожития") {
+		t.Fatalf("отложенный успех после нашего down не должен печатать обычную строку без egress-вердикта: %v", lines)
+	}
+}
+
+// ---- P3-3 (каскад-ревью 1.19.6): атрибуция отказа down ----
+//
+// Budget/breaker-сентинел — вызов зарезан ДО спавна, core не спрашивали.
+// Строка «ndmc отклонил down» при отказе-от-бюджета лжёт классом ndm-rejected.
+
+func TestBootAutoup_AlreadyUp_BudgetRefusalDown_LoudNotNdm(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 down" {
+			fake.cmds = append(fake.cmds, cmd)
+			return "ERR(ndm budget исчерпан (32 вызовов на тик) — вызов не выполнялся; reconcile-пути повторят на следующем тике, интерактивные пробы повтори вручную)"
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "НЕ ВЫПОЛНЯЛСЯ") || !strings.Contains(joined, "бюджет") {
+		t.Fatalf("отказ-от-бюджета обязан быть назван бюджетом (core не спрашивали): %v", lines)
+	}
+	if strings.Contains(joined, "ndmc отклонил down") {
+		t.Fatalf("ложная атрибуция «ndmc отклонил down» на budget-sentinel: %v", lines)
+	}
+	if up := verbCount(fake, "interface Proxy0 up"); up != 0 {
+		t.Fatalf("up-вербов %d, want 0: down не выполнялся — переподъём не начат", up)
+	}
+}
+
+// Circuit-breaker-сентинел — та же дисциплина атрибуции.
+func TestBootAutoup_AlreadyUp_BreakerRefusalDown_LoudNotNdm(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 down" {
+			fake.cmds = append(fake.cmds, cmd)
+			return "ERR(ndm core недоступен: circuit-breaker открыт до 12:00:00 — вызов не выполнялся)"
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "НЕ ВЫПОЛНЯЛСЯ") || !strings.Contains(joined, "circuit-breaker") {
+		t.Fatalf("отказ breaker обязан быть назван breaker'ом: %v", lines)
+	}
+	if strings.Contains(joined, "ndmc отклонил down") {
+		t.Fatalf("ложная атрибуция «ndmc отклонил down» на breaker-sentinel: %v", lines)
 	}
 }
