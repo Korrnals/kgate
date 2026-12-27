@@ -216,8 +216,11 @@ func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgr
 // дефект №4 27.12) + окно осей (gateProbeAttempts-1)×gateProbePause +
 // settling oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека:
 // рестарт ~15s + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s)
-// ≈ 105s. Итого ~540s; округление до 560s — константа с запасом на ndm-вербы.
-var oscDeployGateBudget = 560 * time.Second
+// ≈ 105s. Худший first-pass ~540s; ветка автотоггл-ретрая добавляет второй
+// gateAttempt+toggle — до ~600s (F6 фикс-раунда каскада 1e2d35b: прежние
+// 560s обрезались внешними рантаймами — класс rc=143). Константа
+// информационная: печатная строка/конверт — честная верхняя планка, не гарант.
+var oscDeployGateBudget = 600 * time.Second
 
 // OscDeployGateBudget — честный бюджет деплоя до вердикта (К7-A): печатается
 // main.go ДО гейта — полевой протокол видит ожидаемую длительность заранее
