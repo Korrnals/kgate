@@ -212,6 +212,7 @@ func (rr *purgeRouter) seedInstalled() {
 		"ip route 185.98.80.138 ISP",                         // SNX-статик владельца — НЕ трогается
 		"ip policy VPN",
 		"ip policy VPN description \"Туннель\"",
+		"ip policy VPN-TV description \"ТВ\"", // волна-4 пин: legacy-политика kgate — остаток (покрыта критерием «policy VPN»)
 		"ip policy NO-VPN",
 		"interface Proxy0",
 		"    description \"HYST VPN (sing-box)\"",
@@ -440,7 +441,10 @@ func removeRow(list []string, match func(string) bool) []string {
 // sh. Слитый spec (одна пара кавычек на весь spec) = ОДИН argv-элемент:
 // xtables такой аргумент отвергает («Bad rule»), -D не срабатывает —
 // dispatch обязан это моделировать, иначе дефект прод-квотирования невидим.
-// Экранированная кавычка идиомы `'\”` — литерал '.
+// Экранированная кавычка идиомы — литерал ' (code-блок вербатимен: в прозе
+// doc-комментария gofmt конвертирует TeX-пару кавычек в U+201D):
+//
+//	'\''
 func outputDelArgv(script string) [][]string {
 	argvs := [][]string{}
 	for _, l := range strings.Split(script, "\n") {
@@ -1245,6 +1249,7 @@ func TestPurge_FullRun(t *testing.T) {
 	for _, kgateLine := range []string{
 		"ip hotspot policy lan VPN", "ip hotspot host aa:bb:cc:dd:ee:01 policy NO-VPN",
 		"dns-proxy tls upstream 1.1.1.1", "ip name-server 192.168.1.1:5354", "interface Proxy0",
+		"ip policy VPN-TV", // волна-4 пин: legacy-политика снята вербом no ip policy VPN-TV
 	} {
 		if strings.Contains(rc, kgateLine) {
 			t.Errorf("kgate-строка running-config %q осталась после purge", kgateLine)
@@ -1860,6 +1865,14 @@ func TestPurge_CleanlinessCounting(t *testing.T) {
 	c = checkPurgeCleanliness(rcDirty, rqDirty, st)
 	if c.clean() {
 		t.Fatal("kgate-остатки не посчитаны (включая tls-апстрим)")
+	}
+	// волна-4 пин свёртки политик: legacy-имя VPN-TV — kgate-остаток
+	// (префикс-критерий «policy VPN», волна-3 P3: dead Contains сняты)
+	if n := ndmLeftoverCount("ip policy VPN-TV", st); n != 1 {
+		t.Fatalf("legacy-политика VPN-TV не посчитана остатком (%d)", n)
+	}
+	if !isKgateRCLine("ip policy VPN-TV", st) {
+		t.Fatal("legacy-политика VPN-TV не атрибутирована kgate (исчезновение осталось бы незамеченным)")
 	}
 }
 
@@ -2582,9 +2595,10 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 	if purgeErr == nil {
 		t.Fatal("нечитаемая верификация :2222 (нет netstat) обязана абортить purge")
 	}
-	// ветка ERR-no-netstat ПЕРЕД generic (волна-3 P3): инстанс уже остановлен,
-	// врёт «продолжает слушать» и не даёт оператору точного действия
-	if !strings.Contains(out, "не-слушание недоказуемо (нет netstat): opkg install netstat") {
+	// ветка ERR-no-netstat ПЕРЕД generic (волна-3 P3, волна-4 уточнение):
+	// доказан только факт отправки stop — врёт «продолжает слушать» и не даёт
+	// оператору точное действие; пакет Entware — net-tools
+	if !strings.Contains(out, ":2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools") {
 		t.Fatalf("нет dedicated netstat-строки в выводе фазы канала:\n%s", out)
 	}
 	if strings.Contains(out, "продолжает слушать") {

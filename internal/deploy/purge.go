@@ -1623,12 +1623,13 @@ func (r *Runner) Purge() error {
 	fmt.Println("→ purge: инстанс :2222 (ревизия ADR-0004)")
 	if out, err := r.ssh.run(purgeChanStopScript()); err != nil || !strings.Contains(out, "chan:stopped-verified") {
 		r.failures++
-		// netstat-гвард отдельной строкой (волна-3 P3): инстанс УЖЕ остановлен,
-		// отказ только в доказательстве не-слушания — у оператора есть точное
-		// действие (поставить netstat и перепрогнать), generic-текст тут врал
-		// «продолжает слушать»
+		// netstat-гвард отдельной строкой (волна-3 P3, волна-4 уточнение):
+		// stop отправлен, но скрипт вышел на гварде ДО проверки слушания —
+		// доказан только факт отправки stop; у оператора есть точное действие
+		// (поставить net-tools и перепрогнать), generic-текст тут врал
+		// «продолжает слушать». Пакет в Entware — net-tools, не netstat.
 		if strings.Contains(policy.StripANSI(out), "chan:ERR-no-netstat") {
-			fmt.Printf("  %s :2222 остановлен, но не-слушание недоказуемо (нет netstat): opkg install netstat и перепрогони purge\n", r.mark(false))
+			fmt.Printf("  %s :2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools и перепрогони\n", r.mark(false))
 		} else {
 			fmt.Printf("  %s канал :2222 не остановлен/продолжает слушать (%v): %s\n", r.mark(false), err, strings.TrimSpace(out))
 		}
@@ -1649,7 +1650,7 @@ func (r *Runner) Purge() error {
 		case remove && opkgHas:
 			out := r.step("opkg remove openssh-server (критерий: тянул только kgate)", purgeOpensshRemoveScript())
 			// success только по доказанному маркеру (каскад волна-2 P3:
-			// строка печаталась безуслов��о после step — провал выглядел
+			// строка печаталась безусловно после step — провал выглядел
 			// успехом). failures ЗДЕСЬ НЕ растёт (волна-3 P3: шаг при провале
 			// уже инкрементировал — дубль красил одну ошибку дважды);
 			// ветка маркера только поясняет. Инвариант скриптов remove:
