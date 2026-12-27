@@ -78,7 +78,13 @@ func apiRaw(c *model.Config, method, path string, body io.Reader, timeout time.D
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	out, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		// аудит контрактов 1.19.6 P3: обрыв тела не маскировался — вызывающий
+		// получал урезанное тело как успех; теперь это транспортная ошибка
+		// (api → fatal, apiRaw-вызывающие решают сами, паттерн toggle-окна)
+		return nil, resp.StatusCode, fmt.Errorf("тело ответа не дочитано: %w", rerr)
+	}
 	return out, resp.StatusCode, nil
 }
 
@@ -522,7 +528,14 @@ func Toggle(c *model.Config, state string) int {
 	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
 	var rep toggleReply
-	if json.Unmarshal(b, &rep) != nil || (rep.Osc == "" && rep.OscReport == "") {
+	if json.Unmarshal(b, &rep) != nil {
+		// аудит контрактов 1.19.6 P3: не-JSON при живом ответе — мусор, а не
+		// «старый демон» (легаси отвечает валидным JSON без osc-полей);
+		// молчаливый rc=0 на мусоре — ложный успех мутации
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" && rep.OscReport == "" {
 		// демон без OSC-полей (старая версия) — прежний вывод байт-в-байт
 		fmt.Println(pretty(b))
 		return 0
@@ -704,13 +717,19 @@ func PolicyAllDirect(c *model.Config) int {
 
 // oscExitCode — rc из osc-полей ответа (зеркало toggleReply-логики Toggle):
 // зелёный = 0, словарный не-зелёный = 1 (рендер конверта печатается следом),
-// поле отсутствует (старый демон) = 0 — прежнее поведение.
+// поле отсутствует (старый демон, валидный JSON) = 0 — прежнее поведение;
+// не-JSON (мусор при живом ответе) = 1 с громким FAIL — мусор не легаси-демон,
+// молчаливый rc=0 был ложным успехом (аудит контрактов 1.19.6 P3).
 func oscExitCode(b []byte) int {
 	var rep struct {
 		Osc       string `json:"osc"`
 		OscReport string `json:"osc_report"`
 	}
-	if json.Unmarshal(b, &rep) != nil || rep.Osc == "" {
+	if json.Unmarshal(b, &rep) != nil {
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" {
 		return 0
 	}
 	if rep.OscReport != "" {
