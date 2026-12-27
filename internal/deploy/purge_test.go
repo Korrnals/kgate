@@ -82,8 +82,9 @@ type purgeRouter struct {
 	backups          map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
 	staleBackupPaths []string                  // «просроченные lifetime» тары — retention сносит
 	corruptBackup    bool                      // тар подменён ПОСЛЕ создания (digest-mismatch)
-	evilTarMembers   []string                  // traversal-члены в листинге (whitelist-гвард)
+	evilTarMembers   []string                  // traversal/charset-члены в листинге (whitelist-гвард)
 	crashRestoreMv   bool                      // обрыв посреди mv хирургического restore
+	tamperAtRecheck  bool                      // тар заменён МЕЖДУ digest-чеком и распаковкой (TOCTOU-гвард F5, волна-2)
 }
 
 // fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
@@ -1101,6 +1102,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-backup-restore-account"):
 		rr.event("restore-account")
+		// TOCTOU-гвард (F5): tamper-флаг = тар заменён между первым digest-
+		// чеком и распаковкой → повторная сверка в скрипте рвёт RECHECK
+		if rr.tamperAtRecheck {
+			return "BK_DIGEST=RECHECK-MISMATCH", fmt.Errorf("digest recheck failed")
+		}
 		tar := scriptSingleQuotedAfter(script, "tar -xzOf '")
 		bk := rr.backups[tar]
 		if bk == nil {
@@ -1166,8 +1172,19 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-backup-restore-files"):
 		rr.event("restore-files")
+		// TOCTOU-гвард (F5): тот же recheck на второй линии обороны
+		if rr.tamperAtRecheck {
+			return "BK_DIGEST=RECHECK-MISMATCH", fmt.Errorf("digest recheck failed")
+		}
 		b := scriptSingleQuotedAfter(script, "tar -xzOf '")
 		var out strings.Builder
+		// mkdir -p семантика скрипта (волна-2 F1/F5): whitelist-каталоги и
+		// родительские каталоги файлов реально создаются на flash-модели
+		for _, l := range strings.Split(script, "\n") {
+			if p := scriptSingleQuotedAfter(l, "mkdir -p '"); p != "" {
+				rr.dirs[p] = true
+			}
+		}
 		for _, m := range extractRestoreMembers(script) {
 			bk := rr.backups[b]
 			content, ok := "", false

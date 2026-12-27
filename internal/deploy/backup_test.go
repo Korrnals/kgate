@@ -88,9 +88,11 @@ func TestBackup_ScriptShapePersistent(t *testing.T) {
 
 // TestBackup_RestoreScriptShapeVetoes — хирургический restore: mv-атомарность
 // (никаких cat > live), md5-инвариант чужих строк, транзит чистится; ЦЕЛАЯ
-// замена passwd/group из тара невозможна по построению.
+// замена passwd/group из тара невозможна по построению; повторная TOCTOU-
+// сверка digest стоит ДО любого извлечения (волна-2 F5).
 func TestBackup_RestoreScriptShapeVetoes(t *testing.T) {
-	s := backupAccountRestoreScript("/opt/etc/kgate-backup/x.tar.gz")
+	digest := strings.Repeat("a", 64)
+	s := backupAccountRestoreScript("/opt/etc/kgate-backup/x.tar.gz", digest)
 	// зеркало purgeAccountScript: mv-атомарность + md5-инвариант
 	for _, want := range []string{
 		`mv -f "$p.restore" "$p"`, `mv -f "$g.restore" "$g"`,
@@ -98,6 +100,9 @@ func TestBackup_RestoreScriptShapeVetoes(t *testing.T) {
 		`[ "$pre" = "$post" ]`,
 		"ERR-INVARIANT (чужие строки изменились!)", "ERR-INVARIANT-GROUP",
 		`rm -f "$p.restore" "$g.restore"`,
+		// TOCTOU-гвард (волна-2 F5): recheck digest до распаковки
+		`sha256sum '/opt/etc/kgate-backup/x.tar.gz'`,
+		`[ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("скрипт хирургического restore без %q:\n%s", want, s)
@@ -216,6 +221,49 @@ func TestRestore_NoDigestStateRefusedForever(t *testing.T) {
 	}
 }
 
+// TestRestore_RecheckDigestTOCTOU — волна-2 F5: тар, заменённый МЕЖДУ Go-
+// сверкой digest и распаковкой (TOCTOU-окно), рвётся повторной сверкой В
+// restore-скрипте (RECHECK-MISMATCH) — veto-отказ без мутаций. Вторая линия
+// обороны: file-шаг под тем же recheck.
+func TestRestore_RecheckDigestTOCTOU(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+	savedVer := backupEngineVersionFn
+	backupEngineVersionFn = func() string { return "1.19.6" }
+	defer func() { backupEngineVersionFn = savedVer }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v", err)
+	}
+	pwAfterPurge := rr.files["/opt/etc/passwd"]
+	st, perr := parseBackupState(rr.files[backupStatePath])
+	if perr != nil {
+		t.Fatalf("стейт не парсится: %v", perr)
+	}
+
+	rr.tamperAtRecheck = true // подмена тара между сверкой и распаковкой
+	err := r.RestorePersistentBackup()
+	var refused *BackupRestoreRefused
+	if !errors.As(err, &refused) {
+		t.Fatalf("ожидался veto-отказ TOCTOU, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "повторной сверке") {
+		t.Fatalf("отказ обязан назвать повторную TOCTOU-сверку: %v", err)
+	}
+	if got := rr.files["/opt/etc/passwd"]; got != pwAfterPurge {
+		t.Error("учётка мутировала при TOCTOU-отказе — распаковка началась до recheck")
+	}
+	// вторая линия обороны: прямой вызов file-шага под тем же recheck
+	err = r.restoreBackupFiles(st.Tar, st.Digest, []string{"opt/etc/kgate/ca.crt"}, nil)
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "повторной сверке") {
+		t.Fatalf("file-шаг обязан рвать TOCTOU тем же вето: %v", err)
+	}
+}
+
 // ---- whitelist: traversal-попытки ----
 
 // TestRestore_WhitelistGuards — юнит-гвардия: absolute/«..»/пустой = отказ;
@@ -247,6 +295,37 @@ func TestRestore_WhitelistGuards(t *testing.T) {
 	// листинг с легитимными + вне-whitelist членами проходит (скипы дальше)
 	if err := validateBackupMembers([]string{"opt/etc/kgate/ca.crt", "opt/etc/passwd", "opt/var/log/kgate.log"}); err != nil {
 		t.Fatalf("листинг с легитимными членами отклонён: %v", err)
+	}
+	// dir-члены настоящего тара (волна-2 F1): tar печатает каталоги с
+	// хвостовым «/» — это КЛАСС «каталог», не traversal; форма валидируется,
+	// нормализованное имя без хвостового слэша
+	for _, d := range []string{"opt/etc/kgate/", "opt/etc/sing-box/", "opt/home/kgate/", "opt/var/log/kgate/"} {
+		norm, err := validateBackupMember(d)
+		if err != nil {
+			t.Errorf("dir-член настоящего тара отклонён гвардией (F1): %q: %v", d, err)
+			continue
+		}
+		if strings.HasSuffix(norm, "/") {
+			t.Errorf("dir-член нормализован с хвостовым слэшем: %q → %q", d, norm)
+		}
+	}
+	// traversal через dir-член по-прежнему отказ (вето)
+	for _, evil := range []string{"opt/../evil/", "/opt/evil/", "//opt/etc/kgate/", "opt/etc/kgate/../evil/"} {
+		if _, err := validateBackupMember(evil); err == nil {
+			t.Errorf("гвардия пропустила traversal-dir-член %q", evil)
+		}
+	}
+	// charset-гвард (волна-2 F2): кавычка/пробел/$/`/; — недоказуемый литерал
+	// для sh-интерполяции = отказ
+	for _, evil := range []string{"opt/etc/ca'.crt", "opt/etc/ca crt", "opt/etc/$ca", "opt/etc/`ca`", "opt/etc/ca;crt"} {
+		if _, err := validateBackupMember(evil); err == nil {
+			t.Errorf("гвардия пропустила член с чужим charset %q", evil)
+		}
+	}
+	// путь тара в стейте под тем же charset-гвардом (F2: интерполяция в sh)
+	badState := "format=" + backupStateFormat + "\ntar=" + backupPersistentDir + "/x'.tar.gz\ndigest=" + strings.Repeat("a", 64) + "\n"
+	if _, err := parseBackupState(badState); err == nil || !strings.Contains(err.Error(), "вне [A-Za-z0-9") {
+		t.Errorf("путь тара с кавычкой обязан быть отвергнут charset-гвардией стейта: %v", err)
 	}
 }
 
@@ -281,6 +360,128 @@ func TestRestore_TraversalMemberRefusedBeforeExtraction(t *testing.T) {
 		if strings.HasSuffix(p, "/shadow") || strings.Contains(p, "cron.d") {
 			t.Errorf("traversal-член материализовался: %q", p)
 		}
+	}
+}
+
+// TestRestore_DirTraversalStillRefused — волна-2 F1: traversal через dir-член
+// (хвостовой «/» + «..») по-прежнему отказ ДО распаковки — смена класса
+// dir-членов (skip+mkdir вместо отказа) не ослабила traversal-вето.
+func TestRestore_DirTraversalStillRefused(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+	savedVer := backupEngineVersionFn
+	backupEngineVersionFn = func() string { return "1.19.6" }
+	defer func() { backupEngineVersionFn = savedVer }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.evilTarMembers = []string{"opt/../evil/"}
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v", err)
+	}
+	err := r.RestorePersistentBackup()
+	if !errors.As(err, new(*BackupRestoreRefused)) {
+		t.Fatalf("ожидался veto-отказ по dir-traversal, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "traversal") {
+		t.Fatalf("отказ обязан назвать traversal-попытку: %v", err)
+	}
+	if rr.saw("restore-files") || rr.saw("restore-account") {
+		t.Fatalf("распаковка началась при dir-traversal-члене: %v", rr.events)
+	}
+}
+
+// TestRestore_MemberCharsetRefusedBeforeExtraction — волна-2 F2: член с
+// кавычкой/пробелом/$ = недоказуемый литерал для sh-интерполяции → отказ
+// ВСЕЙ распаковки до restore-скриптов (интерполяция > форма).
+func TestRestore_MemberCharsetRefusedBeforeExtraction(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+	savedVer := backupEngineVersionFn
+	backupEngineVersionFn = func() string { return "1.19.6" }
+	defer func() { backupEngineVersionFn = savedVer }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.evilTarMembers = []string{"opt/etc/kgate/ev'.crt", "opt/etc/kgate/ev il", "opt/etc/kgate/$ev"}
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v", err)
+	}
+	err := r.RestorePersistentBackup()
+	if !errors.As(err, new(*BackupRestoreRefused)) {
+		t.Fatalf("ожидался veto-отказ по charset, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "вне [A-Za-z0-9") {
+		t.Fatalf("отказ обязан честно назвать charset-гвардию: %v", err)
+	}
+	if rr.saw("restore-files") || rr.saw("restore-account") {
+		t.Fatalf("распаковка началась при charset-члене: %v", rr.events)
+	}
+}
+
+// TestRestore_DirMembersRestoreGreen — волна-2 F1, главный тест слепого
+// пятна: настоящий инвентарный тар несёт dir-члены с хвостовым «/» — restore
+// ЗЕЛЁНЫЙ: whitelist-каталоги созданы mkdir'ом (без извлечения), файлы
+// извлечены, учётная строка хирургически; вне-whitelist каталоги — честный
+// skip (не созданы, не отказ).
+func TestRestore_DirMembersRestoreGreen(t *testing.T) {
+	savedVer := backupEngineVersionFn
+	backupEngineVersionFn = func() string { return "1.19.6" }
+	defer func() { backupEngineVersionFn = savedVer }()
+
+	rr := newPurgeRouter(t)
+	// тар прошлого прогона: dir-члены инвентаря (2 whitelist + 2 вне) + файлы
+	// (реальный `tar -czf <каталог>` печатает каталоги со слэшем)
+	bk := backupPersistentDir + "/kgate-backup-20261227-010000.tar.gz"
+	rr.backups[bk] = &fakeBackupTar{
+		Members: []string{
+			"opt/etc/kgate/", "opt/etc/sing-box/", // dir, whitelist → mkdir
+			"opt/home/kgate/", "opt/var/log/kgate/", // dir, вне whitelist → skip
+			"opt/etc/passwd", "opt/etc/group",
+			"opt/etc/kgate/ca.crt", "opt/etc/kgate/kgate.yaml", "opt/etc/sing-box/config.json",
+		},
+		Data: map[string]string{
+			"opt/etc/passwd":               "root:x:0:0:root:/root:/bin/sh\nkgate:x:1000:1000:kgate:/opt/home/kgate:/bin/false\n",
+			"opt/etc/group":                "root:x:0:\nkgate:x:1001:\n",
+			"opt/etc/kgate/ca.crt":         "ca",
+			"opt/etc/kgate/kgate.yaml":     "cfg",
+			"opt/etc/sing-box/config.json": "{}",
+		},
+	}
+	rr.dirs[backupPersistentDir] = true
+	rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s\n", backupStateFormat, backupFormatFloor, bk, fakeTarDigest(rr.backups[bk]))
+	// «после purge»: живого комплекта нет (restore в пустое дерево)
+	rr.files["/opt/etc/passwd"] = "root:x:0:0:root:/root:/bin/sh\n"
+	rr.files["/opt/etc/group"] = "root:x:0:\n"
+
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.RestorePersistentBackup(); err != nil {
+		t.Fatalf("restore с dir-членами обязан быть зелёным (F1): %v (failures=%d)", err, r.Failures())
+	}
+	if got := rr.files["/opt/etc/kgate/ca.crt"]; got != "ca" {
+		t.Errorf("ca.crt из тара не восстановлен: %q", got)
+	}
+	if got := rr.files["/opt/etc/kgate/kgate.yaml"]; got != "cfg" {
+		t.Errorf("kgate.yaml из тара не восстановлен: %q", got)
+	}
+	if got := rr.files["/opt/etc/sing-box/config.json"]; got != "{}" {
+		t.Errorf("config.json из тара не восстановлен: %q", got)
+	}
+	if !rr.dirs["/opt/etc/kgate"] || !rr.dirs["/opt/etc/sing-box"] {
+		t.Errorf("whitelist-каталоги не созданы mkdir'ом: kgate=%v sing-box=%v", rr.dirs["/opt/etc/kgate"], rr.dirs["/opt/etc/sing-box"])
+	}
+	if rr.dirs["/opt/home/kgate"] || rr.dirs["/opt/var/log/kgate"] {
+		t.Error("вне-whitelist каталоги созданы mkdir'ом — whitelist нарушен")
+	}
+	if !strings.Contains(rr.files["/opt/etc/passwd"], "kgate:x:1000") {
+		t.Error("учётная строка не восстановлена хирургическим шагом")
+	}
+	if foreign := restoreForeignMd5(rr.files["/opt/etc/passwd"]); foreign != restoreForeignMd5("root:x:0:0:root:/root:/bin/sh\n") {
+		t.Error("чужие строки passwd изменены (md5-инвариант)")
 	}
 }
 
@@ -411,7 +612,7 @@ func TestRestore_FullPasswdReplacementRefused(t *testing.T) {
 	r := newPurgeTestRunner(t, rr, seedClientConfig())
 	// эмулируем прямой вызов file-restore с surgical-членом (листинг мог быть
 	// подменён между шагами — защита в глубину)
-	err := r.restoreBackupFiles("/opt/etc/kgate-backup/x.tar.gz", []string{"opt/etc/passwd"})
+	err := r.restoreBackupFiles("/opt/etc/kgate-backup/x.tar.gz", "", []string{"opt/etc/passwd"}, nil)
 	if !errors.As(err, new(*BackupRestoreRefused)) {
 		t.Fatalf("ожидался veto-отказ на целую замену passwd, got %T: %v", err, err)
 	}

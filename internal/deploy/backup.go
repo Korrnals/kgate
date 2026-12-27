@@ -35,13 +35,21 @@
 // — включая legacy-тары из /tmp эпохи до P4 (у них стейта нет — не ресторятся).
 //
 // RESTORE (поверхность механизма; CLI-вход — по слову владельца / нога P3
-// survivor): digest-чек → version-floor → whitelist-гвард членов (ДО любой
-// распаковки: абсолютные пути/«..»/вне whitelist = отказ) → хирургический
-// restore учётной строки kgate в passwd/group (зеркало-инверсия
-// purgeAccountScript: md5 ЧУЖИХ строк + mv-атомарность) → restore whitelisted
-// файлов через .new+mv. RESTORE passwd/group ЦЕЛИКОМ ЗАПРЕЩЁН (вето): эти два
-// члена идут только через хирургический путь; логи/home/spool/pid — не в
-// whitelist восстановления (вручную из тара при желании).
+// survivor): digest-чек → version-floor → whitelist-гвард ВСЕГО листинга ДО
+// любой распаковки (абсолютные пути/«..»/чужой charset = отказ ВСЕЙ
+// распаковки; dir-члены настоящего тара — хвостовой «/» — валидируются по
+// форме и идут mkdir'ом БЕЗ извлечения: whitelist-каталог создаётся, вне
+// whitelist — честный skip со счётчиком; файлы вне whitelist — skip, не
+// отказ) → ПОВТОРНЫЙ sha256 тара в restore-скрипте ПЕРЕД извлечением
+// (TOCTOU-гвард волны-2: тар, заменённый между сверкой и распаковкой, рвёт
+// RECHECK-MISMATCH) → хирургический restore учётной строки kgate в passwd/
+// group (зеркало-инверсия purgeAccountScript: md5 ЧУЖИХ строк + mv-
+// атомарность) → restore whitelisted файлов через .new+mv (mkdir -p
+// РОДИТЕЛЬСКОГО каталога файла, не самого файла — путь файла mkdir'ом =
+// каталог-фантом на месте файла). RESTORE passwd/group ЦЕЛИКОМ ЗАПРЕЩЁН
+// (вето): эти два члена идут только через хирургический путь;
+// логи/home/spool/pid — не в whitelist восстановления (вручную из тара при
+// желании).
 //
 // VERSION-FLOOR: стейт несёт floor (минимальная версия движка, понимающая
 // формат; пишет создатель) — restore с движком ниже пола = отказ с честным
@@ -228,6 +236,11 @@ func parseBackupState(content string) (*backupState, error) {
 	if !strings.HasPrefix(st.Tar, backupPersistentDir+"/") || !strings.HasSuffix(st.Tar, ".tar.gz") || strings.Contains(st.Tar, "..") {
 		return nil, backupRefuse("restore запрещён: стейт указывает на подозрительный путь %q — вне %s (подмена стейта?)", st.Tar, backupPersistentDir)
 	}
+	if !backupCharsetOK(st.Tar) {
+		// волна-2 F2: путь тара идёт в sh-строки (одинарные кавычки) — только
+		// доказуемый литерал charset'а [A-Za-z0-9._/-]
+		return nil, backupRefuse("restore запрещён: путь тара в стейте %q содержит символ вне [A-Za-z0-9._/-] — интерполяция в sh недоказуема (подмена стейта?)", st.Tar)
+	}
 	if len(st.Digest) != 64 {
 		return nil, backupRefuse("restore запрещён (вето): digest в стейте не sha256-hex (64): %q", st.Digest)
 	}
@@ -302,34 +315,76 @@ func backupFileMode(member string) string {
 	return "0600"
 }
 
-// validateBackupMember — SAFETY-гвард ОДНОГО члена листинга (вызывается на
-// ВЕСЬ список ДО любой распаковки): без абсолютных путей, без «..»/«.», без
-// пустых сегментов — только относительная форма tar (opt/...). Возвращает
-// нормализованный путь с ведущим «/». Член ВНЕ whitelist восстановления —
-// НЕ отказ (легитимный член, например лог — просто не ресторится), отказ —
-// только traversal-морфология (вето: попытка обхода = распаковка запрещена
-// ВСЯ целиком, не «вырезаем плохой член»).
-func validateBackupMember(m string) (string, error) {
-	m = strings.TrimSpace(m)
-	if m == "" {
-		return "", backupRefuse("whitelist restore: пустой член листинга")
-	}
-	if strings.HasPrefix(m, "/") {
-		return "", backupRefuse("whitelist restore: член с АБСОЛЮТНЫМ путём %q — traversal-попытка, распаковка запрещена (вето)", m)
-	}
-	for _, seg := range strings.Split(m, "/") {
-		if seg == ".." {
-			return "", backupRefuse("whitelist restore: член с «..» %q — traversal-попытка, распаковка запрещена (вето)", m)
-		}
-		if seg == "." || seg == "" {
-			return "", backupRefuse("whitelist restore: член с пустым/«.» сегментом %q — отказ", m)
+// backupCharsetOK — форма строки, безопасная для одинарно-квоченной
+// интерполяции в sh (волна-2 F2, образец safeReinstallWindowPath): только
+// [A-Za-z0-9._/-]. Кавычка/пробел/$/`/; в члене листинга или пути тара =
+// отказ ВСЕЙ распаковки: то, что нельзя доказать литералом, не идёт в скрипт.
+func backupCharsetOK(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '-', r == '_', r == '/':
+		default:
+			return false
 		}
 	}
-	return "/" + m, nil
+	return true
 }
 
-// validateBackupMembers — гвард ВСЕГО листинга ДО распаковки (traversal в
-// любом члене = полный отказ, fail-loud).
+// backupIsDirMember — член листинга — КАТАЛОГ: tar печатает каталоги с
+// хвостовым «/» (волна-2 F1: настоящий инвентарный тар несёт каталоги
+// opt/etc/kgate/, opt/etc/sing-box/ и т.д. — гвард различает класс, а не
+// отказывает на пустом сегменте).
+func backupIsDirMember(m string) bool {
+	return strings.HasSuffix(m, "/")
+}
+
+// validateBackupMember — SAFETY-гвард ОДНОГО члена листинга (вызывается на
+// ВЕСЬ список ДО любой распаковки): без абсолютных путей, без «..»/«.»/пустых
+// сегментов (и «//»-форм), charset [A-Za-z0-9._/-] (F2: литерал для sh) —
+// только относительная форма tar (opt/...). dir-член (хвостовой «/») —
+// легитимный класс настоящего тара (F1): маркер снимается, форма пути
+// валидируется БЕЗ него — dir-член НЕ отказ (идёт отдельным классом mkdir,
+// см. RestorePersistentBackup). Возвращает нормализованный путь с ведущим
+// «/» (у dir-члена — без хвостового слэша). Член ВНЕ whitelist восстановления —
+// НЕ отказ (легитимный член, например лог — просто не ресторится), отказ —
+// traversal-морфология или чужой charset (вето: недоказуемый член = запрещена
+// ВСЯ распаковка, не «вырезаем плохой член»).
+func validateBackupMember(m string) (string, error) {
+	orig := strings.TrimSpace(m)
+	if orig == "" {
+		return "", backupRefuse("whitelist restore: пустой член листинга")
+	}
+	name := orig
+	if backupIsDirMember(name) {
+		name = strings.TrimRight(name, "/")
+	}
+	if name == "" {
+		return "", backupRefuse("whitelist restore: член %q — форма нечитаема (одни слэши), распаковка запрещена", orig)
+	}
+	if strings.HasPrefix(name, "/") {
+		return "", backupRefuse("whitelist restore: член с АБСОЛЮТНЫМ путём %q — traversal-попытка, распаковка запрещена (вето)", orig)
+	}
+	if !backupCharsetOK(name) {
+		return "", backupRefuse("whitelist restore: член %q содержит символ вне [A-Za-z0-9._/-] (кавычка/пробел/$) — интерполяция в sh недоказуема, распаковка запрещена (F2)", orig)
+	}
+	if strings.Contains(name, "//") {
+		return "", backupRefuse("whitelist restore: член с пустым сегментом %q — отказ", orig)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == ".." {
+			return "", backupRefuse("whitelist restore: член с «..» %q — traversal-попытка, распаковка запрещена (вето)", orig)
+		}
+		if seg == "." {
+			return "", backupRefuse("whitelist restore: член с «.» сегментом %q — отказ", orig)
+		}
+	}
+	return "/" + name, nil
+}
+
+// validateBackupMembers — гвард ВСЕГО листинга ДО распаковки (traversal/
+// чужой charset в любом члене = полный отказ, fail-loud; dir-члены
+// валидируются по форме и идут отдельным классом mkdir — F1).
 func validateBackupMembers(members []string) error {
 	for _, m := range members {
 		if _, err := validateBackupMember(m); err != nil {
@@ -339,7 +394,8 @@ func validateBackupMembers(members []string) error {
 	return nil
 }
 
-// backupMemberClass — класс восстановления нормализованного члена:
+// backupMemberClass — класс восстановления нормализованного члена (у
+// dir-члена имя нормализовано БЕЗ хвостового слэша — F1):
 // "surgical" (passwd/group — только строка kgate, вето на целую замену),
 // "file" (whitelist-префиксы), иначе "skip" (логи/home/spool/pid — в живое
 // дерево не ресторятся, доступны вручную из тара).
@@ -387,10 +443,15 @@ true`
 // одна строка ^kgate:, чужие строки байт-инвариантны (md5 до/после БЕЗ kgate-
 // строки), добавление ≤1 строки (wc-дельта), замена АТОМАРНА через .restore +
 // mv (никаких cat > live-файла — cascade P2-12 lockout-окно), транзит чистится
-// на всех выходах. Целая замена passwd/group из тара здесь НЕВОЗМОЖНА ПО
-// ПОСТРОЕНИЮ (в скрипте нет ни одного пути «член → файл целиком»).
-func backupAccountRestoreScript(tar string) string {
+// на всех выходах. digest перепроверяется ПЕРЕД любым извлечением (волна-2
+// F5 TOCTOU: тар, заменённый между Go-сверкой и распаковкой, рвёт
+// RECHECK-MISMATCH → отказ). Целая замена passwd/group из тара здесь
+// НЕВОЗМОЖНА ПО ПОСТРОЕНИЮ (в скрипте нет ни одного пути «член → файл
+// целиком»).
+func backupAccountRestoreScript(tar, digest string) string {
 	return `echo "phase:kgate-backup-restore-account"
+S=$(sha256sum '` + tar + `' 2>/dev/null | cut -d' ' -f1)
+[ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }
 p=/opt/etc/passwd
 g=/opt/etc/group
 restored=0
@@ -439,36 +500,54 @@ echo "acct-restore:done restored=$restored"`
 }
 
 // backupFilesRestoreScript — restore whitelisted членов в .new + mv
-// (атомарность в каталоге-получателе, прецедент swap/passwd). Члены уже
-// Go-валидированы validateBackupMembers (литералы без кавычек/пробелов —
-// whitelist-префиксы, см. validateBackupMember); passwd/group сюда НЕ
-// попадают никогда (вето, см. backupSurgicalMembers).
-func backupFilesRestoreScript(tar string, members []string) string {
+// (атомарность в каталоге-получателе, прецедент swap/passwd). Все
+// интерполяции — одинарно-квоченные ЛИТЕРАЛЫ: validateBackupMember гвардит
+// charset [A-Za-z0-9._/-] (волна-2 F2 — кавычка/пробел/$ не доходят до
+// скрипта: отказ ДО распаковки), путь тара — charset-гвард parseBackupState;
+// digest перепроверяется ПЕРЕД извлечением (волна-2 F5 TOCTOU: RECHECK-
+// MISMATCH → отказ). dir-члены (волна-2 F1, dirs) идут mkdir'ом БЕЗ
+// извлечения (честный BK_DIR-отчёт). mkdir -p целивает РОДИТЕЛЬСКИЙ каталог
+// файла, не сам файл (путь файла mkdir'ом = каталог-фантом на месте файла,
+// mv уехал бы ВНУТРЬ него). passwd/group сюда НЕ попадают никогда (вето,
+// см. backupSurgicalMembers).
+func backupFilesRestoreScript(tar, digest string, dirs, members []string) string {
 	var b strings.Builder
 	b.WriteString(`echo "phase:kgate-backup-restore-files"
+S=$(sha256sum '` + tar + `' 2>/dev/null | cut -d' ' -f1)
+[ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }
 set -e
 `)
+	for _, d := range dirs {
+		fmt.Fprintf(&b, `mkdir -p '%s'
+echo "BK_DIR=created:%s"
+`, d, d)
+	}
 	for _, m := range members {
 		norm, _ := validateBackupMember(m) // гвард уже прошла — литерал для скрипта
-		target := norm
+		parent := norm[:strings.LastIndex(norm, "/")]
 		mode := backupFileMode(norm)
-		fmt.Fprintf(&b, `mkdir -p "%s"
+		fmt.Fprintf(&b, `mkdir -p '%s'
 tar -xzOf '%s' '%s' > '%s.new' || { echo "BK_FILE=ERR-extract:%s"; rm -f '%s.new'; continue; }
 [ -s '%s.new' ] || { echo "BK_FILE=ERR-empty:%s"; rm -f '%s.new'; continue; }
 chmod %s '%s.new' 2>/dev/null || true
 mv -f '%s.new' '%s' || { echo "BK_FILE=ERR-mv:%s"; rm -f '%s.new'; continue; }
 echo "BK_FILE=restored:%s"
-`, target, tar, m, target, m, target, target, m, target, mode, target, target, target, m, target, m)
+`, parent, tar, m, norm, m, norm, norm, m, norm, mode, norm, norm, norm, m, norm, m)
 	}
 	b.WriteString(`echo "BK_FILES=done"
 true`)
 	return b.String()
 }
 
-// parseBackupFileRestore — честный разбор отчёта file-restore (restored/ERR).
-func parseBackupFileRestore(out string) (restored int, errs []string) {
+// parseBackupFileRestore — честный разбор отчёта file-restore (restored-
+// члены, созданные каталоги, ERR-строки).
+func parseBackupFileRestore(out string) (restored int, dirs int, errs []string) {
 	for _, l := range strings.Split(policyStrip(out), "\n") {
 		l = strings.TrimSpace(l)
+		if _, ok := strings.CutPrefix(l, "BK_DIR=created:"); ok {
+			dirs++
+			continue
+		}
 		if _, ok := strings.CutPrefix(l, "BK_FILE=restored:"); ok {
 			restored++
 			continue
@@ -477,7 +556,7 @@ func parseBackupFileRestore(out string) (restored int, errs []string) {
 			errs = append(errs, l)
 		}
 	}
-	return restored, errs
+	return restored, dirs, errs
 }
 
 // ---- оркестрация restore (veto-цепочка: ни один шаг не пропускает предыдущий) ----
@@ -491,9 +570,12 @@ func parseBackupFileRestore(out string) (restored int, errs []string) {
 //     поколения кода);
 //  3. digest-чек state↔файл → mismatch = отказ (тар повреждён/подменён);
 //  4. whitelist-гвард ВСЕГО листинга ДО любой распаковки (absolute/«..»/
-//     вне-whitelist = отказ);
+//     чужой charset = отказ; dir-члены настоящего тара — форма + класс mkdir;
+//     вне-whitelist = skip со счётчиком, не отказ);
 //  5. хирургический restore учётной строки (passwd/group целыми — никогда);
-//  6. restore whitelisted файлов (.new+mv).
+//     ПОВТОРНЫЙ sha256 перед извлечением — TOCTOU-гвард (F5);
+//  6. restore whitelisted файлов (.new+mv) + mkdir whitelist-каталогов
+//     (dir-члены); повторный sha256 — тот же TOCTOU-гвард.
 func (r *Runner) RestorePersistentBackup() error {
 	if r.dry {
 		return errors.New("restore: dry-run не исполняется (конвенция deploy)")
@@ -550,13 +632,24 @@ func (r *Runner) RestorePersistentBackup() error {
 	if err := validateBackupMembers(members); err != nil {
 		return err
 	}
-	// классификация листинга: file-члены — в file-restore; surgical (passwd/
-	// group) — ТОЛЬКО хирургическому шагу (в file-restore не попадают —
-	// вето на целую замену); skip — вне whitelist, честно не ресторятся
+	// классификация листинга: file-члены — в file-restore; dir-члены (F1,
+	// хвостовой «/») — whitelist-каталоги в mkdir file-restore-шага, вне
+	// whitelist — честный skip; surgical (passwd/group) — ТОЛЬКО
+	// хирургическому шагу (в file-restore не попадают — вето на целую
+	// замену); файлы вне whitelist — skip, честно не ресторятся
 	filesList := []string{}
+	dirList := []string{}
 	skipped := 0
 	for _, m := range members {
 		norm, _ := validateBackupMember(m)
+		if backupIsDirMember(m) {
+			if backupMemberClass(norm) == "file" {
+				dirList = append(dirList, norm)
+			} else {
+				skipped++
+			}
+			continue
+		}
 		switch backupMemberClass(norm) {
 		case "file":
 			filesList = append(filesList, m)
@@ -564,14 +657,15 @@ func (r *Runner) RestorePersistentBackup() error {
 			skipped++
 		}
 	}
-	fmt.Printf("  %s digest-чек пройден (%s…), floor %s ≤ %s — распаковка разрешена: %d членов whitelist, %d вне whitelist (не ресторятся), traversal не обнаружен\n", r.mark(true), shortFP(st.Digest), st.Floor, eng, len(filesList), skipped)
-	// 5. хирургический restore учётной строки (passwd/group целыми — никогда)
-	if err := r.restoreBackupAccount(st.Tar, members); err != nil {
+	fmt.Printf("  %s digest-чек пройден (%s…), floor %s ≤ %s — распаковка разрешена: %d членов whitelist, %d каталогов (mkdir, без извлечения), %d вне whitelist (не ресторятся), traversal/charset не обнаружены\n", r.mark(true), shortFP(st.Digest), st.Floor, eng, len(filesList), len(dirList), skipped)
+	// 5. хирургический restore учётной строки (passwd/group целыми — никогда;
+	// digest уходит в скрипт на повторную TOCTOU-сверку перед распаковкой)
+	if err := r.restoreBackupAccount(st.Tar, st.Digest, members); err != nil {
 		return err
 	}
 	// 6. restore whitelisted файлов (только file-класс; surgical-члены ушли
 	// в шаг 5 — подача их сюда = veto в restoreBackupFiles, защита в глубину)
-	if err := r.restoreBackupFiles(st.Tar, filesList); err != nil {
+	if err := r.restoreBackupFiles(st.Tar, st.Digest, filesList, dirList); err != nil {
 		return err
 	}
 	fmt.Printf("  %s restore завершён: учётная строка kgate хирургически (чужие строки байт-инвариантны), файлы — whitelist-члены через .new+mv; источник %s (digest %s…)\n", r.mark(true), st.Tar, shortFP(st.Digest))
@@ -580,8 +674,9 @@ func (r *Runner) RestorePersistentBackup() error {
 
 // restoreBackupAccount — шаг 5: запуск хирургического скрипта (только если
 // в таре есть passwd; group-член необязателен — скрипт честно пропускает;
-// целая замена passwd/group запрещена вето — см. backupAccountRestoreScript).
-func (r *Runner) restoreBackupAccount(tar string, members []string) error {
+// целая замена passwd/group запрещена вето — см. backupAccountRestoreScript;
+// digest — на повторную TOCTOU-сверку внутри скрипта).
+func (r *Runner) restoreBackupAccount(tar, digest string, members []string) error {
 	hasPasswd := false
 	for _, m := range members {
 		if m == "opt/etc/passwd" {
@@ -593,9 +688,11 @@ func (r *Runner) restoreBackupAccount(tar string, members []string) error {
 		fmt.Printf("  %s restore учётки пропущен: в таре нет opt/etc/passwd (тар неполон — разбирай руками)\n", r.warnMark())
 		return nil
 	}
-	out, err := r.ssh.run(backupAccountRestoreScript(tar))
+	out, err := r.ssh.run(backupAccountRestoreScript(tar, digest))
 	stripped := policyStrip(out)
 	switch {
+	case strings.Contains(stripped, "BK_DIGEST=RECHECK-MISMATCH"):
+		return backupRefuse("restore запрещён (вето): sha256 тара изменился при повторной сверке ПЕРЕД распаковкой учётки (TOCTOU-гвард F5) — тар заменён/повреждён между digest-чеком и извлечением")
 	case err != nil && strings.Contains(stripped, "acct:ERR-NOLINE-passwd"):
 		return backupRefuse("restore учётки: в таре нет строки kgate (%v) — восстанавливать нечего, разбирай тар руками (tar -xzOf %s opt/etc/passwd)", err, tar)
 	case err != nil || strings.Contains(stripped, "ERR-INVARIANT") || strings.Contains(stripped, "acct:ERR-"):
@@ -611,11 +708,13 @@ func (r *Runner) restoreBackupAccount(tar string, members []string) error {
 }
 
 // restoreBackupFiles — шаг 6: whitelisted члены (спарсенный листинг уже
-// провалидирован; скрипт получает только литералы-проходы гварда).
-// passwd/group сюда НЕ попадают никогда (вето на целую замену — класс
-// "surgical" отсекается с защитой в глубину: прямой вызов с таким членом =
-// veto-отказ, не тихий пропуск).
-func (r *Runner) restoreBackupFiles(tar string, members []string) error {
+// провалидирован; скрипт получает только литералы-проходы гварда) + dir-
+// члены whitelist-класса mkdir'ом (F1). passwd/group сюда НЕ попадают
+// никогда (вето на целую замену — класс "surgical" отсекается с защитой в
+// глубину: прямой вызов с таким членом = veto-отказ, не тихий пропуск);
+// каталоги тоже только whitelist-класса. digest — на повторную TOCTOU-
+// сверку внутри скрипта (F5).
+func (r *Runner) restoreBackupFiles(tar, digest string, members, dirs []string) error {
 	files := make([]string, 0, len(members))
 	for _, m := range members {
 		norm, err := validateBackupMember(m)
@@ -629,12 +728,21 @@ func (r *Runner) restoreBackupFiles(tar string, members []string) error {
 			return backupRefuse("file-restore: член %s принадлежит хирургическому пути — ЦЕЛАЯ замена учётных файлов запрещена (вето ADR-0005, защита в глубину)", m)
 		}
 	}
-	if len(files) == 0 {
+	for _, d := range dirs {
+		if backupMemberClass(d) != "file" {
+			return backupRefuse("file-restore: каталог %s вне whitelist-класса — mkdir запрещён (защита в глубину)", d)
+		}
+	}
+	if len(files) == 0 && len(dirs) == 0 {
 		fmt.Printf("  %s file-restore: whitelisted членов нет\n", r.warnMark())
 		return nil
 	}
-	out, err := r.ssh.run(backupFilesRestoreScript(tar, files))
-	restored, errs := parseBackupFileRestore(out)
+	out, err := r.ssh.run(backupFilesRestoreScript(tar, digest, dirs, files))
+	stripped := policyStrip(out)
+	if strings.Contains(stripped, "BK_DIGEST=RECHECK-MISMATCH") {
+		return backupRefuse("restore запрещён (вето): sha256 тара изменился при повторной сверке ПЕРЕД распаковкой файлов (TOCTOU-гвард F5) — тар заменён/повреждён между digest-чеком и извлечением")
+	}
+	restored, dirsMade, errs := parseBackupFileRestore(out)
 	if err != nil {
 		r.failures++
 		return fmt.Errorf("file-restore не исполнился (%v)", err)
@@ -646,6 +754,6 @@ func (r *Runner) restoreBackupFiles(tar string, members []string) error {
 		}
 		return fmt.Errorf("file-restore: %d из %d членов не восстановлены (fail-loud; транзит .new почищен)", len(errs), len(files))
 	}
-	fmt.Printf("  %s file-restore: %d/%d членов восстановлены (.new+mv, chmod по классу)\n", r.mark(true), restored, len(files))
+	fmt.Printf("  %s file-restore: %d/%d членов восстановлены, каталогов создано %d (.new+mv, chmod по классу; dir-члены — mkdir без извлечения)\n", r.mark(true), restored, len(files), dirsMade)
 	return nil
 }
