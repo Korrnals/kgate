@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -474,7 +475,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		}
 		return "ndm deltas applied (idempotent present-locked)", nil
 
-	case strings.Contains(script, "cat > /opt/etc/kgate/reinstall.window"):
+	case strings.Contains(script, `mv "$T" /opt/etc/kgate/reinstall.window`):
 		rr.event("window-arm")
 		if m := reinstallWindowOpenedRe.FindStringSubmatch(script); m != nil {
 			rr.windowOpened, _ = strconv.ParseInt(m[1], 10, 64)
@@ -940,6 +941,46 @@ func TestReinstall_LeaseBusyRefuses(t *testing.T) {
 // ВО ВРЕМЯ живого окна после протухания deploy.epoch — «две пары рук». Часы
 // взвода подменены далёким будущим: если бы call site передавал plan.ts
 // (вход в зелёную фазу ≈ сейчас), пин был бы красным.
+// TestReinstall_WindowStampScriptAtomicArm — фикс-волна 4A design P3-3:
+// тело штампа пишется tmp+mv (атомарный арм). Прежний `cat > path` давал
+// сторожу torn-write окно («штамп пуст/битая форма» на полутеле) — корень
+// находки P3-2. Пин формы + негативный пин прямого cat, + sh -n синтаксис
+// (busybox-совместимость: никаких bash-измов в шапке арма).
+func TestReinstall_WindowStampScriptAtomicArm(t *testing.T) {
+	s := reinstallWindowStampScript(1700000000, "/tmp/kgate-reinstall-blue-1")
+	for _, want := range []string{
+		`T=/opt/etc/kgate/reinstall.window.tmp.$$`,
+		`cat > "$T" <<'KGREWEOF'`,
+		`mv "$T" /opt/etc/kgate/reinstall.window`,
+		"opened=1700000000",
+		"op=reinstall",
+		"blue=/tmp/kgate-reinstall-blue-1",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("в скрипте арма нет %q (tmp+mv форма):\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "cat > /opt/etc/kgate/reinstall.window") {
+		t.Error("прямого cat > path нет быть — torn-write корень 4A P3-2/P3-3")
+	}
+	if testing.Short() {
+		return
+	}
+	dir := t.TempDir()
+	f := filepath.Join(dir, "arm.sh")
+	if err := os.WriteFile(f, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, shell := range []string{"sh", "dash", "bash"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			continue
+		}
+		if out, err := exec.Command(shell, "-n", f).CombinedOutput(); err != nil {
+			t.Errorf("%s -n не проходит: %v\n%s", shell, err, out)
+		}
+	}
+}
+
 func TestReinstall_WindowStampOpenedIsArmMoment(t *testing.T) {
 	restore := stubReinstallTimers(t)
 	defer restore()

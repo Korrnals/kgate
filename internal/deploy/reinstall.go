@@ -182,14 +182,22 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 // не деривирует артефактные пути константой, которая разъехалась бы с
 // переездом persist в P4; staging-пути сознательно НЕ несутся — откату они
 // не нужны, мусор tmpfs умирает сам).
+// Атомарность взвода (фикс-волна 4A, design P3-3; корень находки P3-2):
+// тело пишется в tmp и переносится mv — прежний `cat > path` оставлял
+// сторожу окно torn-write (полное/обрезанное тело читалось как «битая
+// форма» и до 4A вешало гард на вечный лог/заморозку). Суффикс $$ —
+// параллельные прогоны не затирают tmp друг друга; mv в тот же каталог —
+// одна ФС, rename атомарен.
 func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
-cat > %s <<'KGREWEOF'
+T=%s.tmp.$$
+cat > "$T" <<'KGREWEOF'
 opened=%d
 op=%s
 blue=%s
 KGREWEOF
-echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstallWindowStampOp, blueDir)
+mv "$T" %s
+echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstallWindowStampOp, blueDir, reinstallWindowStampPath)
 }
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`

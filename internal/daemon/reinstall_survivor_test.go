@@ -62,10 +62,12 @@ func newSurvHarness(t *testing.T) *survHarness {
 			if err := os.Rename(stampPath, claim); err == nil {
 				if raw, rerr := os.ReadFile(claim); rerr == nil && fmt.Sprintf("%x", sha256.Sum256(raw)) == stampSHA {
 					_ = os.Remove(claim)
-				} else if _, serr := os.Stat(stampPath); serr != nil {
-					_ = os.Rename(claim, stampPath)
-				} else {
+				} else if lerr := os.Link(claim, stampPath); lerr == nil {
+					// эксклюзивный возврат (форма ln из скрипта, 4A P3-3):
+					// Link падает на занятом слоте — свежая печать не затирается
 					_ = os.Remove(claim)
+				} else {
+					_ = os.Remove(claim) // слот занят — возврат отменён, claim снят
 				}
 			}
 		}
@@ -597,6 +599,49 @@ func TestReinstallSurvivor_ConsumeStampReArmBetweenReadAndRemove_FreshSurvives(t
 	}
 }
 
+// Фикс-волна 4A design P3-3/security F8: нечитаемый claim возвращается на
+// original ЭКСКЛЮЗИВНО (Link): свободный слот — байты вернулись на
+// original, claim снят; занятый — возврат отменён, чужая печать не затёрта.
+func TestReinstallSurvivor_ConsumeStampUnreadableClaim_ReturnedExclusive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("под root chmod 000 не блокирует чтение (прецедент волны 3A item 7)")
+	}
+	h := newSurvHarness(t)
+	path := h.stampPath()
+	body := "opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-9\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := reinstallSurvivorConsumeHook
+	reinstallSurvivorConsumeHook = func(_, claim string) {
+		if err := os.Chmod(claim, 0o000); err != nil {
+			t.Errorf("claim не сделан нечитаемым: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		reinstallSurvivorConsumeHook = saved
+		_ = os.Chmod(path, 0o600)
+	})
+	var logs []string
+	if h.d.reinstallSurvivorConsumeStamp(path, []byte(body), func(s string) { logs = append(logs, s) }) {
+		t.Fatal("нечитаемый claim не может считаться потреблённым")
+	}
+	// Link = тот же inode: режим 000 пережил возврат (claim удалён, права на
+	// общем inode) — снимаем их перед сверкой байтов.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("вернутого original нет на месте: %v", err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != body {
+		t.Fatalf("нечитаемый claim не вернулся на original байт-в-байт: %q (%v)", b, err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("возвращённый claim остался в каталоге окна: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "штамп возвращён на original") {
+		t.Fatalf("ветка нечитаемого claim без громкой строки: %v", logs)
+	}
+}
+
 // Тот же re-arm в ветке БЕЗ МАТЕРИАЛА (гард снимает штамп сам): инъекция
 // перезарядки — в логгер между решением тика и reinstallSurvivorConsumeStamp.
 func TestReinstallSurvivor_NoMaterialBranchReArmMidConsume_FreshSurvives(t *testing.T) {
@@ -683,8 +728,14 @@ func TestReinstallSurvivor_ConsumeStampSlotOccupiedByNewer_PrintUntouched(t *tes
 	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
 		t.Fatalf("устаревший claim не снят (мусор в каталоге окна): %v", err)
 	}
-	if !strings.Contains(strings.Join(logs, "\n"), "изменился с момента решения") {
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "изменился с момента решения") {
 		t.Fatalf("нет честной строки отказа: %v", logs)
+	}
+	// 4A P3-3: контрактная формулировка занятого слота (тот же текст,
+	// что в ln-ветке sh-исполнителя).
+	if !strings.Contains(joined, "слот занят свежим окном — возврат отменён, claim снят") {
+		t.Fatalf("ветка занятого слота без контрактной строки: %v", logs)
 	}
 }
 
@@ -911,14 +962,17 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 	pins := []string{
 		// single-shot: снятие штампа первым актом через rename-claim (security
 		// P3-1, фикс-волна 3A) — сверка/удаление идут ПО claim, чужой свежий
-		// штамп возвращается на original, если слот свободен; отзыв при re-arm.
+		// штамп возвращается на original ЭКСКЛЮЗИВНО (ln — фикс-волна 4A
+		// design P3-3/security F8: занятый слот — возврат отменён, claim
+		// снят, свежая печать не затёрта); отзыв при re-arm.
 		`TAKEN="$STAMP.taken.$$"`,
 		`mv "$STAMP" "$TAKEN"`,
 		`echo "$2  $TAKEN" | sha256sum -c -`,
 		`rm -f "$TAKEN"`,
-		`[ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP"`,
+		`elif ln "$TAKEN" "$STAMP" 2>/dev/null; then`,
+		"слот занят свежим окном — возврат отменён, claim снят",
 		"авторизация отозвана",
-		"возвращён на место",
+		"возвращён на место эксклюзивно (ln)",
 		// стоп verified-dead (зеркало reinstallStopScript: скоуп kgate-путей, kill-loop, ассерт смерти)
 		"KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'",
 		"пережили killall",
@@ -938,6 +992,11 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 		if !strings.Contains(reinstallSurvivorRestoreScript, pin) {
 			t.Errorf("в исполнителе отсутствует пин %q", pin)
 		}
+	}
+	// негативный пин 4A P3-3: прежняя «тест свободен → mv» форма запрещена
+	// (между тестом и mv свежая печать затиралась).
+	if strings.Contains(reinstallSurvivorRestoreScript, `[ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP"`) {
+		t.Error("return-claim снова не-эксклюзивен (stat-then-mv) — фикс 4A P3-3 разъехался")
 	}
 	// Исполнитель не пишет deploy.epoch (чужая семантика супервизора — скоуп-гвард).
 	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {

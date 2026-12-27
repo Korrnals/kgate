@@ -62,8 +62,11 @@
 // была неатомарна: re-arm между сверкой и удалением лишал НОВОЕ окно гарда
 // (rm бил по чужому свежему штампу). Демон передаёт sha256 тела, НА КОТОРОЕ
 // стрелял; при несовпадении авторизация отозвана и чужой свежий штамп
-// возвращается на original (если слот свободен) — исполнитель выходит НИЧЕГО
-// не удаляя из чужого. Таким образом: (а) повторный тик после отката = no-op
+// возвращается на original ЭКСКЛЮЗИВНО (ln/link: занятый слот — возврат
+// отменён, claim снят, свежая печать не затёрта; фикс-волна 4A P3-3/F8
+// закрыл гонку «проверка свободна → mv поверх прилетевшей печати») —
+// исполнитель выходит НИЧЕГО не удаляя из чужого.
+// Таким образом: (а) повторный тик после отката = no-op
 // (штампа нет); (б) свежий re-arm никогда не съедается выстрелом по старому
 // штампу и не gets откачан чужим асайдом — и, в отличие от прежней формы,
 // переживает гонку re-arm↔снятие с целым гардом; (в) даже гибель исполнителя
@@ -141,6 +144,7 @@ package daemon
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -567,14 +571,35 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 	logger(fmt.Sprintf("survivor: restore запущен (журнал: %s) — штамп снимает исполнитель первым актом (hash-гвард от re-arm); после подъёма blue присмотр продолжит новый демон", logPath))
 }
 
+// returnSurvivorClaim — ЭКСКЛЮЗИВНЫЙ возврат claim на original (фикс-волна
+// 4A, design P3-3 + security F8): os.Link создаёт original только когда
+// слот СВОБОДЕН (EEXIST при занятом — стат-then-rename между проверкой и
+// перемещением ЗАТИРАЛ свежий штамп чужого окна), после успеха unlink claim.
+// Возврат: (возвращён ли, транспортная ошибка кроме EEXIST).
+func returnSurvivorClaim(claim, path string) (bool, error) {
+	if err := os.Link(claim, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil // слот занят свежей печатью — НЕ трогать
+		}
+		return false, err
+	}
+	if err := os.Remove(claim); err != nil {
+		return true, fmt.Errorf("возвращённый claim %s не снят: %w", claim, err)
+	}
+	return true, nil
+}
+
 // reinstallSurvivorConsumeStamp — снятие штампа самим гардом (ветка без
-// материала / legacy после TTL) через RENAME-CLAIM (security P3-1,
-// фикс-волна 3A): прежняя форма ReadFile→Equal→Remove была неатомарна — re-arm
-// между сверкой и удалением лишал НОВОЕ окно гарда (Remove бил по чужому
-// свежему штампу). Теперь: os.Rename переносит владение в claim-файл, сверка
-// и удаление идут по claim; при несовпадении (re-arm) чужое содержимое
-// возвращается на original, если слот свободен, — свежее чужое окно остаётся
-// с гардом. Возврат = снят ли авторизованный штамп (для печати потребления).
+// материала / legacy после TTL / grace-потребление 4A) через RENAME-CLAIM
+// (security P3-1, фикс-волна 3A): прежняя форма ReadFile→Equal→Remove была
+// неатомарна — re-arm между сверкой и удалением лишал НОВОЕ окно гарда
+// (Remove бил по чужому свежему штампу). Теперь: os.Rename переносит
+// владение в claim-файл, сверка и удаление идут по claim; при несовпадении
+// (re-arm) чужое содержимое возвращается на original ЭКСКЛЮЗИВНО
+// (os.Link+unlink, фикс-волна 4A P3-3/F8: стат-гонка mv-формы затирала
+// слот) — при занятом слоте возврат ОТМЕНЁН, устаревший claim снят, чужой
+// живой штамп не тронут. Возврат = снят ли авторизованный штамп (для печати
+// потребления).
 func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) bool {
 	claim := path + ".taken"
 	if err := os.Rename(path, claim); err != nil {
@@ -591,28 +616,41 @@ func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger f
 	}
 	cur, err := os.ReadFile(claim)
 	if err != nil {
-		// claim не читается — содержимое не трогаем: возвращаем на свободный
-		// original и оставляем тикам (ветка «не читается» их обработает громко).
-		if _, serr := os.Stat(path); serr != nil {
-			_ = os.Rename(claim, path)
+		// claim не читается — содержимое не трогаем: эксклюзивно возвращаем
+		// на original и оставляем тикам (ветка «не читается» их обработает
+		// громко); занятый слот — возврат отменён, claim снят.
+		if ok, rerr := returnSurvivorClaim(claim, path); rerr != nil {
+			logger(fmt.Sprintf("survivor: claim %s не возвращён на original (%v) — разбери вручную", claim, rerr))
+		} else if !ok {
+			if rmErr := os.Remove(claim); rmErr != nil {
+				logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rmErr))
+			}
+			logger("survivor: claim не читается, слот занят свежим окном — возврат отменён, claim снят")
+		} else {
+			logger(fmt.Sprintf("survivor: claim %s не читается (%v) — штамп возвращён на original, потребление пропущено", claim, err))
 		}
-		logger(fmt.Sprintf("survivor: claim %s не читается (%v) — штамп возвращён, потребление пропущено", claim, err))
 		return false
 	}
 	if !bytes.Equal(cur, raw) {
 		// re-arm между решением и снятием: в claim — чужой свежий штамп,
-		// он уже чужое окно; оставляем его НЕТРОНУТЫМ: возвращаем на original
-		// (слот свободен) либо, если слот занят ещё более свежей печатью,
-		// снимаем устаревший claim — живой гард лежит на path и не наш.
-		if _, serr := os.Stat(path); serr != nil {
-			if rerr := os.Rename(claim, path); rerr != nil {
-				logger(fmt.Sprintf("survivor: свежий штамп не возвращён на место (%v) — чужое окно без гарда, разбери вручную: %s", rerr, claim))
+		// он уже чужое окно; оставляем его НЕТРОНУТЫМ: возвращаем на
+		// original эксклюзивно (Link: свободный слот) либо, если слот занят
+		// ещё более свежей печатью, снимаем устаревший claim — живой гард
+		// лежит на path и не наш (mv-форма в этой гонке затирала path).
+		ok, rerr := returnSurvivorClaim(claim, path)
+		switch {
+		case rerr != nil:
+			logger(fmt.Sprintf("survivor: свежий штамп не возвращён на место (%v) — чужое окно без гарда, разбери вручную: %s", rerr, claim))
+			return false
+		case ok:
+			logger("survivor: штамп изменился с момента решения (re-arm) — свежий возвращён на original эксклюзивно (link), авторизация отозвана")
+		default:
+			if rmErr := os.Remove(claim); rmErr != nil {
+				logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rmErr))
 				return false
 			}
-		} else if rerr := os.Remove(claim); rerr != nil {
-			logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rerr))
+			logger("survivor: штамп изменился с момента решения (re-arm) — слот занят свежим окном — возврат отменён, claim снят; чужое живое окно на original не тронуто")
 		}
-		logger("survivor: штамп изменился с момента решения (re-arm) — снятие отложено, следующий тик оценит свежее окно")
 		return false
 	}
 	if err := os.Remove(claim); err != nil {
@@ -680,17 +718,23 @@ STAMP="$3"
 # по чужому свежему штампу и лишал новое окно гарда. mv атомарно переносит
 # ВЛАДЕНИЕ в свой claim-файл (суффикс $$ — параллельные исполнители не бьются);
 # сверка идёт по claim, удалается тоже только claim.
+# Возврат при re-arm — ЭКСКЛЮЗИВНЫЙ ln, а не «[ ! -e ] && mv» (фикс-волна 4A
+# design P3-3 / security F8): между тестом на свободность и mv успевает
+# прилететь свежая печать, и mv затирает чужой живой штамп. ln падает на
+# занятом слоте (busybox ash ln есть, тот же FS — линкуем, потом снимаем
+# claim); занятый слот = возврат отменён, claim снят, чужое не тронуто.
 TAKEN="$STAMP.taken.$$"
 if mv "$STAMP" "$TAKEN" 2>/dev/null; then
   if echo "$2  $TAKEN" | sha256sum -c - >/dev/null 2>&1; then
     rm -f "$TAKEN"
     echo "survivor: штамп окна снят (single-shot consumption через rename-claim) — авторизация отката подтверждена"
-  elif [ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP" 2>/dev/null; then
-    echo "survivor: штамп окна изменился (re-arm чужой руки) — свежий возвращён на место, авторизация отозвана, НИЧЕГО не делаю"
+  elif ln "$TAKEN" "$STAMP" 2>/dev/null; then
+    rm -f "$TAKEN"
+    echo "survivor: штамп окна изменился (re-arm чужой руки) — свежий возвращён на место эксклюзивно (ln), авторизация отозвана, НИЧЕГО не делаю"
     exit 0
   else
     rm -f "$TAKEN"
-    echo "survivor: штамп окна изменился (re-arm), original уже занят ещё более свежей печатью — чужой штамп оставлен нетронутым, авторизация отозвана, НИЧЕГО не делаю"
+    echo "survivor: штамп окна изменился (re-arm) — слот занят свежим окном — возврат отменён, claim снят; чужой штамп оставлен нетронутым, авторизация отозвана, НИЧЕГО не делаю"
     exit 0
   fi
 else
