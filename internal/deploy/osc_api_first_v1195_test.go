@@ -102,7 +102,16 @@ func TestWaitOscAxesAPI_NilSeam_PassThrough(t *testing.T) {
 func TestPostDeployGate_OscAxesAPIFirst_GreenOpensWindow(t *testing.T) {
 	oscAPIFirstSeams(t)
 	proxyCalls := 0
-	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: up", "state: up")))
+	respond := func(script string) (string, error) {
+		// rt-окно осей: ПУСТОЙ вывод гонит readState в реальные ретраи 2s+4s
+		// (Entware-квирк пустого ответа, терпимый в пакете) — фейк обязан
+		// отвечать маркером, иначе зелёный тест стоит 6s
+		if strings.Contains(script, "KGATE_OSC_RT") {
+			return "KGATE_OSC_RT=absent\n", nil
+		}
+		return respondStack(true, respondProxy0(&proxyCalls, "state: up", "state: up"))(script)
+	}
+	r := gateTestRunner(t, respond)
 	r.osc.taken = true
 	r.osc.bindings = map[string]string{}
 	axesCalls := 0
@@ -255,5 +264,67 @@ func TestOscPreSnapshot_APIFirstPreAxes_DeadAPI_UnprovenLoud(t *testing.T) {
 	}
 	if len(tr.uploads) != 1 {
 		t.Fatalf("артефакт osc-state обязан уехать (деплой продолжается): uploads=%d", len(tr.uploads))
+	}
+}
+
+// ---- F2 (фикс-раунд каскада 1e2d35b): retry-ветка + консолидация ----
+
+// Retry-ветка (автотоггл) с мёртвым API: первый раунд умирает на proxy0 down
+// (ранний красный — egress-проба не вызывается вовсе, «зелёный после
+// автотоггла» в этом пути inherent), второй раунд зелёный по proxy0+egress,
+// но API-first проба не дождалась и там → тот же fail-closed: оси не
+// выполнялись, окно не открывалось, ветка отката (NO-BACKUP keep громко).
+func TestPostDeployGate_OscAxesAPIFirst_RetryBranch_FailClosed(t *testing.T) {
+	oscAPIFirstSeams(t)
+	proxyCalls := 0
+	respond := func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "KGATE_STACK"):
+			return "KGATE_STACK=up\n", nil
+		case strings.Contains(script, "show interface Proxy0") && !strings.Contains(script, "interface Proxy0 up"):
+			proxyCalls++
+			if proxyCalls == 1 {
+				return "state: down", nil
+			}
+			return "state: up", nil
+		case strings.Contains(script, "config.json.bak"):
+			return "NO-BACKUP\n", nil
+		}
+		return "", nil
+	}
+	r := gateTestRunner(t, respond)
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	r.osc.preAxes = osc.Snapshot{
+		NDM:      osc.Axis{OK: true},
+		DNSIn:    osc.Axis{OK: true},
+		NdnProxy: osc.Axis{OK: true},
+		Proxy0:   osc.Axis{OK: true},
+	}
+	r.osc.preAxesKnown = true
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{}, nil
+	})
+	err := r.PostDeployGate(func() bool { return false }, seamUp, seamUp) // API мёртв всегда
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("retry-ветка с мёртвым API обязана дать fail-closed *DeployGateFailure: %v", err)
+	}
+	if got := toggleCount(r); got != 1 {
+		t.Fatalf("автотогглов %d, хочу ровно 1 (retry-ветка)", got)
+	}
+	if proxyCalls != 2 {
+		t.Fatalf("proxy0 пробован %d раз, хочу 2 (down → toggle → up)", proxyCalls)
+	}
+	if axesCalls != 0 {
+		t.Fatalf("оси не обязаны выполняться при мёртвом API (окно не открывается): %d", axesCalls)
+	}
+	if r.lastOSC == nil || r.lastOSC.Verdict != osc.VerdictRollbackFailed {
+		t.Fatalf("верб fail-closed обязан доехать до конверта: %+v", r.lastOSC)
+	}
+	if !strings.Contains(err.Error(), "после автотоггла") {
+		t.Fatalf("вердикт retry-ветки обязан нести атрибуцию раунда: %v", err)
 	}
 }

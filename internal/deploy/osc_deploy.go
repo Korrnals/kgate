@@ -750,6 +750,36 @@ func (r *Runner) oscAxesNotReadyVerdict(why string) error {
 	return r.OscPostGateVerdict(why, true, res)
 }
 
+// oscAxesWindowOrVerdict — общий хвост осей ОБОИХ раундов автогейта (F2
+// фикс-раунда каскада 1e2d35b: guard-блоки первой/второй попытки были
+// копипастой, retry-ветка без теста): окно осей открывается только после
+// зелёной API-first пробы; оба бюджета исчерпаны — законный fail-closed
+// (oscAxesNotReadyVerdict); зелёные оси — конверт «✓ PV»; красные —
+// OSC-вердикт с атрибуцией раунда. round — суффикс раунда для текстов
+// вердиктов ("" | " после автотоггла"). nil = гейт зелёный по осям.
+func (r *Runner) oscAxesWindowOrVerdict(daemonUp func() bool, round string) error {
+	if r.oscAxesFn == nil {
+		// Старый вызывающий (прод main.go всегда подаёт сеам): API-first
+		// ступени нет — oscGateAxes громко пропустит оси, решают
+		// proxy0+egress (конверт «✓ PV» без осей — прежняя семантика nil-пути).
+		ok, res := r.oscGateAxes()
+		if ok {
+			r.markOSCGreen(res)
+			return nil
+		}
+		return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+	}
+	if !r.waitOscAxesAPI(daemonUp) {
+		return r.oscAxesNotReadyVerdict("proxy0 up и egress жив" + round + ", но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
+	}
+	ok, res := r.oscGateAxes()
+	if ok {
+		r.markOSCGreen(res)
+		return nil
+	}
+	return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+}
+
 // oscGateAxes — OSC-оси финального PV (§1.2: dns-in, ndnproxy, биндинги-vs-HS,
 // ndm) в boot-tolerant окне гейта (те же attempt-константы: оси дозревают
 // после рестарта стека — урок 7219a991, НЕ одиночные пробы). Перед

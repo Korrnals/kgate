@@ -235,19 +235,10 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	first := r.gateAttempt(probe)
 	if first.pass {
 		if r.osc.taken {
-			// API-first проба живости демона (osc_deploy.go, полевой дефект №4
-			// 27.12): окно осей открывается только после зелёной пробы mTLS API;
-			// оба бюджета пробы исчерпаны — законный fail-closed (оси «не
-			// выполнялись», вердикт по матрице было/стало, путь отката прежний).
-			if r.oscAxesFn != nil && !r.waitOscAxesAPI(daemonUp) {
-				return r.oscAxesNotReadyVerdict("proxy0 up и egress жив, но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
-			}
-			if ok, res := r.oscGateAxes(); ok {
-				r.markOSCGreen(res)
-			} else {
-				// оси красные при зелёном proxy0+egress: автотоггл dns/биндинги
-				// не чинит — сразу OSC-вердикт (откат по стадиям / keep)
-				return r.OscPostGateVerdict("proxy0 up и egress жив, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+			// API-first проба живости демона + окно осей + вердикт (полевой
+			// дефект №4 27.12; общий хвост обоих раундов — F2 фикс-раунда)
+			if err := r.oscAxesWindowOrVerdict(daemonUp, ""); err != nil {
+				return err
 			}
 		}
 		if first.state == "unknown" {
@@ -268,14 +259,10 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	second := r.gateAttempt(probe)
 	if second.pass {
 		if r.osc.taken {
-			// API-first проба и в retry-ветке (тот же полевой дефект №4 27.12)
-			if r.oscAxesFn != nil && !r.waitOscAxesAPI(daemonUp) {
-				return r.oscAxesNotReadyVerdict("proxy0 up и egress жив после автотоггла, но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
-			}
-			if ok, res := r.oscGateAxes(); ok {
-				r.markOSCGreen(res)
-			} else {
-				return r.OscPostGateVerdict("proxy0 up и egress жив после автотоггла, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+			// тот же общий хвост в retry-ветке (полевой сценарий дефекта #4
+			// обычно проходит через автотоггл)
+			if err := r.oscAxesWindowOrVerdict(daemonUp, " после автотоггла"); err != nil {
+				return err
 			}
 		}
 		if second.state == "unknown" {
