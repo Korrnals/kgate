@@ -24,8 +24,10 @@
 //	ОКНО ПЕРЕКЛЮЧЕНИЯ = ndm-дельты + Services stop/start + ГЕЙТ (реюз
 //	автогейта 1.19.4 deploy/rollback: proxy0+egress+оси) + reinstall-свитч:
 //	staging → поднять green (swap blue-aside → green на диск) → verify гейтом
-//	→ СНОС blue → switch ndm на green (system configuration save только
-//	после подтверждённого green).
+//	→ switch ndm на green (system configuration save только после
+//	подтверждённого green) → СНОС blue (каскад A1 #6: save ДО сноса —
+//	провал save не оставляет green с незафиксированными дельтами без
+//	материала отката).
 //
 //	СЛОМАННАЯ ЗАМЕНА (гейт красный): blue НЕТРОНУТ — восстанавливается из
 //	aside и верифицируется; честный fail-loud; снос НЕ выполняется
@@ -60,7 +62,8 @@
 // файл как данные, его логика здесь не пишется. Состав штампа (P3, минимальное
 // расширение): opened / op / blue — путь blue-aside как ДАННЫЕ (сторож
 // восстанавливает из записанного писателем пути, не деривирует константой —
-// см. комментарий reinstallWindowStampScript).
+// см. комментарий reinstallWindowStampScript). opened — момент ВЗВОДА ОКНА
+// (w0, reinstallWindowOpenedFn), НЕ вход в зелёную фазу: каскад A1 #1.
 //
 // ЧТО НЕ ДЕЛАЕТСЯ (скоуп P2): sing-box config.json / kgate.yaml НЕ перетираются
 // (конфиг — не поколение: его владеют оператор/подписка, прецедент
@@ -79,6 +82,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,10 +110,16 @@ func reinstallStagingTgz(ts int64) string {
 func reinstallStagingDir(ts int64) string { return fmt.Sprintf("/tmp/kgate-reinstall-staging-%d", ts) }
 func reinstallBlueDir(ts int64) string    { return fmt.Sprintf("/tmp/kgate-reinstall-blue-%d", ts) }
 
-// reinstallSwapPairs — поколение = 4 файла (бинари, ndm-скрипт, init-скрипт).
-// live → имя в blue-aside. Конфиги (config.json/kgate.yaml) и серты СЮДА НЕ
-// ВХОДЯТ осознанно (см. шапку: config не поколение, CA MustReuse).
-var reinstallSwapPairs = [][2]string{
+// ReinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ = 4 файла (бинари, ndm-скрипт,
+// init-скрипт). live → имя в blue-aside. Конфиги (config.json/kgate.yaml) и
+// серты СЮДА НЕ ВХОДЯТ осознанно (см. шапку: config не поколение, CA
+// MustReuse). ЭКСПОРТ (каскад A1 #3): daemon-пакет не может импортировать
+// deploy, его копия-зеркало сверяется парити-пином
+// TestReinstallSwapManifestParityWithDeploy (test-only импорт deploy —
+// бинарь демона не растёт); ЛЮБОЕ изменение состава поколения правит ОБЕ
+// стороны. Участники свопа/restore/сноса выводятся ТОЛЬКО из этого
+// манифеста — рукописных копий состава в пакете больше нет.
+var ReinstallSwapPairs = [][2]string{
 	{"/opt/sbin/kgate", "kgate"},
 	{"/opt/sbin/sing-box", "sing-box"},
 	{"/opt/etc/ndm-commands.sh", "ndm-commands.sh"},
@@ -144,6 +154,14 @@ var reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) er
 	return nil
 }
 
+// reinstallWindowOpenedFn — часы МОМЕНТА ВЗВОДА окна (прод — time.Now в точке
+// w0; тесты подменяют). КАСКАД A1 #1: opened штампа = момент взвода окна, НЕ
+// вход в зелёную фазу — зелёная фаза (пробы/бэкап/staging) может длиться
+// минуты и в TTL сторожа не укладывается; штамп, считающий TTL от входа в
+// зелёную фазу, стрелял бы ВО ВРЕМЯ живого окна после протухания
+// deploy.epoch (270s) — «две пары рук». Пин: TestReinstall_WindowStampOpenedIsArmMoment.
+var reinstallWindowOpenedFn = func() int64 { return time.Now().Unix() }
+
 // reinstallClearWindowStampFn — снятие штампа по ЛЮБОМУ вердикту окна
 // (clear-on-done, прецедент ClearDeployEpoch). Провал — WARN: TTL (код P3)
 // — crash-fallback смерти CLI.
@@ -154,13 +172,16 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 	return nil
 }
 
-// reinstallWindowStampScript — тело штампа окна: opened (unix-секунда взвода,
-// от неё TTL считает P3 в коде), op=reinstall (класс операции — чужая форма
-// демоном-сторожем отвергается fail-loud) и blue (путь blue-aside; МИНИМАЛЬНОЕ
-// РАСШИРЕНИЕ P3: сторож восстанавливает blue из асайда, путь которого знает
-// писатель — штамп несёт его как ДАННЫЕ, демон не деривирует артефактные пути
-// константой, которая разъехалась бы с переездом persist в P4; staging-пути
-// сознательно НЕ несутся — откату они не нужны, мусор tmpfs умирает сам).
+// reinstallWindowStampScript — тело штампа окна: opened (unix-секунда МОМЕНТА
+// ВЗВОДА ОКНА — точка w0, НЕ вход в зелёную фазу: зелёная фаза может длиться
+// минуты, TTL сторожа обязан отсчитываться от живого окна — каскад A1 #1;
+// от этого opened TTL считает P3 в коде), op=reinstall (класс операции —
+// чужая форма демоном-сторожем отвергается fail-loud) и blue (путь
+// blue-aside; МИНИМАЛЬНОЕ РАСШИРЕНИЕ P3: сторож восстанавливает blue из
+// асайда, путь которого знает писатель — штамп несёт его как ДАННЫЕ, демон
+// не деривирует артефактные пути константой, которая разъехалась бы с
+// переездом persist в P4; staging-пути сознательно НЕ несутся — откату они
+// не нужны, мусор tmpfs умирает сам).
 func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
 cat > %s <<'KGREWEOF'
@@ -173,6 +194,79 @@ echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstal
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`
 
+// ReinstallWindowTTL — зеркало TTL сторожа окна (reinstallSurvivorTTL в
+// internal/daemon/reinstall_survivor.go; парити-пин
+// TestReinstallSurvivor_TTLMatchesDeployMirror — рассинхрон = дефект:
+// классификация «живой/протухший» в CLI-гейтах разъедется со сторожем).
+// Используется координационными гейтами взаимного исключения (каскад A1 #2).
+const ReinstallWindowTTL = 12 * time.Minute
+
+// reinstallWindowStampProbeScript — read-only чтение штампа окна
+// (координация, не мутация): тело штампа + именованный маркер presence.
+func reinstallWindowStampProbeScript() string {
+	return `echo "` + reinstallPhaseMarker + `winprobe"
+if [ -f ` + reinstallWindowStampPath + ` ]; then
+  cat ` + reinstallWindowStampPath + `
+  echo "REINSTALL_WINDOW:PRESENT"
+else
+  echo "REINSTALL_WINDOW:ABSENT"
+fi`
+}
+
+// reinstallWindowStampAge — возраст окна из тела штампа (частичный парс для
+// координации: строгая валидация формы живёт в демоне-стороже, здесь нужен
+// только opened; нечитаемая форма = ok=false).
+func reinstallWindowStampAge(body string) (time.Duration, bool) {
+	for _, l := range strings.Split(body, "\n") {
+		if v, found := strings.CutPrefix(strings.TrimSpace(l), "opened="); found {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			return time.Since(time.Unix(n, 0)), true
+		}
+	}
+	return 0, false
+}
+
+// ReinstallWindowRefusal — координационный гейт по штампу окна reinstall
+// (каскад A1 #2). Штамп живёт в /opt/etc/kgate МЕЖДУ командами — это durable
+// доказательство «окно владеет файлами стека», которого межкомандный lease не
+// даёт (pid лока умирает вместе с ssh-командой). Потребители: сам reinstall
+// (отказ при живом окне ДРУГОГО reinstall) и purge (CLI pre-gate ДО фаз —
+// purge.go зарезервирован параллельной ноге A2). Отказывают ОБА состояния:
+// живой штамп (возраст < ReinstallWindowTTL) и протухший crash-leftover —
+// консервативное направление: протухший штамп может вот-вот выстрелить
+// откатом сторожа. Ошибка транспорта = fail-open + громкий WARN (координация,
+// прецедент PurgeLeaseBusy: recovery-операции не кирпичатся от flaky-чтения);
+// ПРИСУТСТВУЮЩИЙ, но непарсируемый штамп = отказ (битая форма — разбор руками).
+// dry-runner не контактирует (nil).
+func (r *Runner) ReinstallWindowRefusal() error {
+	if r.dry {
+		return nil
+	}
+	out, err := r.ssh.run(reinstallWindowStampProbeScript())
+	if err != nil {
+		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент PurgeLeaseBusy); параллельная операция недоказуема\n", r.warnMark(), err)
+		return nil
+	}
+	stripped := policyStrip(out)
+	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
+		return nil
+	}
+	age, ok := reinstallWindowStampAge(stripped)
+	if !ok {
+		r.failures++
+		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: операция запрещена; разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+	}
+	if age < ReinstallWindowTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL)
+	}
+	r.failures++
+	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, reinstallWindowStampPath)
+}
+
 // ---- CLI-поверхность: план / banner / confirm ----
 
 // ReinstallPlan — полный план переустановки (печатается ВСЕГДА первым —
@@ -184,6 +278,9 @@ func ReinstallPlan(c *model.Config) string {
 	}
 	return fmt.Sprintf(`План ПЕРЕУСТАНОВКИ поколения стека на живом шлюзе %s (ADR-0005 P2, overlap-окно / swap-after-confirm):
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
+Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
+  закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
+  reinstall, и purge — две пары рук на одни файлы/ndm запрещены (каскад A1 #2).
 
 ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений):
   - read-only пробы: живой стек, версии, место в /tmp и /opt;
@@ -201,7 +298,8 @@ ADR-0005 фиксируются как ИЗМЕРЕННЫЕ величины, ф
   2. ndm-дельты поколения (идемпотентный прогон staged ndm-commands.sh);
   3. стоп стека (verified dead) → swap (blue в /tmp aside, green на диск) → старт;
   4. гейт автогейта 1.19.4: proxy0 up + egress жив + оси OSC (dns-in/ndnproxy/ndm/биндинги);
-  5. green подтверждён → снос blue-aside → system configuration save (switch ndm на green);
+  5. green подтверждён → system configuration save (switch ndm на green) → снос
+     blue-aside (каскад A1 #6: save ДО сноса — при провале save материал отката цел);
   6. client-kit по :222 до закрытия окна (серты переиспользуются — комплект остаётся валидным).
 
 СЛОМАННАЯ ЗАМЕНА (гейт красный): blue восстанавливается из aside и верифицируется,
@@ -327,6 +425,34 @@ func (r *Runner) Reinstall(o ReinstallOptions) error {
 	if reinstallPayloadCheck() {
 		return errors.New("reinstall: встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate reinstall")
 	}
+
+	// g2 (переехало из зелёной фазы, каскад A1 #2): взаимное исключение
+	// ОБОИМИ сторонами. Раньше reinstall только ПРОВЕРЯЛ lease purge, сам не
+	// ставя его — два параллельных reinstall не исключались. Теперь: (а)
+	// busy-проба с честным сообщением (purge ИЛИ другой reinstall); (б)
+	// durable-гейт штампа окна (reinstall.window живёт в /opt между командами
+	// — закрывает то, чего lease межкомандно не доказывает: pid лока умирает
+	// вместе с ssh-командой); (в) reinstall ЗАНИМАЕТ lease (по образцу
+	// purge-лока, те же скрипты) на всю операцию — зелёная фаза → clear-on-done.
+	if r.PurgeLeaseBusy() {
+		r.failures++
+		return errors.New("на роутере идёт kgate purge или другой reinstall (lease /opt/var/run/kgate-purge.lock, живой pid) — reinstall запрещён (две пары рук на одни файлы/ndm); дождись окончания операции")
+	}
+	if err := r.ReinstallWindowRefusal(); err != nil {
+		return err
+	}
+	lockOut, lerr := r.ssh.run(purgeLeaseAcquireScript())
+	if lerr != nil || !strings.Contains(lockOut, "LOCK:ACQUIRED") {
+		r.failures++
+		return fmt.Errorf("reinstall: lease не захвачен (%s, %v) — на роутере идёт purge или другой reinstall; дождись окончания (stale-лок берётся takeover по мёртвому pid, прецедент purge)", strings.TrimSpace(firstLine(lockOut)), lerr)
+	}
+	fmt.Printf("  %s lease занят (reinstall владеет взаимным исключением до закрытия окна)\n", r.mark(true))
+	defer func() {
+		if _, err := r.ssh.run(purgeLeaseReleaseScript()); err != nil {
+			fmt.Printf("  %s release lease reinstall не удался (%v) — /opt/var/run/kgate-purge.lock остался; следующий прогон сделает takeover по мёртвому pid\n", r.warnMark(), err)
+		}
+	}()
+
 	plan, err := r.reinstallGreenPhase(o)
 	if err != nil {
 		return err
@@ -356,12 +482,9 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 		return nil, errors.New("reinstall на OpenWrt НЕ поддержан (reinstall описан под Keenetic/Entware — инвентарь, ndm и init-скрипты Entware)")
 	}
 
-	// g2: lease purge (каскад P2-18 — две пары рук на одни файлы/ndm недопустимы;
-	// реюз межкомандной стороны purge-лока, как у deploy)
-	if r.PurgeLeaseBusy() {
-		r.failures++
-		return nil, errors.New("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — reinstall во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
-	}
+	// g2 (lease/штамп-гейты взаимного исключения) переехал в Reinstall —
+	// lease обязан жить от взвода до clear-on-done ВСЕЙ операции, а не до
+	// конца зелёной фазы (каскад A1 #2).
 
 	// g3: read-only пробы живого шлюза (стек/версии/место)
 	out = r.step("пробы живого шлюза (стек/версии/место — read-only)", reinstallProbeScript())
@@ -451,7 +574,7 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 	}
 	r.deployEpochStamped = true
 	defer r.ClearDeployEpoch()
-	if err := reinstallArmWindowStampFn(r, plan.ts, plan.blueDir); err != nil {
+	if err := reinstallArmWindowStampFn(r, reinstallWindowOpenedFn(), plan.blueDir); err != nil {
 		return fmt.Errorf("reinstall: штамп окна %s не записан — окно отменено ДО мутаций (взвод до первой shared-state мутации — инвариант survivor): %w", reinstallWindowStampPath, err)
 	}
 	defer func() {
@@ -516,19 +639,22 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 		return &ReinstallGateFailure{fmt.Errorf("reinstall: замена НЕ подтверждена (%s) — blue восстановлен из aside и верифицирован, поколение НЕ обновлено, снос НЕ выполнялся (zero-teardown; P2-гарантия авто-возврата при живом канале; watchdog потерянного окна — P3/survivor); бэкап %s; диагностика: kgate status, kgate verify, kgate logs", why, plan.backupLine)}
 	}
 
-	// w6: СНОС blue — ТОЛЬКО после подтверждённого подъёма замены (формула)
-	if err := r.stepErr("снос blue-aside (замена подтверждена гейтом)", reinstallTeardownScript(plan.blueDir, plan.stagingDir, plan.stagingTgz)); err != nil {
-		return fmt.Errorf("reinstall: green подтверждён и работает, но снос blue-aside не подтвердился — снеси руками: rm -rf %s %s %s (fail-loud на недоказанной уборке)", plan.blueDir, plan.stagingDir, plan.stagingTgz)
-	}
-
-	// w7: switch ndm на green — save ТОЛЬКО после подтверждённого green
+	// w6: switch ndm на green — save ТОЛЬКО после подтверждённого green
 	// (дельты ndm фиксируются во flash, когда замена доказана; зеркало хвоста
 	// NDM-стадии deploy: save → intent=up с громким предупреждением переворота).
 	// Детект провала — по обоим сигналам ndmStep (watchdog-ошибка ИЛИ failures),
-	// как в w1.
+	// как в w1. ПОРЯДОК (каскад A1 #6): save ИДЁТ ДО сноса blue-aside —
+	// провал save после сноса оставлял бы green с незафиксированными дельтами
+	// БЕЗ материала отката; теперь aside цел, пока дельты не зафиксированы.
 	before = r.failures
 	if _, err := r.ndmStep("system configuration save (switch ndm на green; дельты фиксируются после подтверждённого green)", reinstallNdmSaveScript(), ndmSaveBudget); err != nil || r.failures > before {
-		return fmt.Errorf("reinstall: save ndm не подтвердился — green работает, но ndm-дельты НЕ зафиксированы во flash (ребут воскресит pre-дельты): %w", stepFailureOrTimeout(err))
+		return fmt.Errorf("reinstall: save ndm не подтвердился — green работает, но ndm-дельты НЕ зафиксированы во flash (ребут воскресит pre-дельты); blue-aside %s СОХРАНЁН — материал отката на месте (откат вручную: стоп → файлы из aside на места → старт; или повтори save: ndmc -c \"system configuration save\"): %w", plan.blueDir, stepFailureOrTimeout(err))
+	}
+
+	// w7: СНОС blue — ТОЛЬКО после подтверждённого подъёма замены (формула)
+	// И зафиксированных save-дельт (каскад A1 #6: снос — последний акт окна).
+	if err := r.stepErr("снос blue-aside (замена подтверждена гейтом, дельты зафиксированы save)", reinstallTeardownScript(plan.blueDir, plan.stagingDir, plan.stagingTgz)); err != nil {
+		return fmt.Errorf("reinstall: green подтверждён и работает, но снос blue-aside не подтвердился — снеси руками: rm -rf %s %s %s (fail-loud на недоказанной уборке)", plan.blueDir, plan.stagingDir, plan.stagingTgz)
 	}
 
 	// w8: client-kit pull по :222 до закрытия окна (MustReuse: комплект
@@ -719,9 +845,17 @@ func reinstallDiskWarn(out string, payloadLen int) string {
 // роутере (тара ещё нет). Отпечаток из тара = доверие к артефакту, которым
 // rollback после ребута вернёт CA, верифицируется ДО окна; digest-чек тара
 // до доверия его содержимому — вето «restore без digest» соблюдено и здесь.
-// Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse обязан
-// доказать полноту работающего комплекта, а не бэкапа). Формат вывода для
-// потребителя не изменился: первая 64-hex строка = отпечаток (oscFPFromSum).
+// КАСКАД A1 #4: в ветке backup-tar читается ОТПЕЧАТОК И ЖИВОГО ca.crt
+// (вторая sha256sum-строка) — тройной-матч tar==live==local проверяет
+// preflight: ротация CA после бэкапа (тар несёт старый корень, живой уже
+// новый) = fail-loud ДО окна, а не зелёный префлайт по устаревшему
+// отпечатку. Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse
+// обязан доказать полноту работающего комплекта, а не бэкапа). КАСКАД A1 #5:
+// ветка DIGEST-MISMATCH тоже выдаёт отпечаток ЖИВОГО ca.crt — preflight
+// делает fallback на живой комплект с громким WARN (рецепт «зелёная фаза
+// обновит стейт» был циклическим: CA-preflight стоит ДО бэкапа). Формат
+// вывода: 64-hex строки в порядке [тар, живой] при backup-tar; [живой] иначе
+// (oscFPFromSum).
 func reinstallCARouterReadScript() string {
 	return `echo "` + reinstallPhaseMarker + `ca"
 state=` + backupStatePath + `
@@ -734,11 +868,13 @@ if [ -f "$state" ] && [ -s /opt/etc/kgate/ca.crt ]; then
     if [ "$mem" -gt 0 ]; then
       echo "REINSTALL_CA_SOURCE=backup-tar"
       tar -xzOf "$bktar" opt/etc/kgate/ca.crt 2>/dev/null | sha256sum
+      sha256sum /opt/etc/kgate/ca.crt
     else
       echo "REINSTALL_CA=TAR-MEMBER-ABSENT"
     fi
   else
     echo "REINSTALL_CA=DIGEST-MISMATCH"
+    sha256sum /opt/etc/kgate/ca.crt
   fi
 else
   if [ -f /opt/etc/kgate/ca.crt ]; then sha256sum /opt/etc/kgate/ca.crt; else echo "REINSTALL_CA=absent"; fi
@@ -760,7 +896,8 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 	}
 	stripped := policyStrip(out)
 	localCA := certDir + "/ca.crt"
-	routerFP := ""
+	var fps []string
+	srcTar, digestMismatch := false, false
 	certsAbsent := []string{}
 	for _, l := range strings.Split(stripped, "\n") {
 		l = strings.TrimSpace(l)
@@ -769,23 +906,49 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 			return errors.New("reinstall MustReuse CA: роутерного ca.crt НЕТ — reinstall идёт по живому стеку с комплектом сертов; отсутствие = не reinstall-ситуация (это kgate deploy). Генерация корня на этом пути ЗАПРЕЩЕНА (вето архкома: молчаливая генерация = «курица-яйцо» ночи 27.12)")
 		}
 		if strings.Contains(l, "REINSTALL_CA=DIGEST-MISMATCH") {
-			r.failures++
-			return fmt.Errorf("reinstall MustReuse CA: персистентный бэкап-тар не прошёл digest-чек (backup.state ≠ файл) — тар повреждён/подменён; доверять его ca.crt для MustReuse нельзя, restore с такого тара запрещён (вето ADR-0005). Создай свежий бэкап (прогон purge/reinstall зелёной фазы обновит стейт) или разбери тар руками (fail-loud ДО окна)")
+			digestMismatch = true // каскад A1 #5: fallback на живой комплект (WARN ниже), не отказ
 		}
 		if strings.Contains(l, "REINSTALL_CA=TAR-MEMBER-ABSENT") {
 			r.failures++
 			return fmt.Errorf("reinstall MustReuse CA: в персистентном бэкап-таре нет члена opt/etc/kgate/ca.crt — тар неполон как источник пина доверия; создай свежий бэкап или сверяй CA осознанно (kgate certs), потом reinstall (fail-loud ДО окна)")
 		}
+		if strings.Contains(l, "REINSTALL_CA_SOURCE=backup-tar") {
+			srcTar = true
+		}
 		if strings.HasPrefix(l, "REINSTALL_CERT:") && strings.HasSuffix(l, "=absent") {
 			certsAbsent = append(certsAbsent, strings.TrimSuffix(strings.TrimPrefix(l, "REINSTALL_CERT:"), "=absent"))
 		}
-		if fp := oscFPFromSum(l); fp != "" && routerFP == "" {
-			routerFP = fp // первая строка с 64-hex отпечатком = вывод sha256sum
+		if fp := oscFPFromSum(l); fp != "" {
+			fps = append(fps, fp) // порядок вывода скрипта: [тар, живой] при backup-tar; [живой] иначе
 		}
 	}
-	if routerFP == "" {
+	if digestMismatch {
+		// КАСКАД A1 #5: рецепт «зелёная фаза обновит стейт» был циклическим
+		// (CA-preflight стоит ДО бэкапа — самообновление невозможно). Fallback
+		// на живой комплект (тот же механизм, что absent-ветка) с громким WARN:
+		// пин доверия = живой ca.crt (его MustReuse и переиспользует), тар
+		// пересоздаётся зелёной фазой ниже (g7) — провал пересоздания = abort
+		// до окна. Digest-вето RESTORE (backup.go) не тронуто.
+		fmt.Printf("  %s MustReuse CA: персистентный бэкап-тар НЕ прошёл digest-чек (backup.state ≠ файл) — пин доверия берётся с ЖИВОГО ca.crt (fallback); тар пересоздаётся зелёной фазой (провал = abort до окна); разбирай повреждённый тар осознанно после прогона\n", r.warnMark())
+	}
+	if len(fps) == 0 {
 		r.failures++
 		return fmt.Errorf("reinstall MustReuse CA: отпечаток роутерного ca.crt не разобран (%q) — сверка не доказуема, окно отменено ДО изменений", strings.TrimSpace(firstLine(stripped)))
+	}
+	routerFP := fps[0]
+	if srcTar {
+		// КАСКАД A1 #4: тройной-матч tar==live==local. Ротация CA после бэкапа
+		// = тар несёт старый корень при живом новом — доверять тару для
+		// MustReuse нельзя (restore после ребута вернул бы старый CA).
+		if len(fps) < 2 {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: источник backup-tar, но живой отпечаток ca.crt не прочитан (%q) — сверка не доказуема, окно отменено ДО изменений (fail-current)", strings.TrimSpace(firstLine(stripped)))
+		}
+		liveFP := fps[1]
+		if liveFP != routerFP {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: отпечаток ca.crt В ТАРЕ (%s…) ≠ ЖИВОГО ca.crt роутера (%s…) — ротация CA после бэкапа: тар несёт устаревший корень, restore с него вернул бы старый CA (инцидент x509); отмена ДО окна — создай свежий бэкап осознанно (kgate purge/reinstall зелёная фаза) или сверяй CA (kgate certs) и повтори", shortFP(routerFP), shortFP(liveFP))
+		}
 	}
 	if len(certsAbsent) > 0 {
 		r.failures++
@@ -802,7 +965,11 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 		r.failures++
 		return fmt.Errorf("reinstall MustReuse CA: отпечатки ca.crt РАСХОДЯТСЯ (локальный %s…, роутерный %s…) — замена поколения при разъехавшемся корне перетёрла бы доверие клиентов (инцидент x509): отмена ДО окна; выровняй CA (scp -P %d роутер:/opt/etc/kgate/ca.crt %s или kgate certs с осознанной ротацией) и повтори", shortFP(localFP), shortFP(routerFP), r.c.SSHPort, localCA)
 	}
-	fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), отпечатки ca.crt сходятся (%s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	if srcTar {
+		fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), тройной-матч отпечатков ca.crt (тар==живой==локальный, %s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	} else {
+		fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), отпечатки ca.crt сходятся (%s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	}
 	return nil
 }
 
@@ -822,44 +989,13 @@ ls root/opt/etc/sing-box/rulesets/*.srs >/dev/null 2>&1 || { echo "FATAL: stagin
 echo "staged: kgate=$(wc -c < kgate-arm64) singbox=$(wc -c < sing-box) ndm=$(wc -c < ndm-commands.sh) s99=$(wc -c < S99kgate) srs=$(ls root/opt/etc/sing-box/rulesets/*.srs | wc -l)"`
 }
 
-// reinstallStopScript — стоп стека с verified-dead ассертом (зеркало
-// purgeStopStackScript: pidof-механика смерти — ps-греп матчнул собственную
-// cmdline стоп-скрипта в поле 27.12; kill по кгate-скоупу путей — чужие движки
-// владельца не режутся) + refresh deploy-маркера (окно рестарта = «внешнее
-// выключение» для супервизора, поле 2026-11-11).
+// reinstallStopScript — стоп стека с verified-dead ассертом: ЕДИНЫЙ билдер
+// StackStopVerifiedDeadScript (каскад A1 #10: копии purge/reinstall разъезжались
+// бы) с refresh deploy-маркера (окно рестарта = «внешнее выключение» для
+// супервизора, поле 2026-11-11). Полная семантика и полевые уроки — в доке
+// билдера (purge.go).
 func reinstallStopScript() string {
-	return `echo "` + reinstallPhaseMarker + `stop"
-set -e
-date +%s > /opt/etc/kgate/deploy.epoch
-command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
-/opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
-sleep 1
-KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
-KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
-for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do
-  kill -9 "$p" 2>/dev/null || true
-done
-rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
-kgate_alive() {
-  for p in $(pidof kgate sing-box xray 2>/dev/null); do
-    CL=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
-    case "$CL" in *sing-box*|*"kgate serve"*|*xray*) ;; *) continue ;; esac
-    case "$CL" in */opt/etc/kgate*|*/opt/etc/sing-box*|*/opt/sbin/kgate*|*/opt/sbin/sing-box*) return 0 ;; esac
-  done
-  return 1
-}
-i=0
-while [ $i -lt 10 ]; do
-  kgate_alive || break
-  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
-  sleep 1
-  i=$((i+1))
-done
-if kgate_alive; then
-  echo "FAILED: пережили killall (живой движок kgate-скоупа): $(pidof kgate sing-box xray 2>/dev/null)"
-  exit 1
-fi
-echo "stack stopped (verified dead)"`
+	return StackStopVerifiedDeadScript(reinstallPhaseMarker+"stop", true)
 }
 
 // reinstallSwapScript — stage-in свопа: blue ЦЕЛИКОМ в aside (/tmp, cp -p),
@@ -871,11 +1007,11 @@ func reinstallSwapScript(staging, blue string) string {
 	b.WriteString(`echo "` + reinstallPhaseMarker + `swap"
 set -e
 mkdir -p ` + blue + "\n")
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		fmt.Fprintf(&b, `if [ -e %q ]; then cp -p %q %q || { echo "FATAL: blue-aside %s не удался"; exit 1; }; echo "blue-aside: %s"; fi
 `, p[0], p[0], blue+"/"+p[1], p[1], p[1])
 	}
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		src := staging + "/" + p[1]
 		if p[1] == "kgate" {
 			src = staging + "/kgate-arm64"
@@ -889,7 +1025,7 @@ for f in ` + staging + `/root/opt/etc/sing-box/rulesets/*.srs; do
   cp -f "$f" /opt/etc/sing-box/rulesets/ || { echo "FATAL: копия rule_set не удалась: $f"; exit 1; }
 done
 `)
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		src := staging + "/" + p[1]
 		if p[1] == "kgate" {
 			src = staging + "/kgate-arm64"
@@ -925,7 +1061,7 @@ func reinstallRestoreScript(blue string) string {
 	b.WriteString(`echo "` + reinstallPhaseMarker + `restore"
 set -e
 `)
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		fmt.Fprintf(&b, `if [ -e %q ]; then
   cp -p %q %q.new && mv -f %q.new %q || { echo "FATAL: restore %s не удался"; exit 1; }
   cmp -s %q %q || { echo "FATAL: restore %s не совпал с aside (байт-verify)"; exit 1; }

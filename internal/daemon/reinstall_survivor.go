@@ -8,9 +8,11 @@
 // супервизора). P2-нога (internal/deploy/reinstall.go) взводит штамп окна
 // /opt/etc/kgate/reinstall.window ДО первой shared-state мутации и снимает
 // clear-on-done по ЛЮБОМУ вердикту окна. Штамп несёт: opened (unix-секунда
-// взвода), op=reinstall (класс операции), blue (путь blue-aside — писатель
-// знает путь точно; сторож не деривирует артефактные пути константой, которая
-// разъехалась бы с переездом persist в P4).
+// взвода ОКНА — точка w0 P2, НЕ входа в зелёную фазу: зелёная фаза длится
+// минуты и в TTL не укладывается; каскад A1 #1), op=reinstall (класс
+// операции), blue (путь blue-aside — писатель знает путь точно; сторож не
+// деривирует артефактные пути константой, которая разъехалась бы с переездом
+// persist в P4).
 //
 //	ТИК: штамп есть → форма валидна → чужое окно молчит → TTL истёк → ОГОНЬ.
 //	Здоровая операция снимает штамп clear-on-done раньше TTL (вердикт гейта
@@ -49,19 +51,29 @@
 //
 // ВЕТКА БЕЗ МАТЕРИАЛА: асайда нет/пуст при истёкшем TTL = своп не начинался
 // (blue на диске; в окне свопа асайд наполняется ДО перезаписи живых файлов)
-// или green подтверждён и асайд снесён (w6, а штамп не снялся из-за смерти
-// CLI). Откат невозможен и не нужен — гар громко логирует развилку, снимает
-// штамп (hash-гвард тот же) и оставляет присмотр обычному супервизору.
-// Ребут посреди окна (tmpfs-асайд умер, штамп в /opt пережил) попадает в эту
-// же ветку — честный громкий лог про потерю материала (принятый residual
-// риск tmpfs, оговорка в banner P0).
+// или green подтверждён и асайд снесён (w7 — после save-дельт, каскад A1 #6;
+// штамп не снялся из-за смерти CLI). Откат невозможен и не нужен — гар
+// громко логирует развилку, снимает штамп (hash-гвард тот же) и оставляет
+// присмотр обычному супервизору.
+// Ребут посреди окна (tmpfs-асайд умер, штамп в /opt пережил) распознаётся
+// по аптайму машины меньше возраста штампа (каскад A1 #7) и логируется
+// ОТДЕЛЬНОЙ громкой веткой — это НЕ «откат не требуется»: на диске может
+// стоять неподтверждённый green, путь восстановления назван в логе
+// (restore из персистентного тара с digest-пином; принятый residual риск
+// tmpfs, оговорка в banner P0). Аптайм нечитаем — консервативный общий
+// текст (ветка ребута недоказуема).
 //
 // STATE = ДАННЫЕ, НЕ КОМАНДЫ (вето): тело штампа только парсится; битая/
-// чужая форма (op≠reinstall, не-цифры в opened, отсутствие/небезопасная форма
-// blue, неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
-// (прецедент ridethrough: битый стейт молча не удаляют). blue дополнительно
-// валидируется формой абсолютного пути без shell-метасимволов и «..» — путь
-// идёт аргументом в исполнитель, а не склейкой в команду.
+// чужая форма (op≠reinstall, не-цифры в opened, небезопасная форма blue,
+// неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
+// (прецедент ridethrough: битый стейт молча не удаляют). ИСКЛЮЧЕНИЕ
+// (каскад A1 #9): LEGACY-формат собственной руки (промежуточный P2-коммит:
+// валидные opened+op, blue отсутствует) — не «битая форма», а мёртвый
+// артефакт, который строгий парс отвергает БЕССРОЧНО и логировал бы каждые
+// 15 с: одноразовый лог (щеколда) + потребление после TTL с громкой печатью.
+// blue дополнительно валидируется формой абсолютного пути без
+// shell-метасимволов и «..» — путь идёт аргументом в исполнитель, а не
+// склейкой в команду.
 //
 // ЧУЖОЕ ОКНО МОЛЧИТ: пока deployInFlight() (штамп deploy.epoch свеж —
 // идёт deploy/apply/круг мутации демона), гар не стреляет: живая операция
@@ -90,6 +102,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -119,6 +132,31 @@ const (
 // PVSleep: тесты сдвигают «сейчас» вместо сна в 12 минут; TTL при этом
 // остаётся честной константой).
 var reinstallSurvivorNowFn = time.Now
+
+// reinstallSurvivorRebootMargin — запас против рассинхрона часов
+// (клиент-писатель штампа vs часы роутера) при детекте ребута: ребут
+// доказан только когда аптайм МЕНЬШЕ возраста штампа с запасом. Ложный
+// негатив (не заметили ребут) = старый общий текст — принятый остаток;
+// ложный позитив исключается запасом.
+const reinstallSurvivorRebootMargin = 2 * time.Minute
+
+// reinstallSurvivorUptimeFn — аптайм машины (тестовый шов; прод — /proc/uptime).
+// Нечитаем = false: ветка ребута недоказуема, честный общий текст.
+var reinstallSurvivorUptimeFn = func() (time.Duration, bool) {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	secs, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || secs < 0 {
+		return 0, false
+	}
+	return time.Duration(secs * float64(time.Second)), true
+}
 
 // reinstallSurvivorLaunch — сеам запуска detached-исполнителя (прод —
 // мгновенный setsid-выстрел через sh(); тесты подменяют и считают запуски,
@@ -222,8 +260,59 @@ func parseReinstallWindowStamp(raw []byte) (reinstallWindowStamp, error) {
 	return st, nil
 }
 
+// reinstallSurvivorLegacyLogged — щеколда одноразового лога legacy-штампа
+// (каскад A1 #9, класс engineguard B3: битый/промежуточный стейт не логируют
+// каждые 15 с бессрочно). Ключ = отпечаток тела штампа; per-process (рестарт
+// демона даст один повторный лог — приемлемо, состояние не теряется).
+var reinstallSurvivorLegacyLogged = struct {
+	sync.Mutex
+	seen map[string]bool
+}{seen: map[string]bool{}}
+
+// legacyReinstallWindowStampBody — распознать LEGACY-формат штампа
+// (промежуточный P2-коммит до расширения blue=): ровно ключи opened+op,
+// op=reinstall, opened — валидная unix-секунда, blue ОТСУТСТВУЕТ, чужих
+// ключей нет. Всё прочее (мусор, чужие ключи, чужой op) — не legacy: остаётся
+// в strict-ветке fail-loud без потребления (прецедент «битый стейт не удаляют
+// молча» для НАСТОЯЩЕ битых форм сохраняется).
+func legacyReinstallWindowStampBody(raw []byte) (int64, bool) {
+	var opened int64
+	sawOpened, sawOp := false, false
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			return 0, false
+		}
+		switch k {
+		case "opened":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			opened, sawOpened = n, true
+		case "op":
+			if v != reinstallWindowStampOpExpected {
+				return 0, false
+			}
+			sawOp = true
+		case "blue":
+			return 0, false // blue есть — это не legacy-форма (штатный парс разберёт или отвергнет)
+		default:
+			return 0, false // неизвестный ключ — чужая/битая форма, не legacy
+		}
+	}
+	if !sawOpened || !sawOp {
+		return 0, false
+	}
+	return opened, true
+}
+
 // survivorAsideMembers — члены blue-aside, существующие на диске (зеркало
-// манифеста поколения internal/deploy/reinstall.go reinstallSwapPairs:
+// манифеста поколения internal/deploy/reinstall.go ReinstallSwapPairs:
 // aside-имя → live-путь). Пусто = материала отката нет (своп не начинался
 // или green подтверждён и асайд снесён).
 func survivorAsideMembers(blue string) [][2]string {
@@ -237,17 +326,33 @@ func survivorAsideMembers(blue string) [][2]string {
 }
 
 // reinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ (зеркало internal/deploy/
-// reinstall.go reinstallSwapPairs, «поколение = 4 файла»). Демон-сторож не
+// reinstall.go ReinstallSwapPairs, «поколение = 4 файла»). Демон-сторож не
 // может импортировать deploy-пакет (клиентская поверхность в бинаре роутера
-// не нужна), поэтому пары объявлены здесь. РАСХОЖДЕНИЕ С ПЕРВИЧНИКОМ =
-// дефект волны: любое изменение состава поколения (в т.ч. переезд persist
-// в P4) обязано править ОБЕ стороны. aside-имя совпадает с базой live-пути
-// по построению свопа P2.
+// не нужна), поэтому пары объявлены здесь. КАСКАД A1 #3: копий состава больше
+// нет — потребители в этом пакете (survivorAsideMembers, строки
+// restore_member исполнителя) выводятся ИЗ ЭТОГО манифеста, а расхождение с
+// первичником ловит парити-пин TestReinstallSwapManifestParityWithDeploy
+// (test-only импорт deploy — бинарь демона не растёт). РАСХОЖДЕНИЕ С
+// ПЕРВИЧНИКОМ = дефект волны: любое изменение состава поколения (в т.ч.
+// переезд persist в P4) обязано править ОБЕ стороны. aside-имя совпадает с
+// базой live-пути по построению свопа P2.
 var reinstallSwapPairs = [][2]string{
 	{"/opt/sbin/kgate", "kgate"},
 	{"/opt/sbin/sing-box", "sing-box"},
 	{"/opt/etc/ndm-commands.sh", "ndm-commands.sh"},
 	{"/opt/etc/init.d/S99kgate", "S99kgate"},
+}
+
+// reinstallSurvivorMemberLines — строки restore_member исполнителя, ВЫВОДИМЫЕ
+// из манифеста поколения (каскад A1 #3: третья рукописная копия состава в
+// теле скрипта дрейфовала бы от манифеста; единственный источник состава в
+// пакете — reinstallSwapPairs).
+func reinstallSurvivorMemberLines() string {
+	var b strings.Builder
+	for _, p := range reinstallSwapPairs {
+		fmt.Fprintf(&b, "restore_member %s %s\n", p[1], p[0])
+	}
+	return b.String()
 }
 
 // ---- тик гарда ----
@@ -258,10 +363,24 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 	path := d.reinstallWindowStampPath()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return // окна нет (ENOENT — штатный путь) либо не читается — ретрай следующим тиком
+		// КАСКАД A1 #8: ENOENT = окна нет (штатный путь, тишина); ЛЮБАЯ
+		// другая ошибка (EACCES/EISDIR/…) раньше глоталась молча — сторож
+		// был тихо разоружён. Теперь громкий лог, ретрай следующим тиком.
+		if !os.IsNotExist(err) {
+			logger(fmt.Sprintf("survivor: штамп окна %s не читается (%v) — гар разоружён на этот тик (ретрай следующим); не-ENOENT ошибка = права/FS, разбери", path, err))
+		}
+		return
 	}
 	st, err := parseReinstallWindowStamp(raw)
 	if err != nil {
+		// КАСКАД A1 #9: legacy-формат (промежуточный P2-коммит без blue=) —
+		// не «битая форма», а штамп собственной руки с потерянным путём
+		// асайда: одноразовый лог (щеколда) + потребление после TTL с печатью;
+		// остаётся fail-loud без потребления.
+		if opened, legacy := legacyReinstallWindowStampBody(raw); legacy {
+			d.reinstallSurvivorLegacyStamp(path, raw, opened, logger)
+			return
+		}
 		logger(err.Error() + " — штамп оставлен на месте, оператор разбирается")
 		return // битая/чужая форма: fail-loud, БЕЗ отката (state — данные, не команды)
 	}
@@ -275,6 +394,30 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 	d.reinstallSurvivorFire(path, raw, st, age, logger)
 }
 
+// reinstallSurvivorLegacyStamp — ветка legacy-штампа (каскад A1 #9): лог
+// ОДИН РАЗ на тело штампа (щеколда по классу engineguard B3), после TTL —
+// потребление с громкой печатью. Откат по legacy-штампу невозможен по
+// построению (пути асайда в теле нет), ждать бессрочно нечего: после TTL
+// окно заведомо закрыто, штамп — мёртвый артефакт; «битый стейт не удаляют
+// молча» соблюдено ПЕЧАТЬЮ (потребление громко).
+func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened int64, logger func(string)) {
+	sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+	reinstallSurvivorLegacyLogged.Lock()
+	first := !reinstallSurvivorLegacyLogged.seen[sum]
+	reinstallSurvivorLegacyLogged.seen[sum] = true
+	reinstallSurvivorLegacyLogged.Unlock()
+	if first {
+		logger(fmt.Sprintf("survivor: штамп окна %s в LEGACY-формате (P2-коммит без blue=): opened=%d, op=reinstall — откат по нему невозможен (пути асайда в теле нет); гар ждёт TTL %s, затем потребит штамп с печатью", path, opened, reinstallSurvivorTTL))
+	}
+	age := reinstallSurvivorNowFn().Sub(time.Unix(opened, 0))
+	if age < reinstallSurvivorTTL {
+		return // окно заведомо может быть живым (для писателя без blue путь неизвестен) — ждём TTL
+	}
+	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL (возраст %s; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
+	}
+}
+
 // reinstallSurvivorFire — выстрел гарда (один на штамп, см. шапку): ветка
 // материала (detached restore) или ветка без материала (громкая развилка +
 // снятие штампа). Запуск/запись с провалом штамп НЕ снимают — следующий тик
@@ -283,7 +426,18 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 	opened := time.Unix(st.opened, 0).UTC().Format(time.RFC3339)
 	members := survivorAsideMembers(st.blue)
 	if len(members) == 0 {
-		logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), но материал отката отсутствует (%s нет или пуст) — откат невозможен и не требуется: своп не начинался (blue на диске) или green подтверждён и асайд снесён; штамп снят, присмотр за супервизором; проверь kgate status/kgate verify, бэкап-тар и NVRAM-снапшот в /tmp (tmpfs)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue))
+		// КАСКАД A1 #7: различить «откат не требуется» и «РЕБУТ ПОСРЕДИ ОКНА».
+		// Ребут после взвода ⇔ аптайм машины меньше возраста штампа (с запасом
+		// против рассинхрона часов): tmpfs-асайд погиб вместе с /tmp, на диске
+		// может стоять неподтверждённый green с незафиксированными ndm-дельтами
+		// — ЭТО НЕ «откат не требуется», путь восстановления = restore из
+		// персистентного тара (digest-пин) или ручной разбор.
+		up, upOK := reinstallSurvivorUptimeFn()
+		if upOK && up+reinstallSurvivorRebootMargin < age {
+			logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), материала отката нет (%s нет/пуст) И аптайм машины %s меньше возраста штампа — РЕБУТ ПОСРЕДИ ОКНА: tmpfs-асайд погиб, на диске может стоять неподтверждённый green (ndm-дельты окна могли не зафиксироваться); ЭТО НЕ «ОТКАТ НЕ ТРЕБУЕТСЯ»: путь восстановления — RESTORE ИЗ ПЕРСИСТЕНТНОГО ТАРА (/opt/etc/kgate-backup, digest-пин в backup.state) или ручной разбор (kgate status/kgate verify, survivor.log); штамп снят, присмотр за супервизором", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue, up.Round(time.Second)))
+		} else {
+			logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), но материал отката отсутствует (%s нет или пуст) — откат невозможен и не требуется: своп не начинался (blue на диске) или green подтверждён и асайд снесён; штамп снят, присмотр за супервизором; проверь kgate status/kgate verify, бэкап-тар и NVRAM-снапшот в /tmp (tmpfs)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue))
+		}
 		d.reinstallSurvivorConsumeStamp(path, raw, logger)
 		return
 	}
@@ -304,20 +458,23 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 }
 
 // reinstallSurvivorConsumeStamp — снятие штампа самим гардом (ветка без
-// материала): файл удаляется ТОЛЬКО если тело не изменилось с момента
-// решения (hash-гвард от re-arm — свежий штамп чужой руки не съедается).
-func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) {
+// материала / legacy после TTL): файл удаляется ТОЛЬКО если тело не изменилось
+// с момента решения (hash-гвард от re-arm — свежий штамп чужой руки не
+// съедается). Возврат = снят ли штамп (для печати потребления).
+func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) bool {
 	cur, err := os.ReadFile(path)
 	if err != nil {
-		return // исчез сам — снимать нечего
+		return false // исчез сам — снимать нечего
 	}
 	if !bytes.Equal(cur, raw) {
 		logger("survivor: штамп изменился с момента решения (re-arm) — снятие отложено, следующий тик оценит свежее окно")
-		return
+		return false
 	}
 	if err := os.Remove(path); err != nil {
 		logger(fmt.Sprintf("survivor: штамп %s не снят (%v) — тик повторит", path, err))
+		return false
 	}
+	return true
 }
 
 // writeSurvivorScript — исполнитель отката на диск (tmp+rename, 0700:
@@ -349,10 +506,13 @@ func writeSurvivorScript(path string) error {
 }
 
 // reinstallSurvivorRestoreScript — DETACHED-исполнитель отката (семантика
-// internal/deploy/reinstall.go: reinstallStopScript verified-dead (без
-// deploy.epoch-рефреша — демон к этому моменту мёртв, супервизору молчать
-// не от кого) + reinstallRestoreScript (.new+mv+cmp) + reinstallStartScript
-// (poll) + verify reinstallRestoreBlue). АРГУМЕНТЫ: $1 = blue-aside, $2 =
+// internal/deploy: reinstallStopScript verified-dead через ЕДИНЫЙ билдер
+// StackStopVerifiedDeadScript (каскад A1 #10; здесь — своя копия тела БЕЗ
+// deploy.epoch-рефреша: демон к этому моменту мёртв, супервизору молчать не
+// от кого, и БЕЗ импорта deploy — сознательная связность, механика сверена
+// парити-пином TestReinstallSurvivor_StopScriptParityWithDeploy) +
+// reinstallRestoreScript (.new+mv+cmp) + reinstallStartScript (poll) + verify
+// reinstallRestoreBlue). АРГУМЕНТЫ: $1 = blue-aside, $2 =
 // sha256 тела штампа на момент выстрела, $3 = путь штампа.
 //
 // ПОРЯДОК ПЕРВЫХ АКТОВ (single-shot, шапка файла): hash-гвардованное снятие
@@ -364,7 +524,11 @@ func writeSurvivorScript(path string) error {
 //
 // СНОС НЕ ВЫПОЛНЯЕТСЯ никогда (zero-teardown, как у P2): extra-копии blue
 // остаются оператору до ребута; бэкап-тар/NVRAM-снапшот остаются в /tmp.
-const reinstallSurvivorRestoreScript = `echo "survivor: исполнитель запущен ($(date '+%F %T')); args: blue=$1 stamp-sha=$2"
+//
+// VAR, не const (каскад A1 #3): секция restore_member собирается ИЗ
+// манифеста поколения (reinstallSurvivorMemberLines) — рукописная копия
+// состава в теле скрипта дрейфовала бы.
+var reinstallSurvivorRestoreScript = `echo "survivor: исполнитель запущен ($(date '+%F %T')); args: blue=$1 stamp-sha=$2"
 STAMP="$3"
 if echo "$2  $STAMP" | sha256sum -c - >/dev/null 2>&1; then
   rm -f "$STAMP"
@@ -375,6 +539,7 @@ else
 fi
 BLUE="$1"
 echo "survivor: шаг 1/4 — стоп стека (verified dead; демон-владелец умирает здесь, исполнитель продолжает)"
+command -v pidof >/dev/null 2>&1 || { echo "survivor FATAL: pidof недоступен — смерть стека недоказуема (fail-closed), restore НЕ начинаю; восстанови blue руками из $BLUE"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
 KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
@@ -410,11 +575,7 @@ restore_member() {
     echo "survivor: restored: $1 -> $2"
   fi
 }
-restore_member kgate /opt/sbin/kgate
-restore_member sing-box /opt/sbin/sing-box
-restore_member ndm-commands.sh /opt/etc/ndm-commands.sh
-restore_member S99kgate /opt/etc/init.d/S99kgate
-echo "survivor: шаг 3/4 — старт blue (S99 start + poll status)"
+` + reinstallSurvivorMemberLines() + `echo "survivor: шаг 3/4 — старт blue (S99 start + poll status)"
 /opt/etc/init.d/S99kgate start
 i=0
 while [ $i -lt 20 ]; do

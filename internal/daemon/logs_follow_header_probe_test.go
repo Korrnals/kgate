@@ -1,28 +1,21 @@
-// Проба P1 (аудит интеграционных контрактов, main @ 622b82c):
-// follow-протокол логов — первый poll БЕЗ offset обязан нести X-Kgate-Log-Size.
+// Пин follow-протокола логов: ПЕРВЫЙ poll (без offset) обязан нести
+// X-Kgate-Log-Size — иначе клиент деградирует в one-shot tail с ложным
+// советом «обнови kgate».
 //
-// Стороны рассинхрона (срез main @ 622b82c):
-//   - писатель: internal/daemon/logs_api.go — hdr.Set("X-Kgate-Log-Size", ...)
-//     исполняется ТОЛЬКО в ветке `offset > 0 && len(sinks) == 1`;
-//   - читатель: internal/client/opsview.go logsFollow — ПЕРВЫЙ poll шлёт
-//     file=&lines= без offset и сразу требует заголовок; его отсутствие =
-//     ветка «демон без follow-протокола» → follow молча деградирует в
-//     one-shot tail + ложный совет «обнови kgate на роутере».
+// Контракт сторон:
+//   - писатель (internal/daemon/logs_api.go): заголовок ставится при
+//     len(sinks)==1 НЕЗАВИСИМО от offset (фикс D1 P1; до него — только в
+//     дельта-ветке offset>0);
+//   - читатель (internal/client/opsview.go logsFollow): первый poll шлёт
+//     file=&lines= без offset и требует заголовок; отсутствие = ветка
+//     «демон без follow-протокола».
 //
-// Как исполнить (файл кладётся в internal/daemon/ пакета на время фикс-волны —
-// logsAPI неэкспортирован; из-вне недоступен намеренно):
+// Файл живёт в internal/daemon: logsAPI неэкспортирован, из-вне тест
+// невозможен (намеренно). Дельта-ветка (offset>0) пинится вторым случаем —
+// регрессия follow-протокола не должна проходить незаметно.
 //
-//	cp /var/home/abyss/tmp-kgate-audit-v1196/probe/logs_follow_header_probe_test.go \
-//	   internal/daemon/logs_follow_header_probe_test.go
-//	cd /var/home/abyss/LABs/Projects/kgate && GOTOOLCHAIN=go1.27.5 go test ./internal/daemon -run TestLogsFollowHeaderFirstPoll -count=1
-//
-// На неисправленном коде тест КРАСНЫЙ (заголовка на первом poll нет) —
-// детерминированное доказательство P1; после фикса (hdr.Set при len(sinks)==1
-// независимо от offset) — зелёный и остаётся пином.
-//
-// Примечание аудитора: bash-канал сессии умер (spawn /usr/bin/bash ENOENT),
-// проба подготовлена и НЕ исполнена — вердикт P1 поставлен чтением обеих
-// сторон (writer: logs_api.go:104-115; reader: opsview.go:146-177).
+// Provenance: вырос из пробы P1 аудита интеграционных контрактов
+// (волна 1.19.6); на неисправленном коде был красным.
 package daemon
 
 import (

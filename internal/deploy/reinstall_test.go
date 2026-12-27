@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,7 @@ type reinstallRouter struct {
 	greenInstalled bool
 	brokenGreen    bool
 	leaseBusy      bool
+	failWinprobe   bool // ошибка транспорта пробы штампа окна (fail-open пин A1 #2)
 	failBackup     bool
 	failStage      bool
 	failStop       bool
@@ -73,6 +75,9 @@ type reinstallRouter struct {
 	hasBackupTar   bool   // персистентный тар есть на флеше (от прошлого прогона)
 	backupTarCA    string // ca.crt-член тара (источник пина P4)
 	backupDigestOK bool   // digest-чек state↔тар (false = mismatch-фейк)
+	// --- каскад A1: координация (lease/штамп окна) ---
+	windowStampBody string // тело штампа reinstall.window, видимое пробе ("" = нет)
+	windowOpened    int64  // opened из последнего тела взвода (пин A1 #1)
 }
 
 func newReinstallRouter(t *testing.T) *reinstallRouter {
@@ -234,13 +239,24 @@ func (rr *reinstallRouter) caOutput() string {
 	b.WriteString("phase:kgate-reinstall-ca\n")
 	switch {
 	case rr.hasBackupTar && !rr.backupDigestOK:
-		// P4: тар есть, digest-чек провален — именованный отказ (veto-класс)
+		// P4: тар есть, digest-чек провален. КАСКАД A1 #5: скрипт выдаёт и
+		// ЖИВОЙ отпечаток — preflight делает fallback на живой комплект (WARN).
 		b.WriteString("REINSTALL_CA=DIGEST-MISMATCH\n")
+		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+			live := sha256.Sum256([]byte(ca))
+			fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(live[:]))
+		}
 	case rr.hasBackupTar:
-		// P4: источник пина — персистентный тар (digest сошёлся), отпечаток члена ca.crt
+		// P4: источник пина — персистентный тар (digest сошёлся). КАСКАД A1 #4:
+		// отпечаток члена тара ПЕРВЫЙ, отпечаток ЖИВОГО ca.crt ВТОРОЙ (порядок =
+		// семантика fps[0]/fps[1] в preflight: тройной-матч tar==live==local).
 		b.WriteString("REINSTALL_CA_SOURCE=backup-tar\n")
 		sum := sha256.Sum256([]byte(rr.backupTarCA))
-		fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+		fmt.Fprintf(&b, "%s  opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+			live := sha256.Sum256([]byte(ca))
+			fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(live[:]))
+		}
 	default:
 		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
 			sum := sha256.Sum256([]byte(ca))
@@ -306,6 +322,9 @@ func (rr *reinstallRouter) upload(data []byte, remoteCmd string) error {
 }
 
 var reinstallStagingDirRe = regexp.MustCompile(`mkdir -p (/tmp/kgate-reinstall-staging-\d+)`)
+
+// reinstallWindowOpenedRe — opened из тела взвода штампа (пин A1 #1).
+var reinstallWindowOpenedRe = regexp.MustCompile(`(?m)^opened=(\d+)$`)
 
 func (rr *reinstallRouter) dispatch(script string) (string, error) {
 	switch {
@@ -395,13 +414,13 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 			return "FATAL: swap не совпал", fmt.Errorf("swap failed")
 		}
 		// blue-aside (cp -p live → aside) только для существующих
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			if live, ok := rr.files[p[0]]; ok {
 				rr.files[rr.blueAsideDir()+"/"+p[1]] = live
 			}
 		}
 		// install green (.new+mv): live = staged
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			src := rr.stagingDir + "/" + p[1]
 			if p[1] == "kgate" {
 				src = rr.stagingDir + "/kgate-arm64"
@@ -422,7 +441,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		if rr.failRestore {
 			return "FATAL: restore не совпал", fmt.Errorf("restore failed")
 		}
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			if aside, ok := rr.files[rr.blueAsideDir()+"/"+p[1]]; ok {
 				rr.files[p[0]] = aside
 			}
@@ -432,7 +451,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-reinstall-teardown"):
 		rr.event("teardown")
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			delete(rr.files, rr.blueAsideDir()+"/"+p[1])
 		}
 		for k := range rr.files {
@@ -455,11 +474,35 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "cat > /opt/etc/kgate/reinstall.window"):
 		rr.event("window-arm")
+		if m := reinstallWindowOpenedRe.FindStringSubmatch(script); m != nil {
+			rr.windowOpened, _ = strconv.ParseInt(m[1], 10, 64)
+		}
 		return "reinstall window stamp armed", nil
 
 	case strings.Contains(script, "rm -f /opt/etc/kgate/reinstall.window"):
 		rr.event("window-clear")
 		return "reinstall window stamp cleared", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-winprobe"):
+		rr.event("window-probe")
+		if rr.failWinprobe {
+			return "", fmt.Errorf("transport broken")
+		}
+		if rr.windowStampBody != "" {
+			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
+		}
+		return "REINSTALL_WINDOW:ABSENT", nil
+
+	case strings.Contains(script, "phase:kgate-purge-lock"):
+		rr.event("lease-acquire")
+		if rr.leaseBusy {
+			return "LOCK:BUSY pid=4242 — purge уже идёт", fmt.Errorf("lease busy")
+		}
+		return "LOCK:ACQUIRED pid=4242", nil
+
+	case strings.Contains(script, "LOCK:RELEASED"):
+		rr.event("lease-release")
+		return "LOCK:RELEASED", nil
 
 	case strings.Contains(script, "date +%s > /opt/etc/kgate/deploy.epoch"):
 		rr.event("epoch-stamp")
@@ -570,8 +613,10 @@ func TestReinstall_HappyPath(t *testing.T) {
 	if !(arm < delta && delta < stop && stop < swap && swap < start) {
 		t.Fatalf("порядок окна сломан: %v", rr.events)
 	}
-	if !(start < teardown && teardown < save) {
-		t.Fatalf("снос blue обязан идти после гейта (start) и до save: %v", rr.events)
+	// каскад A1 #6: save ДО сноса — провал save не оставляет green с
+	// незафиксированными дельтами без материала отката
+	if !(start < save && save < teardown) {
+		t.Fatalf("save обязан идти после гейта (start) и ДО сноса blue: %v", rr.events)
 	}
 	// zero-delta pin: ни одного ndm-верба в зелёной фазе
 	for i, e := range eventsBeforeWindow(rr.events) {
@@ -698,6 +743,27 @@ func TestReinstall_BrokenGreenKeepsBlue(t *testing.T) {
 	}
 }
 
+// TestReinstall_SaveBeforeTeardown — каскад A1 #6: снос blue-aside — ПОСЛЕДНИЙ
+// мутирующий акт окна, строго после save. Порядок прежний (снос → save) при
+// провале save оставлял green с незафиксированными дельтами и БЕЗ материала
+// отката.
+func TestReinstall_SaveBeforeTeardown(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	save := rr.eventIndex("ndm-save")
+	teardown := rr.eventIndex("teardown")
+	if !(save < teardown) {
+		t.Fatalf("save обязан предшествовать сносу blue-aside (каскад A1 #6): %v", rr.events)
+	}
+}
+
 // TestReinstall_BackupFailAbortsBeforeWindow — провал бэкап-тара = abort ДО
 // окна: ноль мутаций (нет staging/штампов/ndm/stop/swap), туннель ещё жив.
 func TestReinstall_BackupFailAbortsBeforeWindow(t *testing.T) {
@@ -736,6 +802,50 @@ func TestReinstall_CADivergenceFailLoudBeforeWindow(t *testing.T) {
 		if rr.saw(forbidden) {
 			t.Errorf("CA-divergence исполнил %q до отказа", forbidden)
 		}
+	}
+}
+
+// TestReinstall_CATarLiveDivergenceFailLoud — каскад A1 #4: ротация CA после
+// бэкапа (тар несёт старый корень, живой ca.crt уже новый, локальный
+// выровнен с живым) = fail-loud ДО окна. Тройной-матч tar==live==local:
+// доверять тару для MustReuse нельзя — restore после ребута вернул бы старый
+// CA (инцидент x509).
+func TestReinstall_CATarLiveDivergenceFailLoud(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.hasBackupTar = true
+	rr.backupDigestOK = true
+	rr.backupTarCA = "OLD-CA-PEM-ROTATED-AWAY" // тар прошлого прогона
+	rr.files["/opt/etc/kgate/ca.crt"] = "NEW-CA-PEM-ROTATED-LIVE"
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, "NEW-CA-PEM-ROTATED-LIVE"))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОГО ca.crt") || !strings.Contains(err.Error(), "ротация CA после бэкапа") {
+		t.Fatalf("ожидался named отказ по расхождению тар↔живой (ротация), got: %v", err)
+	}
+	for _, forbidden := range []string{"backup", "payload-upload", "staging", "window-arm", "ndm-delta", "stop", "swap"} {
+		if rr.saw(forbidden) {
+			t.Errorf("расхождение тар↔живой исполнило %q до отказа", forbidden)
+		}
+	}
+}
+
+// TestReinstall_CATarLiveTripleMatchGreen — тар==живой==локальный: прогон
+// зелёный (пин семантики тройного-матча A1 #4; живой ca.crt = seed).
+func TestReinstall_CATarLiveTripleMatchGreen(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.hasBackupTar = true
+	rr.backupDigestOK = true
+	rr.backupTarCA = routerCAContent
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("тройной-матч обязан быть зелёным: %v", err)
 	}
 }
 
@@ -809,6 +919,187 @@ func TestReinstall_LeaseBusyRefuses(t *testing.T) {
 	}
 	if rr.saw("backup") || rr.saw("window-arm") {
 		t.Error("lease-BUSY исполнил мутации")
+	}
+}
+
+// TestReinstall_WindowStampOpenedIsArmMoment — каскад A1 #1: opened штампа =
+// момент взвода окна (w0), НЕ вход в зелёную фазу. Зелёная фаза может длиться
+// минуты; TTL сторожа (12 мин, код демона) от входа в зелёную фазу стрелял бы
+// ВО ВРЕМЯ живого окна после протухания deploy.epoch — «две пары рук». Часы
+// взвода подменены далёким будущим: если бы call site передавал plan.ts
+// (вход в зелёную фазу ≈ сейчас), пин был бы красным.
+func TestReinstall_WindowStampOpenedIsArmMoment(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	armMoment := time.Now().Add(time.Hour).Unix() // «длинная зелёная фаза»: взвод ≠ вход
+	saved := reinstallWindowOpenedFn
+	reinstallWindowOpenedFn = func() int64 { return armMoment }
+	t.Cleanup(func() { reinstallWindowOpenedFn = saved })
+
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	if !rr.saw("window-arm") {
+		t.Fatal("окно не взводилось — пин недействителен")
+	}
+	if rr.windowOpened != armMoment {
+		t.Fatalf("opened штампа = %d, момент взвода окна = %d — TTL сторожа считается НЕ от взвода (каскад A1 #1)", rr.windowOpened, armMoment)
+	}
+	// и тело штампа несёт этот opened (форма писателя)
+	if !strings.Contains(reinstallWindowStampScript(armMoment, "/tmp/x"), fmt.Sprintf("opened=%d", armMoment)) {
+		t.Fatal("тело штампа не несёт opened момента взвода")
+	}
+}
+
+// TestReinstall_LeaseHeldForWholeOperation — каскад A1 #2: reinstall ЗАНИМАЕТ
+// lease (по образцу purge-лока) на всю операцию — acquire ДО зелёной фазы,
+// release ПОСЛЕ окна (clear-on-done), а не до конца зелёной фазы.
+func TestReinstall_LeaseHeldForWholeOperation(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	acquire := rr.eventIndex("lease-acquire")
+	backup := rr.eventIndex("backup")
+	arm := rr.eventIndex("window-arm")
+	release := rr.eventIndex("lease-release")
+	if !(acquire < backup && backup < arm && arm < release) {
+		t.Fatalf("lease обязан жить acquire→зелёная фаза→окно→release: %v", rr.events)
+	}
+}
+
+// TestReinstall_LeaseReleasedOnGreenAbort — clear-on-done и по error-выходу:
+// abort зелёной фазы (провал бэкапа) всё равно снимает lease.
+func TestReinstall_LeaseReleasedOnGreenAbort(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failBackup = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err == nil {
+		t.Fatal("ожидался abort по бэкапу")
+	}
+	if !rr.saw("lease-acquire") || !rr.saw("lease-release") {
+		t.Fatalf("lease не освобождён по error-выходу (clear-on-done нарушен): %v", rr.events)
+	}
+}
+
+// TestReinstall_SecondReinstallRefusedWhileWindowLive — каскад A1 #2: живой
+// штамп окна (другой reinstall) отказывает второй reinstall ДО мутаций и ДО
+// захвата lease (durable-гейт — штамп живёт в /opt между командами).
+func TestReinstall_SecondReinstallRefusedWhileWindowLive(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-time.Minute).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
+		t.Fatalf("ожидался отказ по живому окну reinstall, got: %v", err)
+	}
+	if rr.saw("lease-acquire") || rr.saw("backup") || rr.saw("staging") || rr.saw("window-arm") {
+		t.Errorf("живое окно другого reinstall пропустило мутации: %v", rr.events)
+	}
+}
+
+// TestReinstall_StaleWindowStampRefuses — протухший штамп (crash-leftover)
+// тоже отказывает: сторож может вот-вот выстрелить откатом (консервативное
+// направление); в сообщении — рецепт разбора.
+func TestReinstall_StaleWindowStampRefuses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ПРОТУХШИЙ") {
+		t.Fatalf("ожидался отказ по протухшему штампу, got: %v", err)
+	}
+}
+
+// TestReinstall_WindowStampRefusalFailOpenOnTransport — ошибка транспорта
+// пробы = координационная проверка пропущена (fail-open, прецедент
+// PurgeLeaseBusy), reinstall продолжается.
+func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failWinprobe = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("fail-open на транспорте пробы: %v", err)
+	}
+}
+
+// TestReinstall_CAScriptShape — QA-пин формы CA-скрипта (каскад A1 #12,
+// прецедент TestPurge_BackupScriptShape/TestBackup_ScriptShapePersistent):
+// правки тела не должны молча потерять ни источник пина (digest-путь тара,
+// тройной-матч A1 #4 — обе sha256sum-строки), ни именованные ветки отказа,
+// ни fallback-ветку живого корня.
+func TestReinstall_CAScriptShape(t *testing.T) {
+	body := reinstallCARouterReadScript()
+	for _, want := range []string{
+		"phase:kgate-reinstall-ca",        // фазовый маркер (потребитель readState/эмулятор)
+		"-s /opt/etc/kgate/ca.crt",        // presence-гейт живой корня передdigest-веткой
+		"tar -xzOf",                       // чтение члена ca.crt из персистентного тара
+		"REINSTALL_CA_SOURCE=backup-tar",  // именованный источник пина (A1 #4: preflight ждёт fps=[тар,живой])
+		"sha256sum /opt/etc/kgate/ca.crt", // отпечаток ЖИВОГО корня (тройной-матч A1 #4, fallback A1 #5)
+		"REINSTALL_CA=DIGEST-MISMATCH",    // именованная ветка digest-вето
+		"REINSTALL_CA=TAR-MEMBER-ABSENT",  // именованная ветка неполного тара
+		"REINSTALL_CA=absent",             // именованная ветка живого отсутствия (fail-loud в preflight)
+		"REINSTALL_CERT:",                 // presence всех пяти членов (неполный комплект = отказ)
+		backupStatePath,                   // digest-путь читается из стейта
+		`for f in ca.crt client.crt client.key server.crt server.key`, // состав комплекта
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("CA-скрипт потерял пин формы %q", want)
+		}
+	}
+	// порядок отпечатков в backup-tar-ветке: тар ПЕРВЫЙ, живой ВТОРОЙ
+	// (семантика fps[0]/fps[1] в reinstallCAPreflight — каскад A1 #4)
+	iTar := strings.Index(body, "REINSTALL_CA_SOURCE=backup-tar")
+	iTarSum := strings.Index(body[iTar:], "tar -xzOf \"$bktar\" opt/etc/kgate/ca.crt 2>/dev/null | sha256sum")
+	iLive := strings.Index(body[iTar:], "sha256sum /opt/etc/kgate/ca.crt\n")
+	if iTar < 0 || iTarSum < 0 || iLive < 0 || iTarSum > iLive {
+		t.Errorf("backup-tar-ветка: порядок отпечатков tar→live нарушен (iTarSum=%d iLive=%d) — preflight читает fps[0]=тар, fps[1]=живой", iTarSum, iLive)
+	}
+}
+
+// TestReinstall_StopScriptSharedBuilder — каскад A1 #10: копии стоп-скрипта
+// purge и reinstall собираются ЕДИНЫМ билдером StackStopVerifiedDeadScript
+// (разъехавшиеся рукописные копии — дефект волны); различие ровно в
+// фазовом маркере и refresh deploy-маркера.
+func TestReinstall_StopScriptSharedBuilder(t *testing.T) {
+	wantReinstall := StackStopVerifiedDeadScript(reinstallPhaseMarker+"stop", true)
+	wantPurge := StackStopVerifiedDeadScript(purgePhaseMarker+"stack", false)
+	if reinstallStopScript() != wantReinstall {
+		t.Fatal("reinstallStopScript не собран единым билдером (каскад A1 #10)")
+	}
+	if purgeStopStackScript() != wantPurge {
+		t.Fatal("purgeStopStackScript не собран единым билдером (каскад A1 #10)")
+	}
+	if !strings.Contains(reinstallStopScript(), "date +%s > /opt/etc/kgate/deploy.epoch") {
+		t.Error("reinstall-вариант потерял refresh deploy-маркера (окно рестарта = «внешнее выключение»)")
+	}
+	if strings.Contains(purgeStopStackScript(), "deploy.epoch") {
+		t.Error("purge-вариант не должен трогать deploy-маркер")
 	}
 }
 

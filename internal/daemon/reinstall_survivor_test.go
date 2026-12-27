@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kgate/internal/deploy" // test-only: парити-пины зеркал (бинарь демона не растёт)
 )
 
 // survHarness — демон с intentPath в t.TempDir + перехваченные швы гарда
@@ -101,6 +103,87 @@ func (h *survHarness) tick() {
 }
 
 func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
+
+// ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2/#3) ----
+
+// TestReinstallSurvivor_TTLMatchesDeployMirror — TTL сторожа и TTL
+// CLI-гейтов взаимного исключения (deploy.ReinstallWindowTTL) обязаны
+// совпадать: рассинхрон = «живой» по CLI штамп уже стреляет у сторожа.
+func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
+	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
+		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
+	}
+}
+
+// TestReinstallSwapManifestParityWithDeploy — каскад A1 #3: манифест
+// поколения в демоне (reinstallSwapPairs) обязан быть ПОЭЛЕМЕНТНО равен
+// первичнику deploy.ReinstallSwapPairs; строки restore_member исполнителя
+// выводятся из того же манифеста (единственный источник состава в пакете).
+// Импорт deploy — test-only: бинарь демона не растёт.
+func TestReinstallSwapManifestParityWithDeploy(t *testing.T) {
+	dep := deploy.ReinstallSwapPairs
+	if len(dep) != len(reinstallSwapPairs) {
+		t.Fatalf("манифест поколения разъехался: deploy=%d пар, daemon=%d пар (каскад A1 #3)", len(dep), len(reinstallSwapPairs))
+	}
+	for i := range dep {
+		if dep[i][0] != reinstallSwapPairs[i][0] || dep[i][1] != reinstallSwapPairs[i][1] {
+			t.Fatalf("пара #%d разъехалась: deploy=%v daemon=%v (каскад A1 #3)", i, dep[i], reinstallSwapPairs[i])
+		}
+	}
+	for _, p := range reinstallSwapPairs {
+		want := fmt.Sprintf("restore_member %s %s", p[1], p[0])
+		if !strings.Contains(reinstallSurvivorRestoreScript, want) {
+			t.Errorf("в исполнителе нет строки %q — состав восстановлен не из манифеста", want)
+		}
+	}
+	if strings.Count(reinstallSurvivorRestoreScript, "restore_member ") != len(reinstallSwapPairs) {
+		t.Errorf("число restore_member в исполнителе ≠ размеру манифеста (лишняя рукописная копия состава?)")
+	}
+}
+
+// TestReinstallSurvivor_StopScriptParityWithDeploy — каскад A1 #10: копия
+// verified-dead механики в исполнителе демона (демон сознательно не
+// импортирует deploy) сверена ПОСТРОЧНО с единым билдером
+// deploy.StackStopVerifiedDeadScript: каждая не-echo строка билдера обязана
+// присутствовать в исполнителе (echo-строки сознательно различаются —
+// фазовые маркеры и человеческие тексты разных путей).
+func TestReinstallSurvivor_StopScriptParityWithDeploy(t *testing.T) {
+	core := deploy.StackStopVerifiedDeadScript("phase:test-stop", false)
+	for _, l := range strings.Split(core, "\n") {
+		tl := strings.TrimSpace(l)
+		switch {
+		case tl == "" || strings.HasPrefix(tl, "echo "):
+			// эхо-строки различаются намеренно (фазовые маркеры/журнал путей)
+			continue
+		case tl == "set -e":
+			// исполнитель намеренно БЕЗ set -e: контрольный поток строит
+			// явные || guard'ы (стартовавший-не-встал blue не должен обрывать
+			// скрипт до verify). Негативный пин ниже.
+			continue
+		case strings.HasPrefix(tl, "command -v pidof"):
+			// guard pidof есть и здесь, но с survivor-текстом в log-строке
+			// (атрибуция журнала); сам факт fail-closed пинится ниже.
+			continue
+		}
+		if !strings.Contains(reinstallSurvivorRestoreScript, tl) {
+			t.Errorf("механика стопа демона разошлась с билдером deploy: строка %q отсутствует в исполнителе (каскад A1 #10)", tl)
+		}
+	}
+	// отдельные пины исключений: pidof-guard (смерть недоказуема = отказ) и
+	// отсутствие set -e (иначе правка билдера молча «узаконит» расхождение).
+	if !strings.Contains(reinstallSurvivorRestoreScript, "command -v pidof") ||
+		!strings.Contains(reinstallSurvivorRestoreScript, "pidof недоступен") {
+		t.Error("исполнитель потерял pidof-guard (fail-closed на недоказуемой смерти стека, каскад A1 #10)")
+	}
+	if strings.Contains(reinstallSurvivorRestoreScript, "set -e") {
+		t.Error("исполнитель подхватил set -e — контрольный поток restore построен на явных || guard'ах, семантика поедет")
+	}
+	// исполнитель не пишет deploy.epoch (чужая семантика супервизора —
+	// скоуп-гвард; builder(refresh=false) тоже не содержит)
+	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {
+		t.Error("исполнитель трогает deploy.epoch — чужая семантика")
+	}
+}
 
 // ---- 1. TTL-истечение → откат к blue (mock исполнителя, штамп снят, лог громкий) ----
 
@@ -198,7 +281,9 @@ func TestReinstallSurvivor_BrokenOrForeignStamp_FailLoudNoRollback(t *testing.T)
 		{"чужой класс операции", "opened=1700000000\nop=deploy\nblue=/tmp/kgate-reinstall-blue-1\n", "чужой класс операции"},
 		{"не-цифры в opened", "opened=abc\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
 		{"отрицательный opened", "opened=-5\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
-		{"blue отсутствует", "opened=1700000000\nop=reinstall\n", "штамп неполон"},
+		// NB: случай «opened+op валидны, blue отсутствует» — НЕ битая форма,
+		// а LEGACY-формат (каскад A1 #9, отдельный тест ниже): одноразовый лог
+		// + потребление после TTL.
 		{"blue с метасимволами", "opened=1700000000\nop=reinstall\nblue=/tmp/x; rm -rf /\n", "безопасной формы"},
 		{"blue с подъёмом по дереву", "opened=1700000000\nop=reinstall\nblue=/tmp/../etc\n", "безопасной формы"},
 		{"неизвестный ключ", "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n", "неизвестный ключ"},
@@ -226,6 +311,78 @@ func TestReinstallSurvivor_BrokenOrForeignStamp_FailLoudNoRollback(t *testing.T)
 				t.Fatalf("штамп повреждён/изменён гарда: %v, %q", err, string(raw))
 			}
 		})
+	}
+}
+
+// ---- 4b. Legacy-формат штампа: одноразовый лог + потребление после TTL (каскад A1 #9) ----
+
+func TestReinstallSurvivor_LegacyStamp_OneShotLogThenConsumedAfterTTL(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix())) // валидные opened+op, blue нет
+
+	h.shiftNow(now)
+	h.tick() // первый тик: одноразовый лог, штамп жив (TTL не истёк)
+	if len(h.launch) != 0 {
+		t.Fatalf("legacy-штамп молодого окна не откатывается: %v", h.launch)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "LEGACY-формате") {
+		t.Fatalf("одноразовый лог legacy-формата отсутствует: %v", h.logs)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("штамп потреблён раньше TTL: %v", err)
+	}
+
+	h.tick() // второй тик ДО TTL: щеколда — новых логов нет
+	if logs := strings.Join(h.logs, "\n"); strings.Count(logs, "LEGACY-формате") != 1 {
+		t.Fatalf("лог legacy-штампа не одноразовый (щеколда нарушена): %v", h.logs)
+	}
+
+	h.shiftNow(now.Add(reinstallSurvivorTTL + time.Minute))
+	h.tick() // TTL истёк: потребление с печатью
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("legacy-штамп не потреблён после TTL: %v", err)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "потреблён после TTL") {
+		t.Fatalf("потребление без громкой печати: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("legacy-ветка не запускает откат: %v", h.launch)
+	}
+}
+
+func TestReinstallSurvivor_LegacyStamp_AlreadyExpiredConsumedOnFirstTick(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-2*reinstallSurvivorTTL).Unix()))
+	h.shiftNow(now)
+
+	h.tick()
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("уже протухший legacy-штамп потреблён первым тиком: %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "LEGACY-формате") || !strings.Contains(joined, "потреблён после TTL") {
+		t.Fatalf("первый тик обязан дать одноразовый лог + печать потребления: %v", h.logs)
+	}
+}
+
+func TestReinstallSurvivor_ForeignKeysStamp_NeverConsumedEvenExpired(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	body := "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n" // чужой ключ — НЕ legacy
+	path := h.writeRawStamp(t, body)
+	h.shiftNow(now.Add(2 * reinstallSurvivorTTL))
+
+	h.tick()
+
+	if _, err := os.Stat(path); err != nil || string(mustRead(t, path)) != body {
+		t.Fatalf("чужая форма с неизвестным ключом не потребляется никогда (прецедент битого стейта): %v", err)
+	}
+	if strings.Contains(strings.Join(h.logs, "\n"), "LEGACY-формате") {
+		t.Fatalf("чужая форма ошибочно классифицирована как legacy: %v", h.logs)
 	}
 }
 
@@ -297,6 +454,76 @@ func TestReinstallSurvivor_MissingAside_LoudConsumeNoSpawn(t *testing.T) {
 	}
 }
 
+// ---- 7b. Ребут посреди окна ≠ «откат не требуется» (каскад A1 #7) ----
+
+func survivorNoMaterialCase(t *testing.T, h *survHarness, now time.Time, blue string) {
+	t.Helper()
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+}
+
+func TestReinstallSurvivor_RebootMidWindow_DistinctLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-131") // асайда нет (tmpfs умер с ребутом)
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 3 * time.Minute, true } // аптайм << возраста штампа
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") || !strings.Contains(joined, "ПЕРСИСТЕНТНОГО ТАРА") {
+		t.Fatalf("ребут-посреди-окна обязан логироваться отдельной громкой веткой с путём restore из тара: %v", h.logs)
+	}
+	if strings.Contains(joined, "откат невозможен и не требуется") {
+		t.Fatalf("ребут посреди окна не должен маскироваться под «откат не требуется»: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("ребут-ветка не запускает откат: %v", h.launch)
+	}
+	if _, err := os.Stat(h.stampPath()); !os.IsNotExist(err) {
+		t.Errorf("штамп не снят в ветке ребута: %v", err)
+	}
+}
+
+func TestReinstallSurvivor_SameBootNoMaterial_GenericLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-132")
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 48 * time.Hour, true } // аптайм >> возраста — тот же бут
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "материал отката отсутствует") || !strings.Contains(joined, "откат невозможен и не требуется") {
+		t.Fatalf("тот же бут обязан дать честный общий текст: %v", h.logs)
+	}
+	if strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
+		t.Fatalf("тот же бут ошибочно классифицирован как ребут: %v", h.logs)
+	}
+}
+
+func TestReinstallSurvivor_UptimeUnreadable_GenericLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-133")
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 0, false } // /proc/uptime нечитаем — ветка ребута недоказуема
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "откат невозможен и не требуется") || strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
+		t.Fatalf("нечитаемый аптайм = консервативный общий текст: %v", h.logs)
+	}
+}
+
 // ---- 8. Чужое живое окно (deployInFlight) — гар молчит до его снятия ----
 
 func TestReinstallSurvivor_DeployInFlightDefersFire(t *testing.T) {
@@ -325,6 +552,34 @@ func TestReinstallSurvivor_DeployInFlightDefersFire(t *testing.T) {
 	h.tick()
 	if len(h.launch) != 1 {
 		t.Fatalf("после снятия чужого окна гар не выстрелил: %v", h.launch)
+	}
+}
+
+// ---- 7c. Не-ENOENT ошибки чтения штампа не глотаются молча (каскад A1 #8) ----
+
+func TestReinstallSurvivor_UnreadableStampLoggedLoudly(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	// каталог на месте штампа = гарантированная не-ENOENT ошибка чтения (EISDIR)
+	if err := os.MkdirAll(h.stampPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	h.tick()
+
+	if !strings.Contains(strings.Join(h.logs, "\n"), "не читается") {
+		t.Fatalf("не-ENOENT ошибка чтения штампа обязана быть в логе (тихий разоружённый сторож — каскад A1 #8): %v", h.logs)
+	}
+
+	// recovered: препятствие убрано — следующий тик молчалив (ENOENT-штат)
+	if err := os.RemoveAll(h.stampPath()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(h.logs)
+	h.tick()
+	if len(h.logs) != before {
+		t.Fatalf("ENOENT обязан молчать: %v", h.logs[before:])
 	}
 }
 

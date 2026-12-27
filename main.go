@@ -1144,7 +1144,9 @@ kgate_authorized_keys одной маркерной строкой (старый
 data-driven множества kgate: NVRAM-статики владельца не трогаются),
 kernel-артефакты (KILLSWITCH/KGEXITNAT/SBREDIRECT, ip rules, таблицы),
 канал учётки :2222 (ревизия), учётка kgate (passwd/group/home/spool с
-md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар в /tmp ДО стопа
+md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар ПЕРСИСТЕНТНЫЙ
+(/opt/etc/kgate-backup — 0700/0600, digest-пин в backup.state, lifetime
+30д/квота 2, переживает ребут; restore только после digest-чека) ДО стопа
 стека и любых удалений (P1: провал тара = abort до разрушений); финальный
 свип (инвентарь отсутствует, do-not-touch цел) и
 отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
@@ -1158,7 +1160,9 @@ kernel-остатки или живой :2222. Одновременно идёт
 только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
 pid при следующем прогоне). Lease межкомандный: deploy и destroy при
 живом lease purge отказываются стартовать (две пары рук на одни
-файлы/ndm/passwd недопустимы).`,
+файлы/ndm/passwd недопустимы). Живое или протухшее окно reinstall
+(штамп /opt/etc/kgate/reinstall.window) отказывает purge ДО фаз —
+окно владеет файлами стека, purge под ним = две пары рук.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
@@ -1168,6 +1172,12 @@ pid при следующем прогоне). Lease межкомандный: d
 			}
 			r := deploy.New(c, false)
 			r.Preflight()
+			// каскад A1 #2: живой/протухший штамп окна reinstall = отказ ДО
+			// любых фаз (окно владеет файлами стека; дешёвые гейты первыми)
+			if err := r.ReinstallWindowRefusal(); err != nil {
+				fmt.Printf("purge ОТКАЗАН: %v\n", err)
+				os.Exit(1)
+			}
 			// идемпотентность: чистый роутер = «уже чисто» без подтверждения
 			probe, perr := r.PurgeProbeLive()
 			if perr != nil {
@@ -1214,7 +1224,8 @@ overlap-окно / swap-after-confirm): прежнее поколение (blue)
 ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений): read-only пробы (живой стек, версии,
 место), MustReuse CA (комплект сертов роутера читается ДО любых удалений,
 расхождение/отсутствие = отказ; генерация сертов на этом пути невозможна —
-certs.Ensure не вызывается), бэкап-тар + NVRAM-снапшот, staging payload в /tmp;
+certs.Ensure не вызывается), бэкап-тар персистентный (/opt/etc/kgate-backup,
+digest-пин, lifetime 30д/квота 2) + NVRAM-снапшот, staging payload в /tmp;
 ndm-commands.sh записывается на диск КАК ФАЙЛ (zero-delta ndm зелёной фазы —
 исполнение только в окне).
 
@@ -1230,7 +1241,11 @@ system configuration save → client-kit по :222 до закрытия окн�
 
 НЕ трогается: sing-box config.json и kgate.yaml (конфиг — не поколение),
 серты (MustReuse), kernel/iptables, владельческие authorized_keys, путь
-управления (:22/:222). Конкурирующий purge блокируется lease-локом.`,
+управления (:22/:222). Взаимное исключение двустороннее: reinstall сам
+занимает lease-лок на всю операцию (зелёная фаза → закрытие окна); идущий
+purge или живое окно другого reinstall (штамп /opt/etc/kgate/reinstall.window)
+отказывают reinstall, живой штамп окна отказывает и purge — две пары рук
+на одни файлы/ndm запрещены.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.ReinstallPlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением

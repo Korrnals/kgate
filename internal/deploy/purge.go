@@ -834,16 +834,25 @@ const purgePhaseMarker = "phase:kgate-purge-"
 // (прод — setup.tcpAlive; эмулятор не диалит сеть).
 var purgeTCPAlive = tcpAlive
 
-// purgeStopStackScript — стоп стека с verified-dead ассертом (зеркало
-// destroy-ассерта в Destroy; stop стека снимает kernel-артефакты
-// gracefulRestore/downgrade-путями демона и S99kgate). Kill — ТОЛЬКО по
-// процессам с kgate-путями в cmdline (каскад P3-20: `killall sing-box xray`
-// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах),
-// скоуп смотрит xray тоже (каскад P3-22); в kill-пайплайне собственный sh -c
-// вычтен (grep -v "^ *$$ ", "grep -E"): при однолинейном ps-рендере argv
-// (procps/Entware-procps) единственная ps-строка скрипта начинается с ЕГО
-// pid — без вычета скрипт убивал сам себя; embedded-строки busybox-рендера
-// дают мусорные kill-токены (kill мимо, безвредно).
+// StackStopVerifiedDeadScript — ЕДИНЫЙ билдер стоп-скрипта verified-dead
+// (каскад A1 #10: рукописные копии в purge и reinstall разъезжались бы).
+// Потребители в пакете: purgeStopStackScript (без refresh deploy-маркера) и
+// reinstallStopScript (с refresh: окно рестарта = «внешнее выключение»
+// супервизора, поле 2026-11-11). ТРЕТЬЯ копия — internal/daemon/
+// reinstall_survivor.go (исполнитель отката; демон СОЗНАТЕЛЬНО не импортирует
+// deploy — копия неустранима); её семантика сверена парити-пином
+// TestReinstallSurvivor_StopScriptParityWithDeploy (механика kill/verified-dead
+// построчно) — правя тело здесь, проверь пин демона.
+//
+// Стоп стека снимает kernel-артефакты gracefulRestore/downgrade-путями
+// демона и S99kgate. Kill — ТОЛЬКО по процессам с kgate-путями в cmdline
+// (каскад P3-20: `killall sing-box xray` убивал ЧУЖИЕ движки владельца —
+// легаси sing-box/xray на других конфигах), скоуп смотрит xray тоже
+// (каскад P3-22); в kill-пайплайне собственный sh -c вычтен (grep -v
+// "^ *$$ ", "grep -E"): при однолинейном ps-рендере argv (procps/
+// Entware-procps) единственная ps-строка скрипта начинается с ЕГО pid —
+// без вычета скрипт убивал сам себя; embedded-строки busybox-рендера дают
+// мусорные kill-токены (kill мимо, безвредно).
 //
 // verified-dead — НЕ ps-греп: брект-трюк защищает grep от самого себя, но не
 // argv скрипта — ps-греп матчнул СОБСТВЕННУЮ cmdline стоп-скрипта (sh -c
@@ -855,10 +864,18 @@ var purgeTCPAlive = tcpAlive
 // проверяет /proc/$p/cmdline — имя-класс KGSCOPE × путь-класс KGPATHS,
 // точное зеркало kill-скоупа (чужой движок владельца: имя совпало, путь
 // нет — НЕ красит, каскад P3-20). Нет pidof = смерть недоказуема →
-// fail-closed (симметрично netstat-гварду канала).
-func purgeStopStackScript() string {
-	return `echo "` + purgePhaseMarker + `stack"
-command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
+// fail-closed (симметрично netstat-гварду канала). set -e для ОБЕИХ копий
+// (раньше был только у reinstall): все ветки либо guard-нуты (|| true,
+// явные exit 1), либо в условных контекстах — полумёртвый shell недопустим.
+func StackStopVerifiedDeadScript(phaseMarker string, refreshDeployEpoch bool) string {
+	head := `echo "` + phaseMarker + `"
+set -e
+`
+	if refreshDeployEpoch {
+		head += `date +%s > /opt/etc/kgate/deploy.epoch
+`
+	}
+	return head + `command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
 KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
@@ -887,6 +904,12 @@ if kgate_alive; then
   exit 1
 fi
 echo "stack stopped (verified dead)"`
+}
+
+// purgeStopStackScript — стоп стека purge: ЕДИНЫЙ билдер без refresh
+// deploy-маркера (полная семантика и полевые уроки — в доке билдера).
+func purgeStopStackScript() string {
+	return StackStopVerifiedDeadScript(purgePhaseMarker+"stack", false)
 }
 
 // purgeKernelCleanScript — снятие остатков kernel-артефактов (стек уже
