@@ -1160,16 +1160,32 @@ func TestTunTick_EmptySegments_NoOp(t *testing.T) {
 // ---- R3: dns-фильтр bind-ошибка — фильтр off, LAN DNS напрямую; тик-ветка ----
 
 func TestDNSFilterStart_BindFailureFailOpenDirect(t *testing.T) {
-	// pre-bound listener на порту фильтра: bind udp+tcp отказывает
-	pre, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// pre-bound пара UDP+TCP на ОДНОМ порту фильтра: bindBoth прод-кода
+	// детерминированно отказывает (пара держится до конца теста — окна
+	// close+reuse нет). Детерминизм занятия (D3 v1.19.6): эфемерный номер,
+	// выданный UDP-бинду, не бронируется в TCP-пространстве — под
+	// параллельной загрузкой (другие тест-бинарники/сервисы биндят tcp :0)
+	// TCP на том же номере мог оказаться занят, и прежний t.Fatal на
+	// preTCP был редким ложным FAIL теста, а не проверяемого пути.
+	// Ретрай всей пары с новым номером: обе ноги держим до конца теста.
+	var pre net.PacketConn
+	var preTCP net.Listener
+	for attempt := 0; attempt < 16; attempt++ {
+		u, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp", u.LocalAddr().String())
+		if err == nil {
+			pre, preTCP = u, l
+			break
+		}
+		u.Close() // TCP-коллизия на выданном номере — пара целиком заново
+	}
+	if pre == nil || preTCP == nil {
+		t.Fatal("16 попыток занять UDP+TCP пару на одном порту исчерпаны — устойчивая порт-коллизия (не флако-класс)")
 	}
 	defer pre.Close()
-	preTCP, err := net.Listen("tcp", pre.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer preTCP.Close()
 
 	cfg := &model.Config{}

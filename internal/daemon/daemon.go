@@ -169,6 +169,12 @@ type Daemon struct {
 	relayKA    time.Duration
 	udpIdle    time.Duration
 	udpGrace   time.Duration
+	// relayPipeEvents — тестовый шов событий TCP-pipe (nil = прод, ноль
+	// накладных): "up" — сразу после relaySessions.Add(1) (pipe под гейджем);
+	// причина закрытия ("eof"/"idle"/"reset") — ПОСЛЕ всех обновлений
+	// счётчиков pipe (noteClose + gauge-декремент в defer). Детерминированная
+	// синхронизация тестов счётчиков вместо поллинга атомиков (D3 v1.19.6).
+	relayPipeEvents chan string
 	// Трекинг живости relay-слушателя (тикет 358c19ff): accept-горутина при
 	// выходе закрывает relayDead (канал передан ей локально — урок 6afc8f69:
 	// никакого close по полю), relayHealthTick на тике ловит смерть и
