@@ -751,3 +751,155 @@ func TestBootAutoup_ReraiseDone_ExternalDownStillAdopted(t *testing.T) {
 		t.Fatalf("ожидалась строка принятия веб-тумблера: %v", logs)
 	}
 }
+
+// ---- P1-2 (каскад-ревью 1.19.6): доказанный ранний up по данным ndm ----
+//
+// Ограничение egress-пробы: relay→движок→туннель не покрывает socks5-клиент
+// интерфейса Proxy0 — полевой таймлайн допускал зелёную пробу при мёртвом
+// device-egress. Рендер «show interface Proxy0» (поле test2/3/4 v1.19.5)
+// несёт uptime/link/connected; возраст подъёма отличает ранний up ТЕКУЩЕГО
+// бута (после старта демона, до готовности движка) от ride-through (до
+// старта демона — работа прежнего раннера, не трогать).
+
+// proxy0StatefulAge — как proxy0Stateful, но рендер несёт поля полевого
+// рендера: uptime <ageSec> ("" = поля нет — ранний up недоказуем),
+// link/connected — диагвостик. age — статичный сценарий теста.
+func proxy0StatefulAge(fake *fakeNDM, d *Daemon, state, ageSec string) {
+	st := state
+	fake.responses = nil
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "interface Proxy0 down", "interface Proxy0 up":
+			out := fake.run(cmd)
+			if !ndmcFailed(out) {
+				st = strings.TrimPrefix(cmd, "interface Proxy0 ")
+			}
+			return out
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			render := "        state: " + st
+			if ageSec != "" {
+				render += "\n           link: up\n      connected: yes\n          uptime: " + ageSec
+			}
+			return render
+		}
+		return fake.run(cmd)
+	}
+}
+
+// Ранний up ДОКАЗАН (интерфейс поднят 1с назад; демон живёт 2мин; движок
+// только что ожил) → переподъём даже при ЗЕЛЁНОЙ пробе: проба не покрывает
+// клиент интерфейса. Ровно один down+up, громкая строка «ДОКАЗАН», статус ok.
+func TestBootAutoup_AlreadyUp_EarlyUpProven_GreenProbe_StillReraise(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { time.Sleep(10 * time.Millisecond); return true }
+	proxy0StatefulAge(fake, d, "up", "1")
+	wireEgress(d, func(string) error { return nil }) // проба зелёная — веритъ только early-up
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: доказанный ранний up обязан вызвать переподъём вопреки зелёной пробе (ровно один)", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
+
+// Ride-through (строгое ограничение P1-2): рестарт демона при живом туннеле —
+// Proxy0 поднят ПРЕЖНИМ раннером (uptime больше возраста демона), egress
+// зелёный → НОЛЬ вербов, ранний up не вычисляется.
+func TestBootAutoup_AlreadyUp_RideThrough_OldUptime_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StatefulAge(fake, d, "up", "3600") // интерфейс жил до этого демона — ride-through
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: рестарт демона при живом туннеле НЕ имеет права рвать его переподъёмом", got)
+	}
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "ДОКАЗАН") || strings.Contains(joined, "переподнимаю") {
+		t.Fatalf("ride-through не должен давать вердикта раннего up: %v", lines)
+	}
+	if !strings.Contains(joined, "стартовый верб не нужен") {
+		t.Fatalf("ожидалась прежняя зелёная строка already-up: %v", lines)
+	}
+}
+
+// Нет поля uptime в рендере (парсер ndm его не отдал / легаси-форма) —
+// ранний up недоказуем: только проба (поведение ea638cf). Зелёная → ноль вербов.
+func TestBootAutoup_AlreadyUp_NoUptimeField_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StatefulAge(fake, d, "up", "") // uptime наблюдаем не можем
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: без uptime-поля ранний up недоказуем, проба зелёная", got)
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "ДОКАЗАН") {
+		t.Fatalf("строка ДОКАЗАН без uptime-поля невозможна: %v", lines)
+	}
+}
+
+// Граница «подъём ПОСЛЕ готовности движка»: uptime ~0 (интерфейс поднялся
+// только что, движок уже слушает) — внешний подъём штатного порядка, ранний
+// up не вычисляется; зелёная проба → ноль вербов.
+func TestBootAutoup_AlreadyUp_RaisedAfterEngineReady_GreenProbe_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	d.waitPortFn = func(string, time.Duration) bool { time.Sleep(20 * time.Millisecond); return true }
+	proxy0StatefulAge(fake, d, "up", "0") // поднят прямо сейчас — уже готовому движку
+	wireEgress(d, func(string) error { return nil })
+	var lines []string
+	runAutoup(d, &lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: подъём после готовности движка — штатный внешний up", got)
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "ДОКАЗАН") {
+		t.Fatalf("ранний up не доказан при raisedAt >= engineReadyAt: %v", lines)
+	}
+}
+
+// Тот же сигнал на лестнице дожитания (сайт B): движок ожил позже окна бута,
+// Proxy0 поднят ndm в мёртвое движком окно этого бута → доказанный ранний up
+// даёт переподъём при зелёной пробе.
+func TestBootAutoup_EngineDown_LadderAlreadyUp_EarlyUpProven_Reraises(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.daemonStartedAt = time.Now().Add(-2 * time.Minute)
+	first := true
+	d.waitPortFn = func(string, time.Duration) bool {
+		if first {
+			first = false
+			return false // окно бута: движок мёртв
+		}
+		time.Sleep(10 * time.Millisecond)
+		return true // ожил на шаге лестницы
+	}
+	proxy0StatefulAge(fake, d, "up", "1")
+	wireEgress(d, func(string) error { return nil }) // зелёная проба — ведёт только доказанный ранний up
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1 на лестнице дожитания", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "окно дожитания"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+}
