@@ -924,9 +924,22 @@ func (r *Runner) oscBindingsProbe(snap osc.Snapshot) oscAxisProbe {
 		return oscAxisProbe{osc.AxisBindings, true, false,
 			"окно ride-through открыто — временные NO-VPN, сверка отложена закрытию окна"}
 	}
-	if snap.BindingsError != "" || snap.Bindings == nil {
+	switch {
+	case snap.BindingsError != "":
+		// захват не удался — красная с причиной (как раньше); sentinel-текст
+		// breaker'а матрица распознаёт первой (AxisSentinel до special-case
+		// биндингов), остальное — честный fail-closed голос отката
 		return oscAxisProbe{osc.AxisBindings, false, false,
 			"HS-захват демона недоступен (" + oscDash(snap.BindingsError) + ") — сверка не доказуема"}
+	case snap.Bindings == nil:
+		// nil при ПУСТОЙ ошибке = нарушенный контракт провода (до v1.19.6
+		// omitempty выбрасывал пустой захват из JSON — полевой класс (б):
+		// мир реально 0 привязок читался как «захват недоступен» → ложный
+		// откат) или несанкционированный производитель снапшота. Мир мог
+		// быть реально пуст — КРАСНОЙ НЕ СЧИТАТЬ: WARN-unprov зеркалом
+		// ветки bindErr, с честной нотой K7-B (bindings_note).
+		return oscAxisProbe{osc.AxisBindings, true, true,
+			"НЕДОКАЗУЕМА: живой захват nil при пустой BindingsError — нарушен контракт провода (omitempty до v1.19.6) или чужой производитель снапшота; сверка отложена (bindings_note: " + oscDash(snap.BindingsNote) + ")"}
 	}
 	wiped, extra := diffOscBindings(r.osc.bindings, snap.Bindings)
 	switch {
@@ -1145,8 +1158,15 @@ func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (re
 			continue
 		}
 		if ax.Name == osc.AxisBindings {
-			// pre оси биндингов = сам HS-захват: красная post-ось = снос
-			// против pre — всегда регрессия (restore-источник был)
+			// pre оси биндингов = сам HS-захват. Красная post-ось вне сноса
+			// больше не подписывается «снос против pre-HS» (полевой фикс №3
+			// v1.19.6: красной она бывает и по ошибке захвата «HS-захват
+			// недоступен» — снос тогда НЕДОКАЗАН); формулировка честная,
+			// голос отката СОХРАН (fail-closed, распределение прежнее).
+			if strings.Contains(ax.Detail, "HS-захват демона недоступен") {
+				regress = append(regress, fmt.Sprintf("ось %s: захват HS недоступен — снос недоказан; fail-closed голос отката (%s)", ax.Name, firstLine(ax.Detail)))
+				continue
+			}
 			regress = append(regress, fmt.Sprintf("ось %s: снос против pre-HS (%s)", ax.Name, firstLine(ax.Detail)))
 			continue
 		}
