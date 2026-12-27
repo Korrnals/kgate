@@ -658,3 +658,96 @@ func TestBootAutoup_EngineDown_LadderAlreadyUp_EgressDead_Reraise(t *testing.T) 
 		t.Fatalf("статус autoup после переподъёма в окне дожитания обязан быть ok: %q", st)
 	}
 }
+
+// ---- P1-1 (каскад-ревью 1.19.6): adoption-угон intent собственным down ----
+//
+// Полевой класс: already-up ветка вооружает proxyUpSeen ДО своего down-верба;
+// при отвергнутых подъёмах пауза лестницы переживает grace selfToggleFresh
+// (30с) при возрасте демона >90с → flapSelfHeal читает НАШ down как
+// веб-тумблер → writeIntent(down) при статусе ok. Флаг autoupReraiseActive
+// глушит супервизор на всё время переподъёма; внешний down вне флага — как
+// прежде (регресс отдельным тестом).
+
+// tFlapSelfHealMid — тик супервизора МЕЖДУ принятым down и подъёмом:
+// ненулевой bootAutoupRetryPause + ненулевой первый шаг лестницы (сеамы),
+// flapSelfHeal вызывается детерминированно из обработчика первого up-верба
+// (тот же тред — окно между down и результатом up).
+func TestBootAutoup_ReraiseInFlight_FlapSelfHealSkips(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	// ненулевые паузы (сеамы) — окно гонки реально, а не только в модели
+	bootAutoupRetryPause = 20 * time.Millisecond
+	autoupLadder = []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond}
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute) // >90с — adoption-ветка «движок жив давно» открыта
+	fake.failOn["interface Proxy0 up"] = true             // переподъём отвергнут — лестница идёт с паузами
+	var midLogs []string
+	upTried := 0
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 up" {
+			upTried++
+			if upTried == 1 {
+				// тик ровно между нашим down и результатом первого up
+				d.flapSelfHeal(func(s string) { midLogs = append(midLogs, s) })
+				if !d.autoupReraiseActive.Load() {
+					t.Error("флаг переподъёма обязан быть поднят между down и принятым up")
+				}
+			}
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "up" {
+		t.Fatalf("intent угнан нашим down-вербом: %q (%v); mid-логи: %v", b, err, midLogs)
+	}
+	for _, l := range midLogs {
+		if strings.Contains(l, "веб-тумблер") || strings.Contains(l, "flap self-heal") {
+			t.Fatalf("flapSelfHeal в окне переподъёма обязан молчать: %v", midLogs)
+		}
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе bootAutoup (defer)")
+	}
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1", dn)
+	}
+}
+
+// Регресс: флаг НЕ глушит внешний down вне окна переподъёма — off-клик
+// пользователя после исчерпания пути (флаг снят defer'ом) по-прежнему
+// принимается adoption-веткой (intent=down, без подъёма).
+func TestBootAutoup_ReraiseDone_ExternalDownStillAdopted(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute)
+	fake.failOn["interface Proxy0 up"] = true
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("после выхода из bootAutoup флаг обязан быть сброшен — супервизор разблокирован")
+	}
+	// grace собственных вербов не должен подменять внешний down: сдвигаем
+	// lastSelfToggle в прошлое (имитация «прошло >30с после последнего верба»).
+	d.lastSelfToggleMu.Lock()
+	d.lastSelfToggle = time.Now().Add(-time.Hour)
+	d.lastSelfToggleMu.Unlock()
+	// состояние: Proxy0 down (наш принятый down + отвергнутые подъёмы) —
+	// «внешний тумблер» читается точно так же, вооружённый proxyUpSeen живёт.
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("adoption внешнего down обязан работать после флага: intent=%q (%v) логи: %v", b, err, logs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "веб-тумблер") {
+		t.Fatalf("ожидалась строка принятия веб-тумблера: %v", logs)
+	}
+}

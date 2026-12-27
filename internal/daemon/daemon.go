@@ -64,6 +64,21 @@ type Daemon struct {
 	// оператору, intent переписывался в down — туннель висел вниз до
 	// ручного toggle).
 	proxyUpSeen atomic.Bool
+	// daemonStartedAt — момент запуска ЭТОГО процесса демона (New). Читатель —
+	// early-up детекция already-up гейта (каскад 1.19.6 P1-2): Proxy0 поднят
+	// ПОЗЖЕ этого момента ⇒ подъём принадлежит текущему буту (не ride-through
+	// предыдущего раннера). Нулевое значение (прямые сборки в тестах) =
+	// детекция выключена, поведение как прежде.
+	daemonStartedAt time.Time
+	// autoupReraiseActive — переподъём раннего up В ПОЛЁТЕ: наш down-верб уже
+	// мог уйти, штатный подъём ещё не подтверждён (каскад 1.19.6 P1-1).
+	// flapSelfHeal обязан ранне-return'ить, как на deployInFlight: без флага
+	// пауза лестницы (1м+) переживает grace selfToggleFresh (30с), а
+	// already-up ветка вооружает proxyUpSeen ещё ДО down — супервизор читает
+	// НАШ down как «веб-тумблер» и угоняет intent=down при статусе ok
+	// (field 27.12 KN-1810 репро-разбор). Сброс — при выходе из функции,
+	// ведущей переподъём (принятый up / все терминалы ветки).
+	autoupReraiseActive atomic.Bool
 	// autoup-машинка статуса (п.6-г): "" (не запускался/пропущен) → pending →
 	// ok | failed(reason, ts). Поле отдаётся в Status.Aditive: клиенты
 	// ≤1.18.11 новый ключ игнорируют. neverUpWarned — log-once adoption-
@@ -423,6 +438,7 @@ func New(cfg *model.Config) *Daemon {
 	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
 	d.egressProbeFn = d.egressProbe    // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
 	d.singboxStartedAt = time.Now()    // движок стартует вместе с демоном
+	d.daemonStartedAt = d.singboxStartedAt // граница «подъём этого бута» для early-up детекции (P1-2)
 	d.shFn = sh
 	d.clashModeFn = d.clashMode
 	d.ifaceFn = interfaceState
@@ -1524,6 +1540,16 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 	if d.deployInFlight() {
 		return // deploy-окно (рестарт движка): adoption/heal молчат — autoup рулит
 	}
+	if d.autoupReraiseActive.Load() {
+		// Переподъём раннего up в полёте (P1-1): уже-up ветка вооружила
+		// proxyUpSeen ДО своего down-верба; штатный подъём ещё не подтверждён,
+		// а пауза лестницы (1м) переживает grace selfToggleFresh (30с) при
+		// возрасте демона >90с. Без этого return НАШ down читался бы как
+		// «веб-тумблер» → writeIntent(down) при статусе ok — угон intent
+		// собственного переподъёма. Внешний down после выхода из ветки
+		// (флаг снят) принимается как прежде — флаг окно держит, не тумблер.
+		return
+	}
 	state := d.proxyState()
 	if strings.Contains(state, "state: down") {
 		if d.intentDown() {
@@ -2146,6 +2172,10 @@ func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
 	if !d.reraiseStillWanted(logger, "до down (Proxy0 не трогаю)") {
 		return false
 	}
+	// P1-1: с этой строки наш down может уйти, а штатный подъём ещё не
+	// подтверждён — супервизор глушится флагом до выхода вызывающей функции
+	// (defer autoupReraiseActive.Store(false) на сайтах A/B/C).
+	d.autoupReraiseActive.Store(true)
 	out := d.toggle("down")
 	d.markSelfToggle()
 	if ndmcFailed(out) {
@@ -2321,6 +2351,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 			return
 		}
 		logger("autoup: " + autoupStaleUpMsg)
+		defer d.autoupReraiseActive.Store(false) // P1-1: флаг живёт до конца переподъёма (любой терминал функции)
 		if !d.autoupDropStaleUp(logger) {
 			return
 		}
@@ -2415,6 +2446,7 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 				}
 				logger("autoup: " + autoupStaleUpMsg + " (окно дожитания, шаг " +
 					strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")")
+				defer d.autoupReraiseActive.Store(false) // P1-1: сброс на любом выходе лестницы — флаг держит и оставшиеся шаги после отклонённого верба
 				if !d.autoupDropStaleUp(logger) {
 					return
 				}
