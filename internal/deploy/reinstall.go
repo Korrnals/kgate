@@ -108,10 +108,16 @@ func reinstallStagingTgz(ts int64) string {
 func reinstallStagingDir(ts int64) string { return fmt.Sprintf("/tmp/kgate-reinstall-staging-%d", ts) }
 func reinstallBlueDir(ts int64) string    { return fmt.Sprintf("/tmp/kgate-reinstall-blue-%d", ts) }
 
-// reinstallSwapPairs — поколение = 4 файла (бинари, ndm-скрипт, init-скрипт).
-// live → имя в blue-aside. Конфиги (config.json/kgate.yaml) и серты СЮДА НЕ
-// ВХОДЯТ осознанно (см. шапку: config не поколение, CA MustReuse).
-var reinstallSwapPairs = [][2]string{
+// ReinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ = 4 файла (бинари, ndm-скрипт,
+// init-скрипт). live → имя в blue-aside. Конфиги (config.json/kgate.yaml) и
+// серты СЮДА НЕ ВХОДЯТ осознанно (см. шапку: config не поколение, CA
+// MustReuse). ЭКСПОРТ (каскад A1 #3): daemon-пакет не может импортировать
+// deploy, его копия-зеркало сверяется парити-пином
+// TestReinstallSwapManifestParityWithDeploy (test-only импорт deploy —
+// бинарь демона не растёт); ЛЮБОЕ изменение состава поколения правит ОБЕ
+// стороны. Участники свопа/restore/сноса выводятся ТОЛЬКО из этого
+// манифеста — рукописных копий состава в пакете больше нет.
+var ReinstallSwapPairs = [][2]string{
 	{"/opt/sbin/kgate", "kgate"},
 	{"/opt/sbin/sing-box", "sing-box"},
 	{"/opt/etc/ndm-commands.sh", "ndm-commands.sh"},
@@ -985,11 +991,11 @@ func reinstallSwapScript(staging, blue string) string {
 	b.WriteString(`echo "` + reinstallPhaseMarker + `swap"
 set -e
 mkdir -p ` + blue + "\n")
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		fmt.Fprintf(&b, `if [ -e %q ]; then cp -p %q %q || { echo "FATAL: blue-aside %s не удался"; exit 1; }; echo "blue-aside: %s"; fi
 `, p[0], p[0], blue+"/"+p[1], p[1], p[1])
 	}
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		src := staging + "/" + p[1]
 		if p[1] == "kgate" {
 			src = staging + "/kgate-arm64"
@@ -1003,7 +1009,7 @@ for f in ` + staging + `/root/opt/etc/sing-box/rulesets/*.srs; do
   cp -f "$f" /opt/etc/sing-box/rulesets/ || { echo "FATAL: копия rule_set не удалась: $f"; exit 1; }
 done
 `)
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		src := staging + "/" + p[1]
 		if p[1] == "kgate" {
 			src = staging + "/kgate-arm64"
@@ -1039,7 +1045,7 @@ func reinstallRestoreScript(blue string) string {
 	b.WriteString(`echo "` + reinstallPhaseMarker + `restore"
 set -e
 `)
-	for _, p := range reinstallSwapPairs {
+	for _, p := range ReinstallSwapPairs {
 		fmt.Fprintf(&b, `if [ -e %q ]; then
   cp -p %q %q.new && mv -f %q.new %q || { echo "FATAL: restore %s не удался"; exit 1; }
   cmp -s %q %q || { echo "FATAL: restore %s не совпал с aside (байт-verify)"; exit 1; }

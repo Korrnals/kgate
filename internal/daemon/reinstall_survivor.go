@@ -225,7 +225,7 @@ func parseReinstallWindowStamp(raw []byte) (reinstallWindowStamp, error) {
 }
 
 // survivorAsideMembers — члены blue-aside, существующие на диске (зеркало
-// манифеста поколения internal/deploy/reinstall.go reinstallSwapPairs:
+// манифеста поколения internal/deploy/reinstall.go ReinstallSwapPairs:
 // aside-имя → live-путь). Пусто = материала отката нет (своп не начинался
 // или green подтверждён и асайд снесён).
 func survivorAsideMembers(blue string) [][2]string {
@@ -239,17 +239,33 @@ func survivorAsideMembers(blue string) [][2]string {
 }
 
 // reinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ (зеркало internal/deploy/
-// reinstall.go reinstallSwapPairs, «поколение = 4 файла»). Демон-сторож не
+// reinstall.go ReinstallSwapPairs, «поколение = 4 файла»). Демон-сторож не
 // может импортировать deploy-пакет (клиентская поверхность в бинаре роутера
-// не нужна), поэтому пары объявлены здесь. РАСХОЖДЕНИЕ С ПЕРВИЧНИКОМ =
-// дефект волны: любое изменение состава поколения (в т.ч. переезд persist
-// в P4) обязано править ОБЕ стороны. aside-имя совпадает с базой live-пути
-// по построению свопа P2.
+// не нужна), поэтому пары объявлены здесь. КАСКАД A1 #3: копий состава больше
+// нет — потребители в этом пакете (survivorAsideMembers, строки
+// restore_member исполнителя) выводятся ИЗ ЭТОГО манифеста, а расхождение с
+// первичником ловит парити-пин TestReinstallSwapManifestParityWithDeploy
+// (test-only импорт deploy — бинарь демона не растёт). РАСХОЖДЕНИЕ С
+// ПЕРВИЧНИКОМ = дефект волны: любое изменение состава поколения (в т.ч.
+// переезд persist в P4) обязано править ОБЕ стороны. aside-имя совпадает с
+// базой live-пути по построению свопа P2.
 var reinstallSwapPairs = [][2]string{
 	{"/opt/sbin/kgate", "kgate"},
 	{"/opt/sbin/sing-box", "sing-box"},
 	{"/opt/etc/ndm-commands.sh", "ndm-commands.sh"},
 	{"/opt/etc/init.d/S99kgate", "S99kgate"},
+}
+
+// reinstallSurvivorMemberLines — строки restore_member исполнителя, ВЫВОДИМЫЕ
+// из манифеста поколения (каскад A1 #3: третья рукописная копия состава в
+// теле скрипта дрейфовала бы от манифеста; единственный источник состава в
+// пакете — reinstallSwapPairs).
+func reinstallSurvivorMemberLines() string {
+	var b strings.Builder
+	for _, p := range reinstallSwapPairs {
+		fmt.Fprintf(&b, "restore_member %s %s\n", p[1], p[0])
+	}
+	return b.String()
 }
 
 // ---- тик гарда ----
@@ -366,7 +382,11 @@ func writeSurvivorScript(path string) error {
 //
 // СНОС НЕ ВЫПОЛНЯЕТСЯ никогда (zero-teardown, как у P2): extra-копии blue
 // остаются оператору до ребута; бэкап-тар/NVRAM-снапшот остаются в /tmp.
-const reinstallSurvivorRestoreScript = `echo "survivor: исполнитель запущен ($(date '+%F %T')); args: blue=$1 stamp-sha=$2"
+//
+// VAR, не const (каскад A1 #3): секция restore_member собирается ИЗ
+// манифеста поколения (reinstallSurvivorMemberLines) — рукописная копия
+// состава в теле скрипта дрейфовала бы.
+var reinstallSurvivorRestoreScript = `echo "survivor: исполнитель запущен ($(date '+%F %T')); args: blue=$1 stamp-sha=$2"
 STAMP="$3"
 if echo "$2  $STAMP" | sha256sum -c - >/dev/null 2>&1; then
   rm -f "$STAMP"
@@ -412,11 +432,7 @@ restore_member() {
     echo "survivor: restored: $1 -> $2"
   fi
 }
-restore_member kgate /opt/sbin/kgate
-restore_member sing-box /opt/sbin/sing-box
-restore_member ndm-commands.sh /opt/etc/ndm-commands.sh
-restore_member S99kgate /opt/etc/init.d/S99kgate
-echo "survivor: шаг 3/4 — старт blue (S99 start + poll status)"
+` + reinstallSurvivorMemberLines() + `echo "survivor: шаг 3/4 — старт blue (S99 start + poll status)"
 /opt/etc/init.d/S99kgate start
 i=0
 while [ $i -lt 20 ]; do

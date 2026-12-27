@@ -104,7 +104,7 @@ func (h *survHarness) tick() {
 
 func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
 
-// ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2) ----
+// ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2/#3) ----
 
 // TestReinstallSurvivor_TTLMatchesDeployMirror — TTL сторожа и TTL
 // CLI-гейтов взаимного исключения (deploy.ReinstallWindowTTL) обязаны
@@ -112,6 +112,32 @@ func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstal
 func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
 	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
 		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
+	}
+}
+
+// TestReinstallSwapManifestParityWithDeploy — каскад A1 #3: манифест
+// поколения в демоне (reinstallSwapPairs) обязан быть ПОЭЛЕМЕНТНО равен
+// первичнику deploy.ReinstallSwapPairs; строки restore_member исполнителя
+// выводятся из того же манифеста (единственный источник состава в пакете).
+// Импорт deploy — test-only: бинарь демона не растёт.
+func TestReinstallSwapManifestParityWithDeploy(t *testing.T) {
+	dep := deploy.ReinstallSwapPairs
+	if len(dep) != len(reinstallSwapPairs) {
+		t.Fatalf("манифест поколения разъехался: deploy=%d пар, daemon=%d пар (каскад A1 #3)", len(dep), len(reinstallSwapPairs))
+	}
+	for i := range dep {
+		if dep[i][0] != reinstallSwapPairs[i][0] || dep[i][1] != reinstallSwapPairs[i][1] {
+			t.Fatalf("пара #%d разъехалась: deploy=%v daemon=%v (каскад A1 #3)", i, dep[i], reinstallSwapPairs[i])
+		}
+	}
+	for _, p := range reinstallSwapPairs {
+		want := fmt.Sprintf("restore_member %s %s", p[1], p[0])
+		if !strings.Contains(reinstallSurvivorRestoreScript, want) {
+			t.Errorf("в исполнителе нет строки %q — состав восстановлен не из манифеста", want)
+		}
+	}
+	if strings.Count(reinstallSurvivorRestoreScript, "restore_member ") != len(reinstallSwapPairs) {
+		t.Errorf("число restore_member в исполнителе ≠ размеру манифеста (лишняя рукописная копия состава?)")
 	}
 }
 

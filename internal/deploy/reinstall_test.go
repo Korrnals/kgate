@@ -403,13 +403,13 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 			return "FATAL: swap не совпал", fmt.Errorf("swap failed")
 		}
 		// blue-aside (cp -p live → aside) только для существующих
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			if live, ok := rr.files[p[0]]; ok {
 				rr.files[rr.blueAsideDir()+"/"+p[1]] = live
 			}
 		}
 		// install green (.new+mv): live = staged
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			src := rr.stagingDir + "/" + p[1]
 			if p[1] == "kgate" {
 				src = rr.stagingDir + "/kgate-arm64"
@@ -430,7 +430,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		if rr.failRestore {
 			return "FATAL: restore не совпал", fmt.Errorf("restore failed")
 		}
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			if aside, ok := rr.files[rr.blueAsideDir()+"/"+p[1]]; ok {
 				rr.files[p[0]] = aside
 			}
@@ -440,7 +440,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-reinstall-teardown"):
 		rr.event("teardown")
-		for _, p := range reinstallSwapPairs {
+		for _, p := range ReinstallSwapPairs {
 			delete(rr.files, rr.blueAsideDir()+"/"+p[1])
 		}
 		for k := range rr.files {
