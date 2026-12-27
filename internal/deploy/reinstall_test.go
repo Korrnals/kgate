@@ -65,6 +65,7 @@ type reinstallRouter struct {
 	brokenGreen    bool
 	leaseBusy      bool
 	failWinprobe   bool // ошибка транспорта пробы штампа окна (fail-open пин A1 #2)
+	failBlueprobe  bool // ошибка транспорта пробы blue-асайда (5A design F2)
 	failBackup     bool
 	failStage      bool
 	failStop       bool
@@ -345,6 +346,10 @@ func reinstallArmScriptBody(script string) string {
 	return ""
 }
 
+// reinstallBlueProbeDirRe — blue-путь из пробы материала (первое вхождение
+// `[ -e "<dir>/<member>" ]`) — эмулятор читает тот же путь, что и роутер.
+var reinstallBlueProbeDirRe = regexp.MustCompile(`\[ -e "?([^" ]+)/[A-Za-z0-9._-]+"? \]`)
+
 func (rr *reinstallRouter) dispatch(script string) (string, error) {
 	switch {
 	case strings.Contains(script, "phase:kgate-reinstall-probe"):
@@ -509,6 +514,24 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		rr.event("window-clear")
 		rr.windowStampBody = ""
 		return "reinstall window stamp cleared", nil
+
+	case strings.Contains(script, "REINSTALL_BLUE:"):
+		// материал отката в aside — по seeded-файлам эмулятора (Go-зеркало
+		// survivorAsideMembers демона: ЛЮБОЙ член поколения, фикс-волна 5A
+		// design F2); путь берётся из самой пробы, как на роутере.
+		rr.event("blue-probe")
+		if rr.failBlueprobe {
+			return "", fmt.Errorf("transport broken")
+		}
+		m := reinstallBlueProbeDirRe.FindStringSubmatch(script)
+		if m != nil {
+			for _, p := range ReinstallSwapPairs {
+				if _, ok := rr.files[m[1]+"/"+p[1]]; ok {
+					return "REINSTALL_BLUE:PRESENT", nil
+				}
+			}
+		}
+		return "REINSTALL_BLUE:ABSENT", nil
 
 	case strings.Contains(script, "phase:kgate-reinstall-winprobe"):
 		rr.event("window-probe")

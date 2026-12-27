@@ -251,6 +251,41 @@ else
 fi`
 }
 
+// reinstallBlueAsideProbeScript — read-only зонд МАТЕРИАЛА отката в blue-aside
+// (фикс-волна 5A design F2): живой ли хоть один член поколения по пути из
+// strict-штампа. Состав — из манифеста ReinstallSwapPairs (единственный
+// источник, каскад A1 #3; aside-имена — вторые элементы пар), зеркало
+// survivorAsideMembers демона: тот же критерий «материал есть». Путь вставлен
+// после safeReinstallWindowPath (метасимволов нет) — inline легален.
+func reinstallBlueAsideProbeScript(blue string) string {
+	var b strings.Builder
+	b.WriteString(`echo "` + reinstallPhaseMarker + `blueprobe"` + "\nif ")
+	for i, p := range ReinstallSwapPairs {
+		if i > 0 {
+			b.WriteString(" || ")
+		}
+		fmt.Fprintf(&b, `[ -e "%s/%s" ]`, blue, p[1])
+	}
+	b.WriteString(`; then
+  echo "REINSTALL_BLUE:PRESENT"
+else
+  echo "REINSTALL_BLUE:ABSENT"
+fi`)
+	return b.String()
+}
+
+// reinstallWindowBlueFromBody — blue-путь из тела strict-штампа ("" если
+// класс не strict / ключа нет): тело уже проверено ClassifyReinstallWindowBody
+// (safeReinstallWindowPath), читатель не перепроверяет форму.
+func reinstallWindowBlueFromBody(body string) string {
+	for _, ln := range strings.Split(strings.TrimSpace(body), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok && k == "blue" {
+			return v
+		}
+	}
+	return ""
+}
+
 // ---- классификация тела штампа reinstall.window (фикс-волна 4A, design P2-1) ----
 //
 // Парсеры-зеркала демона (internal/daemon/reinstall_survivor.go:
@@ -500,7 +535,10 @@ func windowClassNote(class string) string {
 // отсутствующее»); ПРОТУХШЕЕ окно — пропускается с громким WARN: в отличие
 // от purge-сноса, deploy-стадии совместимы с дозакрытием окна сторожем по
 // TTL, а брификс-контракт волны 4A («протухшие оба → проходят») фиксирует
-// именно эту асимметрию. Ошибка транспорта — отказ (fail-closed).
+// именно эту асимметрию. Фикс-волна 5A design F2 сужает пропуск: для
+// strict-штампа протухание НЕ снимает обязанность гарда откатить (ADR §3),
+// поэтому живой blue-асайд (материал на диске) — отказ; пуст/LEGACY —
+// WARN-pass. Ошибка транспорта — отказ (fail-closed).
 func (r *Runner) DeployWindowRefusal() error {
 	if r.dry {
 		return nil
@@ -529,7 +567,29 @@ func (r *Runner) DeployWindowRefusal() error {
 		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно reinstall владеет файлами стека и ndm, деплой отказан ДО первой мутации (взаимное исключение deploy↔reinstall, фикс-волна 4A design P2-1): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
 			reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
 	}
-	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, деплой продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
+	// ПРОТУХШЕЕ окно пропускается НЕ безусловно (фикс-волна 5A design F2):
+	// strict-штамп несёт blue — если материал отката ещё жив в асайде,
+	// своп начинался и сторож ОБЯЗАН откатить (ADR-0005 §3 «тайм-аут
+	// ВСЕГДА откат»): вход в деплой посреди неразвёрнутого окна — вторая
+	// пара рук поверх чужого отката. Материала нет (или LEGACY без пути) —
+	// WARN-pass как пинено в 4A. Нечитаемая проба материала — отказ
+	// (fail-closed, тот же принцип, что транспорт основного зонда).
+	if class == WindowClassStrict {
+		if blue := reinstallWindowBlueFromBody(body); blue != "" {
+			bout, berr := r.ssh.run(reinstallBlueAsideProbeScript(blue))
+			if berr != nil {
+				r.failures++
+				return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, деплой отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
+					age.Round(time.Second), ReinstallWindowTTL, blue, berr)
+			}
+			if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
+				r.failures++
+				return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), деплой отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
+					age.Round(time.Second), ReinstallWindowTTL, blue)
+			}
+		}
+	}
+	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, blue-асайд пуст или LEGACY без пути (материала отката нет), деплой продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
 		r.warnMark(), age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
 	return nil
 }

@@ -125,6 +125,81 @@ func TestDeployWindowRefusalTransportFailClosedVsReinstallFailOpen(t *testing.T)
 	}
 }
 
+// ---- фикс-волна 5A design F2 (+ QA P3-1/nit): stale-strict ветка ----
+
+// TestDeployWindowRefusal_StaleStrictLiveBlue_Refuses — протухший strict-штамп
+// с ЖИВЫМ blue-асайдом обязан отказывать деплой: материал отката на диске —
+// сторож ещё не выстрелил, и ADR-0005 §3 («тайм-аут ВСЕГДА откат») требует,
+// чтобы гард догнал окно, а не чтобы деплой вошёл в середину разворота.
+// Прежняя stale-ветка пропускала безусловно (красный пин до фикса).
+func TestDeployWindowRefusal_StaleStrictLiveBlue_Refuses(t *testing.T) {
+	rr := newReinstallRouter(t)
+	blue := "/tmp/kgate-reinstall-blue-77"
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=%s\n", time.Now().Add(-2*ReinstallWindowTTL).Unix(), blue)
+	rr.files[blue+"/kgate"] = "BLUE-BIN"
+	err := (&Runner{color: false, ssh: rr}).DeployWindowRefusal()
+	if err == nil || !strings.Contains(err.Error(), "blue-асайд") {
+		t.Fatalf("ожидался отказ (протухший strict + живой материал), got: %v", err)
+	}
+	for _, e := range rr.events {
+		if e == "window-arm" || e == "swap" || e == "stop" || e == "ndm-delta" {
+			t.Fatalf("мутация под протухшим окном с материалом: %v", rr.events)
+		}
+	}
+	if !rr.saw("blue-probe") {
+		t.Errorf("проверка материала не выполнялась: %v", rr.events)
+	}
+}
+
+// TestDeployWindowRefusal_StaleStrictNoMaterial_PassesWithLoudWarn — нет
+// материала (нет ни одного члена поколения) → WARN-pass как прежде, НО
+// печать обязана быть громкой и называть причину (фикс-волна 5A QA nit):
+// текст «ПРОТУХШИЙ» + WARN-маркер пинятся строкой, а не только err==nil.
+func TestDeployWindowRefusal_StaleStrictNoMaterial_PassesWithLoudWarn(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-78\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	r := &Runner{color: false, ssh: rr}
+	out := captureStdout(t, func() {
+		if err := r.DeployWindowRefusal(); err != nil {
+			t.Fatalf("протухшее окно без материала обязано проходить: %v", err)
+		}
+	})
+	for _, want := range []string{"WARN", "ПРОТУХШИЙ", "blue"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("WARN на stale-pass не запинен текстом (нет %q):\n%s", want, out)
+		}
+	}
+	if !rr.saw("blue-probe") {
+		t.Errorf("материал не проверялся: %v", rr.events)
+	}
+}
+
+// TestDeployWindowRefusal_StaleLegacyPassesWithoutBlueProbe — LEGACY-форма
+// (без blue=) не имеет пути материала: probe blue НЕ вызывается, stale-pass
+// как пинено раньше (проверка F2 — только для strict).
+func TestDeployWindowRefusal_StaleLegacyPassesWithoutBlueProbe(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	if err := (&Runner{color: false, ssh: rr}).DeployWindowRefusal(); err != nil {
+		t.Fatalf("протухший LEGACY проходит как прежде: %v", err)
+	}
+	if rr.saw("blue-probe") {
+		t.Errorf("у LEGACY нет пути blue — зонд материала не вызывается: %v", rr.events)
+	}
+}
+
+// TestDeployWindowRefusal_StaleStrictBlueProbeTransportFailClosed — нечитаемая
+// проба материала при протухшем strict-штампе = отсутствие НЕ доказано →
+// отказ (fail-closed, та же опасность «окно сторожа вот-вот выстрелит»).
+func TestDeployWindowRefusal_StaleStrictBlueProbeTransportFailClosed(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-79\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	rr.failBlueprobe = true
+	if err := (&Runner{color: false, ssh: rr}).DeployWindowRefusal(); err == nil {
+		t.Fatal("нечитаемый зонд материала обязан отказывать (fail-closed)")
+	}
+}
+
 // TestReinstallWindowClassParitySurface — smoke-пин собственного разбора
 // (классификация тела; кросс-пакетное равенство с демоном пинится на
 // стороне daemon/reinstall_survivor_test.go, test-only импорт deploy).
