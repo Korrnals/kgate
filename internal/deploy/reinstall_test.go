@@ -1048,6 +1048,27 @@ func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
 	}
 }
 
+// TestReinstall_StopScriptSharedBuilder — каскад A1 #10: копии стоп-скрипта
+// purge и reinstall собираются ЕДИНЫМ билдером StackStopVerifiedDeadScript
+// (разъехавшиеся рукописные копии — дефект волны); различие ровно в
+// фазовом маркере и refresh deploy-маркера.
+func TestReinstall_StopScriptSharedBuilder(t *testing.T) {
+	wantReinstall := StackStopVerifiedDeadScript(reinstallPhaseMarker+"stop", true)
+	wantPurge := StackStopVerifiedDeadScript(purgePhaseMarker+"stack", false)
+	if reinstallStopScript() != wantReinstall {
+		t.Fatal("reinstallStopScript не собран единым билдером (каскад A1 #10)")
+	}
+	if purgeStopStackScript() != wantPurge {
+		t.Fatal("purgeStopStackScript не собран единым билдером (каскад A1 #10)")
+	}
+	if !strings.Contains(reinstallStopScript(), "date +%s > /opt/etc/kgate/deploy.epoch") {
+		t.Error("reinstall-вариант потерял refresh deploy-маркера (окно рестарта = «внешнее выключение»)")
+	}
+	if strings.Contains(purgeStopStackScript(), "deploy.epoch") {
+		t.Error("purge-вариант не должен трогать deploy-маркер")
+	}
+}
+
 // TestReinstall_ArmStampFailAbortsBeforeMutations — провал взвода штампа окна
 // = отмена ДО первой shared-state мутации (инвариант survivor: взвод до дельт).
 func TestReinstall_ArmStampFailAbortsBeforeMutations(t *testing.T) {

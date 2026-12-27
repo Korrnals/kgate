@@ -141,6 +141,50 @@ func TestReinstallSwapManifestParityWithDeploy(t *testing.T) {
 	}
 }
 
+// TestReinstallSurvivor_StopScriptParityWithDeploy — каскад A1 #10: копия
+// verified-dead механики в исполнителе демона (демон сознательно не
+// импортирует deploy) сверена ПОСТРОЧНО с единым билдером
+// deploy.StackStopVerifiedDeadScript: каждая не-echo строка билдера обязана
+// присутствовать в исполнителе (echo-строки сознательно различаются —
+// фазовые маркеры и человеческие тексты разных путей).
+func TestReinstallSurvivor_StopScriptParityWithDeploy(t *testing.T) {
+	core := deploy.StackStopVerifiedDeadScript("phase:test-stop", false)
+	for _, l := range strings.Split(core, "\n") {
+		tl := strings.TrimSpace(l)
+		switch {
+		case tl == "" || strings.HasPrefix(tl, "echo "):
+			// эхо-строки различаются намеренно (фазовые маркеры/журнал путей)
+			continue
+		case tl == "set -e":
+			// исполнитель намеренно БЕЗ set -e: контрольный поток строит
+			// явные || guard'ы (стартовавший-не-встал blue не должен обрывать
+			// скрипт до verify). Негативный пин ниже.
+			continue
+		case strings.HasPrefix(tl, "command -v pidof"):
+			// guard pidof есть и здесь, но с survivor-текстом в log-строке
+			// (атрибуция журнала); сам факт fail-closed пинится ниже.
+			continue
+		}
+		if !strings.Contains(reinstallSurvivorRestoreScript, tl) {
+			t.Errorf("механика стопа демона разошлась с билдером deploy: строка %q отсутствует в исполнителе (каскад A1 #10)", tl)
+		}
+	}
+	// отдельные пины исключений: pidof-guard (смерть недоказуема = отказ) и
+	// отсутствие set -e (иначе правка билдера молча «узаконит» расхождение).
+	if !strings.Contains(reinstallSurvivorRestoreScript, "command -v pidof") ||
+		!strings.Contains(reinstallSurvivorRestoreScript, "pidof недоступен") {
+		t.Error("исполнитель потерял pidof-guard (fail-closed на недоказуемой смерти стека, каскад A1 #10)")
+	}
+	if strings.Contains(reinstallSurvivorRestoreScript, "set -e") {
+		t.Error("исполнитель подхватил set -e — контрольный поток restore построен на явных || guard'ах, семантика поедет")
+	}
+	// исполнитель не пишет deploy.epoch (чужая семантика супервизора —
+	// скоуп-гвард; builder(refresh=false) тоже не содержит)
+	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {
+		t.Error("исполнитель трогает deploy.epoch — чужая семантика")
+	}
+}
+
 // ---- 1. TTL-истечение → откат к blue (mock исполнителя, штамп снят, лог громкий) ----
 
 func TestReinstallSurvivor_TTLExpiryRollsBackToBlue(t *testing.T) {

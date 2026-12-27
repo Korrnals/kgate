@@ -989,44 +989,13 @@ ls root/opt/etc/sing-box/rulesets/*.srs >/dev/null 2>&1 || { echo "FATAL: stagin
 echo "staged: kgate=$(wc -c < kgate-arm64) singbox=$(wc -c < sing-box) ndm=$(wc -c < ndm-commands.sh) s99=$(wc -c < S99kgate) srs=$(ls root/opt/etc/sing-box/rulesets/*.srs | wc -l)"`
 }
 
-// reinstallStopScript — стоп стека с verified-dead ассертом (зеркало
-// purgeStopStackScript: pidof-механика смерти — ps-греп матчнул собственную
-// cmdline стоп-скрипта в поле 27.12; kill по кгate-скоупу путей — чужие движки
-// владельца не режутся) + refresh deploy-маркера (окно рестарта = «внешнее
-// выключение» для супервизора, поле 2026-11-11).
+// reinstallStopScript — стоп стека с verified-dead ассертом: ЕДИНЫЙ билдер
+// StackStopVerifiedDeadScript (каскад A1 #10: копии purge/reinstall разъезжались
+// бы) с refresh deploy-маркера (окно рестарта = «внешнее выключение» для
+// супервизора, поле 2026-11-11). Полная семантика и полевые уроки — в доке
+// билдера (purge.go).
 func reinstallStopScript() string {
-	return `echo "` + reinstallPhaseMarker + `stop"
-set -e
-date +%s > /opt/etc/kgate/deploy.epoch
-command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
-/opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
-sleep 1
-KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
-KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
-for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do
-  kill -9 "$p" 2>/dev/null || true
-done
-rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
-kgate_alive() {
-  for p in $(pidof kgate sing-box xray 2>/dev/null); do
-    CL=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
-    case "$CL" in *sing-box*|*"kgate serve"*|*xray*) ;; *) continue ;; esac
-    case "$CL" in */opt/etc/kgate*|*/opt/etc/sing-box*|*/opt/sbin/kgate*|*/opt/sbin/sing-box*) return 0 ;; esac
-  done
-  return 1
-}
-i=0
-while [ $i -lt 10 ]; do
-  kgate_alive || break
-  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
-  sleep 1
-  i=$((i+1))
-done
-if kgate_alive; then
-  echo "FAILED: пережили killall (живой движок kgate-скоупа): $(pidof kgate sing-box xray 2>/dev/null)"
-  exit 1
-fi
-echo "stack stopped (verified dead)"`
+	return StackStopVerifiedDeadScript(reinstallPhaseMarker+"stop", true)
 }
 
 // reinstallSwapScript — stage-in свопа: blue ЦЕЛИКОМ в aside (/tmp, cp -p),

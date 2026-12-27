@@ -506,10 +506,13 @@ func writeSurvivorScript(path string) error {
 }
 
 // reinstallSurvivorRestoreScript — DETACHED-исполнитель отката (семантика
-// internal/deploy/reinstall.go: reinstallStopScript verified-dead (без
-// deploy.epoch-рефреша — демон к этому моменту мёртв, супервизору молчать
-// не от кого) + reinstallRestoreScript (.new+mv+cmp) + reinstallStartScript
-// (poll) + verify reinstallRestoreBlue). АРГУМЕНТЫ: $1 = blue-aside, $2 =
+// internal/deploy: reinstallStopScript verified-dead через ЕДИНЫЙ билдер
+// StackStopVerifiedDeadScript (каскад A1 #10; здесь — своя копия тела БЕЗ
+// deploy.epoch-рефреша: демон к этому моменту мёртв, супервизору молчать не
+// от кого, и БЕЗ импорта deploy — сознательная связность, механика сверена
+// парити-пином TestReinstallSurvivor_StopScriptParityWithDeploy) +
+// reinstallRestoreScript (.new+mv+cmp) + reinstallStartScript (poll) + verify
+// reinstallRestoreBlue). АРГУМЕНТЫ: $1 = blue-aside, $2 =
 // sha256 тела штампа на момент выстрела, $3 = путь штампа.
 //
 // ПОРЯДОК ПЕРВЫХ АКТОВ (single-shot, шапка файла): hash-гвардованное снятие
@@ -536,6 +539,7 @@ else
 fi
 BLUE="$1"
 echo "survivor: шаг 1/4 — стоп стека (verified dead; демон-владелец умирает здесь, исполнитель продолжает)"
+command -v pidof >/dev/null 2>&1 || { echo "survivor FATAL: pidof недоступен — смерть стека недоказуема (fail-closed), restore НЕ начинаю; восстанови blue руками из $BLUE"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
 KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
