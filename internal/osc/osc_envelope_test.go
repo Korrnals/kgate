@@ -77,6 +77,7 @@ func TestParseSnapshotEnvelope_MissingSnapshotFailLoud(t *testing.T) {
 		"чужая schema":       []byte(`{"schema":"other/1","snapshot":{"schema":"other/1"}}`),
 		"не json":            []byte("не json"),
 		"голый артефакт":     []byte(fmt.Sprintf(`{"schema":%q,"cmd":"api"}`, SnapshotSchema)),
+		"snapshot скаляр":    []byte(fmt.Sprintf(`{"schema":%q,"snapshot":5}`, SnapshotSchema)),
 	}
 	for name, b := range cases {
 		if _, err := ParseSnapshotEnvelope(b); err == nil {
@@ -85,8 +86,42 @@ func TestParseSnapshotEnvelope_MissingSnapshotFailLoud(t *testing.T) {
 	}
 }
 
+// Свёртка эвристики в парсер (re-review A1): валидная schema + тело snapshot
+// без taken_at и без единой причины = fail-loud «тело пустое/битое» —
+// легальной пустоты нет (daemon.go ставит taken_at безусловно). Контраст:
+// то же тело С taken_at разбирается штатно.
+func TestParseSnapshotEnvelope_EmptyBodyFailLoud(t *testing.T) {
+	inner, err := MarshalSnapshot(Snapshot{Schema: SnapshotSchema, Cmd: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyBody := []byte(fmt.Sprintf(`{"schema":%q,"snapshot":%s}`, SnapshotSchema, inner))
+	snap, perr := ParseSnapshot(emptyBody)
+	if perr != nil || !SnapshotLooksEmpty(snap) {
+		t.Fatalf("проба: тело без taken_at/причин «валидно» для ParseSnapshot (класс ловушки): %+v / %v", snap, perr)
+	}
+	if _, err := ParseSnapshotEnvelope(emptyBody); err == nil {
+		t.Fatal("конверт с пустым телом snapshot обязан быть fail-loud (свёртка A1)")
+	}
+	withTaken := []byte(fmt.Sprintf(`{"schema":%q,"snapshot":%s}`, SnapshotSchema,
+		mustMarshal(t, Snapshot{Schema: SnapshotSchema, Cmd: "api", TakenAt: "2026-12-27T10:00:00Z"})))
+	if _, err := ParseSnapshotEnvelope(withTaken); err != nil {
+		t.Fatalf("то же тело с taken_at обязано разбираться: %v", err)
+	}
+}
+
+func mustMarshal(t *testing.T, s Snapshot) []byte {
+	t.Helper()
+	b, err := MarshalSnapshot(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 // SnapshotLooksEmpty: реальный снапшот демона (taken_at + населённые оси)
-// пустотой НЕ считается — guard ловит только нарушенный контракт.
+// пустотой НЕ считается — guard (defense-in-depth, osc_deploy) и парсер
+// ловят только нарушенный контракт.
 func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 	alive := Snapshot{Schema: SnapshotSchema, TakenAt: "2026-12-27T10:00:00Z", NDM: Axis{OK: true}}
 	if SnapshotLooksEmpty(alive) {

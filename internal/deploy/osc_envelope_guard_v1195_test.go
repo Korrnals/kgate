@@ -12,9 +12,10 @@ import (
 	"kgate/internal/osc"
 )
 
-// oscGateAxes: пустой снапшот от сеама (nil-ошибка) — оси ретраятся как
-// «health-snapshot недоступен», после окна честная причина, маркер OSC-2
-// («причина потеряна…») не рендерится.
+// oscGateAxes: пустой снапшот от сеама (nil-ошибка) — оси ретраятся с
+// нейтральной причиной на КАЖДОЙ оси («health-snapshot не получен: …пуст…»;
+// re-review A3: «нет данных (API демона не ответил)» для guard-кейса ложь —
+// демон ответил), маркер OSC-2 («причина потеряна…») не рендерится.
 func TestOscGateAxes_EmptySnapshot_RetriesNotMarker(t *testing.T) {
 	old := gateProbePause
 	gateProbePause = 0
@@ -45,16 +46,13 @@ func TestOscGateAxes_EmptySnapshot_RetriesNotMarker(t *testing.T) {
 			t.Fatalf("ложный маркер OSC-2 недопустим (guard обязан дать причину): ось %s — %s", ax.Name, ax.Detail)
 		}
 	}
-	// причина guard'а — на ndm-оси (первая в err-ветке ретрая, семантика
-	// существующая); остальные — штатная формулировка ветки «нет данных»
-	guardReason := false
+	// причина guard'а — на КАЖДОЙ оси (re-review A3: прокидывание причины с
+	// нейтральным префиксом; «нет данных (API демона не ответил)» лгало бы —
+	// демон ответил пустым телом)
 	for _, ax := range res.Axes {
-		if ax.Name == osc.AxisNDM && strings.Contains(ax.Detail, "health-snapshot недоступен") && strings.Contains(ax.Detail, "health-snapshot пуст") {
-			guardReason = true
+		if !strings.Contains(ax.Detail, "health-snapshot не получен") || !strings.Contains(ax.Detail, "health-snapshot пуст") {
+			t.Fatalf("ось %s обязана нести причину guard'а «health-snapshot пуст»: %s", ax.Name, ax.Detail)
 		}
-	}
-	if !guardReason {
-		t.Fatalf("ndm-ось обязана нести причину guard'а «health-snapshot пуст»: %+v", res.Axes)
 	}
 }
 

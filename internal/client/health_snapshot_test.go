@@ -21,21 +21,14 @@ import (
 	"kgate/internal/osc"
 )
 
-func TestHealthSnapshot_EnvelopeAxesPopulated(t *testing.T) {
+// oscTLSServer — mTLS-httptest в дисциплине демона (client cert обязателен,
+// CA из certs.Ensure: IP-SAN 127.0.0.1 гарантирован); handler — на усмотрение
+// теста (конверт / HTTP 500 / ...). Возвращает конфиг, готовый к HealthSnapshot.
+func oscTLSServer(t *testing.T, handler http.HandlerFunc) *model.Config {
+	t.Helper()
 	dir := t.TempDir()
 	if _, err := certs.Ensure(dir, "127.0.0.1"); err != nil {
 		t.Fatalf("тестовые серты: %v", err)
-	}
-	want := osc.Snapshot{
-		Schema:  osc.SnapshotSchema,
-		Cmd:     "api",
-		TakenAt: "2026-12-27T10:00:00Z",
-		Proxy0:  osc.Axis{OK: true, Detail: "state: up"},
-		NDM:     osc.Axis{OK: true, Detail: "ndm ok"},
-	}
-	inner, err := osc.MarshalSnapshot(want)
-	if err != nil {
-		t.Fatal(err)
 	}
 	srvCert, err := tls.LoadX509KeyPair(dir+"/server.crt", dir+"/server.key")
 	if err != nil {
@@ -49,21 +42,15 @@ func TestHealthSnapshot_EnvelopeAxesPopulated(t *testing.T) {
 	if !pool.AppendCertsFromPEM(caPEM) {
 		t.Fatal("тестовый CA не импортирован в pool")
 	}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/health-snapshot" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		fmt.Fprintf(w, `{"schema":%q,"snapshot":%s}`, osc.SnapshotSchema, inner)
-	}))
+	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{srvCert},
 		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert, // демонт-дисциплина: клиент обязан предъявить серт
+		ClientAuth:   tls.RequireAndVerifyClientCert, // демон-дисциплина: клиент обязан предъявить серт
 		MinVersion:   tls.VersionTLS12,
 	}
 	srv.StartTLS()
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
 	if err != nil {
@@ -78,6 +65,33 @@ func TestHealthSnapshot_EnvelopeAxesPopulated(t *testing.T) {
 	c.API.CA = dir + "/ca.crt"
 	c.API.Cert = dir + "/client.crt"
 	c.API.Key = dir + "/client.key"
+	return c
+}
+
+// envelopeHandler — ответ конвертом в форме демона (osc_state_test контракт).
+func envelopeHandler(inner []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/health-snapshot" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprintf(w, `{"schema":%q,"snapshot":%s}`, osc.SnapshotSchema, inner)
+	}
+}
+
+func TestHealthSnapshot_EnvelopeAxesPopulated(t *testing.T) {
+	want := osc.Snapshot{
+		Schema:  osc.SnapshotSchema,
+		Cmd:     "api",
+		TakenAt: "2026-12-27T10:00:00Z",
+		Proxy0:  osc.Axis{OK: true, Detail: "state: up"},
+		NDM:     osc.Axis{OK: true, Detail: "ndm ok"},
+	}
+	inner, err := osc.MarshalSnapshot(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := oscTLSServer(t, envelopeHandler(inner))
 
 	got, err := HealthSnapshot(c)
 	if err != nil {
@@ -91,5 +105,22 @@ func TestHealthSnapshot_EnvelopeAxesPopulated(t *testing.T) {
 	}
 	if osc.SnapshotLooksEmpty(got) {
 		t.Fatal("guard не должен флагить населённый снапшот")
+	}
+}
+
+// A4 (re-review): ветка code>=400 — err несёт и код, и тело ответа
+// (client.go HealthSnapshot; без теста ветка жила с релиза envelope-фикса).
+func TestHealthSnapshot_HTTP500FailLoud(t *testing.T) {
+	c := oscTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "snapshot health crashed", http.StatusInternalServerError)
+	})
+	_, err := HealthSnapshot(c)
+	if err == nil {
+		t.Fatal("HTTP 500 обязан быть fail-loud")
+	}
+	for _, want := range []string{"HTTP 500", "snapshot health crashed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err обязан нести %q: %v", want, err)
+		}
 	}
 }

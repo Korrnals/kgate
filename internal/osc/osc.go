@@ -134,7 +134,9 @@ func ParseSnapshot(b []byte) (Snapshot, error) {
 // osc_state_test.go). Схема конверта обязательна и канонична; ключ
 // «snapshot» ОБЯЗАТЕЛЕН — его отсутствие/нечитаемость = fail-loud ошибка
 // (тихий пропуск оставил бы zero-value оси с nil-ошибкой — полевой класс
-// «оси пустые»). Внутри — обычный ParseSnapshot артефактной формы.
+// «оси пустые»). Пустое тело snapshot (нет taken_at и ни одной причины
+// осей) — тоже fail-loud: легальной пустоты нет (daemon.go ставит taken_at
+// безусловно). Внутри — обычный ParseSnapshot артефактной формы.
 func ParseSnapshotEnvelope(b []byte) (Snapshot, error) {
 	var env struct {
 		Schema   string          `json:"schema"`
@@ -149,7 +151,20 @@ func ParseSnapshotEnvelope(b []byte) (Snapshot, error) {
 	if len(env.Snapshot) == 0 {
 		return Snapshot{}, fmt.Errorf("osc: в конверте health-snapshot нет ключа snapshot — оси потеряны, ответ не соответствует контракту (полевой класс «оси пустые»)")
 	}
-	return ParseSnapshot(env.Snapshot)
+	s, err := ParseSnapshot(env.Snapshot)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Свёртка эвристики пустоты в парсер (re-review A1, P3-1): легальной
+	// пустоты нет — демон ставит taken_at БЕЗУСЛОВНО (daemon.go
+	// snapshotHealth), а красные оси несут причины (EnsureDetail на границе
+	// исполнителя). Валидная схема без taken_at и без единой причины =
+	// тело snapshot пустое/битое → fail-loud, а не zero-value с
+	// nil-ошибкой (класс «оси пустые»).
+	if SnapshotLooksEmpty(s) {
+		return Snapshot{}, fmt.Errorf("osc: тело snapshot в конверте пустое/битое (нет taken_at и ни одной причины осей) — демон обязан ставить taken_at безусловно; ответ не соответствует контракту")
+	}
+	return s, nil
 }
 
 // SnapshotLooksEmpty — guard defense-in-depth: валидный по схеме снапшот,

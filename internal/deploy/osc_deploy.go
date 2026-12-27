@@ -71,10 +71,11 @@ if [ -f /opt/etc/sing-box/config.json.bak ]; then echo "KGATE_OSC_BAK=present"; 
 if [ -f ` + rtStatePath + ` ]; then echo "KGATE_OSC_RT=present"; else echo "KGATE_OSC_RT=absent"; fi`
 
 // OscAxesFn — сеам осей финального PV деплоя (прод-замыкание в main.go:
-// GET /api/v1/health-snapshot демона — osc.ParseSnapshot fail-loud на чужой
-// схеме; моки в тестах). nil = оси не поданы: гейт громко предупреждает и
-// вердиктит только proxy0+egress (поверхность осей недоступна ≠ тихий
-// пропуск).
+// GET /api/v1/health-snapshot демона — client.HealthSnapshot, разбор
+// КОНВЕРТА {schema, snapshot} через osc.ParseSnapshotEnvelope: чужая схема
+// и отсутствие ключа snapshot = fail-loud; моки в тестах). nil = оси не
+// поданы: гейт громко предупреждает и вердиктит только proxy0+egress
+// (поверхность осей недоступна ≠ тихий пропуск).
 type OscAxesFn func() (osc.Snapshot, error)
 
 // oscState — pre-HS деплоя (SSH-снапшот) на прогоне.
@@ -863,12 +864,17 @@ func (r *Runner) oscGateAxes() (bool, osc.VerifyResult) {
 			err = fmt.Errorf("health-snapshot пуст (нет taken_at и ни одной причины осей) — ответ не соответствует контракту конверта")
 		}
 		if err != nil {
-			// API демона ещё поднимается (бут-окно) — ретрай, не вердикт
+			// API демона ещё поднимается / ответ не разобран — ретрай, не вердикт.
+			// Причина прокидывается на ВСЕ оси с нейтральным префиксом: для
+			// guard-кейса «оси пустые» (v1.19.5) демон ОТВЕТИЛ — «нет данных
+			// (API демона не ответил)» было ложью, а причина (refused/таймаут/
+			// пустое тело) обязана быть видна на каждой строке оси полевого лога.
+			reason := "health-snapshot не получен: " + firstLine(err.Error())
 			probed = []oscAxisProbe{
-				{osc.AxisNDM, false, false, "health-snapshot недоступен: " + firstLine(err.Error())},
-				{osc.AxisDNSIn, false, false, "нет данных (API демона не ответил)"},
-				{osc.AxisNdnProxy, false, false, "нет данных (API демона не ответил)"},
-				{osc.AxisBindings, false, false, "нет данных (API демона не ответил)"},
+				{osc.AxisNDM, false, false, reason},
+				{osc.AxisDNSIn, false, false, reason},
+				{osc.AxisNdnProxy, false, false, reason},
+				{osc.AxisBindings, false, false, reason},
 			}
 			continue
 		}
