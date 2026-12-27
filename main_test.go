@@ -256,6 +256,11 @@ func TestPurgeFlagWired(t *testing.T) {
 			t.Errorf("help purge без аварийной политики %q (каскад P3-24)", want)
 		}
 	}
+	// волна 3B quality P3-4: retention-политика в help — из единой константы
+	// deploy (литеральные копии разошлись в 5 сайтах — пин против возврата)
+	if !strings.Contains(cmd.Long, deploy.BackupRetentionPolicyText) {
+		t.Error("help purge потерял интерполяцию retention из deploy.BackupRetentionPolicyText")
+	}
 }
 
 // TestPurgeYesSkipsConfirm — каскад P1: purge-RunE вызывал PurgeConfirm
@@ -444,6 +449,17 @@ func TestReinstallCommandWired(t *testing.T) {
 		if !strings.Contains(cmd.Long, want) {
 			t.Errorf("help reinstall без %q", want)
 		}
+	}
+	// волна 3B design P3-5: help обязан нести ФАКТИЧЕСКИЙ порядок фаз после
+	// 852e04c (каскад A1 #6) — system configuration save ДО сноса blue-aside,
+	// текст «снос → save» был ложным.
+	si, ti := strings.Index(cmd.Long, "system configuration save"), strings.Index(cmd.Long, "снос blue-aside")
+	if si < 0 || ti < 0 || si > ti {
+		t.Errorf("help reinstall врёт о порядке фаз: save@%d, снос@%d (ожидается save→снос)", si, ti)
+	}
+	// волна 3B quality P3-4: retention — из единой константы deploy
+	if !strings.Contains(cmd.Long, deploy.BackupRetentionPolicyText) {
+		t.Error("help reinstall потерял интерполяцию retention из deploy.BackupRetentionPolicyText")
 	}
 }
 
