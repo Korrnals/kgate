@@ -140,9 +140,9 @@ func purgeRegistry() []purgeItem {
 		// 0700, файлы 0600, sha256-пин в backup.state), НЕ удаляются и в
 		// свип-остатки не входят намеренно; снос старых таров — retention
 		// бэкап-фазы (lifetime 30 дней, квота «новый + новейший предыдущий»)
-		{ID: "persistent-backup-tar", Kind: purgeRun, Path: "/opt/etc/kgate-backup/kgate-backup-*.tar.gz", Source: "internal/deploy/backup.go:purgeBackupScript (P4)", Note: "создаётся purge/reinstall зелёной фазой, остаётся владельцу (переживает ребут); retention create-then-trim (волна-2): новый+digest-стейт сначала, снос старших только после — провал создания = abort без сноса; квота 2 + lifetime 30д"},
-		{ID: "persistent-backup-state", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state", Source: "internal/deploy/backup.go:purgeBackupScript (P4 digest-пин)", Note: "root-only стейт sha256 тара; restore без digest-чека запрещён навсегда (вето ADR-0005)"},
-		{ID: "persistent-backup-state-transit", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state.new", Source: "internal/deploy/backup.go:purgeBackupScript (P4 mv-транзит)", Note: "транзит mv-атомарной записи стейта; обрыв посреди записи оставляет .new (restore его не читает — стейт без .new), следующий прогон перезапишет/снесёт"},
+		{ID: "persistent-backup-tar", Kind: purgeRun, Path: "/opt/etc/kgate-backup/kgate-backup-*.tar.gz", Source: "internal/deploy/backup.go:sharedBackupScript (P4)", Note: "создаётся purge/reinstall зелёной фазой, остаётся владельцу (переживает ребут); retention create-then-trim (волна-2): новый+digest-стейт сначала, снос старших только после — провал создания = abort без сноса; квота 2 + lifetime 30д"},
+		{ID: "persistent-backup-state", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state", Source: "internal/deploy/backup.go:sharedBackupScript (P4 digest-пин)", Note: "root-only стейт sha256 тара; restore без digest-чека запрещён навсегда (вето ADR-0005)"},
+		{ID: "persistent-backup-state-transit", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state.new", Source: "internal/deploy/backup.go:sharedBackupScript (P4 mv-транзит)", Note: "транзит mv-атомарной записи стейта; обрыв посреди записи оставляет .new (restore его не читает — стейт без .new), следующий прогон перезапишет/снесёт"},
 		// внутренний lock purge (один оператор на роутер); снимается release-фазой,
 		// stale-takeover при обрыве (pid мёртв) — в свип не входит намеренно
 		{ID: "run-purge-lock", Kind: purgeRun, Path: "/opt/var/run/kgate-purge.lock", Source: "internal/deploy/purge.go:purgeLeaseAcquireScript", Note: "внутренний lock purge; stale-takeover при обрыве"},
@@ -226,15 +226,15 @@ ndm-ревербы (каждый с verify; маршруты/записи — Т
 	for _, s := range purgeDoNotTouch() {
 		fmt.Fprintf(&b, "    - %s\n", s)
 	}
-	b.WriteString(`
+	fmt.Fprintf(&b, `
 После исполнения: отчёт «удалено / сохранено / НЕ тронуто (владельческое)» +
 бэкап /opt/etc/kgate-backup/kgate-backup-<ts>.tar.gz (ПЕРСИСТЕНТНЫЙ —
-переживает ребут; lifetime 30д/квота 2 — снос старых таров при следующем
+переживает ребут; %s — снос старых таров при следующем
 purge/reinstall; digest-пин в backup.state — restore только после
 digest-чека) + NVRAM-снапшот в /tmp (tmpfs — перенеси при необходимости).
 Останется: firmware sshd, Entware, владельческий канал :222; клиентские
 файлы ноутбука (~/.kgate, ~/.local/bin/kgate) — руками, если клиент не нужен.
-`)
+`, BackupRetentionPolicyText)
 	return b.String()
 }
 
@@ -1576,6 +1576,16 @@ func (r *Runner) Purge() error {
 	if r.dry {
 		return errors.New("purge: dry-run не исполняется (конвенция deploy: dry не связывается с роутером); план — kgate purge --dry-run")
 	}
+	// волна 3B security P3-2: purge САМОГЕЙТИТСЯ по штампу окна reinstall
+	// сразу после dry-guard — раньше гейт жил только на call-site (main.go),
+	// и прямой вызов Purge() в обход CLI сносил файлы под живым окном
+	// (паритет с Runner.Reinstall, reinstall.go). Дешёвые CLI-гейты
+	// (идемпотентная проба, confirm) остаются снаружи, до транспорта.
+	// волна 3B design P3-4: транспортная ошибка пробы = отказ (fail-closed,
+	// см. purgeWindowRefusal).
+	if err := r.purgeWindowRefusal(); err != nil {
+		return err
+	}
 	// --- фаза 0a: платформа (OpenWrt → честный отказ; прецедент destroy
 	// deploy.go:1236-1247 — rm /opt/* на OpenWrt идёт мимо симлинков) ---
 	out := r.step("детект платформы (OpenWrt → честный отказ)", `[ -f /etc/openwrt_release ] && echo openwrt || echo non-openwrt`)
@@ -1620,7 +1630,7 @@ func (r *Runner) Purge() error {
 	// ndm-ревербов и любых удалений; провал = честный ABORT, туннель и стек
 	// ещё живы, роутер не тронут) ---
 	fmt.Println("→ purge: бэкап (до стопа и удалений)")
-	bkOut, bkErr := r.ssh.run(purgeBackupScript())
+	bkOut, bkErr := r.ssh.run(sharedBackupScript())
 	bkLine := ""
 	for _, l := range strings.Split(bkOut, "\n") {
 		if strings.HasPrefix(l, "PURGE_BACKUP=") {

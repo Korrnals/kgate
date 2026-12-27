@@ -16,7 +16,7 @@
 // класса риска принята архкомом с условиями 0700/0600 + digest + lifetime).
 //
 // LIFETIME (задокументированное правило сноса, исполняет retention-блок
-// purgeBackupScript — CREATE-THEN-TRIM, волна-2 каскада):
+// sharedBackupScript — CREATE-THEN-TRIM, волна-2 каскада):
 //
 //	сначала новый тар + digest-стейт; провал создания = честный abort ДО
 //	любого сноса (старые тары и стейт целы — «снёс и не создал» невозможно);
@@ -77,7 +77,7 @@ const (
 	backupTarLifetimeSeconds = 30 * 24 * 60 * 60
 	// backupQuorumKeepPrev — число ПРЕДЫДУЩИХ таров, сохраняемых retention'ом
 	// при создании нового (квота флеша: этот + только что созданный = 2 на
-	// диске); исполняется retention-циклом purgeBackupScript ПОСЛЕ успешного
+	// диске); исполняется retention-циклом sharedBackupScript ПОСЛЕ успешного
 	// digest+state нового тара (create-then-trim, волна-2).
 	backupQuorumKeepPrev = 1
 	// backupFormatFloor — минимальная версия движка для формата стейта
@@ -87,6 +87,16 @@ const (
 	// даёт честный отказ при будущем несовместимом формате).
 	backupStateFormat = "1"
 )
+
+// BackupRetentionPolicyText — ЕДИНАЯ текстовая строка retention-политики
+// таров (волна 3B quality P3-4: копия «lifetime 30д/квота 2» жила в 5 сайтах
+// help/plan/banner/отчёта и расходилась с исполняемыми числами). Производная
+// от констант, которыми retention ИСПОЛНЯЕТСЯ в sharedBackupScript
+// (lifetime = backupTarLifetimeSeconds, квота = новый + backupQuorumKeepPrev
+// предыдущих): сайты только интерполируют — при изменении числа текст
+// меняется сам, расхождение исключено по построению.
+var BackupRetentionPolicyText = fmt.Sprintf("lifetime %dд/квота %d",
+	backupTarLifetimeSeconds/(24*60*60), backupQuorumKeepPrev+1)
 
 // backupEngineVersionFn — сеам версии движка для floor-чека restore (прод —
 // internal/build.Version, вшита ldflags; тесты подставляют). Неизвестная
@@ -101,10 +111,13 @@ func backupCreatorVersion() string {
 
 // ---- скрипт создания (точка P1 purge + зелёная фаза reinstall, реюз) ----
 
-// purgeBackupScript — бэкап-тар (мандат §4 + переупорядочение P1 ADR-0005:
-// фаза 1, ПЕРВАЯ мутация — до стопа стека, ndm-ревербов и ЛЮБЫХ удалений;
+// sharedBackupScript — бэкап-тар (мандат §4 + переупорядочение P1 ADR-0005:
+// ПЕРВАЯ мутация каждой операции — до стопа стека, ndm-ревербов и ЛЮБЫХ
+// удалений). Общий builder ДВУХ операций: фаза 1 purge и зелёная фаза
+// reinstall — прежнее имя purgeBackupScript лгало о владельце: функция
+// вызывалась и из reinstall.go (волна 3B quality P3-4).
 // passwd/group уезжают в бэкап до правки учётки; логи — в бэкап, потом
-// удалить) — с P4: персистентный каталог (см. шапку backup.go), digest-пин
+// удалить. С P4: персистентный каталог (см. шапку backup.go), digest-пин
 // в root-only стейт, retention CREATE-THEN-TRIM (волна-2: retention ПОСЛЕ
 // успешного digest+state нового тара — провал создания = abort ДО сноса
 // старых, «снёс и не создал» невозможно; ветка NONE старых таров не трогает
@@ -117,7 +130,7 @@ func backupCreatorVersion() string {
 // Провал тара ИЛИ стейта = fail-loud (удаления не начинаются; тар без
 // digest-пина по построению невосстановим — создавать такой = гарантированный
 // мёртвый артефакт).
-func purgeBackupScript() string {
+func sharedBackupScript() string {
 	return `echo "` + purgePhaseMarker + `backup"
 dir=` + backupPersistentDir + `
 ts=$(date +%Y%m%d-%H%M%S)

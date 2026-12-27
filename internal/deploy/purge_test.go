@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"kgate/internal/model"
 )
@@ -86,6 +87,9 @@ type purgeRouter struct {
 	crashRestoreMv     bool                      // обрыв посреди mv хирургического restore
 	tamperAtRecheck    bool                      // тар подменён МЕЖДУ digest-чеком и распаковкой: рвёт recheck УЧЁТКИ (TOCTOU-гвард F5, волна-2)
 	tamperFilesRecheck bool                      // независимая подмена: account-шаг чист, рвёт СВОЙ recheck file-шаг (QA P2-1 — два самостоятельных окна, два флага)
+	// --- волна 3B security P3-2: самогейт Runner.Purge по штампу окна reinstall ---
+	windowStampBody string // тело reinstall.window, видимое пробе ("" = ABSENT)
+	failWinprobe    bool   // ошибка транспорта пробы штампа (fail-closed пин design P3-4)
 }
 
 // fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
@@ -603,6 +607,18 @@ func shellArgv(segment string) []string {
 // dispatch — семантика каждого скрипта purge на эмуляторе.
 func (rr *purgeRouter) dispatch(script string) (string, error) {
 	switch {
+	// волна 3B security P3-2: проба штампа окна reinstall (самогейт
+	// Runner.Purge сразу после dry-guard) — зеркало ветки reinstallRouter.
+	case strings.Contains(script, reinstallPhaseMarker+"winprobe"):
+		rr.event("window-probe")
+		if rr.failWinprobe {
+			return "", fmt.Errorf("transport broken")
+		}
+		if rr.windowStampBody != "" {
+			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
+		}
+		return "REINSTALL_WINDOW:ABSENT", nil
+
 	case strings.Contains(script, purgePhaseMarker+"probe"):
 		return rr.probeOutput(), nil
 
@@ -1240,7 +1256,7 @@ func extractRestoreMembers(script string) []string {
 }
 
 // snapshotBackupInventory — члены/контент тара из текущих файлов роутера
-// (инвентарь purgeBackupScript: конфиги/стейты/логи/учётный мир; бинарей нет).
+// (инвентарь sharedBackupScript: конфиги/стейты/логи/учётный мир; бинарей нет).
 func snapshotBackupInventory(rr *purgeRouter) ([]string, map[string]string) {
 	members := []string{}
 	data := map[string]string{}
@@ -1493,6 +1509,64 @@ func TestPurge_DryRunRefuses(t *testing.T) {
 	}
 	if len(rr.events) != 0 {
 		t.Fatalf("dry-run не должен выполнять скриптов, события: %v", rr.events)
+	}
+}
+
+// TestPurge_WindowStampRefusesDirectCall — волна 3B security P3-2 (паритет
+// с Runner.Reinstall): гейт штампа окна reinstall переехал ВНУТРЬ Purge
+// (сразу после dry-guard) — раньше он жил только на call-site в main.go, и
+// прямой вызов Purge() в обход CLI проносил разрушения под живым окном.
+// Отказывают все три формы конфликта (живой/протухший/непарсируемый штамп),
+// и отказ происходит ДО фаз: единственное событие — проба штампа.
+func TestPurge_WindowStampRefusesDirectCall(t *testing.T) {
+	for _, tc := range []struct{ name, body, wantErr string }{
+		{"живой штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-time.Minute).Unix()), "ЖИВОЕ окно reinstall"},
+		{"протухший штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-2*ReinstallWindowTTL).Unix()), "ПРОТУХШИЙ"},
+		{"битая форма", "opened=не-число\n", "НЕПАРСИРУЕМЫЙ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := newPurgeRouter(t)
+			rr.seedInstalled()
+			rr.windowStampBody = tc.body
+			r := newPurgeTestRunner(t, rr, seedClientConfig())
+			err := r.Purge()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ожидался отказ по окну (%s), got: %v", tc.wantErr, err)
+			}
+			if !rr.saw("window-probe") {
+				t.Fatal("Purge() не выполнил пробу штампа — самогейта нет")
+			}
+			for _, e := range rr.events {
+				if e != "window-probe" {
+					t.Fatalf("отказ произошёл не ДО фаз, а после начала: %v", rr.events)
+				}
+			}
+		})
+	}
+}
+
+// TestPurge_WindowStampTransportErrorRefuses — волна 3B design P3-4:
+// транспортная ошибка пробы штампа для ДЕСТРУКТИВНОГО purge = отказ
+// (fail-closed, паритет с daemon-сторожем reinstallWindowLive), а не
+// fail-open как у координационной ветки reinstall. Сообщение честное:
+// «отсутствие окна НЕ доказано» + хинт повтора; ложного кирпича нет —
+// роутер нужен purge-фазам в любом случае.
+func TestPurge_WindowStampTransportErrorRefuses(t *testing.T) {
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.failWinprobe = true
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	err := r.Purge()
+	if err == nil || !strings.Contains(err.Error(), "не прочитан") || !strings.Contains(err.Error(), "повтори kgate purge") {
+		t.Fatalf("ожидался отказ по ошибке транспорта с хинтом повтора, got: %v", err)
+	}
+	if r.Failures() == 0 {
+		t.Error("отказ не окрашен в failures")
+	}
+	for _, e := range rr.events {
+		if e != "window-probe" {
+			t.Fatalf("ошибка транспорта пропустила фазы: %v", rr.events)
+		}
 	}
 }
 
@@ -1975,7 +2049,7 @@ func TestPurge_BackupAndSnapshotBeforeAnyDestruction(t *testing.T) {
 // TestPurge_BackupScriptShape — бэкап: 0600 (umask 077 + chmod), integrity
 // tar -tzf, чистка частичного файла на всех провальных выходах (каскад P2-6).
 func TestPurge_BackupScriptShape(t *testing.T) {
-	s := purgeBackupScript()
+	s := sharedBackupScript()
 	for _, want := range []string{"umask 077", "chmod 600", "tar -tzf", `rm -f "$bk"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("скрипт бэкапа без %q (каскад P2-6):\n%s", want, s)
@@ -2984,7 +3058,7 @@ func TestPurge_RegistryScriptParity(t *testing.T) {
 		}
 	}
 	// бэкап: каждый тар-путь ∈ реестру
-	backupTokens := scriptPathTokens(purgeBackupScript())
+	backupTokens := scriptPathTokens(sharedBackupScript())
 	for _, tok := range backupTokens {
 		if !tokenCoveredByReg(tok, reg) {
 			t.Errorf("бэкап-тар уходит в путь вне реестра: %q", tok)

@@ -100,16 +100,29 @@ var purgeOutageBannerFn = func() {
 	}
 }
 
-// purgeConfirmGate — гейт подтверждения purge: --yes пропускает typed-
-// подтверждение (скриптовая инвокация), иначе — гейт с его отказом без TTY.
-// tty/in — параметры (не глобальный stdin): детерминированный сеам теста
-// (реальный stdin в тест-среде бывает TTY — предсказать нельзя).
-func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
-	purgeOutageBannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P0)
+// confirmGate — ОДИН гейт подтверждения деструктивных команд (волна 3B
+// quality P3-5: purgeConfirmGate/reinstallConfirmGate были двумя идентичными
+// копиями «banner → --yes → typed-confirm»; расхождение двух копий —
+// классический источник тихого дрейфа контракта ADR-0005). Семантика:
+// громкое предупреждение печатается ВСЕГДА, включая --yes, ДО решения
+// гейта; --yes пропускает typed-подтверждение (скриптовая инвокация);
+// иначе — решение за confirmFn (отказ без TTY). bannerFn/confirmFn —
+// сеамы команды (тесты подставляют); tty/in — параметры, не глобальный
+// stdin (детерминированный сеам теста: реальный stdin в тест-среде бывает
+// TTY — предсказать нельзя).
+func confirmGate(bannerFn func(), confirmFn func(tty bool, in io.Reader) (bool, error), assumeYes, tty bool, in io.Reader) (bool, error) {
+	bannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P0/P2)
 	if assumeYes {
 		return true, nil
 	}
-	return purgeConfirmFn(tty, in)
+	return confirmFn(tty, in)
+}
+
+// purgeConfirmGate — гейт подтверждения purge поверх confirmGate (сеамы —
+// purge-баннер и purge-confirm; пины поведения живут в TestPurgeBanner*/
+// TestPurgeYesSkipsConfirm).
+func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	return confirmGate(purgeOutageBannerFn, purgeConfirmFn, assumeYes, tty, in)
 }
 
 // reinstallConfirmFn — сеам гейта подтверждения reinstall (зеркало purgeConfirmFn).
@@ -127,15 +140,11 @@ var reinstallOutageBannerFn = func() {
 	}
 }
 
-// reinstallConfirmGate — гейт подтверждения reinstall: banner всегда (обе
-// ветки, --yes тоже, до решения), затем --yes или typed-подтверждение
-// (зеркало purgeConfirmGate).
+// reinstallConfirmGate — гейт подтверждения reinstall поверх того же
+// confirmGate (сеамы — reinstall-баннер и reinstall-confirm; зеркало
+// purgeConfirmGate — общая реализация, волна 3B quality P3-5).
 func reinstallConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
-	reinstallOutageBannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P2)
-	if assumeYes {
-		return true, nil
-	}
-	return reinstallConfirmFn(tty, in)
+	return confirmGate(reinstallOutageBannerFn, reinstallConfirmFn, assumeYes, tty, in)
 }
 
 func stdoutIsTTY() bool {
@@ -1145,8 +1154,7 @@ data-driven множества kgate: NVRAM-статики владельца н
 kernel-артефакты (KILLSWITCH/KGEXITNAT/SBREDIRECT, ip rules, таблицы),
 канал учётки :2222 (ревизия), учётка kgate (passwd/group/home/spool с
 md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар ПЕРСИСТЕНТНЫЙ
-(/opt/etc/kgate-backup — 0700/0600, digest-пин в backup.state, lifetime
-30д/квота 2, переживает ребут; restore только после digest-чека) ДО стопа
+(/opt/etc/kgate-backup — 0700/0600, digest-пин в backup.state, ` + deploy.BackupRetentionPolicyText + `, переживает ребут; restore только после digest-чека) ДО стопа
 стека и любых удалений (P1: провал тара = abort до разрушений); финальный
 свип (инвентарь отсутствует, do-not-touch цел) и
 отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
@@ -1172,12 +1180,10 @@ pid при следующем прогоне). Lease межкомандный: d
 			}
 			r := deploy.New(c, false)
 			r.Preflight()
-			// каскад A1 #2: живой/протухший штамп окна reinstall = отказ ДО
-			// любых фаз (окно владеет файлами стека; дешёвые гейты первыми)
-			if err := r.ReinstallWindowRefusal(); err != nil {
-				fmt.Printf("purge ОТКАЗАН: %v\n", err)
-				os.Exit(1)
-			}
+			// каскад A1 #2 / волна 3B security P3-2: живой/протухший штамп окна
+			// reinstall = отказ ДО любых фаз — гейт переехал внутрь Runner.Purge
+			// (самогейт сразу после dry-guard, паритет с Runner.Reinstall);
+			// на call-site остался только дешёвый CLI-слой (проба/confirm)
 			// идемпотентность: чистый роутер = «уже чисто» без подтверждения
 			probe, perr := r.PurgeProbeLive()
 			if perr != nil {
@@ -1225,15 +1231,16 @@ overlap-окно / swap-after-confirm): прежнее поколение (blue)
 место), MustReuse CA (комплект сертов роутера читается ДО любых удалений,
 расхождение/отсутствие = отказ; генерация сертов на этом пути невозможна —
 certs.Ensure не вызывается), бэкап-тар персистентный (/opt/etc/kgate-backup,
-digest-пин, lifetime 30д/квота 2) + NVRAM-снапшот, staging payload в /tmp;
+digest-пин, ` + deploy.BackupRetentionPolicyText + `) + NVRAM-снапшот, staging payload в /tmp;
 ndm-commands.sh записывается на диск КАК ФАЙЛ (zero-delta ndm зелёной фазы —
 исполнение только в окне).
 
 ОКНО ПЕРЕКЛЮЧЕНИЯ (цель ≤60с, полный вердикт гейта ≤10мин — числа приёмки
 ADR-0005, печатаются измеренными в отчёте): ndm-дельты → стоп стека
 (verified dead) → swap (blue в /tmp aside, green на диск) → старт → гейт
-автогейта (proxy0 up + egress жив + оси OSC) → снос blue-aside →
-system configuration save → client-kit по :222 до закрытия окна.
+автогейта (proxy0 up + egress жив + оси OSC) → system configuration save →
+снос blue-aside (каскад A1 #6: save ДО сноса — при провале save материал
+отката цел) → client-kit по :222 до закрытия окна.
 
 СЛОМАННАЯ ЗАМЕНА (гейт красный): blue восстанавливается из aside и
 верифицируется, честный fail-loud, снос не выполняется. Watchdog потерянного

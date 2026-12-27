@@ -43,11 +43,28 @@ import (
 
 // ---- shape-пины (форма скриптов — байт-литералы инвариантов) ----
 
+// TestBackup_RetentionPolicyTextSingleSource — волна 3B quality P3-4:
+// retention-политика в help/plan/banner/отчёте — ОДНА константа,
+// производная от ИСПОЛНЯЕМЫХ чисел (lifetime = backupTarLifetimeSeconds,
+// квота = новый + backupQuorumKeepPrev предыдущих), а не пять литеральных
+// копий. Пин: сверка производной + интерполяция PurgePlan (reinstall-сайты
+// пинит TestReinstall_RetentionPolicyTextInterpolated, Long-сайты — тесты
+// main).
+func TestBackup_RetentionPolicyTextSingleSource(t *testing.T) {
+	want := fmt.Sprintf("lifetime %dд/квота %d", backupTarLifetimeSeconds/(24*60*60), backupQuorumKeepPrev+1)
+	if BackupRetentionPolicyText != want {
+		t.Errorf("константа разошлась с числами retention: got %q, want %q", BackupRetentionPolicyText, want)
+	}
+	if !strings.Contains(PurgePlan(seedClientConfig()), BackupRetentionPolicyText) {
+		t.Error("PurgePlan не интерполирует константу retention")
+	}
+}
+
 // TestBackup_ScriptShapePersistent — персистентный путь, 0700-каталог,
 // 0600-тар, digest-стейт через mv-атомарность, retention-отчёт, чистка
 // частичного файла (наследие каскада P2-6 сохранено).
 func TestBackup_ScriptShapePersistent(t *testing.T) {
-	s := purgeBackupScript()
+	s := sharedBackupScript()
 	for _, want := range []string{
 		"dir=" + backupPersistentDir,              // путь задокументированной константы
 		"mkdir -p \"$dir\" && chmod 700 \"$dir\"", // каталог 0700 (root-only)
@@ -912,7 +929,7 @@ func TestBackup_InventoryRetentionLine(t *testing.T) {
 	rr.files[backupStatePath] = "format=" + backupStateFormat + "\ntar=" + stale + "\ndigest=" + strings.Repeat("a", 64) + "\n"
 	rr.staleBackupPaths = []string{stale} // «старше 30 дней» по mtime (модель)
 
-	out, err := rr.dispatch(purgeBackupScript())
+	out, err := rr.dispatch(sharedBackupScript())
 	if err != nil {
 		t.Fatalf("backup dispatch: %v", err)
 	}
@@ -940,7 +957,7 @@ func TestBackup_QuotaKeepsNewestPrevious(t *testing.T) {
 	for _, p := range []string{old, prev} {
 		rr.backups[p] = &fakeBackupTar{Members: []string{"opt/etc/kgate/ca.crt"}, Data: map[string]string{"opt/etc/kgate/ca.crt": "x"}}
 	}
-	out, err := rr.dispatch(purgeBackupScript())
+	out, err := rr.dispatch(sharedBackupScript())
 	if err != nil {
 		t.Fatalf("backup dispatch: %v", err)
 	}
@@ -967,7 +984,7 @@ func TestBackup_CreateThenTrimAbortKeepsPrev(t *testing.T) {
 	rr.staleBackupPaths = []string{stale} // «просроченный» предыдущий (lifetime истёк)
 	rr.failBackup = true                  // flash full: создание нового тара провалилось
 
-	out, err := rr.dispatch(purgeBackupScript())
+	out, err := rr.dispatch(sharedBackupScript())
 	if err == nil || !strings.Contains(out, "PURGE_BACKUP=FAILED") {
 		t.Fatalf("провал создания обязан быть громким: out=%q err=%v", out, err)
 	}
