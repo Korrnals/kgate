@@ -1,11 +1,11 @@
 # API · Эксплуатация: logs и reboot
 
-> 🟢 Хвост логов демона и 🔴 перезагрузка роутера — команды обслуживания,
-> аналоги `kgate logs` и `kgate reboot`.
+> 🟢 Логи всех sink'ов стека и 🔴 перезагрузка роутера — команды
+> обслуживания, аналоги `kgate logs` и `kgate reboot`.
 
 ## 🔎 На этой странице
 
-- 🟢 [GET /api/v1/logs](#get-apiv1logs) — хвост логов (plain text)
+- 🟢 [GET /api/v1/logs](#get-apiv1logs) — хвост логов (plain text) + follow-протокол
 - 🔴 [POST /api/v1/reboot](#post-apiv1reboot) — перезагрузка роутера
 
 ---
@@ -16,33 +16,61 @@
 
 ### 📖 Описание
 
-Хвост логов демона: runtime-лог (`kgate.log`, последние 40 строк) и boot-лог
-(`kgate-boot.log`, последние 10 строк), разделённые маркером `--- boot ---`.
-Формат — plain text, готов к `grep`/`tail`.
+Хвосты логов стека. Без параметров — прежний вывод байт-в-байт:
+runtime-лог (`kgate.log`, последние 40 строк) и boot-лог
+(`kgate-boot.log`, последние 10 строк), разделённые маркером `--- boot ---`
+(панель и старые клиенты разницы не видят). С параметрами — выбор
+sink'ов, размер хвоста и дельта-follow. Формат — plain text, готов к
+`grep`/`tail`.
+
+### 📮 Параметры
+
+| Параметр | Значение | Описание |
+|---|---|---|
+| `file` | `kgate` \| `singbox` \| `boot` \| `all` | выбор sink'ов; пусто = `kgate` (совместимость), `all` = все три |
+| `lines` | 1..500 (дефолт 40) | хвост каждого выбранного sink'а |
+| `offset` | байтовое смещение > 0 | дельта-режим: только при РОВНО ОДНОМ sink — байты файла от `offset`; размер файла приходит в заголовке `X-Kgate-Log-Size` |
+
+> [!IMPORTANT]
+> Follow-протокол (для `kgate logs --follow` и своих скриптов): первый
+> запрос — `file=<sink>&lines=N`; дальше опрос с `&offset=<X-Kgate-Log-Size
+> из прошлого ответа>`. Заголовок приходит с КАЖДЫМ ответом — ротация .log
+> на лету исключена (размер всегда свежий). `offset` ≥ размера файла —
+> пустое тело (новых байт нет). Старый демон без заголовка — follow
+> недоступен, клиенту остаётся хвост.
 
 ### 📮 Ответы
 
 | Код | Формат | Описание |
 |---|---|---|
-| `200` | `text/plain` | два блока логов с разделителем `--- boot ---` |
+| `200` | `text/plain` | блоки `=== <sink> (<путь>) ===` с хвостами; follow-дельта — сырые байты файла |
+
+Заголовок `X-Kgate-Log-Size` — размер файла sink'а в байтах; ставится
+только в follow-дельта-режиме (`offset` > 0 + один sink).
 
 ### 🧪 Пример запроса
 
 ```bash
+# легаси-вызов без параметров (kgate.log 40 + boot 10)
 curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.key \
      https://192.168.1.1:9443/api/v1/logs
+
+# хвост singbox.log на 200 строк
+curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.key \
+     "https://192.168.1.1:9443/api/v1/logs?file=singbox&lines=200"
 ```
 
 ### 📥 Пример ответа
 
 ```text
-2026-11-04 12:00:01 api: mTLS listener :9443
-2026-11-04 12:00:03 supervisor: sing-box ok
-2026-11-04 12:00:05 tunnel: Proxy0 up
---- boot ---
-2026-11-04 11:59:40 daemon: starting
-2026-11-04 11:59:41 relay: listening 127.0.0.1:1090
+=== singbox (/opt/var/log/singbox.log) ===
+2026-11-04 12:00:01 inbound: mixed[0]: tcp connection from 127.0.0.1
+2026-11-04 12:00:03 outbound: hyst-exit: connection opened
 ```
+
+Многосинковый ответ печатает по блоку на sink; отсутствующий файл —
+строка `(файла нет — sink ещё не писал)`; неизвестное значение `file` —
+`(неизвестный sink "..." — file=kgate|singbox|boot|all)` при `200`.
 
 ### 🚫 Ошибки
 
@@ -50,6 +78,12 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 |---|---|
 | `404` | опечатка в пути |
 | handshake failure | нет/чужой клиентский сертификат — TLS-уровень, до HTTP |
+
+> [!NOTE]
+> CLI-клиент `kgate logs` читает до 16 МБ тела (ротационный хвост
+> крупного `singbox.log`) и вычищает ANSI/CR/NUL до печати и фильтра
+> `--grep` — полевые логи несут escape-последовательности, grep по сырым
+> байтам молча матчит «binary file».
 
 ---
 
