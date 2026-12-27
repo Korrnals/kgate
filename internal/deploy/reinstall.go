@@ -419,19 +419,20 @@ func ClassifyReinstallWindowBody(body string) (int64, string) {
 	return 0, WindowClassBroken
 }
 
-// reinstallWindowStampBodyFromProbe — тело штампа из вывода пробы: строки ДО
-// маркера PRESENT (маркерные/phase-строки исключаются — strict-парсер обязан
-// видеть ТОЛЬКО тело). Отсутствие строки PRESENT (обрыв вывода) = false —
-// вызывающий трактует консервативно (fail-closed), молчаливый пропуск гейта
-// недопустим.
-func reinstallWindowStampBodyFromProbe(out string) (string, bool) {
+// stampBodyFromProbe — ОБЩИЙ экстрактор тела штампа из вывода пробы
+// (фикс-волна 5A quality P3-2: прежде — две побуквенные копии с разными
+// маркерами). Строки ДО маркера PRESENT (маркерные/phase-строки
+// исключаются — strict-парсер обязан видеть ТОЛЬКО тело). Отсутствие строки
+// PRESENT (обрыв вывода) = false — вызывающий трактует консервативно
+// (fail-closed), молчаливый пропуск гейта недопустим.
+func stampBodyFromProbe(out, presentMarker, absentMarker string) (string, bool) {
 	var b []string
 	for _, l := range strings.Split(out, "\n") {
 		t := strings.TrimSpace(l)
 		switch {
-		case strings.Contains(t, "REINSTALL_WINDOW:PRESENT"):
+		case strings.Contains(t, presentMarker):
 			return strings.Join(b, "\n"), true
-		case strings.Contains(t, "REINSTALL_WINDOW:ABSENT"):
+		case strings.Contains(t, absentMarker):
 			return "", false
 		case strings.Contains(t, reinstallPhaseMarker):
 			// phase-маркер пробы — не тело
@@ -440,6 +441,12 @@ func reinstallWindowStampBodyFromProbe(out string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// reinstallWindowStampBodyFromProbe — тело reinstall.window из вывода пробы
+// (тонкая обёртка общего экстрактора, см. stampBodyFromProbe).
+func reinstallWindowStampBodyFromProbe(out string) (string, bool) {
+	return stampBodyFromProbe(out, "REINSTALL_WINDOW:PRESENT", "REINSTALL_WINDOW:ABSENT")
 }
 
 // ReinstallWindowRefusal — координационный гейт по штампу окна reinstall
@@ -479,22 +486,63 @@ func (r *Runner) purgeWindowRefusal() error {
 // вместо частичного «любая строка opened=» — чужой класс операции
 // (op=deploy и т.п.) красится как битая/чужая форма (НЕПАРСИРУЕМЫЙ), а не
 // как живое reinstall-окно; LEGACY-форма живого окна остаётся живым окном.
+// Фикс-волна 5A quality P3-2: read-only конвейер (проба→тело→класс→возраст)
+// — общий (readReinstallWindowGate), здесь и в DeployWindowRefusal живут
+// только политики вердиктов/тексты (асимметрия по опасности операции).
 func (r *Runner) reinstallWindowRefusal(strictTransport bool) error {
 	if r.dry {
 		return nil
 	}
-	out, err := r.ssh.run(reinstallWindowStampProbeScript())
-	if err != nil {
+	f := r.readReinstallWindowGate()
+	if f.transportErr != nil {
 		if strictTransport {
 			r.failures++
-			return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деструктивный purge отказан (fail-closed: транспортная ошибка пробы ≠ «окна нет»; роутер нужен purge-фазам в любом случае — ложного кирпича не будет): повтори kgate purge после восстановления транспорта", err)
+			return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деструктивный purge отказан (fail-closed: транспортная ошибка пробы ≠ «окна нет»; роутер нужен purge-фазам в любом случае — ложного кирпича не будет): повтори kgate purge после восстановления транспорта", f.transportErr)
 		}
-		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент PurgeLeaseBusy); параллельная операция недоказуема\n", r.warnMark(), err)
+		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент PurgeLeaseBusy); параллельная операция недоказуема\n", r.warnMark(), f.transportErr)
 		return nil
+	}
+	if f.absent {
+		return nil
+	}
+	if f.class == WindowClassBroken {
+		r.failures++
+		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: операция запрещена; разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+	}
+	if f.age < ReinstallWindowTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
+	}
+	r.failures++
+	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s%s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори",
+		reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class), reinstallWindowStampPath)
+}
+
+// windowGateFacts — результат ОБЩЕГО read-only конвейера гейтов штампа
+// reinstall.window (фикс-волна 5A quality P3-2: «проба→тело→класс→решение»
+// был скопирован дословно в reinstallWindowRefusal/DeployWindowRefusal —
+// разъезд решений допустим по опасности операции, разъезд ЧТЕНИЯ — нет):
+// transportErr — ошибка транспорта пробы (решение о вердикте у семьи своё);
+// absent — маркер ABSENT (окна точно нет); иначе class/opened/age/blue —
+// классификация тела (blue заполнен только для strict). Решение НЕ здесь.
+type windowGateFacts struct {
+	transportErr error
+	absent       bool
+	class        string
+	opened       int64
+	age          time.Duration
+	blue         string
+}
+
+func (r *Runner) readReinstallWindowGate() windowGateFacts {
+	out, err := r.ssh.run(reinstallWindowStampProbeScript())
+	if err != nil {
+		return windowGateFacts{transportErr: err}
 	}
 	stripped := policyStrip(out)
 	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
-		return nil
+		return windowGateFacts{absent: true}
 	}
 	body, present := reinstallWindowStampBodyFromProbe(stripped)
 	if !present {
@@ -503,19 +551,11 @@ func (r *Runner) reinstallWindowRefusal(strictTransport bool) error {
 		body = stripped
 	}
 	opened, class := ClassifyReinstallWindowBody(body)
-	if class == WindowClassBroken {
-		r.failures++
-		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: операция запрещена; разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+	f := windowGateFacts{class: class, opened: opened, age: time.Since(time.Unix(opened, 0))}
+	if class == WindowClassStrict {
+		f.blue = reinstallWindowBlueFromBody(body)
 	}
-	age := time.Since(time.Unix(opened, 0))
-	if age < ReinstallWindowTTL {
-		r.failures++
-		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
-			reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
-	}
-	r.failures++
-	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s%s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори",
-		reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class), reinstallWindowStampPath)
+	return f
 }
 
 // windowClassNote — пометка LEGACY-формы в текст отказа (пустая для strict).
@@ -539,33 +579,29 @@ func windowClassNote(class string) string {
 // strict-штампа протухание НЕ снимает обязанность гарда откатить (ADR §3),
 // поэтому живой blue-асайд (материал на диске) — отказ; пуст/LEGACY —
 // WARN-pass. Ошибка транспорта — отказ (fail-closed).
+// Реализация — общий read-only конвейер readReinstallWindowGate + политика
+// вердиктов этого семейства (фикс-волна 5A quality P3-2; тексты байтово
+// сохранены, пины 4A живы).
 func (r *Runner) DeployWindowRefusal() error {
 	if r.dry {
 		return nil
 	}
-	out, err := r.ssh.run(reinstallWindowStampProbeScript())
-	if err != nil {
+	f := r.readReinstallWindowGate()
+	if f.transportErr != nil {
 		r.failures++
-		return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деплой отказан (fail-closed, форма purgeWindowRefusal, фикс-волна 4A design P2-1): повтори kgate deploy после восстановления транспорта", err)
+		return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деплой отказан (fail-closed, форма purgeWindowRefusal, фикс-волна 4A design P2-1): повтори kgate deploy после восстановления транспорта", f.transportErr)
 	}
-	stripped := policyStrip(out)
-	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
+	if f.absent {
 		return nil
 	}
-	body, present := reinstallWindowStampBodyFromProbe(stripped)
-	if !present {
-		body = stripped
-	}
-	opened, class := ClassifyReinstallWindowBody(body)
-	if class == WindowClassBroken {
+	if f.class == WindowClassBroken {
 		r.failures++
 		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно reinstall может владеть машиной, деплой отказан (фикс-волна 4A design P2-1); разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
 	}
-	age := time.Since(time.Unix(opened, 0))
-	if age < ReinstallWindowTTL {
+	if f.age < ReinstallWindowTTL {
 		r.failures++
 		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно reinstall владеет файлами стека и ndm, деплой отказан ДО первой мутации (взаимное исключение deploy↔reinstall, фикс-волна 4A design P2-1): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
-			reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
+			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
 	}
 	// ПРОТУХШЕЕ окно пропускается НЕ безусловно (фикс-волна 5A design F2):
 	// strict-штамп несёт blue — если материал отката ещё жив в асайде,
@@ -574,23 +610,21 @@ func (r *Runner) DeployWindowRefusal() error {
 	// пара рук поверх чужого отката. Материала нет (или LEGACY без пути) —
 	// WARN-pass как пинено в 4A. Нечитаемая проба материала — отказ
 	// (fail-closed, тот же принцип, что транспорт основного зонда).
-	if class == WindowClassStrict {
-		if blue := reinstallWindowBlueFromBody(body); blue != "" {
-			bout, berr := r.ssh.run(reinstallBlueAsideProbeScript(blue))
-			if berr != nil {
-				r.failures++
-				return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, деплой отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
-					age.Round(time.Second), ReinstallWindowTTL, blue, berr)
-			}
-			if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
-				r.failures++
-				return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), деплой отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
-					age.Round(time.Second), ReinstallWindowTTL, blue)
-			}
+	if f.class == WindowClassStrict && f.blue != "" {
+		bout, berr := r.ssh.run(reinstallBlueAsideProbeScript(f.blue))
+		if berr != nil {
+			r.failures++
+			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, деплой отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, berr)
+		}
+		if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
+			r.failures++
+			return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), деплой отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue)
 		}
 	}
 	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, blue-асайд пуст или LEGACY без пути (материала отката нет), деплой продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
-		r.warnMark(), age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
+		r.warnMark(), f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
 	return nil
 }
 
@@ -620,29 +654,15 @@ else
 fi`
 }
 
-// deployEpochBodyFromProbe — тело штампа из вывода пробы (строки ДО
-// маркера PRESENT; phase-строки исключаются; без PRESENT в выводе = false,
-// вызывающий решает консервативно).
+// deployEpochBodyFromProbe — тело deploy.epoch из вывода пробы (тонкая
+// обёртка общего экстрактора, см. stampBodyFromProbe; фикс-волна 5A
+// quality P3-2).
 func deployEpochBodyFromProbe(out string) (string, bool) {
-	var b []string
-	for _, l := range strings.Split(out, "\n") {
-		t := strings.TrimSpace(l)
-		switch {
-		case strings.Contains(t, "DEPLOY_EPOCH:PRESENT"):
-			return strings.Join(b, "\n"), true
-		case strings.Contains(t, "DEPLOY_EPOCH:ABSENT"):
-			return "", false
-		case strings.Contains(t, reinstallPhaseMarker):
-			// phase-маркер пробы — не тело
-		default:
-			b = append(b, l)
-		}
-	}
-	return "", false
+	return stampBodyFromProbe(out, "DEPLOY_EPOCH:PRESENT", "DEPLOY_EPOCH:ABSENT")
 }
 
 // ParseDeployEpochBody — разбор тела deploy.epoch (фикс-волна 5A quality
-// P3-1 + design F3): TO ПОЛЕ после TrimSpace, зеркало daemon.deployInFlight
+// P3-1 + design F3): ТО ПОЛЕ после TrimSpace, зеркало daemon.deployInFlight
 // (internal/daemon/daemon.go — strconv.ParseInt(strings.TrimSpace(string(b)),
 // 10, 64)). Прежний CLI-разбор брал firstLine — вердикты расходились на
 // «\nN» (живой у демона, проходимый у CLI = reinstall в чужое окно) и на
