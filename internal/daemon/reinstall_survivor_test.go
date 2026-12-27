@@ -120,6 +120,49 @@ func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
 	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
 		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
 	}
+	// фикс-волна 4A design P2-1: симметричный CLI-гейт reinstall по
+	// deploy.epoch считает живость по ЭТОМУ ЖЕ TTL, что deployInFlight, —
+	// рассинхрон = «живой по CLI штамп уже отпущен демоном» (и наоборот).
+	if deployInFlightWindow != deploy.DeployInFlightTTL {
+		t.Fatalf("deployInFlightWindow %s ≠ зеркалу deploy.DeployInFlightTTL %s — рассинхрон взаимного исключения deploy↔reinstall", deployInFlightWindow, deploy.DeployInFlightTTL)
+	}
+}
+
+// TestReinstallWindowBodyClassParityWithDaemon — фикс-волна 4A design P2-1:
+// CLI-гейты deploy (DeployWindowRefusal/refusal-core) классифицируют тело
+// штампа strict/legacy/broken по тем же правилам, что сторож
+// (parseReinstallWindowStamp + legacyReinstallWindowStampBody). Таблица —
+// сверх штатных форм ещё и граниclass-разделителей: legacy vs broken
+// («opened+op без blue» — своё; с чужим ключом — уже чужое), полные/пустые
+// тела, мусорные пути blue. Рассинхрон = разные verdict'ы CLI и демона на
+// одном роутере (класс дефекта каскада A1 #2).
+func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
+	bodies := []string{
+		"opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n",
+		"opened=1700000000\nop=reinstall\n",
+		"opened=1700000000\nop=deploy\nblue=/tmp/b\n",
+		"opened=abc\nop=reinstall\nblue=/tmp/x\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/x; rm -rf /\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/../etc\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n",
+		"opened=1700000000\nopened=1700000001\nop=reinstall\nblue=/tmp/x\n",
+		"",
+		"total junk {{{",
+		"op=reinstall\nblue=/tmp/x\n",
+		"opened=1700000000\nblue=/tmp/x\n",
+		"  opened=1700000000  \n  op=reinstall  \n  blue=/tmp/x  \n",
+	}
+	for _, body := range bodies {
+		wantClass := deploy.WindowClassBroken
+		if _, err := parseReinstallWindowStamp([]byte(body)); err == nil {
+			wantClass = deploy.WindowClassStrict
+		} else if _, ok := legacyReinstallWindowStampBody([]byte(body)); ok {
+			wantClass = deploy.WindowClassLegacy
+		}
+		if _, got := deploy.ClassifyReinstallWindowBody(body); got != wantClass {
+			t.Errorf("класс тела %q: CLI=%s, демон=%s — парсеры разъехались", body, got, wantClass)
+		}
+	}
 }
 
 // TestReinstallSwapManifestParityWithDeploy — каскад A1 #3: манифест

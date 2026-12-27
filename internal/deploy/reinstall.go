@@ -213,20 +213,160 @@ else
 fi`
 }
 
-// reinstallWindowStampAge — возраст окна из тела штампа (частичный парс для
-// координации: строгая валидация формы живёт в демоне-стороже, здесь нужен
-// только opened; нечитаемая форма = ok=false).
-func reinstallWindowStampAge(body string) (time.Duration, bool) {
-	for _, l := range strings.Split(body, "\n") {
-		if v, found := strings.CutPrefix(strings.TrimSpace(l), "opened="); found {
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+// ---- классификация тела штампа reinstall.window (фикс-волна 4A, design P2-1) ----
+//
+// Парсеры-зеркала демона (internal/daemon/reinstall_survivor.go:
+// parseReinstallWindowStamp / legacyReinstallWindowStampBody /
+// safeReinstallWindowPath): тот же strict-набор (ровно opened/op/blue,
+// op=reinstall, blue — безопасная форма пути) и та же LEGACY-форма
+// (opened+op без blue, промежуточный P2-коммит). Равенство классов на
+// общем входе пинится со стороны демона (test-only импорт deploy):
+// TestReinstallWindowBodyClassParityWithDaemon — рассинхрон CLI-гейтов и
+// сторожа = «живой по CLI штамп уже стреляет у гарда» (тот же класс
+// дефекта, что TTL-рассинхрон, каскад A1 #2).
+
+// Классы тела штампа (возврат ClassifyReinstallWindowBody).
+const (
+	WindowClassStrict = "strict" // штатная форма писателя P2 (opened/op/blue)
+	WindowClassLegacy = "legacy" // LEGACY-форма (opened/op, без blue) — тоже своё
+	WindowClassBroken = "broken" // чужая/битая форма — класс операции неизвестен
+)
+
+func safeReinstallWindowPath(s string) bool {
+	if s == "" || len(s) > 4096 || !strings.HasPrefix(s, "/") || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '-', r == '_', r == '/':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// parseReinstallWindowStrict — strict-разбор тела (зеркало daemon-парсера):
+// три известных ключа без дублей, op=reinstall, opened — положительная
+// unix-секунда, blue — безопасная форма пути. Ошибка формулирует причину.
+func parseReinstallWindowStrict(body string) (int64, error) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return 0, errors.New("штамп окна пуст (окно записи/обрыв) — чужая/битая форма")
+	}
+	var opened int64
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(trimmed, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok || k == "" || v == "" {
+			return 0, fmt.Errorf("строка штампа %q вне формы key=value — чужая/битая форма", ln)
+		}
+		if seen[k] {
+			return 0, fmt.Errorf("дублирующийся ключ %q в штампе — чужая/битая форма", k)
+		}
+		seen[k] = true
+		switch k {
+		case "opened":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return 0, fmt.Errorf("opened=%q не unix-секунда — чужая/битая форма", v)
+			}
+			opened = n
+		case "op":
+			if v != reinstallWindowStampOp {
+				return 0, fmt.Errorf("op=%q — чужой класс операции (жду %q)", v, reinstallWindowStampOp)
+			}
+		case "blue":
+			if !safeReinstallWindowPath(v) {
+				return 0, fmt.Errorf("blue=%q вне безопасной формы пути — чужая/битая форма", v)
+			}
+		default:
+			return 0, fmt.Errorf("неизвестный ключ %q в штампе — чужая форма", k)
+		}
+	}
+	if !seen["opened"] || !seen["op"] || !seen["blue"] {
+		return 0, fmt.Errorf("штамп неполон (opened/op/blue: %v/%v/%v) — чужая/битая форма", seen["opened"], seen["op"], seen["blue"])
+	}
+	return opened, nil
+}
+
+// legacyReinstallWindowOpened — LEGACY-форма (промежуточный P2-коммит: ровно
+// opened+op=reinstall, blue ОТСУТСТВУЕТ, чужих ключей нет). Зеркало
+// daemon-legacyReinstallWindowStampBody.
+func legacyReinstallWindowOpened(body string) (int64, bool) {
+	var opened int64
+	sawOpened, sawOp := false, false
+	for _, ln := range strings.Split(strings.TrimSpace(body), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			return 0, false
+		}
+		switch k {
+		case "opened":
+			n, err := strconv.ParseInt(v, 10, 64)
 			if err != nil || n <= 0 {
 				return 0, false
 			}
-			return time.Since(time.Unix(n, 0)), true
+			opened, sawOpened = n, true
+		case "op":
+			if v != reinstallWindowStampOp {
+				return 0, false
+			}
+			sawOp = true
+		case "blue":
+			return 0, false // blue есть — это не legacy
+		default:
+			return 0, false // чужой ключ — broken, не legacy
 		}
 	}
-	return 0, false
+	if !sawOpened || !sawOp {
+		return 0, false
+	}
+	return opened, true
+}
+
+// ClassifyReinstallWindowBody — класс тела штампа + opened валидных форм.
+// Экспортирован для парити-пина со стороны демона (test-only).
+func ClassifyReinstallWindowBody(body string) (int64, string) {
+	if opened, err := parseReinstallWindowStrict(body); err == nil {
+		return opened, WindowClassStrict
+	}
+	if opened, ok := legacyReinstallWindowOpened(body); ok {
+		return opened, WindowClassLegacy
+	}
+	return 0, WindowClassBroken
+}
+
+// reinstallWindowStampBodyFromProbe — тело штампа из вывода пробы: строки ДО
+// маркера PRESENT (маркерные/phase-строки исключаются — strict-парсер обязан
+// видеть ТОЛЬКО тело). Отсутствие строки PRESENT (обрыв вывода) = false —
+// вызывающий трактует консервативно (fail-closed), молчаливый пропуск гейта
+// недопустим.
+func reinstallWindowStampBodyFromProbe(out string) (string, bool) {
+	var b []string
+	for _, l := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(l)
+		switch {
+		case strings.Contains(t, "REINSTALL_WINDOW:PRESENT"):
+			return strings.Join(b, "\n"), true
+		case strings.Contains(t, "REINSTALL_WINDOW:ABSENT"):
+			return "", false
+		case strings.Contains(t, reinstallPhaseMarker):
+			// phase-маркер пробы — не тело
+		default:
+			b = append(b, l)
+		}
+	}
+	return "", false
 }
 
 // ReinstallWindowRefusal — координационный гейт по штампу окна reinstall
@@ -261,6 +401,11 @@ func (r *Runner) purgeWindowRefusal() error {
 // reinstall, отказ (strict) для purge. ПРИСУТСТВУЮЩИЙ, но непарсируемый
 // штамп = отказ всегда (битая форма — разбор руками). dry-runner не
 // контактирует (nil).
+//
+// Фикс-волна 4A (design P2-1 + QA P3-1): классификация strict/legacy/broken
+// вместо частичного «любая строка opened=» — чужой класс операции
+// (op=deploy и т.п.) красится как битая/чужая форма (НЕПАРСИРУЕМЫЙ), а не
+// как живое reinstall-окно; LEGACY-форма живого окна остаётся живым окном.
 func (r *Runner) reinstallWindowRefusal(strictTransport bool) error {
 	if r.dry {
 		return nil
@@ -278,17 +423,163 @@ func (r *Runner) reinstallWindowRefusal(strictTransport bool) error {
 	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
 		return nil
 	}
-	age, ok := reinstallWindowStampAge(stripped)
-	if !ok {
+	body, present := reinstallWindowStampBodyFromProbe(stripped)
+	if !present {
+		// PRESENT без извлекаемого тела (неожиданный вывод транспорта) —
+		// fail-closed консервативно: штамп есть, форма неизвестна.
+		body = stripped
+	}
+	opened, class := ClassifyReinstallWindowBody(body)
+	if class == WindowClassBroken {
 		r.failures++
 		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: операция запрещена; разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
 	}
+	age := time.Since(time.Unix(opened, 0))
 	if age < ReinstallWindowTTL {
 		r.failures++
-		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL)
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+			reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
 	}
 	r.failures++
-	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, reinstallWindowStampPath)
+	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s%s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори",
+		reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class), reinstallWindowStampPath)
+}
+
+// windowClassNote — пометка LEGACY-формы в текст отказа (пустая для strict).
+func windowClassNote(class string) string {
+	if class == WindowClassLegacy {
+		return ", LEGACY-форма без blue="
+	}
+	return ""
+}
+
+// DeployWindowRefusal — гейт входа деплоя по штампу окна reinstall
+// (фикс-волна 4A, design P2-1; зеркало purgeWindowRefusal по форме
+// отказа): живой reinstall.window владеет файлами стека и ndm — deploy
+// (все мутирующие стадии; setup делегирует deploy — накрывается тем же
+// choke'ом main.go:runDeployStages) отказан ДО первой мутации. Чужая/битая
+// форма и нечитаемый штамп — отказ fail-closed («окно не доказано как
+// отсутствующее»); ПРОТУХШЕЕ окно — пропускается с громким WARN: в отличие
+// от purge-сноса, deploy-стадии совместимы с дозакрытием окна сторожем по
+// TTL, а брификс-контракт волны 4A («протухшие оба → проходят») фиксирует
+// именно эту асимметрию. Ошибка транспорта — отказ (fail-closed).
+func (r *Runner) DeployWindowRefusal() error {
+	if r.dry {
+		return nil
+	}
+	out, err := r.ssh.run(reinstallWindowStampProbeScript())
+	if err != nil {
+		r.failures++
+		return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деплой отказан (fail-closed, форма purgeWindowRefusal, фикс-волна 4A design P2-1): повтори kgate deploy после восстановления транспорта", err)
+	}
+	stripped := policyStrip(out)
+	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
+		return nil
+	}
+	body, present := reinstallWindowStampBodyFromProbe(stripped)
+	if !present {
+		body = stripped
+	}
+	opened, class := ClassifyReinstallWindowBody(body)
+	if class == WindowClassBroken {
+		r.failures++
+		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно reinstall может владеть машиной, деплой отказан (фикс-волна 4A design P2-1); разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+	}
+	age := time.Since(time.Unix(opened, 0))
+	if age < ReinstallWindowTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно reinstall владеет файлами стека и ndm, деплой отказан ДО первой мутации (взаимное исключение deploy↔reinstall, фикс-волна 4A design P2-1): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+			reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
+	}
+	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, деплой продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
+		r.warnMark(), age.Round(time.Second), ReinstallWindowTTL, windowClassNote(class))
+	return nil
+}
+
+// ---- гейт reinstall по штампу deploy.epoch (фикс-волна 4A, design P2-1 б) ----
+
+// deployEpochStampPath — путь штампа окна деплоя (зеркало литералов
+// Services-стадии и rollback; тот же каталог /opt/etc/kgate, что пишет
+// reinstall-штамп). Semantiку ведёт деплой/круг мутации — reinstall только
+// читает (скоуп-гвард, прецедент survivor-шапки).
+const deployEpochStampPath = "/opt/etc/kgate/deploy.epoch"
+
+// DeployInFlightTTL — зеркало daemon-константы deployInFlightWindow
+// (internal/daemon/daemon.go:1636 = 270 с). Парити-пин
+// TestReinstallSurvivor_TTLMatchesDeployMirror (daemon, test-only импорт):
+// рассинхрон = «живой по CLI штамп уже протух у демона» и наоборот.
+const DeployInFlightTTL = 270 * time.Second
+
+// deployEpochProbeScript — read-only проба штампа деплоя (координация, не
+// мутация): тело + именованный маркер presence (форма reinstall-пробы).
+func deployEpochProbeScript() string {
+	return `echo "` + reinstallPhaseMarker + `epochprobe"
+if [ -f ` + deployEpochStampPath + ` ]; then
+  cat ` + deployEpochStampPath + `
+  echo "DEPLOY_EPOCH:PRESENT"
+else
+  echo "DEPLOY_EPOCH:ABSENT"
+fi`
+}
+
+// deployEpochBodyFromProbe — тело штампа из вывода пробы (строки ДО
+// маркера PRESENT; phase-строки исключаются; без PRESENT в выводе = false,
+// вызывающий решает консервативно).
+func deployEpochBodyFromProbe(out string) (string, bool) {
+	var b []string
+	for _, l := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(l)
+		switch {
+		case strings.Contains(t, "DEPLOY_EPOCH:PRESENT"):
+			return strings.Join(b, "\n"), true
+		case strings.Contains(t, "DEPLOY_EPOCH:ABSENT"):
+			return "", false
+		case strings.Contains(t, reinstallPhaseMarker):
+			// phase-маркер пробы — не тело
+		default:
+			b = append(b, l)
+		}
+	}
+	return "", false
+}
+
+// DeployEpochRefusal — симметричный гейт reinstall (вход Reinstall, g2) по
+// живому штампу деплоя: живой deploy.epoch (возраст < DeployInFlightTTL —
+// strict-разбор единственного целого, как daemon.deployInFlight/
+// operationWindowOwns) = окно деплоя/мутирующего круга владеет машиной,
+// reinstall отказан ДО захвата lease и ДО любых мутаций. Протухший/битый
+// штамп и ошибка транспорта — НЕ отказ: зеркало fail-open семантики
+// deployInFlight (мусор = не окно) и координационного прецедента
+// ReinstallWindowRefusal (recovery-операции не кирпичатся от flaky-чтения).
+func (r *Runner) DeployEpochRefusal() error {
+	if r.dry {
+		return nil
+	}
+	out, err := r.ssh.run(deployEpochProbeScript())
+	if err != nil {
+		fmt.Printf("  %s штамп деплоя deploy.epoch не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент ReinstallWindowRefusal); параллельный деплой недоказуем\n", r.warnMark(), err)
+		return nil
+	}
+	stripped := policyStrip(out)
+	if strings.Contains(stripped, "DEPLOY_EPOCH:ABSENT") {
+		return nil
+	}
+	body, present := deployEpochBodyFromProbe(stripped)
+	if !present {
+		body = stripped
+	}
+	epoch, perr := strconv.ParseInt(strings.TrimSpace(firstLine(body)), 10, 64)
+	if perr != nil {
+		// мусорное тело = НЕ окно (паритет deployInFlight: parse-error не
+		// latch'ит); живёт это в ведении супервизора, reinstall не судит
+		return nil
+	}
+	if age := time.Since(time.Unix(epoch, 0)); age < DeployInFlightTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, возраст %s из TTL %s) — деплой владеет файлами стека и ndm, reinstall отказан (симметричное взаимное исключение, фикс-волна 4A design P2-1): дождись снятия маркера (clear-on-done) или истечения TTL",
+			age.Round(time.Second), DeployInFlightTTL)
+	}
+	return nil
 }
 
 // ---- CLI-поверхность: план / banner / confirm ----
@@ -304,7 +595,9 @@ func ReinstallPlan(c *model.Config) string {
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
 Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
   закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
-  reinstall, и purge — две пары рук на одни файлы/ndm запрещены (каскад A1 #2).
+  reinstall, и purge, и deploy; живой штамп деплоя (deploy.epoch, TTL 4.5 мин)
+  отказывает reinstall — две пары рук на одни файлы/ndm запрещены (каскад A1 #2,
+  фикс-волна 4A design P2-1).
 
 ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений):
   - read-only пробы: живой стек, версии, место в /tmp и /opt;
@@ -469,6 +762,12 @@ func (r *Runner) Reinstall(o ReinstallOptions) error {
 		return errors.New("на роутере идёт kgate purge или другой reinstall (lease /opt/var/run/kgate-purge.lock, живой pid) — reinstall запрещён (две пары рук на одни файлы/ndm); дождись окончания операции")
 	}
 	if err := r.ReinstallWindowRefusal(); err != nil {
+		return err
+	}
+	// фикс-волна 4A design P2-1 б: симметрия гейтов — живой deploy.epoch
+	// (окно деплоя/мутирующего круга демона, TTL 270 с, strict-разбор как
+	// operationWindowOwns) отказывает reinstall до захвата lease.
+	if err := r.DeployEpochRefusal(); err != nil {
 		return err
 	}
 	lockOut, lerr := r.ssh.run(purgeLeaseAcquireScript())

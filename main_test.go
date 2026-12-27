@@ -6,6 +6,7 @@ package main
 // исполнение rollback без --print на не-роутере — громкий отказ.
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -517,5 +518,58 @@ func TestDeployLeaseRejectBeforeStages(t *testing.T) {
 	}
 	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
 		t.Fatalf("стадии после свободного lease: got %v want %v", got, want)
+	}
+}
+
+// TestDeployWindowStampRejectBeforeStages — фикс-волна 4A design P2-1 (a):
+// живой штамп reinstall.window отказывает деплой ДО любых стадий (тот же
+// choke'up runDeployStages накрывает и делегирующий setup — DeployFn).
+// Порядок диспатча пинится детерминированно: lease-проба идёт раньше
+// window-гейта, window-гейт — раньше первой мутации; при отказе стадий ноль.
+func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
+	savedBusy, savedWin, savedDry, savedOnly := deployLeaseBusyFn, deployWindowRefusalFn, dryRun, onlyStage
+	defer func() {
+		deployLeaseBusyFn, deployWindowRefusalFn, dryRun, onlyStage = savedBusy, savedWin, savedDry, savedOnly
+	}()
+
+	c := &model.Config{}
+	c.Host = "emulated-router"
+	dryRun = true
+	onlyStage = "all"
+
+	var calls []string
+	deployLeaseBusyFn = func(*deploy.Runner) bool {
+		calls = append(calls, "lease")
+		return false
+	}
+	stages := []string{}
+	rec := func(stage string) error {
+		stages = append(stages, stage)
+		return nil
+	}
+
+	deployWindowRefusalFn = func(*deploy.Runner) error {
+		calls = append(calls, "window")
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall — деплой отказан ДО первой мутации (фикс-волна 4A design P2-1)")
+	}
+	err := runDeployStages(c, rec)
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
+		t.Fatalf("деплой при живом окне обязан быть отклонён до стадий: err=%v stages=%v", err, stages)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("стадии начались под живым окном reinstall: %v", stages)
+	}
+	if len(calls) != 2 || calls[0] != "lease" || calls[1] != "window" {
+		t.Fatalf("порядок гейтов сломан (lease → window → стадии): %v", calls)
+	}
+
+	// свободное окно: гейт не мешает диспатчу всех стадий
+	deployWindowRefusalFn = func(*deploy.Runner) error { return nil }
+	stages = nil
+	if err := runDeployStages(c, rec); err != nil {
+		t.Fatalf("dry-деплой при свободном окне не должен падать: %v", err)
+	}
+	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
+		t.Fatalf("стадии после чистого window-гейта: got %v want %v", got, want)
 	}
 }
