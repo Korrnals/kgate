@@ -118,3 +118,13 @@ SHA256sum: 1892085d7024ad22c60fb6ea3d9d84fc6ff16f4c5dcbe885d083cda69ca9cb09
 Size: 27673010
 Description: VPN-stack supervisor for Netcraze/Keenetic (sing-box + tolerant socks relay + mTLS API)
 
+Package: kgate
+Version: 1.19.5-mipsel-1
+Architecture: mipsel-3.4
+Maintainer: Korrnals
+Depends: iptables, openssh-server
+Filename: ./kgate_1.19.5-mipsel-1_mipsel-3.4.ipk
+SHA256sum: 70354f05f3fcb3747c5a7bd443c3924615f0f54a949366b1d42a3cd8be2ea831
+Size: 27832692
+Description: VPN-stack supervisor for Netcraze/Keenetic (sing-box + tolerant socks relay + mTLS API)
+
