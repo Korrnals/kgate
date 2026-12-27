@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +123,105 @@ func (h *survHarness) tick() {
 }
 
 func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
+
+// ---- 0c. Фикс-волна 4A QA P3-2: probe ↔ operationWindowOwns на ОДНОЙ
+// таблице входов (общий прогон, паритет verdict'ов) ----
+
+// TestWindowProbeParityWithOperationWindowOwns — fileOperationWindowProbe
+// (dnshealth.go, мониторный близнец) и Daemon.operationWindowOwns обязаны
+// давать ОДИНАКОВЫЙ вердикт на одинаковых состояниях state-каталога:
+// живой/протухший/битый/LEGACY/чужой reinstall.window, живой/протухший/
+// мусорный/нечитаемый deploy.epoch и их комбинации. До этого пина зеркало
+// сверялось только с «документированной семантикой» (pre-existing находка
+// QA), а не с оригиналом на том же входе. who сравнивается после нормализации
+// возраста (time.Since между двумя вызовами может пересечь грань Round).
+func TestWindowProbeParityWithOperationWindowOwns(t *testing.T) {
+	now := time.Now().Unix()
+	wLive := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/var/rollback/blue\n", now-60)
+	wLegacyLive := fmt.Sprintf("opened=%d\nop=reinstall\n", now-60)
+	wStale := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now-int64(reinstallSurvivorTTL.Seconds())-10)
+	wLegacyStale := fmt.Sprintf("opened=%d\nop=reinstall\n", now-int64(reinstallSurvivorTTL.Seconds())-10)
+	eLive := strconv.FormatInt(now-10, 10)
+	eStale := strconv.FormatInt(now-int64(deployInFlightWindow.Seconds())-10, 10)
+
+	rows := []struct {
+		name  string
+		epoch string // "" = нет файла; "DIR" = нечитаемый (каталог)
+		win   string // "" = нет; "DIR" = нечитаемый
+	}{
+		{"пусто", "", ""},
+		{"живой epoch", eLive, ""},
+		{"протухший epoch", eStale, ""},
+		{"мусорный epoch", "не-число", ""},
+		{"нечитаемый epoch", "DIR", ""},
+		{"живой strict window", "", wLive},
+		{"LEGACY живой window", "", wLegacyLive},
+		{"протухший strict window", "", wStale},
+		{"LEGACY протухший window", "", wLegacyStale},
+		{"битый window", "", "total junk {{{"},
+		{"чужой op window", "", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now)},
+		{"нечитаемый window", "", "DIR"},
+		{"оба живые (epoch старший)", eLive, wLive},
+		{"протухший epoch + живой window", eStale, wLive},
+		{"живой epoch + битый window", eLive, "total junk {{{"},
+		{"мусор epoch + живой LEGACY window", "junk", wLegacyLive},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.epoch == "DIR" {
+				if err := os.MkdirAll(filepath.Join(dir, "deploy.epoch"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.epoch != "" {
+				if err := os.WriteFile(filepath.Join(dir, "deploy.epoch"), []byte(tc.epoch), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.win == "DIR" {
+				if err := os.MkdirAll(filepath.Join(dir, "reinstall.window"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.win != "" {
+				if err := os.WriteFile(filepath.Join(dir, "reinstall.window"), []byte(tc.win), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe := fileOperationWindowProbe(dir)
+			d, _ := testDaemon(t, "203.0.113.10")
+			d.intentPath = filepath.Join(dir, "intent")
+
+			pWho, pOwns := probe()
+			oWho, oOwns := d.operationWindowOwns()
+			norm := regexp.MustCompile(`открыто \S+ назад`)
+			if pOwns != oOwns {
+				t.Fatalf("verdict разошёлся: probe=%v (%s), operationWindowOwns=%v (%s)", pOwns, pWho, oOwns, oWho)
+			}
+			if norm.ReplaceAllString(pWho, "открыто <AGE> назад") != norm.ReplaceAllString(oWho, "открыто <AGE> назад") {
+				t.Fatalf("формулировка владельца разошлась: probe=%q daemon=%q", pWho, oWho)
+			}
+		})
+	}
+}
+
+// Нечитаемый reinstall.window (EISDIR) — отдельная строка (в общей таблице
+// «DIR»-слот только для epoch; зеркало fail-closed обязана совпасть и тут).
+func TestWindowProbeParityUnreadableWindow(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "reinstall.window"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := testDaemon(t, "203.0.113.10")
+	d.intentPath = filepath.Join(dir, "intent")
+	pWho, pOwns := fileOperationWindowProbe(dir)()
+	oWho, oOwns := d.operationWindowOwns()
+	if !pOwns || !oOwns {
+		t.Fatalf("нечитаемый window обязан быть fail-closed у обоих: probe=%v daemon=%v", pOwns, oOwns)
+	}
+	if !strings.Contains(pWho, "не читается") || !strings.Contains(oWho, "не читается") {
+		t.Fatalf("класс ошибки разошёлся: %q / %q", pWho, oWho)
+	}
+}
 
 // ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2/#3) ----
 
