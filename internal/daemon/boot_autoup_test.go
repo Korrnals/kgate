@@ -1644,3 +1644,31 @@ func TestReraiseStillWanted_SingleSeamPerSignal(t *testing.T) {
 		t.Fatalf("reraiseStopCheck: want reraiseByIntent, got %v", v)
 	}
 }
+
+// ---- quality P3-2 (фикс-волна 3A): единый способ сборки where-метки ----
+
+// Единственный конструктор метки вместо трёх способов ("" литерал,
+// пред-собранная переменная, инлайн-склейка): пустой ввод = "", иначе ровно
+// одна форма « (лестница, шаг i/n, фаза)».
+func TestReraiseSite_SingleAssembly(t *testing.T) {
+	n := len(autoupLadder)
+	cases := []struct {
+		ladder string
+		i      int
+		phase  []string
+		want   string
+	}{
+		{"", -1, nil, ""},
+		{"", -1, []string{""}, ""},
+		{"стартовый reconcile", -1, nil, " (стартовый reconcile)"},
+		{"окно дожитания", 0, nil, fmt.Sprintf(" (окно дожитания, шаг 1/%d)", n)},
+		{"лестница ретраев", 4, nil, fmt.Sprintf(" (лестница ретраев, шаг 5/%d)", n)},
+		{"", -1, []string{"до down — Proxy0 не трогаю"}, " (до down — Proxy0 не трогаю)"},
+		{"лестница ретраев", 1, []string{"до down — X", "фаза2"}, fmt.Sprintf(" (лестница ретраев, шаг 2/%d, до down — X, фаза2)", n)},
+	}
+	for _, c := range cases {
+		if got := reraiseSite(c.ladder, c.i, c.phase...); got != c.want {
+			t.Errorf("reraiseSite(%q, %d, %q) = %q, want %q", c.ladder, c.i, c.phase, got, c.want)
+		}
+	}
+}

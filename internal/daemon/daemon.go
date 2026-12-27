@@ -1903,8 +1903,8 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 // false = продолжать нельзя.
 func (d *Daemon) reraiseWindowChoke(logger func(string), where string) bool {
 	if who, owns := d.operationWindowOwns(); owns {
-		logger("autoup: переподъём остановлен — живое окно владеет машиной: " + who + where +
-			" — вербов больше нет, Proxy0 остаётся как есть (окно поднимет своим порядком; переподъём вернётся после закрытия окна)")
+		logger("autoup: переподъём остановлен — живое окно владеет машиной: " + who +
+			" — вербов больше нет, Proxy0 остаётся как есть (окно поднимет своим порядком; переподъём вернётся после закрытия окна)" + where)
 		return false
 	}
 	return true
@@ -2325,9 +2325,13 @@ func proxy0RenderDiag(render string) string {
 // alreadyUpReraiseNeeded — вердикт already-up ветки: переподъём НУЖЕН, если
 // egress мёртв по окну проб ИЛИ ранний up ДОКАЗАН по данным ndm (P1-2).
 // Парсит единственный строгий рендер r (состояние уже проверено вызывающим)
-// — второй PTY-сессии нет. where — суффикс строки (шаг лестницы). Громкая
-// строка с словом «переподнимаю» (полевая метка) печатается на both-ветках.
-func (d *Daemon) alreadyUpReraiseNeeded(where string, r ifaceRead, engineReadyAt time.Time, logger func(string)) bool {
+// — второй PTY-сессии нет. Хвост (logger, where) — ЕДИНЫЙ шв обоих помощников
+// строк переподъёма (quality P3-2, фикс-волна 3A): где раньше был первым
+// аргументом и вставлялся в середину фразы у reraiseStillWanted — теперь оба
+// печатают where суффиксом, собранным единственным способом (reraiseSite).
+// Громкая строка с словом «переподнимаю» (полевая метка) печатается на
+// both-ветках.
+func (d *Daemon) alreadyUpReraiseNeeded(r ifaceRead, engineReadyAt time.Time, logger func(string), where string) bool {
 	early := false
 	var raisedAt time.Time
 	var age time.Duration
@@ -2628,7 +2632,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	stale := false // ранний up снят — успешный верб ниже обязан подтвердить egress
 	if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 		d.markProxyUp(logger) // п.6: up наблюдён — adoption включается, маркера нет
-		if !d.alreadyUpReraiseNeeded("", r, engineReadyAt, logger) {
+		if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("стартовый reconcile", -1)) {
 			logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 			return
 		}
@@ -2746,8 +2750,7 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 			engineReadyAt := time.Now()
 			if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 				d.markProxyUp(logger)
-				where := reraiseSite("окно дожитания", i)
-				if !d.alreadyUpReraiseNeeded(where, r, engineReadyAt, logger) {
+				if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("окно дожитания", i)) {
 					logger("autoup: Proxy0 поднят внешним действием в окне дожития — лестница остановлена на шаге " +
 						strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)))
 					return
@@ -2856,7 +2859,7 @@ func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time)
 		}
 		if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 			d.markProxyUp(logger) // п.6: up наблюдён — факт (P3-4)
-			if !d.alreadyUpReraiseNeeded(reraiseSite("лестница ретраев", i), r, engineReadyAt, logger) {
+			if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("лестница ретраев", i)) {
 				logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
 				return true, false
 			}
