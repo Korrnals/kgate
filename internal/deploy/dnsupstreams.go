@@ -4,14 +4,17 @@
 // исполнение только недостающих вербов, один save, детерминизм
 // (model.OrderedUpstreams).
 //
-// Семейства вербов (truth table kgate-015, CLI 5.0 Ultra разд. 3.23.9–3.23.13):
+// Семейства вербов (truth table kgate-015; синтаксис ndm подтверждён полем
+// 27.12 и CLI-мануалом KeeneticOS 3.8 NDM-2040 / Command Reference 4.1):
 //   - udp: `ip name-server <ip>`;
-//   - dot: `dns-proxy tls upstream <addr> <port> [sni …] [spki …]`;
-//   - doh: `dns-proxy https upstream <url> [format …] …`.
+//   - dot: `dns-proxy tls upstream <addr> [port] [sni …] [spki …]`;
+//   - doh: `dns-proxy https upstream <url> [dnsm|json] [spki …]` (format —
+//     позиционный токен, токена sni у https-верба нет).
 //
 // Ключ `on <iface>` в глобальные tls/https upstream НЕ рендерится: ndm
 // 5.01.C отвергает форму (argument parse error[7405602], поле 16.12);
-// поле On декларации парсится как probe-hint (см. model.DNSUpstream).
+// поле On декларации парсится как probe-hint (см. model.DNSUpstream). Для
+// doh sni в верб тоже не идёт (у https-верба нет токена sni — поле 27.12).
 //
 // Стадия ставит декларацию ДО первого раунда монитора (daemon стартует в
 // стадии services): декларативная база в ndm раньше autonomous remediation.
@@ -34,19 +37,37 @@ import (
 // (форма model.DNSUpstream.ID). Поле-парсер deploy-стадии; демоновский близнец
 // — parseDNSUpstreamIDs (internal/daemon/dnshealth.go): при расхождении чинить
 // ОБА в одном коммите (truth table единa). Вызывается ТОЛЬКО на вычищенном от
-// ANSI тексте (readState → StripANSI на стороне стадии); якорение — Fields по
-// строке, indented строки других секций отфильтрованы точным сравнением f[0].
+// ANSI тексте (readState → StripANSI на стороне стадии). Принимает ОБЕ формы
+// рендера dns-proxy (поле 27.12, KN-1810, 5.01.C): плоскую (старые прошивки/
+// фикстуры) и блочную секцию dns-proxy; bare-паттерны tls/https матчатся
+// только внутри секции dns-proxy, indented-строки чужих секций не ловятся.
 func parseUpstreamIDs(runCfg string) []string {
 	var ids []string
+	inDNSProxy := false
 	for _, l := range strings.Split(runCfg, "\n") {
-		f := strings.Fields(strings.TrimSpace(l))
-		if len(f) < 3 {
+		t := strings.TrimSpace(l)
+		if t == "" {
 			continue
 		}
+		if t == "!" {
+			inDNSProxy = false
+			continue
+		}
+		f := strings.Fields(t)
+		indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+		if !indented {
+			inDNSProxy = t == "dns-proxy"
+			if inDNSProxy {
+				continue
+			}
+		}
+		// flat-паттерны (команда целиком) — на любой строке, как прежде
+		// (волна-3: indented/trailing-comment ручные записи моста обязаны
+		// находиться свипом); bare-токены блока — только в dns-proxy.
 		switch {
-		case f[0] == "ip" && f[1] == "name-server":
+		case len(f) >= 3 && f[0] == "ip" && f[1] == "name-server":
 			ids = append(ids, "udp:"+f[2])
-		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream":
 			port := "853" // undocumented-рендер без порта — дефолт RFC 7858
 			if len(f) >= 5 {
 				if _, err := strconv.Atoi(f[4]); err == nil {
@@ -54,8 +75,18 @@ func parseUpstreamIDs(runCfg string) []string {
 				}
 			}
 			ids = append(ids, "dot:"+f[3]+":"+port)
-		case f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream":
 			ids = append(ids, "doh:"+f[3])
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "tls" && f[1] == "upstream":
+			port := "853"
+			if len(f) >= 4 {
+				if _, err := strconv.Atoi(f[3]); err == nil {
+					port = f[3]
+				}
+			}
+			ids = append(ids, "dot:"+f[2]+":"+port)
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "https" && f[1] == "upstream":
+			ids = append(ids, "doh:"+f[2])
 		}
 	}
 	return ids

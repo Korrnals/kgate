@@ -1108,8 +1108,9 @@ func DNSInboundRemoveVerb(host string) string { return "no " + DNSInboundAddVerb
 //	dot: server = адрес (IPv4 или fqdn), port (дефолт 853), опционально
 //	     sni/spki — верб `dns-proxy tls upstream <addr> <port> [sni <fqdn>]
 //	     [spki <hash>]`;
-//	doh: server = https://URL, опционально format/sni/spki — верб
-//	     `dns-proxy https upstream <url> [format dnsm|json]`.
+//	doh: server = https://URL, опционально format/spki — верб
+//	     `dns-proxy https upstream <url> [dnsm|json] [spki <hash>]`
+//	     (токена sni у https-верба нет — см. ниже).
 //
 // Поле On (`on <iface>`) парсится и валидируется, но В ВЕРБ НЕ РЕНДЕРИТСЯ:
 // глобальный `dns-proxy tls/https upstream` ключ on НЕ поддерживается —
@@ -1118,6 +1119,17 @@ func DNSInboundRemoveVerb(host string) string { return "no " + DNSInboundAddVerb
 // остаётся в декларации как probe-hint (интент привязки плеча) и задел на
 // per-interface синтаксис будущих ndm.
 //
+// Поле SNI у doh-плеча В ndm-ВЕРБ НЕ РЕНДЕРИТСЯ: у `dns-proxy https
+// upstream` нет токена sni — официальный CLI-синтаксис (KeeneticOS 3.8,
+// NDM-2040; Command Reference 4.1 разд. 3.21.12): `https upstream {url}
+// {json|dnsm} [spki {hash}] [on {iface}] [domain {dom}]`, format —
+// ПОЗИЦИОННЫЙ токен; SNI DoH ndm выводит из host'а URL. Живой ndm 5.01.C,
+// поле 27.12 (KN-1810): `… <url> sni cloudflare-dns.com spki <pin>` =
+// argument parse error[7405602]; тот же URL без sni принят и отрендерился
+// `https upstream <url> dnsm` (sni+spki у tls — дословно приняты, 16.12).
+// SNI doh-плеча остаётся probe-hint-ом: пробы монитора (dnsprobe.ProbeDOH)
+// и dns-блок sing-box его носят.
+//
 // Priority — больший раньше в списке healthy-апстримов (порядок `ip
 // name-server` и тегов dns-блока sing-box); по умолчанию 0.
 type DNSUpstream struct {
@@ -1125,7 +1137,7 @@ type DNSUpstream struct {
 	Proto    string `yaml:"proto"`              // udp | dot | doh (см. константы DNSProto*)
 	Priority int    `yaml:"priority,omitempty"` // больший = выше
 	Port     int    `yaml:"port,omitempty"`     // dot: порт TLS (дефолт 853)
-	SNI      string `yaml:"sni,omitempty"`      // dot/doh: ServerName TLS
+	SNI      string `yaml:"sni,omitempty"`      // dot: ServerName TLS в ndm-верб; doh: probe-hint (у https-верба токена sni нет — поле 27.12)
 	SPKI     string `yaml:"spki,omitempty"`     // dot/doh: пин SPKI (base64 SHA-256)
 	On       string `yaml:"on,omitempty"`       // probe-hint: в верб НЕ рендерится (ndm 5.01.C отвергает on у глобального tls/https upstream — поле 16.12)
 	Format   string `yaml:"format,omitempty"`   // doh: dnsm | json
@@ -1172,9 +1184,11 @@ func (u DNSUpstream) ID() string {
 // AddVerb — ndm-верб постановки записи (truth table kgate-015: CLI 5.0
 // Ultra, разд. 3.23.9–3.23.13 для dns-proxy; `ip name-server <ip>` —
 // задокументированная udp-форма, живёт с первой версии deploy).
-// Ключи рендерятся в порядке мануала: addr/url, port, format, sni, spki.
-// on НЕ рендерится — ndm 5.01.C отвергает on у глобального tls/https
-// upstream (поле-факт в DNSUpstream); поле On декларации — probe-hint.
+// Ключи рендерятся в порядке синтаксиса ndm: dot — addr, port, sni, spki;
+// doh — url, format (позиционный), spki. on НЕ рендерится — ndm 5.01.C
+// отвергает on у глобального tls/https upstream (поле-факт в DNSUpstream);
+// поле On декларации — probe-hint. sni у doh НЕ рендерится — у https-верба
+// нет токена sni (поле 27.12 error[7405602]); SNI doh — probe-hint.
 func (u DNSUpstream) AddVerb() string {
 	switch u.Proto {
 	case DNSProtoDOT:
@@ -1187,12 +1201,20 @@ func (u DNSUpstream) AddVerb() string {
 		}
 		return v
 	case DNSProtoDOH:
+		// Документированный синтаксис https-верба ndm (KeeneticOS 3.8
+		// NDM-2040; Command Reference 4.1 разд. 3.21.12):
+		//   https upstream <url> [<dnsm|json>] [spki <hash>]
+		// format — ПОЗИЦИОННЫЙ аргумент (значение dnsm|json), НЕ ключевое
+		// слово `format X`; токена sni у https-верба нет (SNI DoH = host
+		// URL). Поле 27.12 (KN-1810, 5.01.C): `… <url> sni cloudflare-dns.com
+		// spki <pin>` = argument parse error[7405602]; тот же URL без sni
+		// принят (`https upstream <url> dnsm`). Поэтому sni в doh-верб НЕ
+		// идёт (probe-hint проб/движка), spki остаётся (документирован для
+		// https). Прежний рендер `format <x>` ключевым словом тоже вне
+		// синтаксиса ndm — сведён к позиционному значению.
 		v := "dns-proxy https upstream " + u.Server
 		if u.Format != "" {
-			v += " format " + u.Format
-		}
-		if u.SNI != "" {
-			v += " sni " + u.SNI
+			v += " " + u.Format // позиционный токен {dnsm|json}
 		}
 		if u.SPKI != "" {
 			v += " spki " + u.SPKI

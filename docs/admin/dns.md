@@ -118,13 +118,38 @@ upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `
 |---|---|---|
 | udp | `ip name-server <ip>` | `no ip name-server <ip>` |
 | dot | `dns-proxy tls upstream <addr> <port> [sni] [spki]` | `no dns-proxy tls upstream <addr> <port>` |
-| doh | `dns-proxy https upstream <url> [format] [sni] [spki]` | `no dns-proxy https upstream <url>` |
+| doh | `dns-proxy https upstream <url> [dnsm|json] [spki <hash>]` | `no dns-proxy https upstream <url>` |
 
 Ключ `on <iface>` в глобальные `dns-proxy tls/https upstream` НЕ
 рендерится: живой ndm 5.01.C отвергает такую форму (argument parse
 error[7405602]; тот же верб без on принимается — полевая проба 16.12).
 Поле `on:` в декларации парсится и валидируется как probe-hint (интент
 привязки плеча), в верб не идёт.
+
+Токена `sni` у глобального `dns-proxy https upstream` НЕТ: SNI DoH ndm
+выводит из host'а URL. Официальный CLI-синтаксис (KeeneticOS 3.8, NDM-2040;
+Command Reference 4.1, разд. 3.21.12): `https upstream <url> {json|dnsm}
+[spki <hash>] [on <iface>] [domain <dom>]` — `format` позиционный (значение
+`dnsm`/`json`, без ключевого слова). Живой ndm 5.01.C подтверждает:
+`… <url> sni cloudflare-dns.com spki <pin>` отвергнут (argument parse
+error[7405602]), тот же URL без sni принят и отрендерился
+`https upstream <url> dnsm` (полевая проба 27.12, KN-1810). Поле `sni:`
+doh-плеча — probe-hint для проб монитора и dns-блока sing-box, в ndm-верб
+не идёт (у dot-плеча sni в верб переносится — дословно принят полем 16.12).
+Управление doh-плечом по-прежнему начинается с задания `spki`-пина
+(spki-гейт не изменён): без пина doh probe-only, с пином — ставится
+документированной формой `<url> [dnsm|json] spki <hash>`.
+
+При активном Internet Filter (`dns-proxy filter engine …` / назначенный
+filter-профиль хосту) ndm игнорирует DoH-именные серверы («DoH name server
+is disregarded while Internet Filter is active» — предупреждение ndm, поле
+27.12): на такой конфигурации doh-плечо в ndm для фильтруемых хостов эффекта
+не даёт, шифрованный путь держит DoT.
+
+Дрейф-сверка (монитор и bind-стадия deploy) читает ОБЕ формы рендера
+`show running-config`: плоскую (`dns-proxy tls/https upstream …`, старые
+прошивки и тестовые фикстуры) и блочную секцию `dns-proxy` с
+индентированными `tls/https upstream …` до `!` (ndm 5.01.C, поле 27.12).
 
 ### Runtime-only: flash не сохраняется
 
