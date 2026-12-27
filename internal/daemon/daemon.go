@@ -1664,6 +1664,19 @@ func (d *Daemon) clearAutoupMarker(logger func(string)) {
 // различим как операторский (adoption включается), маркер autoup-failed
 // снят («успешный up любым путём»), статус ok. На горячих тиках (уже
 // видели, уже ok) — без fs-сисколлов.
+//
+// P3-4 (каскад-ревью 1.19.6), ОСОЗНАННАЯ семантика — выбран вариант
+// «комментируем», не «переносим после подтверждения»: сигнал здесь — ФАКТ
+// наблюдения «state: up» (строгий рендер ndm), а не вердикт egress.
+// Поэтому already-up ветка гейта вооружает adoption ДО своего down-верба:
+// up когда-либо наблюдался — значит переход up→down различим, и never-up
+// ветка не должна маскировать реальный веб-down владельца. Риск угона intent
+// собственным down, который из раннего вооружения растёт, глушится флагом
+// autoupReraiseActive (P1-1), а НЕ откладыванием вооружения: отложенное
+// вооружение потеряло бы настоящий операторский off-click в окне переподъёма
+// (adoption не принял бы внешний down до подтверждения нашего переподъёма).
+// Тесты-синхронизаторы семантики: TestBootAutoup_ReraiseInFlight_FlapSelfHealSkips,
+// TestBootAutoup_ReraiseDone_ExternalDownStillAdopted.
 func (d *Daemon) markProxyUp(logger func(string)) {
 	first := !d.proxyUpSeen.Swap(true)
 	d.autoupMu.Lock()
