@@ -445,3 +445,132 @@ func TestPostDeployGate_OscAxesNilSeam_OldPathLoud(t *testing.T) {
 		t.Fatalf("proxy0 пробован %d раз, хочу 1 (без toggle)", proxyCalls)
 	}
 }
+
+// ---- аддендум фикс-раунда: пины путей restampDeployEpoch (F5-нога) ----
+// Байты deployEpochScript запиннены в healthgate_test.go (wantEpochScript) —
+// здесь на константу ТОЛЬКО ссылаемся, не дублируя.
+
+// (1) Вход в окно осей (oscAxesWindowOrVerdict, не-nil сеам): ровно один
+// пере-штамп deploy-маркера ДО пробы; окно при этом реально открывается
+// (зелёные оси → конверт «✓ PV»).
+func TestOscAxesWindowOrVerdict_RestampsEpochAtEntry(t *testing.T) {
+	oscAPIFirstSeams(t)
+	epochStamps := 0
+	respond := func(script string) (string, error) {
+		if strings.Contains(script, deployEpochScript) {
+			epochStamps++
+			return "ok\n", nil
+		}
+		if strings.Contains(script, "KGATE_OSC_RT") {
+			return "KGATE_OSC_RT=absent\n", nil // пустой вывод = ретраи readState 2s+4s
+		}
+		return "ok\n", nil
+	}
+	r := ndmTestRunner(t, &fakeTransport{respond: respond})
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{},
+		}, nil
+	})
+	if err := r.oscAxesWindowOrVerdict(func() bool { return true }, ""); err != nil {
+		t.Fatalf("зелёный путь хвоста осей обязан пройти: %v", err)
+	}
+	if epochStamps != 1 {
+		t.Fatalf("пере-штампов на входе окна осей %d, хочу ровно 1", epochStamps)
+	}
+	if axesCalls == 0 || r.lastOSC == nil || r.lastOSC.Verdict != osc.VerdictGreen {
+		t.Fatalf("окно осей обязано открыться после зелёной пробы: axes=%d lastOSC=%+v", axesCalls, r.lastOSC)
+	}
+}
+
+// (1б) Вход в OscPostGateVerdict: ровно один пере-штамп; на keep-пути
+// (red→red, без хвоста отката) это ЕДИНСТВЕННЫЙ ssh-вызов — счётчик
+// транспорта пиннит отсутствие лишних ног.
+func TestOscPostGateVerdict_RestampsEpochAtEntry(t *testing.T) {
+	epochStamps := 0
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, deployEpochScript) {
+			epochStamps++
+		}
+		return "ok\n", nil
+	}}
+	r := ndmTestRunner(t, tr)
+	r.osc.preAlive = false // красная база + пустой post = red→red keep (OSC-6)
+	err := r.OscPostGateVerdict("тест: туннель не подтверждён при красной базе", false, osc.VerifyResult{})
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("вердикт гейта обязан быть *DeployGateFailure: %v", err)
+	}
+	if epochStamps != 1 {
+		t.Fatalf("пере-штампов на входе вердикта %d, хочу ровно 1", epochStamps)
+	}
+	if len(tr.scripts) != 1 {
+		t.Fatalf("ssh-вызовов на keep-пути %d, хочу ровно 1 (пере-штамп без лишних ног)", len(tr.scripts))
+	}
+}
+
+// (2) Отказ транспорта на пере-штампе: громкий WARN с именем шага, ВЕРДИКТ-
+// ВЕС НЕ добавлен (failures не растёт, гейт продолжает решать пробами —
+// окно осей открылось, конверт зелёный).
+func TestRestampDeployEpoch_TransportWarnNoVerdictWeight(t *testing.T) {
+	oscAPIFirstSeams(t)
+	respond := func(script string) (string, error) {
+		if strings.Contains(script, deployEpochScript) {
+			return "", errors.New("транспорт лёг (фейк)")
+		}
+		if strings.Contains(script, "KGATE_OSC_RT") {
+			return "KGATE_OSC_RT=absent\n", nil
+		}
+		return "ok\n", nil
+	}
+	r := ndmTestRunner(t, &fakeTransport{respond: respond})
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{},
+		}, nil
+	})
+	var err error
+	var out string
+	out = captureStdout(t, func() {
+		err = r.oscAxesWindowOrVerdict(func() bool { return true }, "")
+	})
+	if err != nil {
+		t.Fatalf("провал пере-штампа — не вердикт, гейт продолжает пробами: %v", err)
+	}
+	if !strings.Contains(out, "пере-штамп deploy-маркера не удался") {
+		t.Fatalf("обязан быть громкий WARN пере-штампа:\n%s", out)
+	}
+	if r.failures != 0 {
+		t.Fatalf("пере-штамп не добавляет вердикт-вес (failures=%d, хочу 0)", r.failures)
+	}
+	if axesCalls == 0 || r.lastOSC == nil || r.lastOSC.Verdict != osc.VerdictGreen {
+		t.Fatalf("после WARN окно осей обязано открыться штатно: axes=%d lastOSC=%+v", axesCalls, r.lastOSC)
+	}
+}
+
+// (3) dry-skip: r.dry=true → ssh не зовётся ни разу (счётчик транспорта == 0).
+func TestRestampDeployEpoch_DrySkipsTransport(t *testing.T) {
+	tr := &fakeTransport{}
+	r := ndmTestRunner(t, tr)
+	r.dry = true
+	r.restampDeployEpoch()
+	if len(tr.scripts) != 0 {
+		t.Fatalf("dry: ssh не зовётся ни разу (вызовов %d): %v", len(tr.scripts), tr.scripts)
+	}
+}
