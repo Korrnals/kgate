@@ -53,7 +53,10 @@
 // как данные). deploy.epoch в окне ТОЖЕ пишется и снимается clear-on-done —
 // но это семантика супервизора, не survivor'а. Точка взвода/снятия — сеам
 // (reinstallArmWindowStampFn / reinstallClearWindowStampFn); P3 потребляет
-// файл как данные, его логика здесь не пишется.
+// файл как данные, его логика здесь не пишется. Состав штампа (P3, минимальное
+// расширение): opened / op / blue — путь blue-aside как ДАННЫЕ (сторож
+// восстанавливает из записанного писателем пути, не деривирует константой —
+// см. комментарий reinstallWindowStampScript).
 //
 // ЧТО НЕ ДЕЛАЕТСЯ (скоуп P2): sing-box config.json / kgate.yaml НЕ перетираются
 // (конфиг — не поколение: его владеют оператор/подписка, прецедент
@@ -127,9 +130,11 @@ var reinstallPullClientKitFn = func(r *Runner) error {
 
 // reinstallArmWindowStampFn — взвод штампа окна (ДО первой shared-state
 // мутации; провал = отмена окна). Сеам: P3 может уточнить формат, семантика
-// «свежий штамп = живое окно» — инвариант ADR.
-var reinstallArmWindowStampFn = func(r *Runner, opened int64) error {
-	if _, err := r.ssh.run(reinstallWindowStampScript(opened)); err != nil {
+// «свежий штамп = живое окно» — инвариант ADR. blueDir — путь blue-aside
+// (P3-нога: штамп несёт источник отката КАК ДАННЫЕ — демон-сторож не
+// угадывает артефактные пути, см. шапку штампа ниже).
+var reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) error {
+	if _, err := r.ssh.run(reinstallWindowStampScript(opened, blueDir)); err != nil {
 		return err
 	}
 	return nil
@@ -145,13 +150,21 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 	return nil
 }
 
-func reinstallWindowStampScript(opened int64) string {
+// reinstallWindowStampScript — тело штампа окна: opened (unix-секунда взвода,
+// от неё TTL считает P3 в коде), op=reinstall (класс операции — чужая форма
+// демоном-сторожем отвергается fail-loud) и blue (путь blue-aside; МИНИМАЛЬНОЕ
+// РАСШИРЕНИЕ P3: сторож восстанавливает blue из асайда, путь которого знает
+// писатель — штамп несёт его как ДАННЫЕ, демон не деривирует артефактные пути
+// константой, которая разъехалась бы с переездом persist в P4; staging-пути
+// сознательно НЕ несутся — откату они не нужны, мусор tmpfs умирает сам).
+func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
 cat > %s <<'KGREWEOF'
 opened=%d
 op=%s
+blue=%s
 KGREWEOF
-echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstallWindowStampOp)
+echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstallWindowStampOp, blueDir)
 }
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`
@@ -429,7 +442,7 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 	}
 	r.deployEpochStamped = true
 	defer r.ClearDeployEpoch()
-	if err := reinstallArmWindowStampFn(r, plan.ts); err != nil {
+	if err := reinstallArmWindowStampFn(r, plan.ts, plan.blueDir); err != nil {
 		return fmt.Errorf("reinstall: штамп окна %s не записан — окно отменено ДО мутаций (взвод до первой shared-state мутации — инвариант survivor): %w", reinstallWindowStampPath, err)
 	}
 	defer func() {

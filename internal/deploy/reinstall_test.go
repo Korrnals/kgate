@@ -794,7 +794,7 @@ func TestReinstall_ArmStampFailAbortsBeforeMutations(t *testing.T) {
 	defer restore()
 	stubReinstallPull(t)
 	savedArm := reinstallArmWindowStampFn
-	reinstallArmWindowStampFn = func(r *Runner, opened int64) error { return errors.New("disk full") }
+	reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) error { return errors.New("disk full") }
 	t.Cleanup(func() { reinstallArmWindowStampFn = savedArm })
 
 	rr := newReinstallRouter(t)
