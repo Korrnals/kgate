@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -1141,5 +1142,113 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 	// Исполнитель не пишет deploy.epoch (чужая семантика супервизора — скоуп-гвард).
 	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {
 		t.Error("исполнитель трогает deploy.epoch — чужая семантика")
+	}
+}
+
+// TestReinstallSurvivor_RestoreScript_TakeLnHead_ShProbe — фикс-волна 5A
+// QA P3-1: ln-ветка головы исполнителя (rename-claim + hash-гвард +
+// ЭКСКЛЮЗИВНЫЙ возврат) была закреплена только СТРОКОВЫМИ пинами выше;
+// поведенческий прогон — прецедент capacity_test.go:153 (реальный sh в
+// TempDir). Голова берётся ИЗ САМОГО скрипта (срезы по маркерам — правка
+// формы сломает срез, тест покраснеет, а не разойдётся с продом); sha256sum
+// — фейк через PATH (детерминированный verdict + инъекция re-arm в момент
+// сверки). Кейсы: совпало → потребление; разошлось, слот свободен → ln-
+// возврат на original; разошлось, слот занят свежей печатью → возврат
+// отменён, claim снят, чужой штамп НЕ затёрт.
+func TestReinstallSurvivor_RestoreScript_TakeLnHead_ShProbe(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sh-зонд")
+	}
+	src := reinstallSurvivorRestoreScript
+	iStart := strings.Index(src, `TAKEN="$STAMP.taken.$$"`)
+	iEnd := strings.Index(src, "\nBLUE=\"$1\"")
+	if iStart < 0 || iEnd < 0 || iEnd <= iStart {
+		t.Fatal("маркеры среза головы TAKEN/ln перемещены — обновите зонд вместе со скриптом")
+	}
+	head := "STAMP=\"$3\"\n" + src[iStart:iEnd] + "\n"
+
+	dir := t.TempDir()
+	headPath := filepath.Join(dir, "head.sh")
+	if err := os.WriteFile(headPath, []byte(head), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// фейковый sha256sum: exit=$FAKE_RC; если FAKE_REARM задан — в момент
+	// сверки пишет СВЕЖИЙ штамп по пути (эмуляция гонки re-arm между mv и ln).
+	fakeSha := filepath.Join(dir, "sha256sum")
+	if err := os.WriteFile(fakeSha, []byte(`#!/bin/sh
+cat >/dev/null 2>&1
+if [ -n "$FAKE_REARM" ]; then printf 'opened=999\nop=reinstall\nblue=/tmp/fresh\n' > "$FAKE_REARM"; fi
+exit "$FAKE_RC"
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHead := func(t *testing.T, shaArg, rearm string, rc string) (string, error) {
+		t.Helper()
+		stamp := filepath.Join(dir, "reinstall.window")
+		_ = os.Remove(stamp)
+		if err := os.WriteFile(stamp, []byte("opened=1\nop=reinstall\nblue=/tmp/old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", headPath, "/tmp/blue-aside", shaArg, stamp)
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_RC="+rc)
+		if rearm != "" {
+			cmd.Env = append(cmd.Env, "FAKE_REARM="+stamp)
+		} else {
+			cmd.Env = append(cmd.Env, "FAKE_REARM=")
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// (а) hash совпал (прод-форма: sha аргумент = sha256 тела) → штамп
+	// потреблён single-shot, TAKEN не оставлен.
+	body := "opened=1\nop=reinstall\nblue=/tmp/old\n"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	out, rerr := runHead(t, sum, "", "0")
+	if rerr != nil {
+		t.Fatalf("совпадение hash: голова упала: %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "single-shot consumption") {
+		t.Errorf("нет ветки потребления:\n%s", out)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "reinstall.window")); serr == nil {
+		t.Error("штамп не потреблён (mv claim → rm по claim)")
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("claim не снят после потребления: %v", leftovers)
+	}
+
+	// (б) разошлось, слот СВОБОДЕН → эксклюзивный ln-возврат: original живёт
+	// с телом claim-а, TAKEN снят, авторизация отозвана exit 0.
+	out, rerr = runHead(t, "0000000000000000000000000000000000000000000000000000000000000000", "", "1")
+	if rerr != nil {
+		t.Fatalf("ln-возврат: голова упала (exit должен быть 0): %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "возвращён на место эксклюзивно (ln)") {
+		t.Errorf("нет ветки ln-возврата:\n%s", out)
+	}
+	back, rerr2 := os.ReadFile(filepath.Join(dir, "reinstall.window"))
+	if rerr2 != nil || string(back) != body {
+		t.Errorf(" штамп не возвращён на original: %q (%v)", back, rerr2)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("claim не снят после возврата: %v", leftovers)
+	}
+
+	// (в) разошлось, слот ЗАНЯТ (re-arm в момент сверки) → ln падает EEXIST:
+	// возврат ОТМЕНЁН, claim снят, свежая печать НЕ затёрта, exit 0.
+	out, rerr = runHead(t, "0000000000000000000000000000000000000000000000000000000000000000", "yes", "1")
+	if rerr != nil {
+		t.Fatalf("занятый слот: голова упала: %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "слот занят свежим окном — возврат отменён, claim снят") {
+		t.Errorf("нет ветки занятого слота:\n%s", out)
+	}
+	fresh, ferr := os.ReadFile(filepath.Join(dir, "reinstall.window"))
+	if ferr != nil || !strings.Contains(string(fresh), "blue=/tmp/fresh") {
+		t.Errorf("свежая печать затёрта возвратом — эксклюзивность ln сломана: %q (%v)", fresh, ferr)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("устаревший claim не снят: %v", leftovers)
 	}
 }
