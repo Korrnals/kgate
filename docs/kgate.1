@@ -299,9 +299,12 @@ ssh\-демонов нет; iptables остаётся всегда — обща�
 \fB\-\-yes\fR (для скриптов), \fB\-\-dry\-run\fR — план без контакта
 с роутером. Первая мутация — персистентный бэкап\-тар
 \fI/opt/etc/kgate\-backup/kgate\-backup\-<ts>.tar.gz\fR (каталог 0700, файл
-0600; sha256 digest\-пин в root\-only \fIbackup.state\fR; каталог вне
-purge\-инвентаря и на flash — переживает purge и ребут; lifetime 30 дней,
-квота 2 тара, retention create\-then\-trim) + NVRAM\-снапшот в \fI/tmp\fR
+0600; sha256 digest\-пин в root\-only \fIbackup.state\fR; в инвентаре
+purge пути числятся записями \fIpersistent\-backup\-tar\fR и
+\fIpersistent\-backup\-state\fR с вердиктом «остаётся владельцу»: из
+сноса исключены намеренно, на flash — переживают purge и ребут;
+lifetime 30 дней, квота 2 тара, retention create\-then\-trim)
++ NVRAM\-снапшот в \fI/tmp\fR
 (tmpfs — при необходимости перенеси на клиент); обе фазы идут ДО стопа
 стека и ndm\-ревербов (ADR\-0005 P1), провал бэкапа = abort до любых
 разрушений — туннель на этой строке ещё жив. Restore исполняется только
