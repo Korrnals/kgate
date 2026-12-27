@@ -4,9 +4,11 @@ package client
 // контрактов 1.19.6 P2): 500 при ndmc-отказе → громкий FAIL и rc≠0
 // (раньше тело печаталось и rc был 0 — ложное «принято»); 200 → зелёный
 // путь; connection refused → честное «команда НЕ принята» (отличать от
-// обрыва уже начавшегося ребута). os.Exit непроверяем in-process →
-// subprocess-паттерн (прецедент TestApiAssertOK_Non4xxExitCode); mTLS-fake
-// — oscTLSServer (health_snapshot_test.go, дисциплина демона).
+// обрыва уже начавшегося ребута); обрыв начавшегося ответа → «команда
+// принята» (единственная ветка успеха на transport-error). os.Exit
+// непроверяем in-process → subprocess-паттерн (прецедент
+// TestApiAssertOK_Non4xxExitCode); mTLS-fake — oscTLSServer
+// (health_snapshot_test.go, дисциплина демона).
 
 import (
 	"io"
@@ -106,5 +108,48 @@ func TestReboot_Refused_LoudNotAccepted(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "НЕ принята") {
 		t.Fatalf("честное «НЕ принята» не дошло до stdout: %s", out.String())
+	}
+}
+
+// TestReboot_DropMidResponse_Accepted — обрыв УЖЕ начавшегося ответа:
+// демон успел стартовать ответ и ушёл вместе с ndm (тело не дочитано) →
+// транспортная ошибка, НЕ ECONNREFUSED → «команда принята». Единственная
+// ветка, объявляющая успех на transport-error (аудит контрактов 1.19.6
+// P2: были покрыты refused/500/200, drop не был). Hijack: заголовки
+// целиком + усечённое тело (Content-Length обещает больше, чем написано)
+// → клиент ловит «тело ответа не дочитано», а не refused. Процесс жив
+// (exit не вызывается — in-process паттерн TestReboot_200_GreenPath;
+// регрессия ветки в fatal уронила бы тест-бинарь).
+func TestReboot_DropMidResponse_Accepted(t *testing.T) {
+	c := oscTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/reboot" || r.Method != "POST" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			http.Error(w, "hijack: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"partial")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	old := os.Stdout
+	rpipe, wpipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wpipe
+	Reboot(c)
+	os.Stdout = old
+	_ = wpipe.Close()
+	buf, _ := io.ReadAll(rpipe)
+	got := string(buf)
+	if !strings.Contains(got, "команда принята") {
+		t.Fatalf("обрыв начавшегося ответа обязан печатать «команда принята»: %q", got)
+	}
+	if strings.Contains(got, "НЕ принята") || strings.Contains(got, "FAIL") {
+		t.Fatalf("обрыв классифицирован как refused/фатал — семантика ветки сломана: %q", got)
 	}
 }
