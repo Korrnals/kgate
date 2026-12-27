@@ -1,0 +1,408 @@
+package daemon
+
+// Тесты survivor-гарда окна reinstall (ADR-0005 P3, волна 1.19.6): TTL-
+// истечение штампа → локальный откат к blue; здоровое окно — ноль срабатываний;
+// рестарт демона в окне; битый/чужой штамп — fail-loud без отката; re-arm
+// свежим штампом сбрасывает TTL; один выстрел на штамп. Хост-независимость
+// (шов-правило 433ae78c): t.TempDir + intentPath-сеам + фейк запуска
+// исполнителя — никакого реального sh/S99kgate/ndm.
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// survHarness — демон с intentPath в t.TempDir + перехваченные швы гарда
+// (время, запуск исполнителя). Возвращает dir (каталог штампа) и записи
+// запусков.
+type survHarness struct {
+	d         *Daemon
+	dir       string
+	launch    []string // "script|blue|sha|stamp|log" на каждый запуск
+	logs      []string
+	launchErr error
+}
+
+func newSurvHarness(t *testing.T) *survHarness {
+	t.Helper()
+	h := &survHarness{}
+	h.d, _ = testDaemon(t, "203.0.113.10")
+	h.dir = t.TempDir()
+	h.d.intentPath = filepath.Join(h.dir, "intent")
+
+	savedNow := reinstallSurvivorNowFn
+	savedLaunch := reinstallSurvivorLaunch
+	t.Cleanup(func() { reinstallSurvivorNowFn = savedNow; reinstallSurvivorLaunch = savedLaunch })
+
+	h.shiftNow(time.Now())
+	reinstallSurvivorLaunch = func(scriptPath, blueDir, stampSHA, stampPath, logPath string) error {
+		// Эмуляция первого акта исполнителя (hash-гвардованное снятие штампа):
+		// сходится отпечаток — штамп снят; разошёлся — исполнитель отозван.
+		// Провал запуска = исполнитель НЕ стартовал: ничего не потреблено.
+		if h.launchErr == nil {
+			if raw, err := os.ReadFile(stampPath); err == nil {
+				if fmt.Sprintf("%x", sha256.Sum256(raw)) == stampSHA {
+					_ = os.Remove(stampPath)
+				}
+			}
+		}
+		h.launch = append(h.launch, strings.Join([]string{scriptPath, blueDir, stampSHA, stampPath, logPath}, "|"))
+		return h.launchErr
+	}
+	return h
+}
+
+// shiftNow — сдвиг «сейчас» гарда (вместо сна в TTL).
+func (h *survHarness) shiftNow(now time.Time) {
+	reinstallSurvivorNowFn = func() time.Time { return now }
+}
+
+// writeStamp — тело штампа в каталоге окна (форма писателя P2).
+func (h *survHarness) writeStamp(t *testing.T, opened int64, blue string) string {
+	t.Helper()
+	body := fmt.Sprintf("opened=%d\nop=reinstall\nblue=%s\n", opened, blue)
+	path := filepath.Join(h.dir, "reinstall.window")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeRawStamp — произвольное тело (битые/чужие формы).
+func (h *survHarness) writeRawStamp(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(h.dir, "reinstall.window")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// seedAside — blue-aside с заданными членами (манифест поколения).
+func (h *survHarness) seedAside(t *testing.T, blue string, members ...string) {
+	t.Helper()
+	if err := os.MkdirAll(blue, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range members {
+		if err := os.WriteFile(filepath.Join(blue, m), []byte("blue-bytes-"+m), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (h *survHarness) tick() {
+	h.d.reinstallSurvivorTick(func(s string) { h.logs = append(h.logs, s) })
+}
+
+func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
+
+// ---- 1. TTL-истечение → откат к blue (mock исполнителя, штамп снят, лог громкий) ----
+
+func TestReinstallSurvivor_TTLExpiryRollsBackToBlue(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-123")
+	h.seedAside(t, blue, "kgate", "sing-box")
+	path := h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+
+	h.tick()
+
+	if len(h.launch) != 1 {
+		t.Fatalf("ожидался один запуск исполнителя, got %d: %v", len(h.launch), h.launch)
+	}
+	parts := strings.Split(h.launch[0], "|")
+	if parts[1] != blue {
+		t.Errorf("исполнителю передан не тот асайд: %q", parts[1])
+	}
+	if _, err := os.Stat(parts[0]); err != nil {
+		t.Errorf("скрипт исполнителя не записан (%s): %v", parts[0], err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("штамп не снят исполнителем (fake эмулировал первый акт): %v", err)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "ОТКАТ К BLUE ПО TTL") {
+		t.Errorf("громкий лог отката отсутствует: %v", h.logs)
+	}
+}
+
+// ---- 2. Здоровое окно: clear-on-done до TTL → ноль откатов ----
+
+func TestReinstallSurvivor_HealthyWindowClearsBeforeTTL_NoFire(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-124")
+	h.seedAside(t, blue, "kgate")
+	h.writeStamp(t, now.Add(-time.Minute).Unix(), blue)
+
+	h.tick() // окно молодо
+	if len(h.launch) != 0 {
+		t.Fatalf("молодое окно не должно стрелять: %v", h.launch)
+	}
+
+	// clear-on-done P2 (вердикт получен): штамп снят CLI
+	if err := os.Remove(h.stampPath()); err != nil {
+		t.Fatal(err)
+	}
+	h.shiftNow(now.Add(reinstallSurvivorTTL + time.Hour)) // время ушло далеко вперёд
+	h.tick()                                              // окна нет — ноль запусков
+	if len(h.launch) != 0 {
+		t.Fatalf("снятое окно не должно стрелять: %v", h.launch)
+	}
+	if strings.Join(h.logs, "\n") != "" {
+		t.Errorf("здоровое окно шумит в лог: %v", h.logs)
+	}
+}
+
+// ---- 3. Потерянное окно: рестарт демона в окне, штамп старше TTL при следующем тике ----
+
+func TestReinstallSurvivor_DaemonRestartSeesStaleStamp_Fires(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-125")
+	h.seedAside(t, blue, "kgate")
+	path := h.writeStamp(t, now.Add(-2*reinstallSurvivorTTL).Unix(), blue)
+
+	// РЕСТАРТ: новый инстанс демона (тот же каталог state), штамп переживёт
+	// рестарт (persistent /opt/etc/kgate) — первый тик нового демона откатывает.
+	fresh, _ := testDaemon(t, "203.0.113.10")
+	fresh.intentPath = filepath.Join(h.dir, "intent")
+	var freshLogs []string
+	fresh.reinstallSurvivorTick(func(s string) { freshLogs = append(freshLogs, s) })
+
+	if len(h.launch) != 1 { // h.launch — тот же сеам (пакетная переменная)
+		t.Fatalf("после рестарта гард не стрелял по пережившему штампу: %v", h.launch)
+	}
+	if !strings.Contains(strings.Join(freshLogs, "\n"), "ОТКАТ К BLUE ПО TTL") {
+		t.Errorf("громкий лог в новом инстансе отсутствует: %v", freshLogs)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("штамп переживший рестарт не снят исполнителем: %v", err)
+	}
+}
+
+// ---- 4. Битый/чужой штамп → fail-loud БЕЗ отката, файл остаётся ----
+
+func TestReinstallSurvivor_BrokenOrForeignStamp_FailLoudNoRollback(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"мусор", "не штамп вовсе\n", "чужая/битая форма"},
+		{"чужой класс операции", "opened=1700000000\nop=deploy\nblue=/tmp/kgate-reinstall-blue-1\n", "чужой класс операции"},
+		{"не-цифры в opened", "opened=abc\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
+		{"отрицательный opened", "opened=-5\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
+		{"blue отсутствует", "opened=1700000000\nop=reinstall\n", "штамп неполон"},
+		{"blue с метасимволами", "opened=1700000000\nop=reinstall\nblue=/tmp/x; rm -rf /\n", "безопасной формы"},
+		{"blue с подъёмом по дереву", "opened=1700000000\nop=reinstall\nblue=/tmp/../etc\n", "безопасной формы"},
+		{"неизвестный ключ", "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n", "неизвестный ключ"},
+		{"дублирующийся ключ", "opened=1700000000\nopened=1700000001\nop=reinstall\nblue=/tmp/x\n", "дублирующийся ключ"},
+		{"пустое тело", "", "штамп окна пуст"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			h := newSurvHarness(t)
+			path := h.writeRawStamp(t, tc.body)
+			h.shiftNow(now.Add(2 * reinstallSurvivorTTL)) // даже «истёкшее» время не помогает битой форме
+
+			h.tick()
+
+			if len(h.launch) != 0 {
+				t.Fatalf("битая форма вызвала откат: %v", h.launch)
+			}
+			joined := strings.Join(h.logs, "\n")
+			if !strings.Contains(joined, "survivor") || !strings.Contains(joined, tc.want) {
+				t.Fatalf("fail-loud лог не содержит %q: %v", tc.want, h.logs)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || string(raw) != tc.body {
+				t.Fatalf("штамп повреждён/изменён гарда: %v, %q", err, string(raw))
+			}
+		})
+	}
+}
+
+// ---- 5. Re-arm свежим штампом сбрасывает TTL (старый штамп не возрождается) ----
+
+func TestReinstallSurvivor_ReArmFreshStampResetsTTL(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-126")
+	h.seedAside(t, blue, "kgate")
+
+	// Старое окно просрочено, но ДО тика P2-нога перезарядила штамп новым
+	// окном (re-arm: перезапись тела целиком) — свежий opened, TTL сброшен.
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+	h.writeStamp(t, now.Unix(), blue)
+	h.shiftNow(now.Add(time.Minute))
+	h.tick() // свежий штамп молод — ноль выстрелов
+	if len(h.launch) != 0 {
+		t.Fatalf("re-arm свежим штампом не сбросил TTL: %v", h.launch)
+	}
+
+	// Свежий штамп сам дозреет до СВОЕГО TTL и выстрелит (re-arm живой).
+	h.shiftNow(now.Add(reinstallSurvivorTTL + time.Minute))
+	h.tick()
+	if len(h.launch) != 1 {
+		t.Fatalf("перезаряженное окно не выстрелило по своему TTL: %v", h.launch)
+	}
+}
+
+// ---- 6. Единственный тик: повторный тик после отката = no-op ----
+
+func TestReinstallSurvivor_SingleShot_SecondTickNoOp(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-127")
+	h.seedAside(t, blue, "kgate")
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+
+	h.tick()
+	if len(h.launch) != 1 {
+		t.Fatalf("первый тик не выстрелил: %v", h.launch)
+	}
+	h.shiftNow(now.Add(time.Hour))
+	h.tick() // штамп снят исполнителем — второй тик обязан молчать
+	if len(h.launch) != 1 {
+		t.Fatalf("повторный тик выстрелил (цикл автооткатов): %v", h.launch)
+	}
+}
+
+// ---- 7. Потеря материала (асайда нет): громкая развилка, штамп снят, ноль спавнов ----
+
+func TestReinstallSurvivor_MissingAside_LoudConsumeNoSpawn(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-128") // своп не начинался — асайда нет
+	path := h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+
+	h.tick()
+
+	if len(h.launch) != 0 {
+		t.Fatalf("без материала откат не запускается: %v", h.launch)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "материал отката отсутствует") {
+		t.Fatalf("громкая развилка не в логе: %v", h.logs)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("штамп не снят в ветке без материала: %v", err)
+	}
+}
+
+// ---- 8. Чужое живое окно (deployInFlight) — гар молчит до его снятия ----
+
+func TestReinstallSurvivor_DeployInFlightDefersFire(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-129")
+	h.seedAside(t, blue, "kgate")
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+
+	// Чужая операция штампует deploy.epoch СЕЙЧАС (живое окно супервизора) —
+	// пострелейшн владеет машиной, гар откладывает выстрел.
+	epoch := filepath.Join(h.dir, "deploy.epoch")
+	if err := os.WriteFile(epoch, []byte(fmt.Sprintf("%d\n", now.Unix())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if len(h.launch) != 0 {
+		t.Fatalf("гар выстрелил в чужое живое окно: %v", h.launch)
+	}
+
+	// Чужое окно кончилось (crash-fallback TTL): штамп reinstall по-прежнему
+	// просрочен — гар стреляет.
+	if err := os.WriteFile(epoch, []byte(fmt.Sprintf("%d\n", now.Add(-2*deployInFlightWindow).Unix())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if len(h.launch) != 1 {
+		t.Fatalf("после снятия чужого окна гар не выстрелил: %v", h.launch)
+	}
+}
+
+// ---- 8b. Провал запуска исполнителя: штамп ОСТАЁТСЯ, следующий тик повторит (self-heal) ----
+
+func TestReinstallSurvivor_LaunchFailureRetriesNextTick(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-130")
+	h.seedAside(t, blue, "kgate")
+	path := h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+	h.shiftNow(now)
+	h.launchErr = fmt.Errorf("spawn failed")
+
+	h.tick()
+	if len(h.launch) != 1 {
+		t.Fatalf("первая попытка запуска не сделана: %v", h.launch)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("провал запуска съел штамп (self-heal потерян): %v", err)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "штамп ОСТАЁТСЯ") {
+		t.Fatalf("громкий лог self-heal отсутствует: %v", h.logs)
+	}
+
+	// Инфраструктура ожила — следующий тик повторяет выстрел, штамп снимается.
+	h.launchErr = nil
+	h.shiftNow(now.Add(time.Minute))
+	h.tick()
+	if len(h.launch) != 2 {
+		t.Fatalf("повторный выстрел не сделан: %v", h.launch)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("штамп не снят после удавшегося запуска: %v", err)
+	}
+}
+
+// ---- 9. Парсер принимает тело писателя P2 (heredoc-форма с blue) ----
+
+func TestParseReinstallWindowStamp_AcceptsP2Body(t *testing.T) {
+	st, err := parseReinstallWindowStamp([]byte("opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n"))
+	if err != nil {
+		t.Fatalf("тело P2-писателя отвергнуто: %v", err)
+	}
+	if st.opened != 1700000000 || st.blue != "/tmp/kgate-reinstall-blue-1700000000" {
+		t.Fatalf("разобрано неверно: %+v", st)
+	}
+}
+
+// ---- 10. Пины исполнителя (single-shot Consumption, манифест, zero-teardown) ----
+
+func TestReinstallSurvivor_ScriptPins(t *testing.T) {
+	pins := []string{
+		// single-shot: hash-гвардованное снятие штампа первым актом + отзыв при re-arm
+		"sha256sum -c -",
+		"авторизация отозвана",
+		// стоп verified-dead (зеркало reinstallStopScript: скоуп kgate-путей, kill-loop, ассерт смерти)
+		"KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'",
+		"пережили killall",
+		// restore .new+mv+cmp (зеркало reinstallRestoreScript) + манифест поколения
+		"restore_member kgate /opt/sbin/kgate",
+		"restore_member sing-box /opt/sbin/sing-box",
+		"restore_member ndm-commands.sh /opt/etc/ndm-commands.sh",
+		"restore_member S99kgate /opt/etc/init.d/S99kgate",
+		"cmp -s",
+		// старт + poll (зеркало reinstallStartScript)
+		"/opt/etc/init.d/S99kgate start",
+		// verify + zero-teardown
+		"ОТКАТ К BLUE ЗАВЕРШЁН",
+		"снос НЕ выполнялся",
+	}
+	for _, pin := range pins {
+		if !strings.Contains(reinstallSurvivorRestoreScript, pin) {
+			t.Errorf("в исполнителе отсутствует пин %q", pin)
+		}
+	}
+	// Исполнитель не пишет deploy.epoch (чужая семантика супервизора — скоуп-гвард).
+	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {
+		t.Error("исполнитель трогает deploy.epoch — чужая семантика")
+	}
+}

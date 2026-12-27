@@ -3139,7 +3139,8 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		logger("supervisor: " + l)
 	}
 	d.flapSelfHeal(logger)
-	d.rideThroughTick(logger) // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up)
+	d.rideThroughTick(logger)       // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up)
+	d.reinstallSurvivorTick(logger) // survivor-гард окна reinstall (ADR-0005 P3): TTL-истечение штампа → локальный откат к blue (single-shot, detached)
 	d.syncServerPin(logger)
 	if d.proxyUnavailable() {
 		d.fallbackApply(logger)        // DHCP-смены IP устройств — пересборка цепочки
