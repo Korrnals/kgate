@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -66,6 +67,7 @@ type purgeRouter struct {
 	crashAccountMv      bool            // обрыв посреди атомарной записи passwd (волна-2 P3-13)
 	refuseDnsUnbind     bool            // ndm не отпустил :5354-мост — строка живёт после ревербов (волна-2 P2-1)
 	noNetstat           bool            // netstat отсутствует на роутере (волна-2 P3-11, fail-closed)
+	noPidof             bool            // pidof отсутствует на роутере (поле 27.12: смерть недоказуема, fail-closed)
 	dropOwnerRCLine     bool            // владельческая строка исчезает из rc (каскад P1-3)
 	dropOwnerKeyOnChan  bool            // ключ владельца исчезает посреди прогона (каскад P2-8)
 	yamlErr             bool            // роутерный yaml не читается (каскад P2-10)
@@ -129,6 +131,76 @@ func kgateProcMatcher(l string) bool {
 	kgatePath := strings.Contains(l, "/opt/etc/kgate") || strings.Contains(l, "/opt/etc/sing-box") ||
 		strings.Contains(l, "/opt/sbin/kgate") || strings.Contains(l, "/opt/sbin/sing-box")
 	return isEngine && kgatePath
+}
+
+// isPidToken — непустой чисто-числовой токен (killable-pid фильтр kill-фазы).
+func isPidToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// killableKgateProc — killall-фаза стоп-скрипта: cmdline-матчер (fix1) на
+// строке с ЧИСЛОВЫМ pid. Embedded-строки собственного sh -c argv стоп-скрипта
+// матчат текст (KGPATHS-литерал несёт «sing-box» и «/opt/etc/kgate»), но их
+// первый токен — мусор (`KGPATHS='...`), kill -9 уходит мимо, shell-шум
+// выживает (поле 27.12: kill-loop скрипт не задевает; ассерт — отдельно).
+func killableKgateProc(l string) bool {
+	f := strings.Fields(strings.TrimSpace(l))
+	if len(f) == 0 || !isPidToken(f[0]) {
+		return false
+	}
+	return kgateProcMatcher(l)
+}
+
+// purgeEngineAlivePid — зеркало kgate_alive (verified-dead, поле 27.12):
+// живой = ps-строка процесса (числовой pid + колонки) с ИМЕНЕМ движка
+// (pidof: kgate/sing-box/xray — «sh» не имя движка, shell-шум нем) И
+// kgate-скоупом по cmdline (kgateProcMatcher = имя-класс KGSCOPE ×
+// путь-класс KGPATHS, зеркало /proc/$p/cmdline-проверки). Чужой движок
+// владельца (имя совпало, путь нет) — не красит (P3-20). Возвращает pid
+// выжившего ("" = смерть доказана).
+func purgeEngineAlivePid(rows []string) string {
+	for _, l := range rows {
+		f := strings.Fields(strings.TrimSpace(l))
+		if len(f) < 5 || !isPidToken(f[0]) {
+			continue // не ps-строка процесса (embedded-шум sh -c argv)
+		}
+		name := f[4]
+		if i := strings.LastIndexByte(name, '/'); i >= 0 {
+			name = name[i+1:]
+		}
+		switch name {
+		case "kgate", "sing-box", "xray":
+		default:
+			continue // pidof: имя ≠ движок
+		}
+		if !kgateProcMatcher(l) {
+			continue // /proc-проверка: путь не kgate — чужой движок (P3-20)
+		}
+		return f[0]
+	}
+	return ""
+}
+
+// stopScriptNoiseRows — «шумный» ps (поле 27.12): как busybox `ps w`
+// рендерит собственный cmdline стоп-скрипта (sh -c argv с литералами
+// sing-box/kgate: embedded-строки текста скрипта). Matcher-матч есть,
+// живого процесса по имени нет.
+func stopScriptNoiseRows() []string {
+	return []string{
+		` 901 ? S 0:00 sh -c echo "phase:kgate-purge-stack"`,
+		`/opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true`,
+		`KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'`,
+		`KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'`,
+		`rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid`,
+	}
 }
 
 // seedInstalled — РОУТЕР ПОСЛЕ ПОЛНОЙ УСТАНОВКИ (все фазы setup+deploy).
@@ -539,12 +611,23 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return "non-openwrt", nil
 
 	case strings.Contains(script, purgePhaseMarker+"stack"):
-		if rr.failStack {
+		if rr.noPidof {
 			rr.event("stack-stop-failed")
-			return "FAILED: пережили killall: 2 процессов", fmt.Errorf("killall failed")
+			return "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)", fmt.Errorf("no pidof")
 		}
-		rr.psLines = removeRow(rr.psLines, kgateProcMatcher)
+		if !rr.failStack {
+			// killall-фаза: cmdline-матчер (fix1, P3-20/22) по killable-строкам —
+			// числовой pid. Embedded-строки собственного sh -c argv матчат текст,
+			// но их «pid» — мусорный токен (kill -9 мимо, shell-шум выживает).
+			rr.psLines = removeRow(rr.psLines, killableKgateProc)
+		}
 		rr.event("stack-stop")
+		// verified-dead: pidof-механика — выживший нашёлся по имени+пути =
+		// громкий отказ; пустой pidof (включая shell-шум в ps) = смерть.
+		if alive := purgeEngineAlivePid(rr.psLines); alive != "" {
+			rr.event("stack-stop-failed")
+			return "FAILED: пережили killall (живой движок kgate-скоупа): " + alive, fmt.Errorf("killall failed")
+		}
 		return "stack stopped (verified dead)", nil
 
 	case strings.Contains(script, purgePhaseMarker+"kernel"):
@@ -1158,6 +1241,10 @@ func TestPurge_FullRun(t *testing.T) {
 
 	rr := newPurgeRouter(t)
 	rr.seedInstalled()
+	// полевая улика #2 (27.12): собственный sh -c стоп-скрипта в ps —
+	// стоп-фаза обязана остаться зелёной при пустом pidof (наш движок убит
+	// kill-фазой, shell-шум — не живой процесс по имени)
+	rr.psLines = append(rr.psLines, stopScriptNoiseRows()...)
 	ownerKeySha := shaOf(rr.files["/opt/etc/ssh/authorized_keys"])
 	ownerPasswd := rr.ownerPasswdNoKgate()
 
@@ -2136,10 +2223,11 @@ func TestPurge_SnapshotPersisted(t *testing.T) {
 }
 
 // TestPurge_StopStackScope — стоп-скрипт убивает ТОЛЬКО kgate-cmdline
-// процессы и смотрит xray в verified-dead (каскад P3-20/22).
+// процессы, смотрит xray в verified-dead и доказывает смерть pidof-механикой
+// (каскад P3-20/22 + поле 27.12: ps-греп-ассерт матчнул собственный sh -c).
 func TestPurge_StopStackScope(t *testing.T) {
 	s := purgeStopStackScript()
-	if !strings.Contains(s, "[x]ray") {
+	if !strings.Contains(s, "[x]ray") || !strings.Contains(s, "pidof kgate sing-box xray") {
 		t.Error("verified-dead ассерт не смотрит xray (каскад P3-22)")
 	}
 	if !strings.Contains(s, "/opt/etc/kgate|/opt/etc/sing-box") {
@@ -2147,6 +2235,109 @@ func TestPurge_StopStackScope(t *testing.T) {
 	}
 	if strings.Contains(s, "killall -9") {
 		t.Error("killall вслепую остался в стоп-скрипте (каскад P3-20)")
+	}
+	if !strings.Contains(s, "/proc/$p/cmdline") {
+		t.Error("verified-dead не проверяет /proc/$p/cmdline — не зеркало kill-скоупа (поле 27.12)")
+	}
+	if strings.Contains(s, `grep -cE "$KGPATHS"`) {
+		t.Error("verified-dead остался на ps-грепе — self-match собственного sh -c argv (поле 27.12)")
+	}
+	if !strings.Contains(s, `command -v pidof`) {
+		t.Error("нет pidof-гварда — без pidof смерть недоказуема, ассерт обязан отказать (fail-closed)")
+	}
+	if !strings.Contains(s, `grep -v -e "^ *$$ "`) {
+		t.Error("kill-пайплайн не вычитает собственный sh -c — при однолинейном ps-рендере (procps) скрипт убьёт сам себя")
+	}
+}
+
+// TestPurge_StopVerifiedDead_PidofNoise — полевая улика #2 (27.12): ps
+// содержит embedded-строки собственного sh -c argv стоп-скрипта (литералы
+// sing-box/kgate в argv). verified-dead обязан быть ЗЕЛЁНЫМ: kill-фаза
+// мусорные токены не убивает (шум остаётся в ps), смерть доказана пустым
+// pidof (по имени; «sh» — не имя движка).
+func TestPurge_StopVerifiedDead_PidofNoise(t *testing.T) {
+	rr := newPurgeRouter(t)
+	rr.psLines = append([]string{
+		" 444 ? S 0:05 xray -c /opt/etc/kgate/xray.json", // наш движок
+		" 555 ? S 0:05 xray -c /opt/home/owner/xray-own.json",
+		" 777 ? S 0:05 sing-box -c /opt/home/owner/sb-own.json",
+	}, stopScriptNoiseRows()...)
+	out, err := rr.run(purgeStopStackScript())
+	if err != nil {
+		t.Fatalf("verified-dead покрасил на shell-шуме (self-match?): err=%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "stack stopped (verified dead)") {
+		t.Fatalf("нет маркера смерти: %s", out)
+	}
+	if alive := purgeEngineAlivePid(rr.psLines); alive != "" {
+		t.Errorf("наш движок не убит стоп-фазой: pid=%s в %v", alive, rr.psLines)
+	}
+	for _, noise := range stopScriptNoiseRows() {
+		found := false
+		for _, l := range rr.psLines {
+			if l == noise {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("shell-шум убит kill-фазой (мусорный kill-токен должен уходить мимо): %q", noise)
+		}
+	}
+	// P3-20: чужие движки владельца (имя совпало, путь нет) живы
+	if !rr.pidAlive("555") || !rr.pidAlive("777") {
+		t.Errorf("чужой движок владельца убит (killall вслепую?): %v", rr.psLines)
+	}
+}
+
+// TestPurge_StopVerifiedDead_LiveEngineFails — живой наш движок ПО ИМЕНИ
+// (kill-фаза не смогла) = громкий отказ, не зелёный маркер.
+func TestPurge_StopVerifiedDead_LiveEngineFails(t *testing.T) {
+	rr := newPurgeRouter(t)
+	rr.psLines = []string{
+		" 444 ? S 0:05 xray -c /opt/etc/kgate/xray.json", // наш движок — kill безуспешен
+	}
+	rr.failStack = true
+	out, err := rr.run(purgeStopStackScript())
+	if err == nil {
+		t.Fatalf("живой движок по имени обязан красить verified-dead: %s", out)
+	}
+	if !strings.Contains(out, "FAILED: пережили killall") {
+		t.Fatalf("нет громкого отказа: %s", out)
+	}
+}
+
+// TestPurge_StopVerifiedDead_NoPidofFailClosed — нет pidof = смерть
+// недоказуема = громкий отказ (fail-closed, симметрично netstat-гварду).
+func TestPurge_StopVerifiedDead_NoPidofFailClosed(t *testing.T) {
+	rr := newPurgeRouter(t)
+	rr.noPidof = true
+	out, err := rr.run(purgeStopStackScript())
+	if err == nil {
+		t.Fatalf("без pidof verified-dead обязан отказать (fail-closed): %s", out)
+	}
+	if !strings.Contains(out, "pidof недоступен") {
+		t.Fatalf("нет диагноза отсутствия pidof: %s", out)
+	}
+}
+
+// TestPurge_StopScript_LiveShellNoSelfMatch — полевая улика #2 в ЖИВОМ shell:
+// продовый текст стоп-скрипта исполняется sh -c на хосте, его argv несёт
+// литералы kgate/sing-box — точная форма поля (27.12: ps-греп-ассерт красил
+// на мёртвом стеке). pidof-механика обязана доказать смерть и дать маркер.
+func TestPurge_StopScript_LiveShellNoSelfMatch(t *testing.T) {
+	if _, err := exec.LookPath("pidof"); err != nil {
+		t.Skip("pidof недоступен на хосте — живой shell-прогон невозможен")
+	}
+	if out, err := exec.Command("sh", "-c", "pidof kgate sing-box xray").CombinedOutput(); err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Skip("на хосте живые движки — прогон продового скрипта небезопасен/нечестен: " + strings.TrimSpace(string(out)))
+	}
+	out, err := exec.Command("sh", "-c", purgeStopStackScript()).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "stack stopped (verified dead)") {
+		t.Fatalf("стоп-скрипт поражён собственным sh -c argv (поле 27.12): err=%v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "FAILED") {
+		t.Fatalf("ложный отказ на пустом pidof: %s", out)
 	}
 }
 

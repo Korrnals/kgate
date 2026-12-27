@@ -647,8 +647,10 @@ func (s *setupRun) stepRevisionKey() error {
 	// ключ канала учётки: выделенный (после ротации C2, файл существует) или
 	// основной клиентский (C1b-семантика) — resolveKgateKeyPath решает по
 	// факту файла; recovery после ротации переустанавливает ВЫДЕЛЕННЫЙ ключ
-	// (идемпотентно), не откатывая ротацию к клиентскому ключу
-	kgSigner, kerr := ensureKeyPair(resolveKgateKeyPath(s.cfg))
+	// (идемпотентно), не откатывая ротацию к клиентскому ключу.
+	// transportKeyPath — router-пин: $HOME-производные пути на прошивке не
+	// живут (squashfs RO + недетерминированный $HOME)
+	kgSigner, kerr := ensureKeyPair(transportKeyPath(resolveKgateKeyPath(s.cfg)))
 	if kerr != nil {
 		return fmt.Errorf("ключ канала учётки: %w", kerr)
 	}

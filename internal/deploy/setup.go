@@ -294,14 +294,15 @@ func RunSetup(o SetupOptions) error {
 	// (verify-семантика идемпотентности: повторный запуск не меняет ни бита
 	// за пределами починенного и не трогает секреты вовсе)
 	s.j.start("ssh-ключ клиента (генерация/переиспользование)")
-	signer, kerr := ensureKeyPair(expandTilde(s.cfg.SSHKey))
+	keyPath := transportKeyPath(s.cfg.SSHKey)
+	signer, kerr := ensureKeyPair(keyPath)
 	if kerr != nil {
 		s.j.fail("ssh-ключ клиента (генерация/переиспользование)", kerr.Error())
 		s.j.summary()
 		return fmt.Errorf("ssh-ключ: %w", kerr)
 	}
 	s.signer = signer
-	s.j.done("ssh-ключ клиента (генерация/переиспользование)", s.cfg.SSHKey)
+	s.j.done("ssh-ключ клиента (генерация/переиспользование)", keyPath)
 
 	keyAuthOK := verifyKeyAuth(s.cfg, s.knownPath) == nil
 	if keyAuthOK {
@@ -1005,7 +1006,7 @@ func (s *setupRun) configPath() string {
 // только []byte auth-payload). Документированный trade-off печатается loud:
 // общий пароль панели/серт = отзыв одного отзывает все.
 func pullClientKit(cfg *model.Config, kgDir string, writeConfig bool, out io.Writer) error {
-	signer, err := ensureKeyPair(expandTilde(cfg.SSHKey))
+	signer, err := ensureKeyPair(transportKeyPath(cfg.SSHKey))
 	if err != nil {
 		return fmt.Errorf("ssh key: %w", err)
 	}

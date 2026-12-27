@@ -44,9 +44,10 @@ const KgateKeyMarker = "kgate-managed"
 // состояния (инцидент 3de63d9e).
 const kgateKeyOptions = "no-port-forwarding,no-agent-forwarding"
 
-// defaultKnownHostsPath — единый путь known_hosts для пинов Д1.
+// defaultKnownHostsPath — единый путь known_hosts для пинов Д1 (router-путь
+// пиннится в /opt/etc/kgate — transportKnownHosts).
 func defaultKnownHostsPath() string {
-	return expandTilde("~/.ssh/known_hosts")
+	return transportKnownHosts()
 }
 
 // pubMaterial — сырая форма публичного ключа ("ssh-ed25519 AAAA…"), по ней
@@ -139,9 +140,10 @@ func persistKeyPair(path string, priv crypto.PrivateKey) error {
 // мутирует: dial → close. known_hosts — TOFU-путь поверх пина Д1
 // (tofuCallback: известный хост+мисматч = отказ громко).
 func verifyKeyAuth(cfg *model.Config, knownPath string) error {
-	signer, err := ensureKeyPair(expandTilde(cfg.SSHKey))
+	keyPath := transportKeyPath(cfg.SSHKey)
+	signer, err := ensureKeyPair(keyPath)
 	if err != nil {
-		return fmt.Errorf("ssh key %s: %w", cfg.SSHKey, err)
+		return fmt.Errorf("ssh key %s: %w", keyPath, err)
 	}
 	if knownPath == "" {
 		knownPath = defaultKnownHostsPath()

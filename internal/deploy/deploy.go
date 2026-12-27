@@ -1269,17 +1269,20 @@ echo "stack stopped"`)
 	// kgate-1.4.4: killall НЕ гарантирован (поймано 06.11: sing-box пережил
 	// destroy с удалёнными из-под него бинарём и конфигом и обслуживал дом
 	// сутки). Эскалация до -9 и ГРОМКИЙ ассерт смерти — тихий выживший =
-	// источник флапов и рассинхрона конфигов.
-	r.step("процессы мертвы (assert, SIGKILL-эскалация)", `i=0
+	// источник флапов и рассинхрона конфигов. Ассерт — pidof (имя процесса),
+	// НЕ ps-греп: ps-греп матчнул собственный sh -c argv (литерал sing-box из
+	// killall-строки) — ассерт красил всегда, поле 27.12 (та же улика, что и в
+	// purge-стопе); pidof по имени self-match не даёт. Скоуп destroy —
+	// name-level killall kgate sing-box — ассерт зеркально name-level.
+	r.step("процессы мертвы (assert, SIGKILL-эскалация)", `command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть недоказуема (fail-closed)"; exit 1; }
+i=0
 while [ $i -lt 10 ]; do
-  P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
-  [ "$P" -eq 0 ] && break
+  pidof kgate sing-box >/dev/null 2>&1 || break
   killall -9 kgate sing-box 2>/dev/null
   sleep 1
   i=$((i+1))
 done
-P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
-[ "$P" -eq 0 ] || { echo "FAILED: пережили killall: $P процессов"; exit 1; }
+pidof kgate sing-box >/dev/null 2>&1 && { echo "FAILED: пережили killall: $(pidof kgate sing-box 2>/dev/null)"; exit 1; }
 echo "processes dead"`)
 
 	fmt.Println("→ destroy: файлы стека")

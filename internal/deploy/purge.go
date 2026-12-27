@@ -103,6 +103,12 @@ func purgeRegistry() []purgeItem {
 		{ID: "acct-group-line", Kind: purgeAccount, Path: "/opt/etc/group: строка kgate:x:<uid>:", Source: "internal/deploy/setup_revision.go:144"},
 		// --- /opt/etc/kgate (конфиг, стейты, серты, osc, engine-guard, baseline) ---
 		{ID: "kgate-dir", Kind: purgeFile, Path: "/opt/etc/kgate/", Source: "internal/deploy/deploy.go:507,575 (весь каталог утилиты)", Note: "включает kgate.yaml, ca-bundle.crt (deploy.go:512), mTLS-сертификаты ca/client/server (deploy.go:600-611, панель panel.go:124), deploy.epoch (deploy.go:870), intent (deploy.go:850), subscribe-state.json (deploy.go:1057), deploy.result (internal/bindings/baseline.go:37), engine.pin (internal/engineguard/engineguard.go:39), engine-backup/ (engineguard.go:43), engine.guard-state (engineguard.go:48), policy-baseline.json (internal/deploy/policies.go:513), osc-state-*.json (internal/daemon/osc_state.go:4)"},
+		// транспортный материал router-пути (ssh.go transportKeyPath): создаётся
+		// кейгеном при коннекте ON-router прогона; чистится rm -rf /opt/etc/kgate
+		// (парити-тест покрывает каталогом). Probe-остатком СЛЕД СЕССИИ не
+		// считается (carve-out purgeProbeScript), но из свипа не теряется.
+		{ID: "run-purge-transport-key", Kind: purgeRun, Path: "/opt/etc/kgate/purge-transport-key{,.pub}", Source: "internal/deploy/ssh.go:transportKeyPath (router-пин кейгена/пробы)", Note: "транспортный материал router-пути; 0600/0644; собственный след сессии — в остатки не входит"},
+		{ID: "run-purge-transport-knownhosts", Kind: purgeRun, Path: "/opt/etc/kgate/purge-transport-known_hosts", Source: "internal/deploy/ssh.go:transportKnownHosts (router-пин TOFU)", Note: "known_hosts транспорта router-пути (/root/.ssh на прошивке read-only)"},
 		// --- движок sing-box ---
 		{ID: "singbox-dir", Kind: purgeFile, Path: "/opt/etc/sing-box/", Source: "internal/deploy/deploy.go:462-497", Note: "включает config.json, config.json.bak/.new, rulesets/*.srs"},
 		// --- legacy-миграция (Migrate) ---
@@ -408,6 +414,11 @@ func purgePaths() []string {
 		"/opt/etc/init.d/S99kgate", "/opt/etc/init.d/S99kgate.disabled",
 		"/opt/etc/init.d/S45sshd-kgate", "/opt/etc/init.d/S45sshd-kgate.bak",
 		"/opt/etc/kgate", "/opt/etc/sing-box",
+		// транспортный материал router-пути (ssh.go transportKeyPath):
+		// кейген при коннекте создаёт его ВНУТРИ purged-каталога — в свипе
+		// явно (removal покрывает rm -rf /opt/etc/kgate; probe-остатком
+		// собственный след сессии НЕ считается — carve-out в purgeProbeScript)
+		"/opt/etc/kgate/purge-transport-key", "/opt/etc/kgate/purge-transport-key.pub", "/opt/etc/kgate/purge-transport-known_hosts",
 		"/opt/home/kgate", "/opt/var/spool/kgate", "/opt/var/log/kgate",
 		"/opt/etc/init.d/S99routerctl.disabled", "/opt/etc/init.d/S99sing-box.disabled", "/opt/etc/init.d/S24xray.disabled",
 		"/opt/var/run/sshd_kgate.pid",
@@ -437,6 +448,15 @@ for p in \`)
 		fmt.Fprintf(&b, "  %s%s\n", p, tail)
 	}
 	fmt.Fprintln(&b, `  [ -e "$p" ] && echo "P:1:$p" || echo "P:0:$p"; done`)
+	// carve-out транспортного материала router-пути (поле 2026-12-27):
+	// коннект пробы сам создаёт /opt/etc/kgate/purge-transport-key* —
+	// СЧИТАТЬ СОБСТВЕННЫЙ СЛЕД остатком = вечная работа (шорткат «уже
+	// чисто» не сходится никогда). Перезапись маркеров: трио — никогда не
+	// остаток; каталог — остаток только при не-транспортном содержимом
+	// (парсер берёт ПОСЛЕДНЕЕ P:<n> на путь). Свип trio всё равно чистит
+	// rm -rf /opt/etc/kgate — здесь только честность вердикта.
+	fmt.Fprintln(&b, `for t in /opt/etc/kgate/purge-transport-key /opt/etc/kgate/purge-transport-key.pub /opt/etc/kgate/purge-transport-known_hosts; do echo "P:0:$t"; done
+	if [ -e /opt/etc/kgate ] && [ -z "$(ls -a /opt/etc/kgate 2>/dev/null | grep -v '^\.' | grep -v '^purge-transport' | head -n 1)" ]; then echo "P:0:/opt/etc/kgate"; fi`)
 	fmt.Fprintln(&b, `# логи kgate*.log (kgate.log, kgate-boot.log) — glob-ветка
 for f in /opt/var/log/kgate*.log; do [ -e "$f" ] && echo "P:1:$f"; done; true
 # run-state файлы
@@ -798,32 +818,57 @@ const purgePhaseMarker = "phase:kgate-purge-"
 var purgeTCPAlive = tcpAlive
 
 // purgeStopStackScript — стоп стека с verified-dead ассертом (зеркало
-// destroy-скриптов deploy.go:1254-1272; stop стека снимает kernel-артефакты
+// destroy-ассерта в Destroy; stop стека снимает kernel-артефакты
 // gracefulRestore/downgrade-путями демона и S99kgate). Kill — ТОЛЬКО по
 // процессам с kgate-путями в cmdline (каскад P3-20: `killall sing-box xray`
-// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах);
-// verified-dead ассерт считает ТОЛЬКО кгate-скоупнутые процессы и смотрит
-// xray тоже (каскад P3-22).
+// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах),
+// скоуп смотрит xray тоже (каскад P3-22); в kill-пайплайне собственный sh -c
+// вычтен (grep -v "^ *$$ ", "grep -E"): при однолинейном ps-рендере argv
+// (procps/Entware-procps) единственная ps-строка скрипта начинается с ЕГО
+// pid — без вычета скрипт убивал сам себя; embedded-строки busybox-рендера
+// дают мусорные kill-токены (kill мимо, безвредно).
+//
+// verified-dead — НЕ ps-греп: брект-трюк защищает grep от самого себя, но не
+// argv скрипта — ps-греп матчнул СОБСТВЕННУЮ cmdline стоп-скрипта (sh -c
+// несёт литералы sing-box/kgate из killall-аргументов и KGPATHS), поле
+// 27.12: killall убил стек, ассерт красил purge на МЁРТВОМ стеке (ложный
+// fail-loud «стоп не подтвердил смерть процессов»). Смерть доказывается
+// pidof-механикой: pidof матчит по ИМЕНИ процесса — sh -c не называется
+// kgate/sing-box/xray, self-match невозможен; kgate_alive поверх pidof
+// проверяет /proc/$p/cmdline — имя-класс KGSCOPE × путь-класс KGPATHS,
+// точное зеркало kill-скоупа (чужой движок владельца: имя совпало, путь
+// нет — НЕ красит, каскад P3-20). Нет pidof = смерть недоказуема →
+// fail-closed (симметрично netstat-гварду канала).
 func purgeStopStackScript() string {
 	return `echo "` + purgePhaseMarker + `stack"
+command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
 KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
 KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
-for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do
+for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do
   kill -9 "$p" 2>/dev/null || true
 done
 rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
+kgate_alive() {
+  for p in $(pidof kgate sing-box xray 2>/dev/null); do
+    CL=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
+    case "$CL" in *sing-box*|*"kgate serve"*|*xray*) ;; *) continue ;; esac
+    case "$CL" in */opt/etc/kgate*|*/opt/etc/sing-box*|*/opt/sbin/kgate*|*/opt/sbin/sing-box*) return 0 ;; esac
+  done
+  return 1
+}
 i=0
 while [ $i -lt 10 ]; do
-  P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
-  [ "$P" -eq 0 ] && break
-  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
+  kgate_alive || break
+  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
   sleep 1
   i=$((i+1))
 done
-P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
-[ "$P" -eq 0 ] || { echo "FAILED: пережили killall: $P процессов"; exit 1; }
+if kgate_alive; then
+  echo "FAILED: пережили killall (живой движок kgate-скоупа): $(pidof kgate sing-box xray 2>/dev/null)"
+  exit 1
+fi
 echo "stack stopped (verified dead)"`
 }
 
