@@ -2127,11 +2127,16 @@ var bootEgressProbePause = 5 * time.Second
 // потолок = громкая строка, не цикл). bootProxySettleWait — down после
 // down-верба (ndm должен успеть свернуть socks5-клиента интерфейса),
 // bootProxyRaiseWait — up после up-верба; bootProxyStatePause — шаг опроса.
-// var — сеамы тестов.
+// var — сеамы тестов. Шаг 2с (P3-3, каскад-ревью 1.19.6), не 1с: каждый тик
+// опроса — строгое чтение ndm (до 3 PTY-сессий на garbage/empty), а весь
+// переподъём живёт внутри окна тика с бюджетом ndmBudgetPerTick=32 — при
+// шаге 1с только ожидание up съедало бы до половины бюджета и толкало
+// соседние пути (status/route-pin) к budget-sentinel. 2с даёт ≤8 чтений на
+// 15-секундный потолок при той же разрешающей способности вердиктов.
 var (
 	bootProxySettleWait = 5 * time.Second
 	bootProxyRaiseWait  = 15 * time.Second
-	bootProxyStatePause = time.Second
+	bootProxyStatePause = 2 * time.Second
 )
 
 // autoupStaleUpMsg — громкая строка уже-up ветки при мёртвом egress (полевая
@@ -2343,7 +2348,18 @@ func (d *Daemon) autoupDropStaleUp(logger func(string)) (proceed, stillUp bool) 
 	out := d.toggle("down")
 	d.markSelfToggle()
 	if ndmcFailed(out) {
-		logger("autoup: переподъём не начат — ndmc отклонил down Proxy0: " + strings.TrimSpace(out) + "; Proxy0 оставляю как есть, remedy: kgate toggle on")
+		// P3-3 (каскад-ревью 1.19.6): budget/breaker-сентинелы — НЕ отказ живого
+		// core: вызов зарезан до спавна, core не спрашивали. Прежняя строка
+		// «ndmc отклонил down» при отказе-от-бюджета лжёт атрибуцией (класс
+		// ndm-rejected) и советует ручной remedy там, где достаточно окна.
+		switch {
+		case strings.Contains(out, "ndm budget исчерпан"):
+			logger("autoup: переподъём не начат — down Proxy0 НЕ ВЫПОЛНЯЛСЯ: бюджет ndm-вызовов на окно тика исчерпан (core не спрашивали); состояние Proxy0 не тронуто, окно бюджета отпустит на следующем тике/шаге")
+		case strings.Contains(out, "circuit-breaker открыт"):
+			logger("autoup: переподъём не начат — down Proxy0 НЕ ВЫПОЛНЯЛСЯ: ndm core недоступен (circuit-breaker открыт, core не спрашивали); состояние Proxy0 не тронуто")
+		default:
+			logger("autoup: переподъём не начат — ndmc отклонил down Proxy0: " + strings.TrimSpace(out) + "; Proxy0 оставляю как есть, remedy: kgate toggle on")
+		}
 		return false, true
 	}
 	if !d.waitProxyState("down", bootProxySettleWait) {

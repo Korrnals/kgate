@@ -1150,3 +1150,62 @@ func TestBootAutoup_EngineDownLadder_DropThenNextStepUp_ConfirmReraise(t *testin
 		t.Fatalf("отложенный успех после нашего down не должен печатать обычную строку без egress-вердикта: %v", lines)
 	}
 }
+
+// ---- P3-3 (каскад-ревью 1.19.6): атрибуция отказа down ----
+//
+// Budget/breaker-сентинел — вызов зарезан ДО спавна, core не спрашивали.
+// Строка «ndmc отклонил down» при отказе-от-бюджета лжёт классом ndm-rejected.
+
+func TestBootAutoup_AlreadyUp_BudgetRefusalDown_LoudNotNdm(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 down" {
+			fake.cmds = append(fake.cmds, cmd)
+			return "ERR(ndm budget исчерпан (32 вызовов на тик) — вызов не выполнялся; reconcile-пути повторят на следующем тике, интерактивные пробы повтори вручную)"
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "НЕ ВЫПОЛНЯЛСЯ") || !strings.Contains(joined, "бюджет") {
+		t.Fatalf("отказ-от-бюджета обязан быть назван бюджетом (core не спрашивали): %v", lines)
+	}
+	if strings.Contains(joined, "ndmc отклонил down") {
+		t.Fatalf("ложная атрибуция «ndmc отклонил down» на budget-sentinel: %v", lines)
+	}
+	if up := verbCount(fake, "interface Proxy0 up"); up != 0 {
+		t.Fatalf("up-вербов %d, want 0: down не выполнялся — переподъём не начат", up)
+	}
+}
+
+// Circuit-breaker-сентинел — та же дисциплина атрибуции.
+func TestBootAutoup_AlreadyUp_BreakerRefusalDown_LoudNotNdm(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		if cmd == "interface Proxy0 down" {
+			fake.cmds = append(fake.cmds, cmd)
+			return "ERR(ndm core недоступен: circuit-breaker открыт до 12:00:00 — вызов не выполнялся)"
+		}
+		return inner(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "НЕ ВЫПОЛНЯЛСЯ") || !strings.Contains(joined, "circuit-breaker") {
+		t.Fatalf("отказ breaker обязан быть назван breaker'ом: %v", lines)
+	}
+	if strings.Contains(joined, "ndmc отклонил down") {
+		t.Fatalf("ложная атрибуция «ndmc отклонил down» на breaker-sentinel: %v", lines)
+	}
+}
