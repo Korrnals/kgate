@@ -1516,13 +1516,17 @@ func TestPurge_DryRunRefuses(t *testing.T) {
 // с Runner.Reinstall): гейт штампа окна reinstall переехал ВНУТРЬ Purge
 // (сразу после dry-guard) — раньше он жил только на call-site в main.go, и
 // прямой вызов Purge() в обход CLI проносил разрушения под живым окном.
-// Отказывают все три формы конфликта (живой/протухший/непарсируемый штамп),
+// Отказывают все формы конфликта (живой/протухший/непарсируемый штамп +
+// PARSEABLE-чужой класс операции, волна 4A QA P3-1 по образцу
+// reinstall_survivor_test.go: «opened валиден, op≠reinstall» — не живое
+// reinstall-окно, а битая/чужая форма: fail-closed с честной формулировкой),
 // и отказ происходит ДО фаз: единственное событие — проба штампа.
 func TestPurge_WindowStampRefusesDirectCall(t *testing.T) {
 	for _, tc := range []struct{ name, body, wantErr string }{
 		{"живой штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-time.Minute).Unix()), "ЖИВОЕ окно reinstall"},
 		{"протухший штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-2*ReinstallWindowTTL).Unix()), "ПРОТУХШИЙ"},
 		{"битая форма", "opened=не-число\n", "НЕПАРСИРУЕМЫЙ"},
+		{"чужой op=deploy (parseable)", fmt.Sprintf("opened=%d\nop=deploy\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-time.Minute).Unix()), "битая/чужая форма"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := newPurgeRouter(t)
