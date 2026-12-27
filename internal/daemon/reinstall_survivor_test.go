@@ -437,6 +437,34 @@ func TestReinstallSurvivor_DeployInFlightDefersFire(t *testing.T) {
 	}
 }
 
+// ---- 7c. Не-ENOENT ошибки чтения штампа не глотаются молча (каскад A1 #8) ----
+
+func TestReinstallSurvivor_UnreadableStampLoggedLoudly(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	// каталог на месте штампа = гарантированная не-ENOENT ошибка чтения (EISDIR)
+	if err := os.MkdirAll(h.stampPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	h.tick()
+
+	if !strings.Contains(strings.Join(h.logs, "\n"), "не читается") {
+		t.Fatalf("не-ENOENT ошибка чтения штампа обязана быть в логе (тихий разоружённый сторож — каскад A1 #8): %v", h.logs)
+	}
+
+	// recovered: препятствие убрано — следующий тик молчалив (ENOENT-штат)
+	if err := os.RemoveAll(h.stampPath()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(h.logs)
+	h.tick()
+	if len(h.logs) != before {
+		t.Fatalf("ENOENT обязан молчать: %v", h.logs[before:])
+	}
+}
+
 // ---- 8b. Провал запуска исполнителя: штамп ОСТАЁТСЯ, следующий тик повторит (self-heal) ----
 
 func TestReinstallSurvivor_LaunchFailureRetriesNextTick(t *testing.T) {

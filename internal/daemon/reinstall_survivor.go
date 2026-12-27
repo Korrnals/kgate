@@ -306,7 +306,13 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 	path := d.reinstallWindowStampPath()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return // окна нет (ENOENT — штатный путь) либо не читается — ретрай следующим тиком
+		// КАСКАД A1 #8: ENOENT = окна нет (штатный путь, тишина); ЛЮБАЯ
+		// другая ошибка (EACCES/EISDIR/…) раньше глоталась молча — сторож
+		// был тихо разоружён. Теперь громкий лог, ретрай следующим тиком.
+		if !os.IsNotExist(err) {
+			logger(fmt.Sprintf("survivor: штамп окна %s не читается (%v) — гар разоружён на этот тик (ретрай следующим); не-ENOENT ошибка = права/FS, разбери", path, err))
+		}
+		return
 	}
 	st, err := parseReinstallWindowStamp(raw)
 	if err != nil {
