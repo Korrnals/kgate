@@ -38,9 +38,12 @@ package daemon
 // runtime-only, при ребуте роутер возвращается к deploy-базе (ndm-commands.sh),
 // никакого износа flash и никакой окаменевшей деградации. На SIGTERM
 // name-servers не откатываются: последний healthy-набор продолжает резолвить.
-// Вербы dns-proxy tls/https задокументированы (CLI 5.0, confidence high),
-// но на живом устройстве не подтверждены — фактическое применение = M1-окно
-// (kgate-011); синтакс-отказ на устройстве попадает в fail-loud ветку выше.
+// Вербы dns-proxy tls/https задокументированы (CLI 5.0, confidence high).
+// Поле 27.12 (KN-1810, 5.01.C) подтвердил применение (закрывает M1-окно
+// kgate-011): tls-верб со sni+spki принят и рендерится БЛОЧНОЙ секцией
+// dns-proxy в running-config (см. parseDNSUpstreamIDs); форма https-верба —
+// model.DNSUpstream.AddVerb. Синтакс-отказ на устройстве попадает в
+// fail-loud ветку выше.
 
 import (
 	"fmt"
@@ -567,20 +570,51 @@ func (m *dnsHealthMonitor) clearWarn(key string) { delete(m.warned, key) }
 
 // parseDNSUpstreamIDs — записи DNS-апстримов из running-config в канонические
 // ID (форма model.DNSUpstream.ID). Вызывается ТОЛЬКО на выводе ndm через
-// ptyRun — он вычищен от ANSI/CR (kgate-002); ^-якорь отсекает indented
-// строки других секций. Undocumented-рендер секции dns-proxy в
-// running-config — пункт M1-чеклиста (show до/после).
+// ptyRun — он вычищен от ANSI/CR (kgate-002).
+//
+// Две формы рендера dns-proxy-поверхности (поле 27.12, KN-1810, 5.01.C):
+//   - плоская (старые прошивки и тестовые фикстуры каскада-2): команды
+//     верхнего уровня `dns-proxy tls upstream <addr> [port] …` /
+//     `dns-proxy https upstream <url> …` / `ip name-server <addr>`;
+//   - блочная (ndm 5.01.C): заголовок-секция `dns-proxy` (одна строка без
+//     аргументов), внутри неё индентированные `tls upstream <addr> [port] …`
+//     и `https upstream <url> [dnsm|json] …` (токены со сдвигом −1), блок
+//     закрыт `!` (конвенция ndm-секций) либо любой другой top-level строкой.
+//
+// Дисциплина секций: bare-паттерны `tls/https upstream` (члены блока)
+// матчатся ТОЛЬКО внутри открытой секции dns-proxy — indented-строки чужих
+// секций не ловятся (эквивалент старого ^-ядра). Flat-паттерны (команда
+// целиком) матчаются на любой строке, как прежде: волна-3 Пинила, что
+// indented/trailing-comment формы ручной записи моста обязаны находиться
+// свипом — семантика не меняется. Undocumented-рендер секции dns-proxy в
+// running-config — пункт M1-чеклиста; верbatim-фикстура поля —
+// dnshealth_ndm51c_test.go.
 func parseDNSUpstreamIDs(runCfg string) []string {
 	var ids []string
+	inDNSProxy := false
 	for _, l := range strings.Split(runCfg, "\n") {
-		f := strings.Fields(strings.TrimSpace(l))
-		if len(f) < 3 {
+		t := strings.TrimSpace(l)
+		if t == "" {
 			continue
 		}
+		if t == "!" {
+			inDNSProxy = false // явное закрытие ndm-секции
+			continue
+		}
+		f := strings.Fields(t)
+		indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+		if !indented {
+			// top-level строка перекрывает контекст секции; одиночный
+			// заголовок `dns-proxy` — вход в блочную секцию (5.01.C)
+			inDNSProxy = t == "dns-proxy"
+			if inDNSProxy {
+				continue
+			}
+		}
 		switch {
-		case f[0] == "ip" && f[1] == "name-server" && len(f) >= 3:
+		case len(f) >= 3 && f[0] == "ip" && f[1] == "name-server":
 			ids = append(ids, "udp:"+f[2])
-		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream":
 			// каскад-2: рендер без порта (len==4) — был недостижимый фолбэк
 			// (гейт len>=5 отсекал строку целиком); дефолт RFC 7858 = 853,
 			// нечисловой токен порта (мусор/ANSI) — тоже дефолт
@@ -591,8 +625,21 @@ func parseDNSUpstreamIDs(runCfg string) []string {
 				}
 			}
 			ids = append(ids, "dot:"+f[3]+":"+port)
-		case f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream":
 			ids = append(ids, "doh:"+f[3])
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "tls" && f[1] == "upstream":
+			// блочная форма 5.01.C: адрес f[2], порт f[3]; те же дефолты,
+			// что у плоской (сдвиг токенов −1)
+			port := "853"
+			if len(f) >= 4 {
+				if _, err := strconv.Atoi(f[3]); err == nil {
+					port = f[3]
+				}
+			}
+			ids = append(ids, "dot:"+f[2]+":"+port)
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "https" && f[1] == "upstream":
+			// опции (dnsm|json, spki) игнорируются; URL без пробелов
+			ids = append(ids, "doh:"+f[2])
 		}
 	}
 	return ids
