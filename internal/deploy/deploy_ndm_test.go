@@ -45,7 +45,25 @@ func (f *fakeTransport) run(script string) (string, error) {
 		return "", nil
 	}
 	if f.respond != nil {
-		return f.respond(script)
+		if out, err := f.respond(script); err != nil || out != "" {
+			return out, err
+		}
+	}
+	// фикс-волна 5A design F4: apply/rollback самогейтятся по штампу
+	// reinstall.window на входе; неконфигурированный транспорт = «окна
+	// нет» (пустой вывод иначе читается как битая форма → fail-closed
+	// отказ, happy-круги не стартовали бы). Явный respond всегда старше.
+	return windowGateTransportDefault(script)
+}
+
+// windowGateTransportDefault — дефолтные verdict'ы координационных проб на
+// fakeTransport (см. run).
+func windowGateTransportDefault(script string) (string, error) {
+	if strings.Contains(script, reinstallPhaseMarker+"winprobe") {
+		return "REINSTALL_WINDOW:ABSENT", nil
+	}
+	if strings.Contains(script, "REINSTALL_BLUE:") {
+		return "REINSTALL_BLUE:ABSENT", nil
 	}
 	return "", nil
 }

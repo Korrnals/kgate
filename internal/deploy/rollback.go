@@ -12,6 +12,10 @@ package deploy
 // здесь откат — САМО действие, а вердикт его результата отдельный).
 //
 // Полный круг RollbackConfig:
+//   -1. гейт reinstall.window — живое окно переустановки отказывает откат ДО
+//       первого скрипта (взаимное исключение rollback↔reinstall, фикс-волна
+//       5A design F4: обратная дыра — живой window прежде не отказывал ни
+//       apply, ни rollback, хотя владеет ndm/файлами стека);
 //   0. pre-probe config.json.bak — бэкапа нет → громкий отказ ДО ЛЮБЫХ
 //      мутаций (fail-closed: без бэкапа откатывать нечем, молча рестартнуть
 //      «как будто откатили» недопустимо);
@@ -72,6 +76,7 @@ echo intent-ok`
 func rollbackPlan() []string {
 	return []string{
 		"=== план rollback (dry-run) ===",
+		"  0. гейт reinstall.window (живое окно переустановки — отказ ДО первого скрипта; 5A design F4)",
 		"  1. проверка config.json.bak (отказ ДО мутаций, если бэкапа нет)",
 		"  2. deploy-маркер deploy.epoch — супервизор/автообновление молчат ≤4.5 мин (снятие по вердикту)",
 		"  3. intent=up — супервизор поднимет туннель после рестарта",
@@ -97,6 +102,14 @@ func (r *Runner) RollbackConfig(daemonUp, waitUp, probe func() bool) error {
 	}
 	if daemonUp == nil || waitUp == nil || probe == nil {
 		return fmt.Errorf("rollback: сеамы daemonUp/waitUp/probe не поданы — verify отката обязателен, тихий пропуск недопустим")
+	}
+	// фикс-волна 5A design F4: живой reinstall.window отказывает откат ДО
+	// первого скрипта круга (маркер→intent→restore→рестарт) — та же дыра
+	// семейства, что у apply: под живым окном reinstall откат трогает
+	// ndm-скоуп и перезапускает стек, который гард может в этот момент
+	// разворачивать обратно к blue. То же ядро, что на входе деплоя.
+	if err := r.windowGate(rollbackWindowOp); err != nil {
+		return err
 	}
 	// 0. pre-probe: бэкапа нет → громкий отказ ДО ЛЮБЫХ мутаций (fail-closed).
 	out := r.step("проверка backup (config.json.bak)", backupProbeScript)

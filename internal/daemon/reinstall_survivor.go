@@ -317,17 +317,50 @@ func parseReinstallWindowStamp(raw []byte) (reinstallWindowStamp, error) {
 // (каскад A1 #9, класс engineguard B3: битый/промежуточный стейт не логируют
 // каждые 15 с бессрочно). Ключ = отпечаток тела штампа; per-process (рестарт
 // демона даст один повторный лог — приемлемо, состояние не теряется).
+// Фикс-волна 5A quality P3-3: латчи убираются при потреблении штампа и при
+// исчезновении окна (survivorLatchesReset / delete в ветках ниже); до фикса
+// legacy-записи не чистились никогда. ПОЛНАЯ унификация once-щеколд (шесть
+// вариантов в демоне) — кандидат отдельной волны, не здесь.
 var reinstallSurvivorLegacyLogged = struct {
 	sync.Mutex
 	seen map[string]bool
 }{seen: map[string]bool{}}
 
+// survivorForeignLatchCap — потолок карты foreign first-seen (фикс-волна 5A
+// quality P3-3): файл штампа один, но ключ — sha256 тела; замещённые тела
+// копились до рестарта демона. Сверх cap выпаривается самое старое
+// first-seen: при чередующихся телах это честный повторный лог (два разных
+// писателя — две находки), карта ограничена.
+const survivorForeignLatchCap = 16
+
+// survivorLatchesReset — окно исчезло (clear-on-done, исполнитель, rm
+// оператора): все first-seen записи относились к пропавшему файлу, новая
+// форма = новый цикл с нуля. Вызывается на тике отсутствия (штатно — обе
+// карты пусты, no-op под блокировками).
+func survivorLatchesReset() {
+	reinstallSurvivorLegacyLogged.Lock()
+	for k := range reinstallSurvivorLegacyLogged.seen {
+		delete(reinstallSurvivorLegacyLogged.seen, k)
+	}
+	reinstallSurvivorLegacyLogged.Unlock()
+	reinstallSurvivorForeignSeen.Lock()
+	for k := range reinstallSurvivorForeignSeen.first {
+		delete(reinstallSurvivorForeignSeen.first, k)
+	}
+	reinstallSurvivorForeignSeen.Unlock()
+}
+
 // bootSurvivorForeignGrace — grace от первого обнаружения до потребления
-// ЧУЖОЙ/БИТОЙ формы штампа (фикс-волна 4A, design P3-2). Значение с запасом
-// над всеми живыми окнами: reinstall.window TTL 720 с + конверт ≤900 с,
-// т.е. любая собственная живая операция к 20 мин уже закрыта или поглощена
-// штатными ветками; пережившее grace тело — точно чужое/битое, гард более
-// не обязан держать по нему бессрочный заморозок. var-сеам (тесты сдвигают;
+// ЧУЖОЙ/БИТОЙ формы штампа (фикс-волна 4A, design P3-2; арифметика
+// поправлена фикс-волной 5A nit: TTL 720 с и конверт ≤900 с НЕ складываются
+// — «720+900≤20м» было неверно, верх собственного окна живёт ≤900 с = 15 мин
+// от взвода, конверт уже включает нижнюю границу TTL). 20 мин — с запасом
+// над этим верхом; главное держится ФОРМОЙ: живое окно собственной руки в
+// эту ветку не попадает (strict/legacy разбираются раньше), а гонка
+// «пере-арм при потреблении» закрыта rename-claim с hash-гвардом (шапка —
+// single-shot: свежая легитимная печать возвращается нетронутой).
+// Пережившее grace тело — чужое/битое, гард более не обязан держать по нему
+// бессрочный заморозок. var-сеам (тесты сдвигают;
 // в конфиге сознательно НЕ бывает — инвариант «константы гарда в коде»).
 // Отсчёт — по ПАМЯТИ демона (first-seen латч), не по mtime файла:
 // busybox-статистика границ (прецедент поля) недоступна надёжно, а рестарт
@@ -440,7 +473,12 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 		// КАСКАД A1 #8: ENOENT = окна нет (штатный путь, тишина); ЛЮБАЯ
 		// другая ошибка (EACCES/EISDIR/…) раньше глоталась молча — сторож
 		// был тихо разоружён. Теперь громкий лог, ретрай следующим тиком.
-		if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			// фикс-волна 5A quality P3-3: окна нет — записи first-seen
+			// (legacy/foreign) относились к исчезнувшему телу; следующая
+			// форма = новый цикл с честной одноразовой печатью.
+			survivorLatchesReset()
+		} else {
 			logger(fmt.Sprintf("survivor: штамп окна %s не читается (%v) — гар разоружён на этот тик (ретрай следующим); не-ENOENT ошибка = права/FS, разбери", path, err))
 		}
 		return
@@ -488,6 +526,12 @@ func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened in
 		return // окно заведомо может быть живым (для писателя без blue путь неизвестен) — ждём TTL
 	}
 	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+		// фикс-волна 5A quality P3-3: тело потреблено — щеколда про него
+		// больше не нужна (иначе повторное появление той же формы молчит,
+		// а запись течёт до рестарта демона).
+		reinstallSurvivorLegacyLogged.Lock()
+		delete(reinstallSurvivorLegacyLogged.seen, sum)
+		reinstallSurvivorLegacyLogged.Unlock()
 		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL (возраст %s; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
 	}
 }
@@ -515,6 +559,22 @@ func (d *Daemon) reinstallSurvivorForeignStamp(path string, raw []byte, perr err
 	firstAt, seen := reinstallSurvivorForeignSeen.first[sum]
 	if !seen {
 		reinstallSurvivorForeignSeen.first[sum] = now
+		// фикс-волна 5A quality P3-3: замещённые тела не должны течь —
+		// сверх cap выпаривается самое старое first-seen (не текущее).
+		if len(reinstallSurvivorForeignSeen.first) > survivorForeignLatchCap {
+			victim, victimAt := "", time.Time{}
+			for k, v := range reinstallSurvivorForeignSeen.first {
+				if k == sum {
+					continue
+				}
+				if victim == "" || v.Before(victimAt) {
+					victim, victimAt = k, v
+				}
+			}
+			if victim != "" {
+				delete(reinstallSurvivorForeignSeen.first, victim)
+			}
+		}
 	}
 	reinstallSurvivorForeignSeen.Unlock()
 	if !seen {

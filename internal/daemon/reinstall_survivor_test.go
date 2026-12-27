@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -273,6 +274,45 @@ func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
 		}
 		if _, got := deploy.ClassifyReinstallWindowBody(body); got != wantClass {
 			t.Errorf("класс тела %q: CLI=%s, демон=%s — парсеры разъехались", body, got, wantClass)
+		}
+	}
+}
+
+// TestDeployEpochParseParityWithDaemon — фикс-волна 5A quality P3-1 + design
+// F3 (КОНВЕРГЕНТНО): табличный пин body→verdict для ОБОИХ реализаций
+// разбора deploy.epoch — демон (deployInFlight: TrimSpace + ParseInt по
+// ПОЛНУЮ полю, реальное время) и CLI (deploy.ParseDeployEpochBody + тот же
+// TTL). Прежний CLI брал firstLine: «\nN» — живой у демона, проходимый у
+// reinstall (отказоопасная сторона); «N\njunk» — наоборот. Пишем тело в
+// штатный путь штампа харнеса, verdict'ы сравниваем построчно (форма пина
+// классов окна выше; импорт deploy — test-only).
+func TestDeployEpochParseParityWithDaemon(t *testing.T) {
+	dir := t.TempDir()
+	d := &Daemon{intentPath: filepath.Join(dir, "intent")}
+	ep := filepath.Join(dir, "deploy.epoch")
+	now := time.Now().Unix()
+	fresh, stale := now-60, now-int64(deployInFlightWindow.Seconds())-130
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"целое + перевод строки", fmt.Sprint(fresh) + "\n"},
+		{"пробелы вокруг", "  " + fmt.Sprint(fresh) + "  "},
+		{"пустая первая строка + число", "\n" + fmt.Sprint(fresh)},
+		{"число + мусор второй строкой", fmt.Sprint(fresh) + "\njunk"},
+		{"мусор", "не-число"},
+		{"пусто", ""},
+		{"протухшее целое", fmt.Sprint(stale) + "\n"},
+		{"часы писателя впереди", fmt.Sprint(now + 60)},
+	} {
+		if err := os.WriteFile(ep, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want := d.deployInFlight()
+		epoch, err := deploy.ParseDeployEpochBody(tc.body)
+		got := err == nil && time.Since(time.Unix(epoch, 0)) < deploy.DeployInFlightTTL
+		if got != want {
+			t.Errorf("verdict тела %q (%s): CLI=%v, демон=%v — разбор разъехался (5A quality P3-1)", tc.body, tc.name, got, want)
 		}
 	}
 }
@@ -640,6 +680,58 @@ func TestReinstallSurvivor_ForeignStamp_ChangedBodyResetsLatch(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(h.logs, "\n"), "потреблена по grace") {
 		t.Fatalf("потребление раньше СВОЕГО grace: %v", h.logs)
+	}
+}
+
+// ---- 4c. Фикс-волна 5A quality P3-3: once-латчи обязаны убираться ----
+
+// TestReinstallSurvivor_LegacyLatchPrunedOnConsume — legacy-щеколда
+// (reinstallSurvivorLegacyLogged) до фикса не чистилась НИКОГДА: после
+// потребления штампа запись тела оставалась навсегда, и то же тело при
+// повторном появлении (переарм тем же контентом) не логировалось заново —
+// «первый раз» уже отмечено. После prune при потреблении повторное
+// появление легаси-тела снова даёт first-seen лог (это новая находка).
+// Красный до фикса: вторая печать отсутствует.
+func TestReinstallSurvivor_LegacyLatchPrunedOnConsume(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	legacy := fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-reinstallSurvivorTTL-time.Minute).Unix()) // сразу за TTL
+	h.shiftNow(now)
+	h.writeRawStamp(t, legacy)
+	h.tick() // первый тик: лог + потребление (просрочен)
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 1 {
+		t.Fatalf("первый legacy-лог потерян: %v", h.logs)
+	}
+	if _, err := os.Stat(h.stampPath()); !os.IsNotExist(err) {
+		t.Fatalf("просроченный legacy не потреблён: %v", err)
+	}
+	// то же тело появляется снова — это новое событие, латч обязан был
+	// быть снят при потреблении.
+	h.writeRawStamp(t, legacy)
+	h.tick()
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 2 {
+		t.Fatalf("legacy-латч не убран при потреблении — повторное тело промолчало: %v", h.logs)
+	}
+}
+
+// TestReinstallSurvivor_ForeignLatchBounded — foreign-латч (first-seen по
+// sha256 тела): замещённые тела текут без ограничения (каждое новое битое
+// тело = запись, старых никто не убирает). Cap: при вставке сверх лимита
+// выпаривается самое старое first-seen. Пин: размер карты остаётся в норме
+// после серии замещений.
+func TestReinstallSurvivor_ForeignLatchBounded(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	for i := 0; i < survivorForeignLatchCap+5; i++ {
+		h.writeRawStamp(t, fmt.Sprintf("junk-%d\n", i))
+		h.tick()
+	}
+	reinstallSurvivorForeignSeen.Lock()
+	n := len(reinstallSurvivorForeignSeen.first)
+	reinstallSurvivorForeignSeen.Unlock()
+	if n > survivorForeignLatchCap {
+		t.Fatalf("foreign-латч разросся до %d > cap %d — замещённые тела текут", n, survivorForeignLatchCap)
 	}
 }
 
@@ -1102,5 +1194,113 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 	// Исполнитель не пишет deploy.epoch (чужая семантика супервизора — скоуп-гвард).
 	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {
 		t.Error("исполнитель трогает deploy.epoch — чужая семантика")
+	}
+}
+
+// TestReinstallSurvivor_RestoreScript_TakeLnHead_ShProbe — фикс-волна 5A
+// QA P3-1: ln-ветка головы исполнителя (rename-claim + hash-гвард +
+// ЭКСКЛЮЗИВНЫЙ возврат) была закреплена только СТРОКОВЫМИ пинами выше;
+// поведенческий прогон — прецедент capacity_test.go:153 (реальный sh в
+// TempDir). Голова берётся ИЗ САМОГО скрипта (срезы по маркерам — правка
+// формы сломает срез, тест покраснеет, а не разойдётся с продом); sha256sum
+// — фейк через PATH (детерминированный verdict + инъекция re-arm в момент
+// сверки). Кейсы: совпало → потребление; разошлось, слот свободен → ln-
+// возврат на original; разошлось, слот занят свежей печатью → возврат
+// отменён, claim снят, чужой штамп НЕ затёрт.
+func TestReinstallSurvivor_RestoreScript_TakeLnHead_ShProbe(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sh-зонд")
+	}
+	src := reinstallSurvivorRestoreScript
+	iStart := strings.Index(src, `TAKEN="$STAMP.taken.$$"`)
+	iEnd := strings.Index(src, "\nBLUE=\"$1\"")
+	if iStart < 0 || iEnd < 0 || iEnd <= iStart {
+		t.Fatal("маркеры среза головы TAKEN/ln перемещены — обновите зонд вместе со скриптом")
+	}
+	head := "STAMP=\"$3\"\n" + src[iStart:iEnd] + "\n"
+
+	dir := t.TempDir()
+	headPath := filepath.Join(dir, "head.sh")
+	if err := os.WriteFile(headPath, []byte(head), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// фейковый sha256sum: exit=$FAKE_RC; если FAKE_REARM задан — в момент
+	// сверки пишет СВЕЖИЙ штамп по пути (эмуляция гонки re-arm между mv и ln).
+	fakeSha := filepath.Join(dir, "sha256sum")
+	if err := os.WriteFile(fakeSha, []byte(`#!/bin/sh
+cat >/dev/null 2>&1
+if [ -n "$FAKE_REARM" ]; then printf 'opened=999\nop=reinstall\nblue=/tmp/fresh\n' > "$FAKE_REARM"; fi
+exit "$FAKE_RC"
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHead := func(t *testing.T, shaArg, rearm string, rc string) (string, error) {
+		t.Helper()
+		stamp := filepath.Join(dir, "reinstall.window")
+		_ = os.Remove(stamp)
+		if err := os.WriteFile(stamp, []byte("opened=1\nop=reinstall\nblue=/tmp/old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", headPath, "/tmp/blue-aside", shaArg, stamp)
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_RC="+rc)
+		if rearm != "" {
+			cmd.Env = append(cmd.Env, "FAKE_REARM="+stamp)
+		} else {
+			cmd.Env = append(cmd.Env, "FAKE_REARM=")
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// (а) hash совпал (прод-форма: sha аргумент = sha256 тела) → штамп
+	// потреблён single-shot, TAKEN не оставлен.
+	body := "opened=1\nop=reinstall\nblue=/tmp/old\n"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	out, rerr := runHead(t, sum, "", "0")
+	if rerr != nil {
+		t.Fatalf("совпадение hash: голова упала: %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "single-shot consumption") {
+		t.Errorf("нет ветки потребления:\n%s", out)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "reinstall.window")); serr == nil {
+		t.Error("штамп не потреблён (mv claim → rm по claim)")
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("claim не снят после потребления: %v", leftovers)
+	}
+
+	// (б) разошлось, слот СВОБОДЕН → эксклюзивный ln-возврат: original живёт
+	// с телом claim-а, TAKEN снят, авторизация отозвана exit 0.
+	out, rerr = runHead(t, "0000000000000000000000000000000000000000000000000000000000000000", "", "1")
+	if rerr != nil {
+		t.Fatalf("ln-возврат: голова упала (exit должен быть 0): %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "возвращён на место эксклюзивно (ln)") {
+		t.Errorf("нет ветки ln-возврата:\n%s", out)
+	}
+	back, rerr2 := os.ReadFile(filepath.Join(dir, "reinstall.window"))
+	if rerr2 != nil || string(back) != body {
+		t.Errorf(" штамп не возвращён на original: %q (%v)", back, rerr2)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("claim не снят после возврата: %v", leftovers)
+	}
+
+	// (в) разошлось, слот ЗАНЯТ (re-arm в момент сверки) → ln падает EEXIST:
+	// возврат ОТМЕНЁН, claim снят, свежая печать НЕ затёрта, exit 0.
+	out, rerr = runHead(t, "0000000000000000000000000000000000000000000000000000000000000000", "yes", "1")
+	if rerr != nil {
+		t.Fatalf("занятый слот: голова упала: %s (%v)", out, rerr)
+	}
+	if !strings.Contains(out, "слот занят свежим окном — возврат отменён, claim снят") {
+		t.Errorf("нет ветки занятого слота:\n%s", out)
+	}
+	fresh, ferr := os.ReadFile(filepath.Join(dir, "reinstall.window"))
+	if ferr != nil || !strings.Contains(string(fresh), "blue=/tmp/fresh") {
+		t.Errorf("свежая печать затёрта возвратом — эксклюзивность ln сломана: %q (%v)", fresh, ferr)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
+		t.Errorf("устаревший claim не снят: %v", leftovers)
 	}
 }
