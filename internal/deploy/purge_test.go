@@ -716,41 +716,12 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 	case strings.Contains(script, purgePhaseMarker+"backup"):
 		rr.event("backup")
 		if rr.failBackup {
+			// create-then-trim (волна-2 F2): провал создания — retention НЕ
+			// исполнялся, старые тары и стейт целы (abort до сноса)
 			return "PURGE_BACKUP=FAILED", fmt.Errorf("tar failed")
 		}
 		if rr.failBackupIntegrity {
 			return "PURGE_BACKUP=INTEGRITY (tar -tzf провален)", fmt.Errorf("tar -tzf failed")
-		}
-		// P4 retention (Go-зеркало; слепая зона: реальная mtime-логика shell не
-		// исполняется — staleBackupPaths задаёт «просроченные» сверх lifetime)
-		expired, removed := 0, 0
-		for _, p := range rr.staleBackupPaths {
-			if _, ok := rr.backups[p]; ok {
-				delete(rr.backups, p)
-				expired++
-			}
-			if _, ok := rr.files[p]; ok {
-				delete(rr.files, p)
-			}
-		}
-		// квота: новейший предыдущий остаётся, старшие сносятся (лексика пути
-		// = хронология: ts в имени)
-		prev := ""
-		for p := range rr.backups {
-			if prev == "" || p > prev {
-				if prev != "" {
-					delete(rr.backups, prev)
-					removed++
-				}
-				prev = p
-			} else {
-				delete(rr.backups, p)
-				removed++
-			}
-		}
-		if prev == "" {
-			// state без тара — мёртвый артефакт, скрипт сносит его до нового
-			delete(rr.files, backupStatePath)
 		}
 		any := false
 		for p := range rr.files {
@@ -761,6 +732,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			}
 		}
 		if !any {
+			// create-then-trim: без нового тара старые НЕ трогаются; чистится
+			// только мёртвый stale-стейт при нуле таров на диске
+			if len(rr.backups) == 0 {
+				delete(rr.files, backupStatePath)
+			}
 			return "PURGE_BACKUP=NONE (нечего бэкапить)", nil
 		}
 		members, data := snapshotBackupInventory(rr)
@@ -774,10 +750,32 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			// подмена тара ПОСЛЕ записи стейта — sha256sum на реальном роутере
 			rr.backups[bk].Data["opt/etc/kgate/ca.crt"] = "TAMPERED-AFTER-PIN"
 		}
-		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
-		if removed > 0 || expired > 0 {
-			line += fmt.Sprintf("\nBK_RETENTION=kept=1 removed=%d expired=%d", removed, expired)
+		// P4 retention ПОСЛЕ digest+state нового (Go-зеркало create-then-trim,
+		// волна-2 F2; слепая зона: реальная mtime-логика shell не исполняется —
+		// staleBackupPaths задаёт «просроченные» сверх lifetime). kept — всего
+		// таров на диске после retention (включая новый). Квота: новейший
+		// предыдущий остаётся, старшие сносятся (лексика пути = хронология)
+		kept, removed, expired := 1, 0, 0
+		prev := ""
+		for p := range rr.backups {
+			if p != bk && (prev == "" || p > prev) {
+				prev = p
+			}
 		}
+		for p := range rr.backups {
+			if p != bk && p != prev {
+				delete(rr.backups, p)
+				removed++
+			}
+		}
+		for _, p := range rr.staleBackupPaths {
+			if prev != "" && p == prev {
+				delete(rr.backups, prev)
+				expired++
+			}
+		}
+		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
+		line += fmt.Sprintf("\nBK_RETENTION=kept=%d removed=%d expired=%d", kept, removed, expired)
 		return line, nil
 
 	case strings.Contains(script, purgePhaseMarker+"account"):

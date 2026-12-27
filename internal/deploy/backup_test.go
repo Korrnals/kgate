@@ -31,6 +31,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -46,6 +47,7 @@ func TestBackup_ScriptShapePersistent(t *testing.T) {
 		"dir=" + backupPersistentDir,              // путь задокументированной константы
 		"mkdir -p \"$dir\" && chmod 700 \"$dir\"", // каталог 0700 (root-only)
 		"umask 077",                            // тар/стейт 0600 через umask
+		"( umask 077 && { printf 'format=",     // стейт 0600 через umask (волна-2 F3)
 		"chmod 600 \"$bk\"",                    // явный chmod тара
 		"tar -tzf",                             // integrity (каскад P2-6)
 		`tar -czf "$bk" $p ) || { rm -f "$bk"`, // частичный файл чистится
@@ -53,11 +55,25 @@ func TestBackup_ScriptShapePersistent(t *testing.T) {
 		"printf 'format=",                      // стейт = форматированные данные
 		"floor=" + backupFormatFloor,           // version-floor вшит создателем
 		backupStatePath + ".new && mv -f",      // mv-атомарная запись стейта
+		`[ "$f" = "$bk" ] && continue`,         // create-then-trim: новый тар — не кандидат на снос
+		"[ \"$qp\" -le " + fmt.Sprint(backupQuorumKeepPrev) + " ]",  // квота из константы (P3-6, волна-2)
 		"BK_RETENTION=kept=$kept removed=$removed expired=$expired", // честный retention-отчёт
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("скрипт бэкапа без %q (P4):\n%s", want, s)
 		}
+	}
+	// create-then-trim (волна-2 F2): сноса ДО создания нового быть не должно —
+	// старый порядок «retention → rm state → tar» запрещён (провал создания
+	// оставит ноль таров при честном abort)
+	if strings.Contains(s, `kept" -eq 0 ]; then rm -f `+backupStatePath) {
+		t.Error("retention сносит state ДО создания нового тара — create-then-trim нарушен")
+	}
+	// порядок: retention-цикл строго ПОСЛЕ mv-записи digest-стейта нового тара
+	iState := strings.Index(s, backupStatePath+".new && mv -f")
+	iLoop := strings.Index(s, "for f in $(ls -1t")
+	if iState < 0 || iLoop < 0 || iLoop < iState {
+		t.Error("retention-цикл не после записи digest-стейта — create-then-trim нарушен (F2)")
 	}
 	// путь НЕ внутри /opt/etc/kgate — rm -rf /opt/etc/kgate инвентарной фазы
 	// снёс бы тар собственной рукой (обоснование выбора sibling в шапке)
@@ -580,6 +596,33 @@ func TestBackup_QuotaKeepsNewestPrevious(t *testing.T) {
 	}
 	if _, ok := rr.backups[old]; ok {
 		t.Error("старший тар не снесён квотой")
+	}
+}
+
+// TestBackup_CreateThenTrimAbortKeepsPrev — волна-2 F2: retention исполняется
+// ПОСЛЕ создания нового; провал создания (flash full) НЕ сносит предыдущий
+// тар и digest-стейт — abort честный, «снёс и не создал» невозможно.
+func TestBackup_CreateThenTrimAbortKeepsPrev(t *testing.T) {
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	stale := backupPersistentDir + "/kgate-backup-20251101-000000.tar.gz"
+	rr.backups[stale] = &fakeBackupTar{Members: []string{"opt/etc/kgate/ca.crt"}, Data: map[string]string{"opt/etc/kgate/ca.crt": "old"}}
+	rr.files[backupStatePath] = "format=" + backupStateFormat + "\ntar=" + stale + "\ndigest=" + strings.Repeat("c", 64) + "\n"
+	rr.staleBackupPaths = []string{stale} // «просроченный» предыдущий (lifetime истёк)
+	rr.failBackup = true                  // flash full: создание нового тара провалилось
+
+	out, err := rr.dispatch(purgeBackupScript())
+	if err == nil || !strings.Contains(out, "PURGE_BACKUP=FAILED") {
+		t.Fatalf("провал создания обязан быть громким: out=%q err=%v", out, err)
+	}
+	if _, ok := rr.backups[stale]; !ok {
+		t.Fatal("retention снёс предыдущий тар ДО провала создания — create-then-trim нарушен (ноль таров при честном abort)")
+	}
+	if _, ok := rr.files[backupStatePath]; !ok {
+		t.Fatal("digest-стейт снесён ДО провала создания — create-then-trim нарушен")
+	}
+	if strings.Contains(out, "BK_RETENTION=") {
+		t.Error("BK_RETENTION при abort создания не печатается (retention не исполнялся)")
 	}
 }
 

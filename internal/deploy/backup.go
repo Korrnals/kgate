@@ -16,15 +16,17 @@
 // класса риска принята архкомом с условиями 0700/0600 + digest + lifetime).
 //
 // LIFETIME (задокументированное правило сноса, исполняет retention-блок
-// purgeBackupScript при СОЗДАНИИ нового тара):
+// purgeBackupScript — CREATE-THEN-TRIM, волна-2 каскада):
 //
-//	квота = 2 тара: только что созданный + новейший предыдущий;
-//	предыдущий старше 30 дней (backupTarLifetime) — сносится тоже;
-//	всё старше квоты — снос при создании нового.
+//	сначала новый тар + digest-стейт; провал создания = честный abort ДО
+//	любого сноса (старые тары и стейт целы — «снёс и не создал» невозможно);
+//	потом снос старших: квота = backupQuorumKeepPrev предыдущих + новый;
+//	предыдущий старше 30 дней (backupTarLifetimeSeconds) — сносится тоже.
 //	Направление консервативно: mtime предыдущего нечитаем = ОСТАВИТЬ
 //	(снос — разрушающее действие, отказ часа = не основание удалять);
 //	честный отчёт строки BK_RETENTION=kept=.. removed=.. expired=.. —
-//	инвентарная строка purge (реестр persistent-backup-tar/state).
+//	инвентарная строка purge (реестр persistent-backup-tar/state; kept —
+//	всего таров на диске после retention, включая только что созданный).
 //
 // DIGEST-ПИН (класс OWNERKEY sha256, прецедент purge.go collectPurgeState):
 // sha256 тара пишется в root-only стейт (0600 в каталоге 0700) ПРИ СОЗДАНИИ;
@@ -65,7 +67,10 @@ const (
 	backupStatePath = backupPersistentDir + "/backup.state"
 	// backupTarLifetime — lifetime тара (см. правило в шапке): 30 дней.
 	backupTarLifetimeSeconds = 30 * 24 * 60 * 60
-	// backupQuorumKeepPrev — квота флеша: тар этого прогона + новейший предыдущий.
+	// backupQuorumKeepPrev — число ПРЕДЫДУЩИХ таров, сохраняемых retention'ом
+	// при создании нового (квота флеша: этот + только что созданный = 2 на
+	// диске); исполняется retention-циклом purgeBackupScript ПОСЛЕ успешного
+	// digest+state нового тара (create-then-trim, волна-2).
 	backupQuorumKeepPrev = 1
 	// backupFormatFloor — минимальная версия движка для формата стейта
 	// (формат введён P4 1.19.6; пишется создателем в стейт, restore сверяется).
@@ -91,34 +96,24 @@ func backupCreatorVersion() string {
 // purgeBackupScript — бэкап-тар (мандат §4 + переупорядочение P1 ADR-0005:
 // фаза 1, ПЕРВАЯ мутация — до стопа стека, ndm-ревербов и ЛЮБЫХ удалений;
 // passwd/group уезжают в бэкап до правки учётки; логи — в бэкап, потом
-// удалить) — с P4: персистентный каталог (см. шапку backup.go), retention
-// по lifetime, digest-пин в root-only стейт.
+// удалить) — с P4: персистентный каталог (см. шапку backup.go), digest-пин
+// в root-only стейт, retention CREATE-THEN-TRIM (волна-2: retention ПОСЛЕ
+// успешного digest+state нового тара — провал создания = abort ДО сноса
+// старых, «снёс и не создал» невозможно; ветка NONE старых таров не трогает
+// вовсе, чистит только мёртвый stale-стейт при нуле таров на диске).
 // Бинари /opt/sbin НЕ включаются (воспроизводимы из payload; в тар идут
 // конфиги/стейты/логи/учётный мир — в них СЕКРЕТЫ: ключи, церки, passwd —
-// каскад P2-6: umask 077 + chmod 600, не 0644). Целостность проверяется
-// `tar -tzf` (размер>100 не доказывает читаемость архива); частичный файл
-// чистится на ВСЕХ провальных выходах. Провал тара ИЛИ стейта = fail-loud
-// (удаления не начинаются; тар без digest-пина по построению невосстановим —
-// создавать такой = гарантированный мёртвый артефакт).
+// каскад P2-6: umask 077 + chmod 600, не 0644; стейт — тоже под umask 077,
+// волна-2 F3). Целостность проверяется `tar -tzf` (размер>100 не доказывает
+// читаемость архива); частичный файл чистится на ВСЕХ провальных выходах.
+// Провал тара ИЛИ стейта = fail-loud (удаления не начинаются; тар без
+// digest-пина по построению невосстановим — создавать такой = гарантированный
+// мёртвый артефакт).
 func purgeBackupScript() string {
 	return `echo "` + purgePhaseMarker + `backup"
 dir=` + backupPersistentDir + `
 ts=$(date +%Y%m%d-%H%M%S)
 bk=$dir/kgate-backup-$ts.tar.gz
-kept=0; removed=0; expired=0; prev=""
-for f in $(ls -1t "$dir"/kgate-backup-*.tar.gz 2>/dev/null); do
-  if [ -z "$prev" ]; then prev="$f"; kept=$((kept+1)); continue; fi
-  rm -f "$f" 2>/dev/null && removed=$((removed+1))
-done
-if [ -n "$prev" ]; then
-  mt=$(date -r "$prev" +%s 2>/dev/null); now=$(date +%s)
-  if [ -n "$mt" ] && [ -n "$now" ] && [ $((now - mt)) -gt ` + fmt.Sprint(backupTarLifetimeSeconds) + ` ]; then
-    rm -f "$prev" 2>/dev/null && { expired=$((expired+1)); kept=$((kept-1)); prev=""; }
-  fi
-fi
-echo "BK_RETENTION=kept=$kept removed=$removed expired=$expired"
-if [ "$kept" -eq 0 ]; then rm -f ` + backupStatePath + ` 2>/dev/null || true; fi
-( umask 077 && mkdir -p "$dir" && chmod 700 "$dir" ) || { echo "PURGE_BACKUP=FAILED"; exit 1; }
 p=""
 for x in /opt/etc/kgate /opt/etc/sing-box /opt/etc/ndm-commands.sh \
          /opt/etc/init.d/S99kgate /opt/etc/init.d/S99kgate.disabled \
@@ -129,6 +124,7 @@ for x in /opt/etc/kgate /opt/etc/sing-box /opt/etc/ndm-commands.sh \
          /opt/etc/passwd /opt/etc/group /opt/var/run/sshd_kgate.pid; do
   for f in $x; do [ -e "$f" ] && p="$p $f"; done
 done
+( umask 077 && mkdir -p "$dir" && chmod 700 "$dir" ) || { echo "PURGE_BACKUP=FAILED"; exit 1; }
 if [ -n "$p" ]; then
   ( umask 077 && tar -czf "$bk" $p ) || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=FAILED"; exit 1; }
   chmod 600 "$bk" 2>/dev/null || true
@@ -137,9 +133,27 @@ if [ -n "$p" ]; then
   [ "$sz" -gt 100 ] 2>/dev/null || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=EMPTY"; exit 1; }
   d=$(sha256sum "$bk" 2>/dev/null | cut -d' ' -f1)
   [ -n "$d" ] || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest не читается)"; exit 1; }
-  { printf 'format=` + backupStateFormat + `\nfloor=` + backupFormatFloor + `\ncreator=%s\ncreated=%s\ntar=%s\ndigest=%s\n' '` + backupCreatorVersion() + `' "$(date +%s)" "$bk" "$d" > ` + backupStatePath + `.new && mv -f ` + backupStatePath + `.new ` + backupStatePath + `; } || { rm -f "$bk" ` + backupStatePath + `.new 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest-стейт не записан)"; exit 1; }
+  ( umask 077 && { printf 'format=` + backupStateFormat + `\nfloor=` + backupFormatFloor + `\ncreator=%s\ncreated=%s\ntar=%s\ndigest=%s\n' '` + backupCreatorVersion() + `' "$(date +%s)" "$bk" "$d" > ` + backupStatePath + `.new && mv -f ` + backupStatePath + `.new ` + backupStatePath + `; } ) || { rm -f "$bk" ` + backupStatePath + `.new 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest-стейт не записан)"; exit 1; }
+  kept=1; removed=0; expired=0
+  qp=0
+  for f in $(ls -1t "$dir"/kgate-backup-*.tar.gz 2>/dev/null); do
+    [ "$f" = "$bk" ] && continue
+    qp=$((qp+1))
+    if [ "$qp" -le ` + fmt.Sprint(backupQuorumKeepPrev) + ` ]; then
+      mt=$(date -r "$f" +%s 2>/dev/null); now=$(date +%s)
+      if [ -n "$mt" ] && [ -n "$now" ] && [ $((now - mt)) -gt ` + fmt.Sprint(backupTarLifetimeSeconds) + ` ]; then
+        rm -f "$f" 2>/dev/null && expired=$((expired+1))
+      else
+        kept=$((kept+1))
+      fi
+    else
+      rm -f "$f" 2>/dev/null && removed=$((removed+1))
+    fi
+  done
+  echo "BK_RETENTION=kept=$kept removed=$removed expired=$expired"
   echo "PURGE_BACKUP=$bk size=$sz digest=$d"
 else
+  ls "$dir"/kgate-backup-*.tar.gz >/dev/null 2>&1 || rm -f ` + backupStatePath + ` 2>/dev/null || true
   echo "PURGE_BACKUP=NONE (нечего бэкапить)"
 fi`
 }
