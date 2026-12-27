@@ -693,6 +693,12 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	r.SetPolicyResolution(res)
 	r.SetAutoYes(deployYes)
 	r.Preflight()
+	// межкомандный lease purge (каскад волна-2 P3): deploy во время идущего
+	// purge = две пары рук на одни файлы/ndm. Доказанный BUSY = громкий
+	// отказ до любых стадий (dry-run не контактирует — PurgeLeaseBusy false).
+	if r.PurgeLeaseBusy() {
+		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — deploy во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
+	}
 	// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
 	// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
 	// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
@@ -1102,7 +1108,9 @@ iptables остаётся всегда. Идемпотентно: чистый �
 хвостов — в отчёте); прерывают прогон только полумёртвый стек, неснятые
 kernel-остатки, живой :2222 или несозданный бэкап. Одновременно идёт
 только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
-pid при следующем прогоне).`,
+pid при следующем прогоне). Lease межкомандный: deploy и destroy при
+живом lease purge отказываются стартовать (две пары рук на одни
+файлы/ndm/passwd недопустимы).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением

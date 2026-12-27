@@ -1246,6 +1246,14 @@ func (r *Runner) Destroy() {
 			"      rm -rf /etc/kgate /opt/sbin /opt/etc/kgate /opt/etc/sing-box   # /opt/* — симлинки\n" +
 			"      # ndm-объекты, если создавались: uci-шоу/удаление — см. docs/admin/uninstall.md")
 	}
+	// межкомандный lease purge (каскад волна-2 P3): destroy во время идущего
+	// purge = две пары рук на одни файлы/ndm/passwd. Доказанный BUSY (живой
+	// pid под /opt/var/run/kgate-purge.lock) = громкий отказ; недоказуемо
+	// (транспорт flaky) = не кирпичим recovery-инструмент (fail-open
+	// PurgeLeaseBusy осознан, см. комментарий там).
+	if r.PurgeLeaseBusy() {
+		r.fatal("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — destroy во время purge запрещён (две пары рук на одни файлы/ndm/passwd); дождись окончания purge")
+	}
 	serverIP := ""
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
