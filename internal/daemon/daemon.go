@@ -105,6 +105,11 @@ type Daemon struct {
 	shFn        func(string) string // shell-пробы status(): pins/dns/fd/uptime/debugRaw
 	clashModeFn func() string       // опрос clash /configs (на хосте без :9090 вернул бы unknown)
 	ifaceFn     func(string) string // состояние интерфейса: "up" | "down" | "" (нет такого)
+	// ruStatusFn — seam статуса ru (GET /api/v1/ru + respondRUDevices):
+	// тестам нужно форсировать err-ветку 500 (аудит контрактов 1.19.6 P2:
+	// err Apply раньше глотался — статус молча деградировал в zero-value).
+	// nil = прод (ruStatus).
+	ruStatusFn func() (ruexit.Result, error)
 	// shRunFn — seam мутирующих shell-путей (iptables/tun-скрипты): тестам
 	// нужен прогон тиков/restore БЕЗ реального sh. nil = прод sh().
 	shRunFn func(string) string

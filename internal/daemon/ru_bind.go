@@ -509,12 +509,31 @@ func (d *Daemon) ruPublic(res ruexit.Result) map[string]any {
 	}
 }
 
+// ruStatus — статус ru через Apply(status); seam-метод поверх ruStatusFn
+// (nil = прод). err раньше глотался (_ discard) — при err публичный статус
+// собирался из zero-value Result и молча врал «всё выключено»; теперь
+// вызывающий обязан ответить 500 (аудит контрактов 1.19.6 P2).
+func (d *Daemon) ruStatus() (ruexit.Result, error) {
+	if d.ruStatusFn != nil {
+		return d.ruStatusFn()
+	}
+	_, res, err := ruexit.Apply(d.ruState(), "status", "", "", nil)
+	return res, err
+}
+
 func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(string)) {
 	if logger == nil {
 		logger = func(string) {}
 	}
 	if r.Method == http.MethodGet {
-		_, res, _ := ruexit.Apply(d.ruState(), "status", "", "", nil)
+		res, err := d.ruStatus()
+		if err != nil {
+			// err Apply обязан дойти до клиента как 500 (аудит контрактов
+			// 1.19.6 P2): раньше глотался — статус молча деградировал в
+			// zero-value. sanitizeRUErr не выпускает креду учётки в тело.
+			http.Error(w, "статус ru не собран: "+sanitizeRUErr(err), http.StatusInternalServerError)
+			return
+		}
 		json.NewEncoder(w).Encode(d.ruPublic(res))
 		return
 	}
@@ -660,7 +679,13 @@ func (d *Daemon) handleRUDevices(w http.ResponseWriter, op, name string, logger 
 // узел, сам список) + честная пометка операции. URI/пароли не возвращаются
 // (ruPublic их не кладёт, formatRU дополнительно стирает).
 func (d *Daemon) respondRUDevices(w http.ResponseWriter, note string) {
-	_, res, _ := ruexit.Apply(d.ruState(), "status", "", "", nil)
+	res, err := d.ruStatus()
+	if err != nil {
+		// тот же контракт, что GET-ветка (аудит 1.19.6 P2): err Apply — 500,
+		// не zero-value статус с пометкой операции
+		http.Error(w, "статус ru не собран: "+sanitizeRUErr(err), http.StatusInternalServerError)
+		return
+	}
 	resp := d.ruPublic(res)
 	if note != "" {
 		resp["note"] = note
