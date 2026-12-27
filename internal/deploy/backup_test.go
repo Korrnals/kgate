@@ -630,8 +630,8 @@ func TestRestore_DryRunRefusesAndIdempotent(t *testing.T) {
 // ---- reinstall: CA-пин с персистентного тара ----
 
 // TestReinstall_CAPinFromPersistentTar — P4 пере-пин: при существующем
-// валидном таре MustReuse сверяет отпечаток из тара (REINSTALL_CA_SOURCE),
-// прогон зелёный; при digest-мисматче тара — именованный отказ ДО окна.
+// валидном таре MustReuse сверяет отпечатки тройным-матчем тар==живой==
+// локальный (каскад A1 #4), прогон зелёный.
 func TestReinstall_CAPinFromPersistentTar(t *testing.T) {
 	restore := stubReinstallTimers(t)
 	defer restore()
@@ -653,10 +653,13 @@ func TestReinstall_CAPinFromPersistentTar(t *testing.T) {
 	}
 }
 
-// TestReinstall_CATarDigestMismatchRefusesBeforeWindow — digest-мисматч
-// персистентного тара = named fail-loud ДО окна (ноль мутаций, backup не
-// исполнялся — вето «restore без digest» соблюдено и на CA-пине).
-func TestReinstall_CATarDigestMismatchRefusesBeforeWindow(t *testing.T) {
+// TestReinstall_CATarDigestMismatchFallsBackToLive — каскад A1 #5: прежний
+// named отказ по digest-мисматчу тара давал ЦИКЛИЧЕСКИЙ рецепт («зелёная
+// фаза обновит стейт» — но CA-preflight стоит ДО бэкапа, самообновление
+// невозможно). Теперь: fallback на ЖИВОЙ ca.crt (тот же механизм, что
+// absent-ветка) с громким WARN, тар пересоздаётся зелёной фазой (провал
+// пересоздания = abort до окна); digest-вето RESTORE (backup.go) не тронуто.
+func TestReinstall_CATarDigestMismatchFallsBackToLive(t *testing.T) {
 	restore := stubReinstallTimers(t)
 	defer restore()
 	stubReinstallPull(t)
@@ -668,13 +671,13 @@ func TestReinstall_CATarDigestMismatchRefusesBeforeWindow(t *testing.T) {
 	rr.backupTarCA = routerCAContent
 	rr.files[backupStatePath] = "format=" + backupStateFormat + "\nfloor=" + backupFormatFloor + "\ntar=" + backupPersistentDir + "/kgate-backup-1.tar.gz\ndigest=" + strings.Repeat("b", 64) + "\n"
 	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
-	err := r.Reinstall(reinstallOptionsFor())
-	if err == nil || !strings.Contains(err.Error(), "digest-чек") {
-		t.Fatalf("ожидался named отказ по digest-чеку тара, got: %v", err)
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("digest-мисматч тара = fallback на живой ca.crt, а не отказ: %v", err)
 	}
-	for _, forbidden := range []string{"backup", "payload-upload", "staging", "window-arm", "ndm-delta", "stop", "swap"} {
-		if rr.saw(forbidden) {
-			t.Errorf("digest-мисматч тара исполнил %q до отказа", forbidden)
-		}
+	if r.Failures() != 0 {
+		t.Fatalf("failures=%d — fallback обязан быть некрашащим", r.Failures())
+	}
+	if !rr.saw("backup") {
+		t.Fatal("зелёная фаза с fallback обязана дойти до пересоздания тара (g7)")
 	}
 }

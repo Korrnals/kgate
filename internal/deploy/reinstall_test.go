@@ -239,8 +239,13 @@ func (rr *reinstallRouter) caOutput() string {
 	b.WriteString("phase:kgate-reinstall-ca\n")
 	switch {
 	case rr.hasBackupTar && !rr.backupDigestOK:
-		// P4: тар есть, digest-чек провален — именованный отказ (veto-класс)
+		// P4: тар есть, digest-чек провален. КАСКАД A1 #5: скрипт выдаёт и
+		// ЖИВОЙ отпечаток — preflight делает fallback на живой комплект (WARN).
 		b.WriteString("REINSTALL_CA=DIGEST-MISMATCH\n")
+		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+			live := sha256.Sum256([]byte(ca))
+			fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(live[:]))
+		}
 	case rr.hasBackupTar:
 		// P4: источник пина — персистентный тар (digest сошёлся). КАСКАД A1 #4:
 		// отпечаток члена тара ПЕРВЫЙ, отпечаток ЖИВОГО ca.crt ВТОРОЙ (порядок =

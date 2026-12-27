@@ -844,8 +844,11 @@ func reinstallDiskWarn(out string, payloadLen int) string {
 // preflight: ротация CA после бэкапа (тар несёт старый корень, живой уже
 // новый) = fail-loud ДО окна, а не зелёный префлайт по устаревшему
 // отпечатку. Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse
-// обязан доказать полноту работающего комплекта, а не бэкапа). Формат вывода:
-// 64-hex строки в порядке [тар, живой] при backup-tar; [живой] иначе
+// обязан доказать полноту работающего комплекта, а не бэкапа). КАСКАД A1 #5:
+// ветка DIGEST-MISMATCH тоже выдаёт отпечаток ЖИВОГО ca.crt — preflight
+// делает fallback на живой комплект с громким WARN (рецепт «зелёная фаза
+// обновит стейт» был циклическим: CA-preflight стоит ДО бэкапа). Формат
+// вывода: 64-hex строки в порядке [тар, живой] при backup-tar; [живой] иначе
 // (oscFPFromSum).
 func reinstallCARouterReadScript() string {
 	return `echo "` + reinstallPhaseMarker + `ca"
@@ -865,6 +868,7 @@ if [ -f "$state" ] && [ -s /opt/etc/kgate/ca.crt ]; then
     fi
   else
     echo "REINSTALL_CA=DIGEST-MISMATCH"
+    sha256sum /opt/etc/kgate/ca.crt
   fi
 else
   if [ -f /opt/etc/kgate/ca.crt ]; then sha256sum /opt/etc/kgate/ca.crt; else echo "REINSTALL_CA=absent"; fi
@@ -887,7 +891,7 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 	stripped := policyStrip(out)
 	localCA := certDir + "/ca.crt"
 	var fps []string
-	srcTar := false
+	srcTar, digestMismatch := false, false
 	certsAbsent := []string{}
 	for _, l := range strings.Split(stripped, "\n") {
 		l = strings.TrimSpace(l)
@@ -896,8 +900,7 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 			return errors.New("reinstall MustReuse CA: роутерного ca.crt НЕТ — reinstall идёт по живому стеку с комплектом сертов; отсутствие = не reinstall-ситуация (это kgate deploy). Генерация корня на этом пути ЗАПРЕЩЕНА (вето архкома: молчаливая генерация = «курица-яйцо» ночи 27.12)")
 		}
 		if strings.Contains(l, "REINSTALL_CA=DIGEST-MISMATCH") {
-			r.failures++
-			return fmt.Errorf("reinstall MustReuse CA: персистентный бэкап-тар не прошёл digest-чек (backup.state ≠ файл) — тар повреждён/подменён; доверять его ca.crt для MustReuse нельзя, restore с такого тара запрещён (вето ADR-0005). Создай свежий бэкап (прогон purge/reinstall зелёной фазы обновит стейт) или разбери тар руками (fail-loud ДО окна)")
+			digestMismatch = true // каскад A1 #5: fallback на живой комплект (WARN ниже), не отказ
 		}
 		if strings.Contains(l, "REINSTALL_CA=TAR-MEMBER-ABSENT") {
 			r.failures++
@@ -912,6 +915,15 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 		if fp := oscFPFromSum(l); fp != "" {
 			fps = append(fps, fp) // порядок вывода скрипта: [тар, живой] при backup-tar; [живой] иначе
 		}
+	}
+	if digestMismatch {
+		// КАСКАД A1 #5: рецепт «зелёная фаза обновит стейт» был циклическим
+		// (CA-preflight стоит ДО бэкапа — самообновление невозможно). Fallback
+		// на живой комплект (тот же механизм, что absent-ветка) с громким WARN:
+		// пин доверия = живой ca.crt (его MustReuse и переиспользует), тар
+		// пересоздаётся зелёной фазой ниже (g7) — провал пересоздания = abort
+		// до окна. Digest-вето RESTORE (backup.go) не тронуто.
+		fmt.Printf("  %s MustReuse CA: персистентный бэкап-тар НЕ прошёл digest-чек (backup.state ≠ файл) — пин доверия берётся с ЖИВОГО ca.crt (fallback); тар пересоздаётся зелёной фазой (провал = abort до окна); разбирай повреждённый тар осознанно после прогона\n", r.warnMark())
 	}
 	if len(fps) == 0 {
 		r.failures++
