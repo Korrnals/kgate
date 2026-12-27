@@ -1,11 +1,13 @@
 package deploy
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"kgate/internal/model"
 	"kgate/internal/policy"
@@ -826,3 +828,125 @@ func TestScanBridgeHosts_MixedSingleCall(t *testing.T) {
 		t.Fatalf("mixed один вызов: hosts=%v skipped=%d, хочу [192.168.1.1]/1 (v6-дубль дедупится той же seen-мапой)", hosts, skipped)
 	}
 }
+
+// ---- фикс-волна 5C design P2-2: destroy самогейтится по штампу окна ----
+
+// TestDestroy_WindowStampRefusesBeforeMutations — живой reinstall.window
+// (в т.ч. crash-leftover ≤TTL) на входе Destroy обязан отказывать: прежде
+// гейт видел только lease-pid живой сессии purge, а rm -rf /opt/etc/kgate
+// сносил штамп — survivor-гард молча разоружался на ENOENT, откат по
+// ADR-0005 §3 НЕ происходил (нарушение исхода, а не логики). Форма —
+// purgeWindowRefusal (fail-closed: живой/протухший/битый/нечитаемый =
+// отказ). Отказ = нуль мутирующих скриптов (стоп/opkg/rm не выпущены).
+// Red на базе: destroy шёл до конца, штамп снесён, 0 отказов.
+func TestDestroy_WindowStampRefusesBeforeMutations(t *testing.T) {
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		name         string
+		body         string
+		transportErr bool
+		want         string
+	}{
+		{"живой strict", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-x\n", now-60), false, "ЖИВОЕ окно reinstall"},
+		{"живой LEGACY (crash-leftover)", fmt.Sprintf("opened=%d\nop=reinstall\n", now-60), false, "ЖИВОЕ окно reinstall"},
+		{"протухший штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", now-int64(2*ReinstallWindowTTL.Seconds())), false, "ПРОТУХШИЙ"},
+		{"битая форма", "opened=не-число\n", false, "НЕПАРСИРУЕМЫЙ"},
+		{"нечитаемый штамп (fail-closed)", "", true, "не прочитан"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &fakeTransport{respond: func(s string) (string, error) {
+				switch {
+				case strings.Contains(s, "openwrt_release"):
+					return "non-openwrt\n", nil
+				case strings.Contains(s, reinstallPhaseMarker+"winprobe"):
+					if tc.transportErr {
+						return "", fmt.Errorf("ssh: connection reset")
+					}
+					if tc.body != "" {
+						return tc.body + "\nREINSTALL_WINDOW:PRESENT", nil
+					}
+					return "REINSTALL_WINDOW:ABSENT", nil
+				}
+				return "", nil
+			}}
+			c := &model.Config{}
+			c.Host = "emulated-router"
+			r := New(c, false)
+			r.ssh = tr
+			savedExit := deployExitFn
+			deployExitFn = func(int) { panic(fakeExit{}) }
+			var exited bool
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						if _, ok := rec.(fakeExit); ok {
+							exited = true
+							return
+						}
+						panic(rec)
+					}
+				}()
+				r.Destroy()
+			}()
+			deployExitFn = savedExit
+			if !exited {
+				t.Fatalf("destroy под окном (%s) не отказан: %d скриптов в журнале", tc.name, len(tr.scripts))
+			}
+			joined := strings.Join(tr.scripts, "\n")
+			for _, forbidden := range []string{
+				"S99kgate stop",
+				"opkg remove",
+				"rm -rf /opt/etc/kgate",
+				"killall",
+				"no ip route",
+			} {
+				if strings.Contains(joined, forbidden) {
+					t.Errorf("мутация выпущена под живым/битым окном reinstall (%q ∈ журналов) — отказ обязан стоять до первой мутации: %s", forbidden, tc.name)
+				}
+			}
+			if !strings.Contains(joined, "REINSTALL_WINDOW:") && !strings.Contains(joined, "cat /opt/etc/kgate/reinstall.window") {
+				t.Error("проба штампа окна не выполнялась — самогейта нет")
+			}
+		})
+	}
+}
+
+// Свободный роутер (ABSENT) — destroy идёт как прежде (пин против кирпича).
+func TestDestroy_WindowAbsentProceeds(t *testing.T) {
+	tr := &fakeTransport{respond: func(s string) (string, error) {
+		switch {
+		case strings.Contains(s, "openwrt_release"):
+			return "non-openwrt\n", nil
+		case strings.Contains(s, reinstallPhaseMarker+"winprobe"):
+			return "REINSTALL_WINDOW:ABSENT", nil
+		case strings.Contains(s, "show running-config"):
+			return "NDMC_RC=0\n", nil
+		case strings.Contains(s, "show ip route"):
+			return "NDMC_RC=0\n0.0.0.0/0 192.168.1.254 ISP\n", nil
+		}
+		return "", nil
+	}}
+	c := &model.Config{}
+	c.Host = "emulated-router"
+	r := New(c, false)
+	r.ssh = tr
+	savedExit := deployExitFn
+	deployExitFn = func(int) { panic(fakeExit{}) }
+	defer func() {
+		deployExitFn = savedExit
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(fakeExit); ok {
+				t.Fatalf("destroy при ABSENT окне отказал (кирпич): %d скриптов", len(tr.scripts))
+			}
+			panic(rec)
+		}
+	}()
+	r.Destroy()
+	joined := strings.Join(tr.scripts, "\n")
+	if !strings.Contains(joined, "rm -rf /opt/etc/kgate") {
+		t.Errorf("штатный destroy не дошёл до снятия файлов: %d скриптов", len(tr.scripts))
+	}
+}
+
+// fakeExit — сентинел seama deployExitFn (см. TestDestroy_WindowStamp...).
+type fakeExit struct{}

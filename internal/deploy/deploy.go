@@ -182,9 +182,15 @@ func (r *Runner) upload(data []byte, remoteCmd, name string) {
 
 // fatal prints a red abort line and exits — used for pre-flight blockers
 // where continuing would leave the router half-configured.
+// deployExitFn — сеам финального выхода fatal (фикс-волна 5C design P2-2):
+// прод — os.Exit(1); тест подменяет panic-сентинелом и доказывает честное
+// «отказан ДО первой мутации» (0 удалённых скриптов в журнале), не убивая
+// процесс теста.
+var deployExitFn = os.Exit
+
 func (r *Runner) fatal(msg string) {
 	fmt.Printf("  %s %s\n", r.mark(false), msg)
-	os.Exit(1)
+	deployExitFn(1)
 }
 
 // DestroyPlan renders what Destroy will do — printed for confirmation.
@@ -1289,6 +1295,18 @@ func (r *Runner) Destroy() {
 	// PurgeLeaseBusy осознан, см. комментарий там).
 	if r.PurgeLeaseBusy() {
 		r.fatal("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — destroy во время purge запрещён (две пары рук на одни файлы/ndm/passwd); дождись окончания purge")
+	}
+	// фикс-волна 5C design P2-2: durable-штамп окна reinstall — второй гейт
+	// destroy (зеркало входа purge, purgeWindowRefusal). Lease-pid видит
+	// только живую сессию purge; crash-leftover окна (штамп ≤TTL) destroy
+	// не видел вовсе: rm -rf /opt/etc/kgate сносил reinstall.window,
+	// survivor-гард молча разоружался на ENOENT и откат НЕ происходил —
+	// ADR-0005 §3 («тайм-аут ВСЕГДА откат») нарушался самим исходом
+	// destroy. Форма fail-closed: живой/протухший штамп, битая форма и
+	// нечитаемый штамп = отказ до первой мутации (первый мутирующий шаг —
+	// S99kgate stop, ниже).
+	if err := r.purgeWindowRefusal(); err != nil {
+		r.fatal(err.Error())
 	}
 	serverIP := ""
 	if r.c.ServerIP != "" {
