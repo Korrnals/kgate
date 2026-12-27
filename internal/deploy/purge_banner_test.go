@@ -49,13 +49,23 @@ func TestPurgeOutageBannerOutageWindowAndReturnPath(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"/tmp/kgate-purge-backup-", ".tar.gz", "tmpfs",
+		"/opt/etc/kgate-backup/kgate-backup-", ".tar.gz", "tmpfs",
 		"/tmp/kgate-purge-rc-before-",
 		"kgate deploy", "kgate setup",
 		"ДО стопа стека", // честное состояние P1: тар и снапшот ДО стопа (abort при провале тара безопасен)
+		"ПЕРСИСТЕНТНЫЙ",  // честное состояние P4: тар переживает ребут (не tmpfs)
+		"digest",         // честное состояние P4: restore только после digest-чека
+		"30 дней",        // честное состояние P4: lifetime задокументирован в banner
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("banner без элемента пути возврата %q", want)
+		}
+	}
+	// P4-пин: устаревшая правда до-P4 («тар в /tmp, tmpfs, scp по :222»)
+	// не возвращается — banner не должен врать о месте тара
+	for _, stale := range []string{"/tmp/kgate-purge-backup-", "исчезает при ребуте —\n    сразу после purge перенеси его"} {
+		if strings.Contains(joined, stale) {
+			t.Errorf("banner несёт устаревшее утверждение о таре %q (после P4 тар персистентный)", stale)
 		}
 	}
 	// P1-пин: устаревшая правда P0 («тар после стопа, переупорядочивание —

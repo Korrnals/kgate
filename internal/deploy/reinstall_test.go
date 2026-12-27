@@ -69,6 +69,10 @@ type reinstallRouter struct {
 	failRestore    bool
 	failNdmDelta   bool
 	stagingDir     string
+	// --- P4 персистентный бэкап ---
+	hasBackupTar   bool   // персистентный тар есть на флеше (от прошлого прогона)
+	backupTarCA    string // ca.crt-член тара (источник пина P4)
+	backupDigestOK bool   // digest-чек state↔тар (false = mismatch-фейк)
 }
 
 func newReinstallRouter(t *testing.T) *reinstallRouter {
@@ -228,11 +232,22 @@ UPTIME=123`, stack)
 func (rr *reinstallRouter) caOutput() string {
 	var b strings.Builder
 	b.WriteString("phase:kgate-reinstall-ca\n")
-	if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
-		sum := sha256.Sum256([]byte(ca))
+	switch {
+	case rr.hasBackupTar && !rr.backupDigestOK:
+		// P4: тар есть, digest-чек провален — именованный отказ (veto-класс)
+		b.WriteString("REINSTALL_CA=DIGEST-MISMATCH\n")
+	case rr.hasBackupTar:
+		// P4: источник пина — персистентный тар (digest сошёлся), отпечаток члена ca.crt
+		b.WriteString("REINSTALL_CA_SOURCE=backup-tar\n")
+		sum := sha256.Sum256([]byte(rr.backupTarCA))
 		fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
-	} else {
-		b.WriteString("REINSTALL_CA=absent\n")
+	default:
+		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+			sum := sha256.Sum256([]byte(ca))
+			fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+		} else {
+			b.WriteString("REINSTALL_CA=absent\n")
+		}
 	}
 	for _, f := range []string{"ca.crt", "client.crt", "client.key", "server.crt", "server.key"} {
 		if c, ok := rr.files["/opt/etc/kgate/"+f]; ok && c != "" {
@@ -317,7 +332,17 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		if rr.failBackup {
 			return "PURGE_BACKUP=FAILED", fmt.Errorf("tar failed")
 		}
-		return "PURGE_BACKUP=/tmp/kgate-purge-backup-20261227.tar.gz size=4096", nil
+		// P4: персистентный тар + digest-стейт (Go-зеркало эффектов; слепая
+		// зона: retention/lifetime-логика shell не исполняется)
+		bk := backupPersistentDir + "/kgate-backup-20261227.tar.gz"
+		ca := rr.files["/opt/etc/kgate/ca.crt"]
+		rr.backupTarCA = ca
+		rr.backupDigestOK = true
+		rr.hasBackupTar = true
+		digest := fakeTarDigest(&fakeBackupTar{Members: []string{"opt/etc/kgate/ca.crt"}, Data: map[string]string{"opt/etc/kgate/ca.crt": ca}})
+		rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s\n", backupStateFormat, backupFormatFloor, bk, digest)
+		rr.event("backup-state")
+		return fmt.Sprintf("PURGE_BACKUP=%s size=4096 digest=%s\nBK_RETENTION=kept=0 removed=0 expired=0", bk, digest), nil
 
 	case strings.Contains(script, "KGATE_SNAP_EOF"):
 		rr.event("snapshot-persist")

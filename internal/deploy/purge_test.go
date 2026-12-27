@@ -33,6 +33,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -77,6 +78,20 @@ type purgeRouter struct {
 	redirectPorts       []string        // порты OUTPUT REDIRECT (зеркало purgeRedirectPorts: роутер ∪ локальный)
 	rcUnslung           int             // kgate-строки в rc.unslung (0 = чисто)
 	noRm                map[string]bool // пути, сопротивляющиеся удалению (свип-фейк)
+	// --- P4 персистентный бэкап (backup.go; фейк-тар — Go-зеркало эффектов) ---
+	backups          map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
+	staleBackupPaths []string                  // «просроченные lifetime» тары — retention сносит
+	corruptBackup    bool                      // тар подменён ПОСЛЕ создания (digest-mismatch)
+	evilTarMembers   []string                  // traversal-члены в листинге (whitelist-гвард)
+	crashRestoreMv   bool                      // обрыв посреди mv хирургического restore
+}
+
+// fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
+// ПО ЧТЕНИЮ (fakeTarDigest — детерминированная сериализация), как это делает
+// sha256sum на реальном файле: подмена контента после записи стейта = mismatch.
+type fakeBackupTar struct {
+	Members []string          // форма листинга tar -tzf: opt/etc/kgate/ca.crt
+	Data    map[string]string // member → содержимое
 }
 
 func newPurgeRouter(t *testing.T) *purgeRouter {
@@ -87,6 +102,7 @@ func newPurgeRouter(t *testing.T) *purgeRouter {
 		noRm:          map[string]bool{},
 		ipTables:      map[string][]string{},
 		redirectPorts: []string{"5399"},
+		backups:       map[string]*fakeBackupTar{},
 	}
 }
 
@@ -705,6 +721,37 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		if rr.failBackupIntegrity {
 			return "PURGE_BACKUP=INTEGRITY (tar -tzf провален)", fmt.Errorf("tar -tzf failed")
 		}
+		// P4 retention (Go-зеркало; слепая зона: реальная mtime-логика shell не
+		// исполняется — staleBackupPaths задаёт «просроченные» сверх lifetime)
+		expired, removed := 0, 0
+		for _, p := range rr.staleBackupPaths {
+			if _, ok := rr.backups[p]; ok {
+				delete(rr.backups, p)
+				expired++
+			}
+			if _, ok := rr.files[p]; ok {
+				delete(rr.files, p)
+			}
+		}
+		// квота: новейший предыдущий остаётся, старшие сносятся (лексика пути
+		// = хронология: ts в имени)
+		prev := ""
+		for p := range rr.backups {
+			if prev == "" || p > prev {
+				if prev != "" {
+					delete(rr.backups, prev)
+					removed++
+				}
+				prev = p
+			} else {
+				delete(rr.backups, p)
+				removed++
+			}
+		}
+		if prev == "" {
+			// state без тара — мёртвый артефакт, скрипт сносит его до нового
+			delete(rr.files, backupStatePath)
+		}
 		any := false
 		for p := range rr.files {
 			if strings.HasPrefix(p, "/opt/etc/kgate") || strings.HasPrefix(p, "/opt/etc/sing-box") ||
@@ -716,7 +763,22 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		if !any {
 			return "PURGE_BACKUP=NONE (нечего бэкапить)", nil
 		}
-		return "PURGE_BACKUP=/tmp/kgate-purge-backup-20261227-000000.tar.gz size=20480", nil
+		members, data := snapshotBackupInventory(rr)
+		bk := backupPersistentDir + "/kgate-backup-20261227-000000.tar.gz"
+		rr.dirs[backupPersistentDir] = true
+		rr.backups[bk] = &fakeBackupTar{Members: members, Data: data}
+		digest := fakeTarDigest(rr.backups[bk])
+		rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s\n", backupStateFormat, backupFormatFloor, bk, digest)
+		rr.event("backup-state")
+		if rr.corruptBackup {
+			// подмена тара ПОСЛЕ записи стейта — sha256sum на реальном роутере
+			rr.backups[bk].Data["opt/etc/kgate/ca.crt"] = "TAMPERED-AFTER-PIN"
+		}
+		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
+		if removed > 0 || expired > 0 {
+			line += fmt.Sprintf("\nBK_RETENTION=kept=1 removed=%d expired=%d", removed, expired)
+		}
+		return line, nil
 
 	case strings.Contains(script, purgePhaseMarker+"account"):
 		// волна-2 P3-13: обрыв посреди атомарной записи — filter выполнен
@@ -1012,9 +1074,182 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		return b.String(), nil
 
+	// --- P4 restore (backup.go): digest-стейт/digest/листинг/хирургия/файлы ---
+	case strings.Contains(script, "phase:kgate-backup-restore-state"):
+		rr.event("restore-state-read")
+		if st, ok := rr.files[backupStatePath]; ok {
+			return st, nil
+		}
+		return "BK_STATE=absent", nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-digest"):
+		rr.event("restore-digest-read")
+		tar := scriptSingleQuotedAfter(script, "sha256sum '")
+		bk, ok := rr.backups[tar]
+		if !ok {
+			// state указывает на тар, которого нет на флеше (снесён вручную)
+			return "BK_DIGEST=unreadable", nil
+		}
+		return "BK_DIGEST=" + fakeTarDigest(bk), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-members"):
+		rr.event("restore-members-read")
+		bk := rr.backups[scriptSingleQuotedAfter(script, "tar -tzf '")]
+		if bk == nil {
+			return "BK_MEMBERS=unreadable", fmt.Errorf("tar broken")
+		}
+		listing := append(append([]string(nil), bk.Members...), rr.evilTarMembers...)
+		return strings.Join(listing, "\n"), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-account"):
+		rr.event("restore-account")
+		tar := scriptSingleQuotedAfter(script, "tar -xzOf '")
+		bk := rr.backups[tar]
+		if bk == nil {
+			return "acct:ERR-NOLINE-passwd (в таре нет строки kgate — restore учётки невозможен, разбирай тар руками)", fmt.Errorf("tar missing")
+		}
+		// passwd-ветка (зеркало surgical-скрипта: ровно одна строка kgate)
+		kline := ""
+		for _, l := range strings.Split(bk.Data["opt/etc/passwd"], "\n") {
+			if strings.HasPrefix(l, "kgate:") {
+				kline = l
+				break
+			}
+		}
+		if kline == "" {
+			return "acct:ERR-NOLINE-passwd (в таре нет строки kgate — restore учётки невозможен, разбирай тар руками)", fmt.Errorf("no kgate line")
+		}
+		var out strings.Builder
+		restored := 0
+		pw := rr.files["/opt/etc/passwd"]
+		if strings.Contains(pw, "\nkgate:") || strings.HasPrefix(pw, "kgate:") {
+			out.WriteString("acct:passwd-present (строка уже есть — идемпотентно, не тронуто)\n")
+		} else if rr.crashRestoreMv {
+			rr.files["/opt/etc/passwd.restore"] = pw + "\n" + kline
+			out.WriteString("acct:ERR-mv\n")
+			return out.String(), fmt.Errorf("mv interrupted (torn write)")
+		} else {
+			sep := ""
+			if pw != "" && !strings.HasSuffix(pw, "\n") {
+				sep = "\n"
+			}
+			rr.files["/opt/etc/passwd"] = pw + sep + kline + "\n"
+			out.WriteString("acct:passwd-restored\n")
+			restored++
+		}
+		// group-ветка (член может отсутствовать — честный пропуск)
+		gline := ""
+		for _, l := range strings.Split(bk.Data["opt/etc/group"], "\n") {
+			if strings.HasPrefix(l, "kgate:") {
+				gline = l
+				break
+			}
+		}
+		if gline == "" {
+			out.WriteString("acct:group-absent-in-tar (группа в таре отсутствует — пропущено)\n")
+		} else {
+			gw := rr.files["/opt/etc/group"]
+			if strings.Contains(gw, "\nkgate:") || strings.HasPrefix(gw, "kgate:") {
+				out.WriteString("acct:group-present (идемпотентно)\n")
+			} else {
+				sep := ""
+				if gw != "" && !strings.HasSuffix(gw, "\n") {
+					sep = "\n"
+				}
+				rr.files["/opt/etc/group"] = gw + sep + gline + "\n"
+				out.WriteString("acct:group-restored\n")
+				restored++
+			}
+		}
+		delete(rr.files, "/opt/etc/passwd.restore")
+		delete(rr.files, "/opt/etc/group.restore")
+		out.WriteString(fmt.Sprintf("acct-restore:done restored=%d", restored))
+		return out.String(), nil
+
+	case strings.Contains(script, "phase:kgate-backup-restore-files"):
+		rr.event("restore-files")
+		b := scriptSingleQuotedAfter(script, "tar -xzOf '")
+		var out strings.Builder
+		for _, m := range extractRestoreMembers(script) {
+			bk := rr.backups[b]
+			content, ok := "", false
+			if bk != nil {
+				content, ok = bk.Data[m]
+			}
+			if !ok {
+				out.WriteString(fmt.Sprintf("BK_FILE=ERR-extract:%s\n", m))
+				continue
+			}
+			rr.files["/"+m] = content
+			out.WriteString(fmt.Sprintf("BK_FILE=restored:%s\n", m))
+		}
+		out.WriteString("BK_FILES=done")
+		return out.String(), nil
+
 	}
 	rr.t.Fatalf("эмулятор: неизвестный скрипт (первые 120 байт): %.120q", script)
 	return "", nil
+}
+
+// scriptSingleQuotedAfter — первый одинарно-квоченный аргумент после маркера
+// (путь тара в restore-скриптах — Go-валидированный литерал).
+func scriptSingleQuotedAfter(script, marker string) string {
+	i := strings.Index(script, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := script[i+len(marker):]
+	if j := strings.Index(rest, "'"); j >= 0 {
+		return rest[:j]
+	}
+	return ""
+}
+
+// extractRestoreMembers — члены file-restore-скрипта (пары tar -xzOf 'tar' 'member' > target).
+func extractRestoreMembers(script string) []string {
+	out := []string{}
+	for _, l := range strings.Split(script, "\n") {
+		if !strings.Contains(l, "tar -xzOf '") {
+			continue
+		}
+		m := scriptSingleQuotedAfter(l, "' '")
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// snapshotBackupInventory — члены/контент тара из текущих файлов роутера
+// (инвентарь purgeBackupScript: конфиги/стейты/логи/учётный мир; бинарей нет).
+func snapshotBackupInventory(rr *purgeRouter) ([]string, map[string]string) {
+	members := []string{}
+	data := map[string]string{}
+	for p, c := range rr.files {
+		ok := strings.HasPrefix(p, "/opt/etc/kgate/") || strings.HasPrefix(p, "/opt/etc/sing-box/") ||
+			p == "/opt/etc/ndm-commands.sh" || strings.HasPrefix(p, "/opt/etc/init.d/") ||
+			strings.HasPrefix(p, "/opt/var/log/") || p == "/opt/etc/passwd" || p == "/opt/etc/group"
+		if !ok {
+			continue
+		}
+		members = append(members, strings.TrimPrefix(p, "/"))
+		data[strings.TrimPrefix(p, "/")] = c
+	}
+	sort.Strings(members)
+	return members, data
+}
+
+// fakeTarDigest — детерминированный sha256 сериализации членов (модель
+// sha256sum тар-файла: подмена контента = другой digest).
+func fakeTarDigest(t *fakeBackupTar) string {
+	h := sha256.New()
+	for _, m := range t.Members {
+		h.Write([]byte(m))
+		h.Write([]byte{0})
+		h.Write([]byte(t.Data[m]))
+		h.Write([]byte{0x1e})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (rr *purgeRouter) run(script string) (string, error) {
@@ -2710,9 +2945,11 @@ func TestPurge_RegistryScriptParity(t *testing.T) {
 	accountCovered := map[string]bool{
 		"acct-passwd-line": true, "acct-group-line": true, // grep/mv фазы учётки
 		"acct-passwd-transit": true, "acct-group-transit": true, // rm на всех выходах учётки
-		"run-purge-lock":    true, // lifecycle lease (acquire/release, takeover)
-		"tmp-purge-backup":  true, // СОЗДАЁТСЯ purge, не удаляется (артефакт владельца)
-		"legacy-rc-unslung": true, // verify-only: kgate-строки должны отсутствовать
+		"run-purge-lock":                  true, // lifecycle lease (acquire/release, takeover)
+		"persistent-backup-tar":           true, // СОЗДАЁТСЯ purge (P4 персистентный), retention сносит только старые
+		"persistent-backup-state":         true, // digest-стейт тара, живёт вместе с таром
+		"persistent-backup-state-transit": true, // mv-транзит стейта (чистит сам бэкап-скрипт)
+		"legacy-rc-unslung":               true, // verify-only: kgate-строки должны отсутствовать
 	}
 	for _, it := range purgeRegistry() {
 		if accountCovered[it.ID] {

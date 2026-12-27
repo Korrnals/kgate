@@ -14,7 +14,8 @@
 //
 //	ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений): read-only пробы (живой стек,
 //	версии, место) → MustReuse CA-пин (ДО любых удалений) → OSC pre-HS →
-//	бэкап-тар + NVRAM-снапшот (РЕЮЗ helpers P1 purge.go) → staging payload
+//	бэкап-тар (P4: ПЕРСИСТЕНТНЫЙ /opt/etc/kgate-backup — переживает ребут,
+//	РЕЮЗ helpers P1 purge.go) + NVRAM-снапшот в /tmp → staging payload
 //	нового поколения в /tmp; ndm-commands.sh записывается на диск КАК ФАЙЛ.
 //	ЖЁСТКИЙ ПИН zero-delta: на живом шлюзе ndm-дельты зелёной фазы
 //	present-locked = no-op — зелёная фаза НЕ ИСПОЛНЯЕТ ни одного ndm-верба;
@@ -35,8 +36,11 @@
 // реюзнирует СУЩЕСТВУЮЩИЙ комплект сертов роутера, читается ДО любых
 // удалений; расхождение/отсутствие = fail-loud класса OscCAPreflight
 // (deploy.go:590-595). certs.Ensure на пути reinstall НЕ вызывается НИКОГДА.
-// Место persistent-тара для CA — фаза P4: источник пина вынесен сеамом
-// (reinstallCARouterReadScript), persistent-каталог здесь НЕ заводится.
+// P4: источник пина — персистентный тар с digest-пином (reinstallCARouterReadScript
+// читает отпечаток из /opt/etc/kgate-backup с digest-чеком стейта; fallback на
+// живой комплект — первый reinstall на роутере, тара ещё нет). Это верифицирует
+// ДО окна доверие к артефакту, которым rollback после ребута будет
+// восстанавливать CA: несовпадение тара с клиентским корнем = отказ до окна.
 //
 // КЛИЕНТ-КИТ пуллится по :222 до закрытия окна (прецедент setup.go
 // stepClientKit/pullClientKit) — серты MustReuse, пулл = освежение комплекта
@@ -173,7 +177,8 @@ func ReinstallPlan(c *model.Config) string {
   - MustReuse CA: комплект сертов роутера читается ДО любых удалений;
     расхождение/отсутствие = отказ; генерация сертов на этом пути НЕВОЗМОЖНА
     (certs.Ensure не вызывается — вето архкома);
-  - бэкап-тар в /tmp (тот же инвентарь, что purge) + NVRAM-снапшот running-config;
+  - бэкап-тар ПЕРСИСТЕНТНЫЙ (P4: /opt/etc/kgate-backup — переживает ребут,
+    digest-пин, lifetime 30д/квота 2) + NVRAM-снапшот в /tmp;
   - staging payload нового поколения в /tmp (файлы); ndm-commands.sh —
     на диск КАК ФАЙЛ, исполнение ТОЛЬКО в окне (zero-delta ndm на живом шлюзе).
 
@@ -216,9 +221,11 @@ func ReinstallOutageBannerLines() []string {
 		"  снос НЕ выполняется (zero-teardown). Watchdog потерянного окна — P3 (survivor).",
 		"CA ПЕРЕИСПОЛЬЗУЕТСЯ (MustReuse): генерации сертов нет — клиентские комплекты",
 		"  остаются валидными; client-kit по :222 освежается до закрытия окна.",
-		"ПУТЬ ВОЗВРАТА: blue-aside в /tmp + бэкап-тар + NVRAM-снапшот (tmpfs: при затянутом",
-		"  окне перенеси на клиент — scp по :222); путь управления (:22/:222) не рвётся",
-		"  ни одной фазой.",
+		"ПУТЬ ВОЗВРАТА: blue-aside в /tmp + NVRAM-снапшот в /tmp (tmpfs: при затянутом",
+		"  окне перенеси на клиент — scp по :222) + бэкап-тар ПЕРСИСТЕНТНЫЙ",
+		"  (/opt/etc/kgate-backup — переживает ребут; digest-пин в backup.state —",
+		"  restore только после digest-чека; lifetime 30д/квота 2); путь управления",
+		"  (:22/:222) не рвётся ни одной фазой.",
 		border,
 	}
 }
@@ -381,8 +388,10 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 	plan.serverIP = st.serverIP
 
 	// g7: бэкап-тар (РЕЮЗ purgeBackupScript — тот же инвентарь, umask 077,
-	// integrity-чек tar -tzf; провал = abort до окна, fail-loud)
-	fmt.Println("→ reinstall зелёная фаза: бэкап (до окна и разрушений)")
+	// integrity-чек tar -tzf; P4: персистентный каталог /opt/etc/kgate-backup
+	// с digest-пином в root-only стейт — тар переживает ребут, restore только
+	// после digest-чека; провал = abort до окна, fail-loud)
+	fmt.Println("→ reinstall зелёная фаза: бэкап (до окна и разрушений; персистентный каталог)")
 	bkOut, bkErr := r.ssh.run(purgeBackupScript())
 	bkLine := ""
 	for _, l := range strings.Split(bkOut, "\n") {
@@ -639,7 +648,7 @@ func (r *Runner) reinstallReport(plan *reinstallPlan) {
 	fmt.Println("→ reinstall: отчёт (числа — ИЗМЕРЕННЫЕ этого прогона; бюджеты приёмки ADR-0005 ≤60с переключение / ≤10мин полный вердикт / ≤15мин всего уточняются стадией lab/поля)")
 	fmt.Printf("  зелёная фаза (пробы/бэкап/staging, ноль разрушений): %v\n", green)
 	fmt.Printf("  окно: переключение стоп→старт %v; вердикт гейта %v; окно до вердикта %v; всего %v\n", switchD, gateD, window, total)
-	fmt.Printf("  бэкап: %s; NVRAM-снапшот: %s (оба tmpfs — перенеси на клиент, если нужен дольше ребута)\n", plan.backupLine, plan.snapPath)
+	fmt.Printf("  бэкап: %s (персистентный — переживает ребут; lifetime 30д/квота 2); NVRAM-снапшот: %s (tmpfs — перенеси на клиент, если нужен дольше ребута)\n", plan.backupLine, plan.snapPath)
 	fmt.Println("  поколение обновлено: blue снесён ТОЛЬКО после подтверждённого гейтом green; CA переиспользован (MustReuse); штампы окна сняты")
 }
 
@@ -671,7 +680,9 @@ func reinstallProbeVersions(out string) string {
 }
 
 // reinstallDiskWarn — предупреждение о месте в /tmp (tmpfs): staging + payload
-// + blue-aside + тар должны поместиться. Порог = 2×payload + 8MB запас.
+// + blue-aside + NVRAM-снапшот должны поместиться (бэкап-тар с P4 живёт в
+// персистентном /opt/etc/kgate-backup — в /tmp не тратится). Порог =
+// 2×payload + 8MB запас.
 func reinstallDiskWarn(out string, payloadLen int) string {
 	need := payloadLen*2/1024 + 8*1024 // KB
 	for _, l := range strings.Split(out, "\n") {
@@ -680,7 +691,7 @@ func reinstallDiskWarn(out string, payloadLen int) string {
 		if len(f) >= 6 && f[len(f)-1] == "/tmp" {
 			var avail int
 			if _, err := fmt.Sscanf(f[len(f)-3], "%d", &avail); err == nil && avail < need {
-				return fmt.Sprintf("место в /tmp (%dKB свободно) меньше ожидаемой потребности staging+aside (~%dKB) — провал по месту отменит окно ДО разрушений, но зелёную фазу лучше перенести после чистки /tmp", avail, need)
+				return fmt.Sprintf("место в /tmp (%dKB свободно) меньше ожидаемой потребности staging+aside+снапшот (~%dKB) — провал по месту отменит окно ДО разрушений, но зелёную фазу лучше перенести после чистки /tmp (бэкап-тар персистентный, /tmp не тратит)", avail, need)
 			}
 		}
 	}
@@ -688,13 +699,37 @@ func reinstallDiskWarn(out string, payloadLen int) string {
 }
 
 // reinstallCARouterReadScript — MustReuse CA: чтение комплекта сертов роутера
-// ДО любых удалений (верб отпечатка + presence всех пяти членов). СЕАМ P4:
-// persistent-тар перепишет ЭТУ одну функцию (источник пина станет persistent
-// тар с digest-пином) — потребители не меняются; persistent-каталог здесь
-// НЕ заводится (скоуп P4).
+// ДО любых удалений (верб отпечатка + presence всех пяти членов).
+// P4 ПЕРЕ-ПИН (сеам контракта P2): источник отпечатка — ПЕРСИСТЕНТНЫЙ тар с
+// digest-пином, когда он есть (state→digest-чек→отпечаток члена ca.crt из
+// тара); fallback на живой /opt/etc/kgate/ca.crt — первый reinstall на
+// роутере (тара ещё нет). Отпечаток из тара = доверие к артефакту, которым
+// rollback после ребута вернёт CA, верифицируется ДО окна; digest-чек тара
+// до доверия его содержимому — вето «restore без digest» соблюдено и здесь.
+// Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse обязан
+// доказать полноту работающего комплекта, а не бэкапа). Формат вывода для
+// потребителя не изменился: первая 64-hex строка = отпечаток (oscFPFromSum).
 func reinstallCARouterReadScript() string {
 	return `echo "` + reinstallPhaseMarker + `ca"
-if [ -f /opt/etc/kgate/ca.crt ]; then sha256sum /opt/etc/kgate/ca.crt; else echo "REINSTALL_CA=absent"; fi
+state=` + backupStatePath + `
+if [ -f "$state" ] && [ -s /opt/etc/kgate/ca.crt ]; then
+  bktar=$(sed -n 's/^tar=//p' "$state" | head -n 1)
+  want=$(sed -n 's/^digest=//p' "$state" | head -n 1)
+  got=$(sha256sum "$bktar" 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$bktar" ] && [ -n "$want" ] && [ "$got" = "$want" ]; then
+    mem=$(tar -xzOf "$bktar" opt/etc/kgate/ca.crt 2>/dev/null | wc -c)
+    if [ "$mem" -gt 0 ]; then
+      echo "REINSTALL_CA_SOURCE=backup-tar"
+      tar -xzOf "$bktar" opt/etc/kgate/ca.crt 2>/dev/null | sha256sum
+    else
+      echo "REINSTALL_CA=TAR-MEMBER-ABSENT"
+    fi
+  else
+    echo "REINSTALL_CA=DIGEST-MISMATCH"
+  fi
+else
+  if [ -f /opt/etc/kgate/ca.crt ]; then sha256sum /opt/etc/kgate/ca.crt; else echo "REINSTALL_CA=absent"; fi
+fi
 for f in ca.crt client.crt client.key server.crt server.key; do
   if [ -s /opt/etc/kgate/$f ]; then echo "REINSTALL_CERT:$f=present"; else echo "REINSTALL_CERT:$f=absent"; fi
 done`
@@ -719,6 +754,14 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 		if strings.Contains(l, "REINSTALL_CA=absent") {
 			r.failures++
 			return errors.New("reinstall MustReuse CA: роутерного ca.crt НЕТ — reinstall идёт по живому стеку с комплектом сертов; отсутствие = не reinstall-ситуация (это kgate deploy). Генерация корня на этом пути ЗАПРЕЩЕНА (вето архкома: молчаливая генерация = «курица-яйцо» ночи 27.12)")
+		}
+		if strings.Contains(l, "REINSTALL_CA=DIGEST-MISMATCH") {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: персистентный бэкап-тар не прошёл digest-чек (backup.state ≠ файл) — тар повреждён/подменён; доверять его ca.crt для MustReuse нельзя, restore с такого тара запрещён (вето ADR-0005). Создай свежий бэкап (прогон purge/reinstall зелёной фазы обновит стейт) или разбери тар руками (fail-loud ДО окна)")
+		}
+		if strings.Contains(l, "REINSTALL_CA=TAR-MEMBER-ABSENT") {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: в персистентном бэкап-таре нет члена opt/etc/kgate/ca.crt — тар неполон как источник пина доверия; создай свежий бэкап или сверяй CA осознанно (kgate certs), потом reinstall (fail-loud ДО окна)")
 		}
 		if strings.HasPrefix(l, "REINSTALL_CERT:") && strings.HasSuffix(l, "=absent") {
 			certsAbsent = append(certsAbsent, strings.TrimSuffix(strings.TrimPrefix(l, "REINSTALL_CERT:"), "=absent"))
@@ -889,7 +932,7 @@ func reinstallTeardownScript(blue, staging, tgz string) string {
 rm -rf ` + blue + ` ` + staging + ` ` + tgz + `
 [ -e ` + blue + ` ] && { echo "FATAL: blue-aside не снесён"; exit 1; }
 [ -e ` + staging + ` ] && { echo "FATAL: staging не снесён"; exit 1; }
-echo "blue torn down (замена подтверждена гейтом; бэкап-тар остаётся в /tmp)"`
+echo "blue torn down (замена подтверждена гейтом; бэкап-тар остаётся в персистентном каталоге)"`
 }
 
 // reinstallNdmSaveScript — switch ndm на green: save + intent=up (зеркало
