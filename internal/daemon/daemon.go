@@ -1537,8 +1537,15 @@ func (d *Daemon) intentFile() string {
 // Собственные toggle демона (CLI/API/autoup/heal) помечаются lastSelfToggle и
 // 30с не участвуют в adoption — гасит гонку «intent записан, верб в полёте».
 func (d *Daemon) flapSelfHeal(logger func(string)) {
-	if d.deployInFlight() {
-		return // deploy-окно (рестарт движка): adoption/heal молчат — autoup рулит
+	// design P2 (фикс-волна 3A, каскад 1.19.6): гейт окна — operationWindowOwns,
+	// а НЕ только deployInFlight. В ХВОСТЕ reinstall-окна (save/снос/client-kit,
+	// до defer-снятия штампа) deploy.epoch уже протух (TTL 270с < TTL окна 720с),
+	// и прежний гейт молчал именно там: операторский off/apply, пришедший в
+	// зазор, adoption угоняла intent посреди чужой операции. Живое окно
+	// (любого из двух штампов) — супервизор молчит целиком (adoption, heal,
+	// ре-райз): окно само сносит/поднимает стек в своём порядке.
+	if _, owns := d.operationWindowOwns(); owns {
+		return // deploy-окно (рестарт движка) или живое окно reinstall: молчание
 	}
 	if d.autoupReraiseActive.Load() {
 		// Переподъём раннего up в полёте (P1-1): уже-up ветка вооружила
@@ -1836,10 +1843,13 @@ func (d *Daemon) deployEpochPath() string {
 }
 
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,
-// каскад-ревью 1.19.6): штамп deploy.epoch в TTL (деплой/круг мутации) или
-// окно reinstall.window. already-up гейт обязан пропустить свой down-верб,
-// пока чужое окно открыто: оно само сносит/поднимает стек в правильном
-// порядке (движок раньше подъёма).
+// каскад-ревью 1.19.6; потребитель расширен фикс-волной 3A, design P2):
+// штамп deploy.epoch в TTL (деплой/круг мутации) или окно reinstall.window.
+// Потребители: flapSelfHeal (adoption/heal молчат в любом живом окне — не
+// только deploy: в хвосте reinstall-окна epoch протух, а окно живо),
+// beginMutationCircle (круг не стартует в чужом окне) и already-up гейт
+// (autoupDropStaleUp не шлёт down, пока чужое окно открыто: оно само
+// сносит/поднимает стек в правильном порядке — движок раньше подъёма).
 func (d *Daemon) operationWindowOwns() (who string, owns bool) {
 	if d.deployInFlight() {
 		return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
@@ -1884,12 +1894,21 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 }
 
 // beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
-// Отказ (false): deploy-окно открыто (CLI-деплой на роутере — вслепую не
-// мутацируем) ИЛИ другой круг уже идёт (TryLock — вторая мутация отказом,
-// не очередью). На успех: штамп deploy.epoch на СВОЁ время — супервизор/
-// adoption молчат в круге (та же механика деплоя), снимается endMutationCircle.
+// Отказ (false): живое операционное окно открыто (deploy.epoch — CLI-деплой,
+// или reinstall.window — survivor-окно P2; design P2, фикс-волна 3A: вслепую
+// в хвосте окна не мутацируем, иначе круг вклинивается в чужой порядок
+// «stop → старт → подъём») ИЛИ другой круг уже идёт (TryLock — вторая
+// мутация отказом, не очередью). На успех: штамп deploy.epoch на СВОЁ время —
+// супервизор/adoption молчат в круге (та же механика деплоя), снимается
+// endMutationCircle.
 func (d *Daemon) beginMutationCircle() bool {
 	if d.deployInFlight() {
+		return false
+	}
+	if who, owns := d.reinstallWindowLive(); owns {
+		// Громкая строка (скоуп §4 — отказ оператору наблюдаем): тот же
+		// канал, что у штатных printf-предупреждений функции.
+		fmt.Printf("kgate: круг мутации ОТКЛОНЁН — живое окно reinstall владеет машиной (%s): вторая пара рук запрещена (§4); вербов и записей нет, повтори после закрытия окна\n", who)
 		return false
 	}
 	if !d.circleMu.TryLock() {

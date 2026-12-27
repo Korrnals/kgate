@@ -1389,3 +1389,98 @@ func TestBootAutoup_AlreadyUp_BreakerRefusalDown_LoudNotNdm(t *testing.T) {
 		t.Fatalf("ложная атрибуция «ndmc отклонил down» на breaker-sentinel: %v", lines)
 	}
 }
+
+// ---- design P2 (фикс-волна 3A, каскад 1.19.6): reinstall.window глушит
+// супервизор и круг мутации, а не только already-up гейт ----
+//
+// В хвосте reinstall-окна (save/снос/client-kit) deploy.epoch протухает
+// (270с < TTL окна 720с): прежний гейт flapSelfHeal/beginMutationCircle
+// молчал именно в этом зазоре, и операторский off/apply угонял intent, а
+// круг вклинивался в чужой порядок. Теперь оба сайта читают то же живое
+// окно (operationWindowOwns / reinstallWindowLive).
+
+// Живое reinstall.window (свежий opened, класс reinstall) + down-сигнал
+// Proxy0 при вооружённой adoption-ветке: супервизор молчит — ни угона
+// intent, ни вербов.
+func TestFlapSelfHeal_ReinstallWindowAlive_NoIntentSteal(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute) // >90с — adoption-ветка открыта
+	d.proxyUpSeen.Store(true)                             // up наблюдался — down различим как «тумблер»
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	joined := strings.Join(logs, "\n")
+	for _, sub := range []string{"веб-тумблер", "flap self-heal"} {
+		if strings.Contains(joined, sub) {
+			t.Fatalf("живое окно reinstall: супервизор обязан молчать, строка %q недопустима: %v", sub, logs)
+		}
+	}
+	if _, err := os.Stat(d.intentPath); !os.IsNotExist(err) {
+		t.Fatalf("intent записан в живом окне reinstall (угон): %v", err)
+	}
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живое окно владеет машиной", got)
+	}
+}
+
+// Регресс против «вечной блокировки»: протухший reinstall.window окно не
+// владеет — adoption внешнего down работает как прежде (intent=down пишется,
+// громкая строка принятия есть).
+func TestFlapSelfHeal_ReinstallWindowExpired_AdoptionProceeds(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	fake := &fakeNDM{responses: map[string]string{"show interface Proxy0": "        state: down"}}
+	d.ndmcFn = fake.run
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute)
+	d.proxyUpSeen.Store(true)
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("протухшее окно не имеет права глушить adoption: intent=%q (%v) logs=%v", b, err, logs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "веб-тумблер") {
+		t.Fatalf("ожидалась строка принятия веб-тумблера: %v", logs)
+	}
+}
+
+// Живое reinstall.window: круг мутации отказан ДО вербов и записей — штамп
+// deploy.epoch не взведён, mutex не удержан (после закрытия окна круг
+// стартует). Отказ громкий (fmt.Printf в beginMutationCircle) — здесь
+// проверяется поведенчески: отказ + освобоженный lock).
+func TestBeginMutationCircle_ReinstallWindowAlive_Refuses(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	path := d.reinstallWindowStampPath()
+	if err := os.WriteFile(path, []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if d.beginMutationCircle() {
+		t.Fatal("круг мутации стартовал в живом окне reinstall — второй паре рук вход запрещён")
+	}
+	if _, err := os.Stat(d.deployEpochPath()); !os.IsNotExist(err) {
+		t.Fatalf("отказавший круг взвёл deploy.epoch (чужое окно осталось без тишины гейта): %v", err)
+	}
+	// mutex не удержан отказом: закрываем окно — круг обязан взяться и отпуститься
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !d.beginMutationCircle() {
+		t.Fatal("после закрытия окна reinstall круг отказал (утечка circleMu или штампа)")
+	}
+	d.endMutationCircle()
+	if _, err := os.Stat(d.deployEpochPath()); !os.IsNotExist(err) {
+		t.Fatalf("endMutationCircle не снял свой штамп: %v", err)
+	}
+}
