@@ -2597,8 +2597,8 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 	}
 	// ветка ERR-no-netstat ПЕРЕД generic (волна-3 P3, волна-4 уточнение):
 	// доказан только факт отправки stop — врёт «продолжает слушать» и не даёт
-	// оператору точное действие; пакет Entware — net-tools
-	if !strings.Contains(out, ":2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools") {
+	// оператору точное действие; пакет Entware — net-tools-netstat
+	if !strings.Contains(out, ":2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools-netstat") {
 		t.Fatalf("нет dedicated netstat-строки в выводе фазы канала:\n%s", out)
 	}
 	if strings.Contains(out, "продолжает слушать") {

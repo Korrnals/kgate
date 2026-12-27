@@ -1626,10 +1626,10 @@ func (r *Runner) Purge() error {
 		// netstat-гвард отдельной строкой (волна-3 P3, волна-4 уточнение):
 		// stop отправлен, но скрипт вышел на гварде ДО проверки слушания —
 		// доказан только факт отправки stop; у оператора есть точное действие
-		// (поставить net-tools и перепрогнать), generic-текст тут врал
-		// «продолжает слушать». Пакет в Entware — net-tools, не netstat.
+		// (поставить net-tools-netstat и перепрогнать), generic-текст тут врал
+		// «продолжает слушать». Пакет в Entware — net-tools-netstat, не net-tools.
 		if strings.Contains(policy.StripANSI(out), "chan:ERR-no-netstat") {
-			fmt.Printf("  %s :2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools и перепрогони\n", r.mark(false))
+			fmt.Printf("  %s :2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools-netstat и перепрогони\n", r.mark(false))
 		} else {
 			fmt.Printf("  %s канал :2222 не остановлен/продолжает слушать (%v): %s\n", r.mark(false), err, strings.TrimSpace(out))
 		}
