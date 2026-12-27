@@ -216,7 +216,9 @@ func TestBootAutoup_EngineDown_LadderOffClickStops(t *testing.T) {
 	if upVerbs(fake) != 0 {
 		t.Fatal("off-клик в окне дожития — вербы недопустимы")
 	}
-	if !strings.Contains(strings.Join(lines, "\n"), "off-клик владельца уважён") {
+	// единый шов (quality P3-1): строка идёт от reraiseStillWanted; тот же
+	// эталон формулировки, что пинит autoup_adoption на лестнице ретраев.
+	if !strings.Contains(strings.Join(lines, "\n"), "off-клик уважён мгновенно") {
 		t.Fatalf("нет громкой строки уважения off-клика в окне дожития: %v", lines)
 	}
 }
@@ -1592,5 +1594,53 @@ func TestBootAutoup_EngineDownLadder_WindowOpensMidLadder_StopsRemainingVerbs(t 
 	}
 	if strings.Contains(joined, "лестница дожития исчерпана") {
 		t.Fatalf("остановка окном ≠ исчерпание лестницы: %v", lines)
+	}
+}
+
+// ---- quality P3-1 (фикс-волна 3A): единый шов «стоп/off-клик» ----
+
+// Шов различает сигналы (вердикт, не bool: off-клик влечёт OperatorOff,
+// стоп — нет), печатает ровно одну честную строку с меткой сайта, а на
+// чистом мире молчит; silent-примитив не логирует вовсе.
+func TestReraiseStillWanted_SingleSeamPerSignal(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	if v := d.reraiseStillWanted(func(string) { t.Error("чистый мир — лога быть не должно") }, reraiseSite("", -1)); v != reraiseProceed {
+		t.Fatalf("want reraiseProceed, got %v", v)
+	}
+	if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	v := d.reraiseStillWanted(func(s string) { lines = append(lines, s) }, reraiseSite("лестница ретраев", 1, "до down — Proxy0 не трогаю"))
+	if v != reraiseByIntent {
+		t.Fatalf("off-клик: want reraiseByIntent, got %v", v)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("ровно одна строка на одно решение: %v", lines)
+	}
+	if !strings.Contains(lines[0], "off-клик уважён мгновенно") || !strings.Contains(lines[0], "(лестница ретраев, шаг 2/5, до down — Proxy0 не трогаю)") {
+		t.Fatalf("строка обязана назвать сигнал и сайт: %q", lines[0])
+	}
+	// оба сигнала разом — приоритет у стоп-сигнала (завершение процесса),
+	// вердикты не сливаются в один силуэт (drift прежнего :2613)
+	if err := os.Remove(d.intentPath); err != nil {
+		t.Fatal(err)
+	}
+	d.stopping.Store(true)
+	if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lines = nil
+	if v := d.reraiseStillWanted(func(s string) { lines = append(lines, s) }, ""); v != reraiseBySignal {
+		t.Fatalf("стоп+off одновременно: want reraiseBySignal, got %v", v)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "Code-F3") || strings.Contains(lines[0], "off-клик") {
+		t.Fatalf("стоп-линия обязана быть только про стоп: %v", lines)
+	}
+	// silent-вариант: решение без лога (окно egress-проб и подобные места)
+	d.stopping.Store(false)
+	if v := d.reraiseStopCheck(); v != reraiseByIntent {
+		t.Fatalf("reraiseStopCheck: want reraiseByIntent, got %v", v)
 	}
 }
