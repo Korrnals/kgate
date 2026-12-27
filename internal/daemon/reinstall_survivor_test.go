@@ -683,6 +683,58 @@ func TestReinstallSurvivor_ForeignStamp_ChangedBodyResetsLatch(t *testing.T) {
 	}
 }
 
+// ---- 4c. Фикс-волна 5A quality P3-3: once-латчи обязаны убираться ----
+
+// TestReinstallSurvivor_LegacyLatchPrunedOnConsume — legacy-щеколда
+// (reinstallSurvivorLegacyLogged) до фикса не чистилась НИКОГДА: после
+// потребления штампа запись тела оставалась навсегда, и то же тело при
+// повторном появлении (переарм тем же контентом) не логировалось заново —
+// «первый раз» уже отмечено. После prune при потреблении повторное
+// появление легаси-тела снова даёт first-seen лог (это новая находка).
+// Красный до фикса: вторая печать отсутствует.
+func TestReinstallSurvivor_LegacyLatchPrunedOnConsume(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	legacy := fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-reinstallSurvivorTTL-time.Minute).Unix()) // сразу за TTL
+	h.shiftNow(now)
+	h.writeRawStamp(t, legacy)
+	h.tick() // первый тик: лог + потребление (просрочен)
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 1 {
+		t.Fatalf("первый legacy-лог потерян: %v", h.logs)
+	}
+	if _, err := os.Stat(h.stampPath()); !os.IsNotExist(err) {
+		t.Fatalf("просроченный legacy не потреблён: %v", err)
+	}
+	// то же тело появляется снова — это новое событие, латч обязан был
+	// быть снят при потреблении.
+	h.writeRawStamp(t, legacy)
+	h.tick()
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 2 {
+		t.Fatalf("legacy-латч не убран при потреблении — повторное тело промолчало: %v", h.logs)
+	}
+}
+
+// TestReinstallSurvivor_ForeignLatchBounded — foreign-латч (first-seen по
+// sha256 тела): замещённые тела текут без ограничения (каждое новое битое
+// тело = запись, старых никто не убирает). Cap: при вставке сверх лимита
+// выпаривается самое старое first-seen. Пин: размер карты остаётся в норме
+// после серии замещений.
+func TestReinstallSurvivor_ForeignLatchBounded(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	for i := 0; i < survivorForeignLatchCap+5; i++ {
+		h.writeRawStamp(t, fmt.Sprintf("junk-%d\n", i))
+		h.tick()
+	}
+	reinstallSurvivorForeignSeen.Lock()
+	n := len(reinstallSurvivorForeignSeen.first)
+	reinstallSurvivorForeignSeen.Unlock()
+	if n > survivorForeignLatchCap {
+		t.Fatalf("foreign-латч разросся до %d > cap %d — замещённые тела текут", n, survivorForeignLatchCap)
+	}
+}
+
 // ---- 5. Re-arm свежим штампом сбрасывает TTL (старый штамп не возрождается) ----
 
 func TestReinstallSurvivor_ReArmFreshStampResetsTTL(t *testing.T) {
