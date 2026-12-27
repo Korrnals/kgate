@@ -136,14 +136,18 @@ func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 // Source-scan-pin (паттерн TestAPIReboot_NdmcBypassPin): сеам осей main.go
 // обязан идти через client.HealthSnapshot (разбор конверта); прямой
 // osc.ParseSnapshot / HealthSnapshotRaw в main.go = ловушка «оси пустые».
+// Счётчик зажат на ровно 2 (волна D wave-2): deploy-гейт (сеам финального
+// PV осей, SetOscAxesFn) + reinstall-гейт (тот же конверт-контракт осей);
+// оба идут через разбор конверта health-snapshot. Третий вызов = новый
+// мутационный гейт — пин обязан потребовать ревизии, не молчаливый сдвиг.
 func TestMainSeam_HealthSnapshotEnvelopePin(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "main.go"))
 	if err != nil {
 		t.Fatalf("main.go не читается: %v", err)
 	}
 	s := string(b)
-	if n := strings.Count(s, "client.HealthSnapshot("); n != 1 {
-		t.Fatalf("вызовов client.HealthSnapshot( в main.go = %d, want ровно 1 (сеам осей идёт через разбор конверта)", n)
+	if n := strings.Count(s, "client.HealthSnapshot("); n != 2 {
+		t.Fatalf("вызовов client.HealthSnapshot( в main.go = %d, want ровно 2 (deploy-гейт + reinstall-гейт, оба через разбор конверта); третий вызов — новый мутационный гейт, ревизия пина обязательна", n)
 	}
 	if n := strings.Count(s, "osc.ParseSnapshot("); n != 0 {
 		t.Fatalf("osc.ParseSnapshot( в main.go = %d — голый парс на конверте терял оси молча (ловушка v1.19.5); используй client.HealthSnapshot", n)
