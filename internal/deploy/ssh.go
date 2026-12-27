@@ -1,7 +1,9 @@
 // Pure-Go ssh transport for the deployer: the workstation does not need an
 // ssh(1) binary (a bare Windows box without OpenSSH works too). Key auth
 // only, host keys verified TOFU-style (accept-new) against ~/.ssh/known_hosts
-// — a saved key mismatch fails loud instead of silently trusting.
+// (on the router path: /opt/etc/kgate/purge-transport-known_hosts — see
+// transportKnownHosts) — a saved key mismatch fails loud instead of silently
+// trusting.
 package deploy
 
 import (
@@ -37,6 +39,54 @@ func expandTilde(p string) string {
 		}
 	}
 	return p
+}
+
+// routerTransportKeyPath / routerTransportKnownHosts — пин-пути
+// детерминированного транспортного материала при запуске kgate НА РОУТЕРЕ
+// (поле 2026-12-27, purge --yes): прошивка Keenetic держит /root на squashfs
+// (read-only), а $HOME сессии недетерминирован (строка окружения ssh-сессии
+// утащила кейген в путь вида /var/home/.../home/.ssh — /var роутера = tmpfs,
+// файл умер бы при ребуте). /opt/etc/kgate — Entware, persistent RW: ключ
+// 0600, known_hosts 0600; чистка — реестр purge (purge.go) + свип purgePaths.
+// Считаются от routerKitDir НА КАЖДЫЙ вызов (var-seam setup.go: тесты и
+// оверрайды не отстают от init-порядка).
+func routerTransportKeyPath() string    { return routerKitDir + "/purge-transport-key" }
+func routerTransportKnownHosts() string { return routerKitDir + "/purge-transport-known_hosts" }
+
+// routerIptablesProbePath — seam тестов (тот же router-факт, что router-guard
+// rollback в main.go: /opt/sbin/iptables есть только на роутере).
+var routerIptablesProbePath = "/opt/sbin/iptables"
+
+// runningOnRouter — CLI исполняется на роутере (по факту файла, как
+// detectPathLocal setup.go и router-guard main.go).
+func runningOnRouter() bool {
+	_, err := os.Stat(routerIptablesProbePath)
+	return err == nil
+}
+
+// transportKeyPath — ключ транспорта: на router-пути весь генерируемый/
+// подбираемый ключевой материал пиннится в /opt/etc/kgate/purge-transport-key —
+// НЕ $HOME/.ssh, НЕ /root/.ssh (кейген по $HOME-производному пути на прошивке
+// = недетерминированный tmpfs-мусор + RO-отказы). Конфигурированные пути
+// внутри routerKitDir (setup-комплект C1: id_ed25519 и производные) отдаются
+// как есть — их pub уже установлен Д2-циклом. Probe-транспорт получает ТЕТ ЖЕ
+// функцию — один ключ на весь прогон.
+func transportKeyPath(cfgKey string) string {
+	p := expandTilde(cfgKey)
+	if runningOnRouter() && !strings.HasPrefix(p, routerKitDir+"/") {
+		return routerTransportKeyPath()
+	}
+	return p
+}
+
+// transportKnownHosts — known_hosts транспорта: router-путь пиннится в
+// /opt/etc/kgate (mkdir /root/.ssh на прошивке = «read-only file system» —
+// поле 2026-12-27, проба purge пала здесь ещё до dial).
+func transportKnownHosts() string {
+	if runningOnRouter() {
+		return routerTransportKnownHosts()
+	}
+	return expandTilde("~/.ssh/known_hosts")
 }
 
 // tofuCallback wraps a knownhosts DB with accept-new semantics: known host +
@@ -93,14 +143,14 @@ func fingerprint(key ssh.PublicKey) string {
 }
 
 func (s *sshRunner) connect() error {
-	keyPath := expandTilde(s.cfg.SSHKey)
+	keyPath := transportKeyPath(s.cfg.SSHKey)
 	// self-managed keys: the pair is generated on demand (the public half is
 	// then installed on the router via the one-time password bootstrap below)
 	signer, err := ensureKeyPair(keyPath)
 	if err != nil {
 		return fmt.Errorf("ssh key %s: %w", keyPath, err)
 	}
-	knownPath := expandTilde("~/.ssh/known_hosts")
+	knownPath := transportKnownHosts()
 	hk, err := tofuCallback(knownPath)
 	if err != nil {
 		return err

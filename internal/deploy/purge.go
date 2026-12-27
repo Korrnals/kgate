@@ -103,6 +103,12 @@ func purgeRegistry() []purgeItem {
 		{ID: "acct-group-line", Kind: purgeAccount, Path: "/opt/etc/group: строка kgate:x:<uid>:", Source: "internal/deploy/setup_revision.go:144"},
 		// --- /opt/etc/kgate (конфиг, стейты, серты, osc, engine-guard, baseline) ---
 		{ID: "kgate-dir", Kind: purgeFile, Path: "/opt/etc/kgate/", Source: "internal/deploy/deploy.go:507,575 (весь каталог утилиты)", Note: "включает kgate.yaml, ca-bundle.crt (deploy.go:512), mTLS-сертификаты ca/client/server (deploy.go:600-611, панель panel.go:124), deploy.epoch (deploy.go:870), intent (deploy.go:850), subscribe-state.json (deploy.go:1057), deploy.result (internal/bindings/baseline.go:37), engine.pin (internal/engineguard/engineguard.go:39), engine-backup/ (engineguard.go:43), engine.guard-state (engineguard.go:48), policy-baseline.json (internal/deploy/policies.go:513), osc-state-*.json (internal/daemon/osc_state.go:4)"},
+		// транспортный материал router-пути (ssh.go transportKeyPath): создаётся
+		// кейгеном при коннекте ON-router прогона; чистится rm -rf /opt/etc/kgate
+		// (парити-тест покрывает каталогом). Probe-остатком СЛЕД СЕССИИ не
+		// считается (carve-out purgeProbeScript), но из свипа не теряется.
+		{ID: "run-purge-transport-key", Kind: purgeRun, Path: "/opt/etc/kgate/purge-transport-key{,.pub}", Source: "internal/deploy/ssh.go:transportKeyPath (router-пин кейгена/пробы)", Note: "транспортный материал router-пути; 0600/0644; собственный след сессии — в остатки не входит"},
+		{ID: "run-purge-transport-knownhosts", Kind: purgeRun, Path: "/opt/etc/kgate/purge-transport-known_hosts", Source: "internal/deploy/ssh.go:transportKnownHosts (router-пин TOFU)", Note: "known_hosts транспорта router-пути (/root/.ssh на прошивке read-only)"},
 		// --- движок sing-box ---
 		{ID: "singbox-dir", Kind: purgeFile, Path: "/opt/etc/sing-box/", Source: "internal/deploy/deploy.go:462-497", Note: "включает config.json, config.json.bak/.new, rulesets/*.srs"},
 		// --- legacy-миграция (Migrate) ---
@@ -408,6 +414,11 @@ func purgePaths() []string {
 		"/opt/etc/init.d/S99kgate", "/opt/etc/init.d/S99kgate.disabled",
 		"/opt/etc/init.d/S45sshd-kgate", "/opt/etc/init.d/S45sshd-kgate.bak",
 		"/opt/etc/kgate", "/opt/etc/sing-box",
+		// транспортный материал router-пути (ssh.go transportKeyPath):
+		// кейген при коннекте создаёт его ВНУТРИ purged-каталога — в свипе
+		// явно (removal покрывает rm -rf /opt/etc/kgate; probe-остатком
+		// собственный след сессии НЕ считается — carve-out в purgeProbeScript)
+		"/opt/etc/kgate/purge-transport-key", "/opt/etc/kgate/purge-transport-key.pub", "/opt/etc/kgate/purge-transport-known_hosts",
 		"/opt/home/kgate", "/opt/var/spool/kgate", "/opt/var/log/kgate",
 		"/opt/etc/init.d/S99routerctl.disabled", "/opt/etc/init.d/S99sing-box.disabled", "/opt/etc/init.d/S24xray.disabled",
 		"/opt/var/run/sshd_kgate.pid",
@@ -437,6 +448,15 @@ for p in \`)
 		fmt.Fprintf(&b, "  %s%s\n", p, tail)
 	}
 	fmt.Fprintln(&b, `  [ -e "$p" ] && echo "P:1:$p" || echo "P:0:$p"; done`)
+	// carve-out транспортного материала router-пути (поле 2026-12-27):
+	// коннект пробы сам создаёт /opt/etc/kgate/purge-transport-key* —
+	// СЧИТАТЬ СОБСТВЕННЫЙ СЛЕД остатком = вечная работа (шорткат «уже
+	// чисто» не сходится никогда). Перезапись маркеров: трио — никогда не
+	// остаток; каталог — остаток только при не-транспортном содержимом
+	// (парсер берёт ПОСЛЕДНЕЕ P:<n> на путь). Свип trio всё равно чистит
+	// rm -rf /opt/etc/kgate — здесь только честность вердикта.
+	fmt.Fprintln(&b, `for t in /opt/etc/kgate/purge-transport-key /opt/etc/kgate/purge-transport-key.pub /opt/etc/kgate/purge-transport-known_hosts; do echo "P:0:$t"; done
+	if [ -e /opt/etc/kgate ] && [ -z "$(ls -a /opt/etc/kgate 2>/dev/null | grep -v '^\.' | grep -v '^purge-transport' | head -n 1)" ]; then echo "P:0:/opt/etc/kgate"; fi`)
 	fmt.Fprintln(&b, `# логи kgate*.log (kgate.log, kgate-boot.log) — glob-ветка
 for f in /opt/var/log/kgate*.log; do [ -e "$f" ] && echo "P:1:$f"; done; true
 # run-state файлы
