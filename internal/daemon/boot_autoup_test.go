@@ -216,7 +216,9 @@ func TestBootAutoup_EngineDown_LadderOffClickStops(t *testing.T) {
 	if upVerbs(fake) != 0 {
 		t.Fatal("off-клик в окне дожития — вербы недопустимы")
 	}
-	if !strings.Contains(strings.Join(lines, "\n"), "off-клик владельца уважён") {
+	// единый шов (quality P3-1): строка идёт от reraiseStillWanted; тот же
+	// эталон формулировки, что пинит autoup_adoption на лестнице ретраев.
+	if !strings.Contains(strings.Join(lines, "\n"), "off-клик уважён мгновенно") {
 		t.Fatalf("нет громкой строки уважения off-клика в окне дожития: %v", lines)
 	}
 }
@@ -984,7 +986,10 @@ func TestBootAutoup_AlreadyUp_EarlyUpProven_GreenProbe_StillReraise(t *testing.T
 		t.Fatalf("вербы down=%d up=%d, want 1/1: доказанный ранний up обязан вызвать переподъём вопреки зелёной пробе (ровно один)", dn, up)
 	}
 	joined := strings.Join(lines, "\n")
-	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён"} {
+	// QA P3-2 (фикс-волна 3A): диагвостика рендера обязана попадать в
+	// громкую строку (link=/connected= из того же строгого рендера — поле
+	// test2 при залипшем клиенте).
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён", "link=up", "connected=yes"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
 		}
@@ -1232,7 +1237,7 @@ func TestBootAutoup_RetryLadderAlreadyUp_EgressDead_ReraiseOnce(t *testing.T) {
 		t.Fatalf("up-вербов %d, want %d (отклонённый цикл + принятый переподъём, без второго переподъёма)", upTries, bootAutoupAttempts+1)
 	}
 	joined := strings.Join(lines, "\n")
-	for _, sub := range []string{"уже up, но egress мёртв", "шаг лестницы ретраев", "второй переподъём не делаю"} {
+	for _, sub := range []string{"уже up, но egress мёртв", "лестница ретраев", "второй переподъём не делаю"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
 		}
@@ -1387,5 +1392,409 @@ func TestBootAutoup_AlreadyUp_BreakerRefusalDown_LoudNotNdm(t *testing.T) {
 	}
 	if strings.Contains(joined, "ndmc отклонил down") {
 		t.Fatalf("ложная атрибуция «ndmc отклонил down» на breaker-sentinel: %v", lines)
+	}
+}
+
+// ---- design P2 (фикс-волна 3A, каскад 1.19.6): reinstall.window глушит
+// супервизор и круг мутации, а не только already-up гейт ----
+//
+// В хвосте reinstall-окна (save/снос/client-kit) deploy.epoch протухает
+// (270с < TTL окна 720с): прежний гейт flapSelfHeal/beginMutationCircle
+// молчал именно в этом зазоре, и операторский off/apply угонял intent, а
+// круг вклинивался в чужой порядок. Теперь оба сайта читают то же живое
+// окно (operationWindowOwns / reinstallWindowLive).
+
+// Живое reinstall.window (свежий opened, класс reinstall) + down-сигнал
+// Proxy0 при вооружённой adoption-ветке: супервизор молчит — ни угона
+// intent, ни вербов.
+func TestFlapSelfHeal_ReinstallWindowAlive_NoIntentSteal(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	fake.responses = map[string]string{"show interface Proxy0": "        state: down"}
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute) // >90с — adoption-ветка открыта
+	d.proxyUpSeen.Store(true)                             // up наблюдался — down различим как «тумблер»
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	joined := strings.Join(logs, "\n")
+	for _, sub := range []string{"веб-тумблер", "flap self-heal"} {
+		if strings.Contains(joined, sub) {
+			t.Fatalf("живое окно reinstall: супервизор обязан молчать, строка %q недопустима: %v", sub, logs)
+		}
+	}
+	if _, err := os.Stat(d.intentPath); !os.IsNotExist(err) {
+		t.Fatalf("intent записан в живом окне reinstall (угон): %v", err)
+	}
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живое окно владеет машиной", got)
+	}
+}
+
+// Регресс против «вечной блокировки»: протухший reinstall.window окно не
+// владеет — adoption внешнего down работает как прежде (intent=down пишется,
+// громкая строка принятия есть).
+func TestFlapSelfHeal_ReinstallWindowExpired_AdoptionProceeds(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	fake := &fakeNDM{responses: map[string]string{"show interface Proxy0": "        state: down"}}
+	d.ndmcFn = fake.run
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.singboxAliveFn = func() bool { return true }
+	d.singboxStartedAt = time.Now().Add(-3 * time.Minute)
+	d.proxyUpSeen.Store(true)
+	var logs []string
+	d.flapSelfHeal(func(s string) { logs = append(logs, s) })
+	if b, err := os.ReadFile(d.intentPath); err != nil || strings.TrimSpace(string(b)) != "down" {
+		t.Fatalf("протухшее окно не имеет права глушить adoption: intent=%q (%v) logs=%v", b, err, logs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "веб-тумблер") {
+		t.Fatalf("ожидалась строка принятия веб-тумблера: %v", logs)
+	}
+}
+
+// Живое reinstall.window: круг мутации отказан ДО вербов и записей — штамп
+// deploy.epoch не взведён, mutex не удержан (после закрытия окна круг
+// стартует). Отказ громкий (fmt.Printf в beginMutationCircle) — здесь
+// проверяется поведенчески: отказ + освобоженный lock).
+func TestBeginMutationCircle_ReinstallWindowAlive_Refuses(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	path := d.reinstallWindowStampPath()
+	if err := os.WriteFile(path, []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if d.beginMutationCircle() {
+		t.Fatal("круг мутации стартовал в живом окне reinstall — второй паре рук вход запрещён")
+	}
+	if _, err := os.Stat(d.deployEpochPath()); !os.IsNotExist(err) {
+		t.Fatalf("отказавший круг взвёл deploy.epoch (чужое окно осталось без тишины гейта): %v", err)
+	}
+	// mutex не удержан отказом: закрываем окно — круг обязан взяться и отпуститься
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !d.beginMutationCircle() {
+		t.Fatal("после закрытия окна reinstall круг отказал (утечка circleMu или штампа)")
+	}
+	d.endMutationCircle()
+	if _, err := os.Stat(d.deployEpochPath()); !os.IsNotExist(err) {
+		t.Fatalf("endMutationCircle не снял свой штамп: %v", err)
+	}
+}
+
+// ---- QA P3-4 (фикс-волна 3A): перепроверка окна ПОСЛЕ принятого down ----
+//
+// Раньше operationWindowOwns проверялся один раз до down; reinstall, начатый
+// посреди лестницы, игнорировался — оставшиеся шаги шлили Proxy0 в чужой
+// операции. Теперь перед каждым вербом шага — живой choke: «окно владеет»,
+// оставшихся up-вербов ноль, уже опущенный Proxy0 честно остаётся внизу,
+// failed-атрибуция «исчерпана» запрещена (лестница остановлена, не исчерпана).
+
+func reinstallWindowStampBody(opened time.Time) string {
+	return fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", opened.Unix())
+}
+
+// Лестница ретраев (после отказа стартового цикла): reinstall.window открыт
+// после первого отвергнутого up-верба лестницы — оставшихся up-вербов ноль,
+// честная стопа, терминал «исчерпана» не печатается.
+func TestBootAutoup_RetryLadder_WindowOpensMidLadder_StopsRemainingVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == bootAutoupAttempts+1 {
+				// первый up лестницы отвергнут — ровно в этот шаг стартует reinstall
+				if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(reinstallWindowStampBody(time.Now())), 0600); err != nil {
+					t.Errorf("штамп окна не записан: %v", err)
+				}
+			}
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if upTries != bootAutoupAttempts+1 {
+		t.Fatalf("up-вербов %d, want %d (стартовый цикл + шаг 1): после живого окна лестница не имеет права слать вербы", upTries, bootAutoupAttempts+1)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"живое окно владеет", "reinstall", "лестница ретраев"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("честная строка choke не содержит %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "исчерпана — туннель не поднят") {
+		t.Fatalf("лестница, остановленная окном, не исчерпана: ложная failed-атрибуция: %v", lines)
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе лестницы")
+	}
+}
+
+// Лестница дожитания движка: тот же сигнал на её шагах — движок ожил, первый
+// up лестницы отклонён и в этот момент открыто окно — оставшихся вербов ноль.
+func TestBootAutoup_EngineDownLadder_WindowOpensMidLadder_StopsRemainingVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool {
+		calls++
+		return calls > 1 // окно бута мёртво — лестница; на шагах движок «ожил»
+	}
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == 1 {
+				if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(reinstallWindowStampBody(time.Now())), 0600); err != nil {
+					t.Errorf("штамп окна не записан: %v", err)
+				}
+			}
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		}
+		return fake.run(cmd)
+	}
+	var lines []string
+	runAutoup(d, &lines)
+	if upTries != 1 {
+		t.Fatalf("up-вербов %d, want 1: окно, открытое на шаге 1, глушит все оставшиеся вербы лестницы дожитания", upTries)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"живое окно владеет", "окно дожитания"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("честная строка choke не содержит %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "лестница дожития исчерпана") {
+		t.Fatalf("остановка окном ≠ исчерпание лестницы: %v", lines)
+	}
+}
+
+// ---- QA P3-1/2/3 (фикс-волна 3A): пины парсера uptime, диагвостика, ветки
+// reinstallWindowLive ----
+
+// P3-1: parseProxy0Uptime — нечитаемое/отрицательное значение uptime не даёт
+// вердикта раннего up (таблица; интеграция «вербов ноль» уже пинена в
+// NoUptimeField/RideThrough семействах — здесь уровень парсера).
+func TestParseProxy0Uptime_Table(t *testing.T) {
+	cases := []struct {
+		name   string
+		render string
+		want   time.Duration
+		ok     bool
+	}{
+		{"обычное", "        state: up\n          uptime: 42\n", 42 * time.Second, true},
+		{"дробное", "uptime: 1.5", 1500 * time.Millisecond, true},
+		{"ноль", "uptime: 0", 0, true},
+		{"нечитаемое (3d)", "uptime: 3d", 0, false},
+		{"отрицательное (-1)", "uptime: -1", 0, false},
+		{"пустое значение", "uptime:", 0, false},
+		{"мусор в слове", "uptime: yes", 0, false},
+		{"поля нет", "        state: up\n           link: up\n", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := parseProxy0Uptime(c.render)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: parseProxy0Uptime = (%v, %v), want (%v, %v)", c.name, got, ok, c.want, c.ok)
+		}
+	}
+	// Негативные строки обязаны оставлять вердикт «ранний up недоказан» —
+	// прямой пин связки парсер→гейт через alreadyUpReraiseNeeded.
+	for _, bad := range []string{"uptime: 3d", "uptime: -1"} {
+		d, _, done := autoupDaemon(t, nil)
+		ready := time.Now()
+		d.daemonStartedAt = ready.Add(-2 * time.Minute)
+		var lines []string
+		if d.alreadyUpReraiseNeeded(ifaceRead{Render: "        state: up\n          " + bad + "\n"}, ready, func(s string) { lines = append(lines, s) }, "") {
+			t.Fatalf("%s: ранний up НЕ доказан (green-мира нет — пробы без вердикта), а вердикт true: %v", bad, lines)
+		}
+		done()
+	}
+}
+
+// P3-2: proxy0RenderDiag — три формы рендера + попадание диагностики в
+// громкую строку переподъёма.
+func TestProxy0RenderDiag_ThreeForms(t *testing.T) {
+	if got := proxy0RenderDiag("link: up\nconnected: yes\n"); got != " link=up connected=yes" {
+		t.Errorf("обе поля: %q, want \" link=up connected=yes\"", got)
+	}
+	if got := proxy0RenderDiag("connected: no\n"); got != " connected=no" {
+		t.Errorf("одно поле: %q, want \" connected=no\"", got)
+	}
+	if got := proxy0RenderDiag("state: up\nuptime: 5\n"); got != "" {
+		t.Errorf("нет диаг-полей: %q, want \"\"", got)
+	}
+	// порядок детерминированный (link до connected), мусор по краям — нет
+	if got := proxy0RenderDiag("  connected: yes  \n   link: down "); got != " link=down connected=yes" {
+		t.Errorf("поле/порядок: %q, want \" link=down connected=yes\"", got)
+	}
+}
+
+// P3-3: reinstallWindowLive — ветки EACCES (fail-closed) и LEGACY-формы
+// (живая глушит down, протухшая выпускает переподъём) в daemon-контексте.
+
+func TestBootAutoup_AlreadyUp_UnreadableReinstallStamp_EACCES_NoVerb(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root читает chmod 000 мимо битов — ветка EACCES недостижима")
+	}
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	path := d.reinstallWindowStampPath()
+	if err := os.WriteFile(path, []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0000); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: нечитаемый штамп — fail-closed, окно считается живым", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "не читается") || !strings.Contains(joined, "окно владеет") {
+		t.Fatalf("лог обязан назвать причину (штамп не читается): %v", *lines)
+	}
+	_ = os.Chmod(path, 0600) // TempDir переживает cleanup в читаемом виде
+}
+
+func TestBootAutoup_AlreadyUp_LegacyReinstallStampAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	// LEGACY-форма (промежуточный P2-коммит без blue=): живой opened — окно
+	// считается живым (fail-closed для мутационного пути).
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живая LEGACY-форма владеет окном", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "LEGACY-окно") || !strings.Contains(joined, "окно владеет") {
+		t.Fatalf("лог обязан назвать LEGACY-форму: %v", *lines)
+	}
+}
+
+func TestBootAutoup_AlreadyUp_LegacyReinstallStampExpired_ReraiseProceeds(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: протухший LEGACY-штамп закрыт, переподъём легитимен", dn, up)
+	}
+	if strings.Contains(strings.Join(*lines, "\n"), "окно владеет") {
+		t.Fatalf("протухший LEGACY не имеет права глушить гейт: %v", *lines)
+	}
+}
+
+// ---- quality P3-1 (фикс-волна 3A): единый шов «стоп/off-клик» ----
+
+// Шов различает сигналы (вердикт, не bool: off-клик влечёт OperatorOff,
+// стоп — нет), печатает ровно одну честную строку с меткой сайта, а на
+// чистом мире молчит; silent-примитив не логирует вовсе.
+func TestReraiseStillWanted_SingleSeamPerSignal(t *testing.T) {
+	d, _, done := autoupDaemon(t, nil)
+	defer done()
+	if v := d.reraiseStillWanted(func(string) { t.Error("чистый мир — лога быть не должно") }, reraiseSite("", -1)); v != reraiseProceed {
+		t.Fatalf("want reraiseProceed, got %v", v)
+	}
+	if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	v := d.reraiseStillWanted(func(s string) { lines = append(lines, s) }, reraiseSite("лестница ретраев", 1, "до down — Proxy0 не трогаю"))
+	if v != reraiseByIntent {
+		t.Fatalf("off-клик: want reraiseByIntent, got %v", v)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("ровно одна строка на одно решение: %v", lines)
+	}
+	if !strings.Contains(lines[0], "off-клик уважён мгновенно") || !strings.Contains(lines[0], "(лестница ретраев, шаг 2/5, до down — Proxy0 не трогаю)") {
+		t.Fatalf("строка обязана назвать сигнал и сайт: %q", lines[0])
+	}
+	// оба сигнала разом — приоритет у стоп-сигнала (завершение процесса),
+	// вердикты не сливаются в один силуэт (drift прежнего :2613)
+	if err := os.Remove(d.intentPath); err != nil {
+		t.Fatal(err)
+	}
+	d.stopping.Store(true)
+	if err := os.WriteFile(d.intentPath, []byte("down\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lines = nil
+	if v := d.reraiseStillWanted(func(s string) { lines = append(lines, s) }, ""); v != reraiseBySignal {
+		t.Fatalf("стоп+off одновременно: want reraiseBySignal, got %v", v)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "Code-F3") || strings.Contains(lines[0], "off-клик") {
+		t.Fatalf("стоп-линия обязана быть только про стоп: %v", lines)
+	}
+	// silent-вариант: решение без лога (окно egress-проб и подобные места)
+	d.stopping.Store(false)
+	if v := d.reraiseStopCheck(); v != reraiseByIntent {
+		t.Fatalf("reraiseStopCheck: want reraiseByIntent, got %v", v)
+	}
+}
+
+// ---- quality P3-2 (фикс-волна 3A): единый способ сборки where-метки ----
+
+// Единственный конструктор метки вместо трёх способов ("" литерал,
+// пред-собранная переменная, инлайн-склейка): пустой ввод = "", иначе ровно
+// одна форма « (лестница, шаг i/n, фаза)».
+func TestReraiseSite_SingleAssembly(t *testing.T) {
+	n := len(autoupLadder)
+	cases := []struct {
+		ladder string
+		i      int
+		phase  []string
+		want   string
+	}{
+		{"", -1, nil, ""},
+		{"", -1, []string{""}, ""},
+		{"стартовый reconcile", -1, nil, " (стартовый reconcile)"},
+		{"окно дожитания", 0, nil, fmt.Sprintf(" (окно дожитания, шаг 1/%d)", n)},
+		{"лестница ретраев", 4, nil, fmt.Sprintf(" (лестница ретраев, шаг 5/%d)", n)},
+		{"", -1, []string{"до down — Proxy0 не трогаю"}, " (до down — Proxy0 не трогаю)"},
+		{"лестница ретраев", 1, []string{"до down — X", "фаза2"}, fmt.Sprintf(" (лестница ретраев, шаг 2/%d, до down — X, фаза2)", n)},
+	}
+	for _, c := range cases {
+		if got := reraiseSite(c.ladder, c.i, c.phase...); got != c.want {
+			t.Errorf("reraiseSite(%q, %d, %q) = %q, want %q", c.ladder, c.i, c.phase, got, c.want)
+		}
 	}
 }

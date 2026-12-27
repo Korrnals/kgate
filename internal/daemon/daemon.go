@@ -332,8 +332,9 @@ type Daemon struct {
 	stackMode atomic.Value // stackModeMark
 	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
 	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
-	// сериализуются им; вторая мутация при открытом круге (или при
-	// deploy-окне deployInFlight) отказывается ДО любых вербов. Под этим же
+	// сериализуются им; вторая мутация при открытом круге (или при живом
+	// операционном окне — deploy.epoch/реinstall.window, design P2
+	// фикс-волны 3A) отказывается ДО любых вербов. Под этим же
 	// mutex'ом выполняются baseline-писатели read-modify-write
 	// (policy_persist.go recordPolicyBinding) — конкуренция двух записей
 	// baseline физически исключена. circleStamp — содержимое штампа
@@ -1537,8 +1538,15 @@ func (d *Daemon) intentFile() string {
 // Собственные toggle демона (CLI/API/autoup/heal) помечаются lastSelfToggle и
 // 30с не участвуют в adoption — гасит гонку «intent записан, верб в полёте».
 func (d *Daemon) flapSelfHeal(logger func(string)) {
-	if d.deployInFlight() {
-		return // deploy-окно (рестарт движка): adoption/heal молчат — autoup рулит
+	// design P2 (фикс-волна 3A, каскад 1.19.6): гейт окна — operationWindowOwns,
+	// а НЕ только deployInFlight. В ХВОСТЕ reinstall-окна (save/снос/client-kit,
+	// до defer-снятия штампа) deploy.epoch уже протух (TTL 270с < TTL окна 720с),
+	// и прежний гейт молчал именно там: операторский off/apply, пришедший в
+	// зазор, adoption угоняла intent посреди чужой операции. Живое окно
+	// (любого из двух штампов) — супервизор молчит целиком (adoption, heal,
+	// ре-райз): окно само сносит/поднимает стек в своём порядке.
+	if _, owns := d.operationWindowOwns(); owns {
+		return // deploy-окно (рестарт движка) или живое окно reinstall: молчание
 	}
 	if d.autoupReraiseActive.Load() {
 		// Переподъём раннего up в полёте (P1-1): уже-up ветка вооружила
@@ -1836,10 +1844,13 @@ func (d *Daemon) deployEpochPath() string {
 }
 
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,
-// каскад-ревью 1.19.6): штамп deploy.epoch в TTL (деплой/круг мутации) или
-// окно reinstall.window. already-up гейт обязан пропустить свой down-верб,
-// пока чужое окно открыто: оно само сносит/поднимает стек в правильном
-// порядке (движок раньше подъёма).
+// каскад-ревью 1.19.6; потребитель расширен фикс-волной 3A, design P2):
+// штамп deploy.epoch в TTL (деплой/круг мутации) или окно reinstall.window.
+// Потребители: flapSelfHeal (adoption/heal молчат в любом живом окне — не
+// только deploy: в хвосте reinstall-окна epoch протух, а окно живо),
+// beginMutationCircle (круг не стартует в чужом окне) и already-up гейт
+// (autoupDropStaleUp не шлёт down, пока чужое окно открыто: оно само
+// сносит/поднимает стек в правильном порядке — движок раньше подъёма).
 func (d *Daemon) operationWindowOwns() (who string, owns bool) {
 	if d.deployInFlight() {
 		return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
@@ -1883,13 +1894,39 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 	return "", false
 }
 
+// reraiseWindowChoke — перепроверка живого окна перед КАЖДЫМ вербом
+// переподъёмной лестницы (QA P3-4, фикс-волна 3A): раньше operationWindowOwns
+// проверялся один раз до down-верба; reinstall, начатый посреди лестницы,
+// игнорировался — оставшиеся шаги роняли/поднимали Proxy0 внутри чужой
+// операции. Живое окно → стоп с громкой строкой «окно владеет»: уже
+// опущенный Proxy0 честно остаётся внизу (окно поднимет его своим порядком),
+// переподъём вернётся после закрытия окна. where — метка сайта лестницы.
+// false = продолжать нельзя.
+func (d *Daemon) reraiseWindowChoke(logger func(string), where string) bool {
+	if who, owns := d.operationWindowOwns(); owns {
+		logger("autoup: переподъём остановлен — живое окно владеет машиной: " + who +
+			" — вербов больше нет, Proxy0 остаётся как есть (окно поднимет своим порядком; переподъём вернётся после закрытия окна)" + where)
+		return false
+	}
+	return true
+}
+
 // beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
-// Отказ (false): deploy-окно открыто (CLI-деплой на роутере — вслепую не
-// мутацируем) ИЛИ другой круг уже идёт (TryLock — вторая мутация отказом,
-// не очередью). На успех: штамп deploy.epoch на СВОЁ время — супервизор/
-// adoption молчат в круге (та же механика деплоя), снимается endMutationCircle.
+// Отказ (false): живое операционное окно открыто (deploy.epoch — CLI-деплой,
+// или reinstall.window — survivor-окно P2; design P2, фикс-волна 3A: вслепую
+// в хвосте окна не мутацируем, иначе круг вклинивается в чужой порядок
+// «stop → старт → подъём») ИЛИ другой круг уже идёт (TryLock — вторая
+// мутация отказом, не очередью). На успех: штамп deploy.epoch на СВОЁ время —
+// супервизор/adoption молчат в круге (та же механика деплоя), снимается
+// endMutationCircle.
 func (d *Daemon) beginMutationCircle() bool {
 	if d.deployInFlight() {
+		return false
+	}
+	if who, owns := d.reinstallWindowLive(); owns {
+		// Громкая строка (скоуп §4 — отказ оператору наблюдаем): тот же
+		// канал, что у штатных printf-предупреждений функции.
+		fmt.Printf("kgate: круг мутации ОТКЛОНЁН — живое окно reinstall владеет машиной (%s): вторая пара рук запрещена (§4); вербов и записей нет, повтори после закрытия окна\n", who)
 		return false
 	}
 	if !d.circleMu.TryLock() {
@@ -2210,6 +2247,11 @@ func (d *Daemon) alreadyUpEgressDead(logger func(string)) bool {
 		if attempt < bootEgressProbeAttempts {
 			time.Sleep(bootEgressProbePause)
 			if d.stopping.Load() {
+				// Осознанное исключение из reraiseStillWanted-потока (quality
+				// P3-1): это НЕ решение «прервать переподъём», а досрочная
+				// отмена ВЕРДИКТА пробы (ап-вербов не было, intent не читаем —
+				// off-klik поймает gate перед down). Тихий выход — семантика
+				// «вердикта нет», лог-строка прерывания здесь лгала бы.
 				return false // сигнал в окне проб — вердикта нет, мутаций нет (Code-F3)
 			}
 		}
@@ -2284,9 +2326,13 @@ func proxy0RenderDiag(render string) string {
 // alreadyUpReraiseNeeded — вердикт already-up ветки: переподъём НУЖЕН, если
 // egress мёртв по окну проб ИЛИ ранний up ДОКАЗАН по данным ndm (P1-2).
 // Парсит единственный строгий рендер r (состояние уже проверено вызывающим)
-// — второй PTY-сессии нет. where — суффикс строки (шаг лестницы). Громкая
-// строка с словом «переподнимаю» (полевая метка) печатается на both-ветках.
-func (d *Daemon) alreadyUpReraiseNeeded(where string, r ifaceRead, engineReadyAt time.Time, logger func(string)) bool {
+// — второй PTY-сессии нет. Хвост (logger, where) — ЕДИНЫЙ шв обоих помощников
+// строк переподъёма (quality P3-2, фикс-волна 3A): где раньше был первым
+// аргументом и вставлялся в середину фразы у reraiseStillWanted — теперь оба
+// печатают where суффиксом, собранным единственным способом (reraiseSite).
+// Громкая строка с словом «переподнимаю» (полевая метка) печатается на
+// both-ветках.
+func (d *Daemon) alreadyUpReraiseNeeded(r ifaceRead, engineReadyAt time.Time, logger func(string), where string) bool {
 	early := false
 	var raisedAt time.Time
 	var age time.Duration
@@ -2319,20 +2365,50 @@ func (d *Daemon) alreadyUpReraiseNeeded(where string, r ifaceRead, engineReadyAt
 	return false
 }
 
-// reraiseStillWanted — off-клик владельца и стоп-сигнал уважаются по ОБЕ
-// стороны down-верба переподъёма (паттерн 42f51a52: окно проб/пауза — те же
-// окна ожидания, что и waitPort): до down Proxy0 не трогаем, после down —
-// честно оставляем внизу (up-верб не затирает intent владельца).
-func (d *Daemon) reraiseStillWanted(logger func(string), where string) bool {
+// reraiseStop — вердикт решения «стоп/off-клик» на сайтах подъёма/переподъёма
+// (quality P3-1, фикс-волна 3A). Различение сигналов обязательно: off-клик
+// влечёт autoupOperatorOff (маркер снят, история погашена), стоп-сигнал —
+// нет (Code-F3: мутаций нет, вердикт не пишется). Слияние двух проверок в
+// одну тихую ветку — тот самый drift, который этот шов убивает.
+type reraiseStop uint8
+
+const (
+	reraiseProceed  reraiseStop = iota // продолжать
+	reraiseBySignal                    // стоп-сигнал (stopping)
+	reraiseByIntent                    // off-клик владельца (intent=down)
+)
+
+// reraiseStopCheck — СИЛЕНТНЫЙ примитив решения (без лога): явный
+// silent-вариант для мест, где лог неуместен по семантике (окно egress-проб:
+// стоп там = «вердикта нет», не «прерывание переподъёма»). Все сайты
+// переподъёма обязаны идти через reraiseStillWanted (логи лучше везде).
+func (d *Daemon) reraiseStopCheck() reraiseStop {
 	if d.stopping.Load() {
-		logger("autoup: переподъём прерван стоп-сигналом " + where + " — мутаций больше нет (Code-F3)")
-		return false
+		return reraiseBySignal
 	}
 	if d.intentDown() {
-		logger("autoup: переподъём прерван " + where + " — intent=down (off-клик владельца уважается мгновенно)")
-		return false
+		return reraiseByIntent
 	}
-	return true
+	return reraiseProceed
+}
+
+// reraiseStillWanted — ЕДИНАЯ точка решения «стоп/off-клик» с честной
+// громкой строкой (quality P3-1): раньше ~8 сайтов проверяли
+// stopping/intentDown инлайнами — тихо и разными формулировками. Off-клик
+// владельца и стоп-сигнал уважаются по ОБЕ стороны down-верба переподъёма
+// (паттерн 42f51a52: окно проб/пауза — те же окна ожидания, что и waitPort):
+// до down Proxy0 не трогаем, после down — честно оставляем внизу (up-верб не
+// затирает intent владельца). where — метка сайта, собранная reraiseSite;
+// печатается суффиксом (единый шв where — quality P3-2).
+func (d *Daemon) reraiseStillWanted(logger func(string), where string) reraiseStop {
+	v := d.reraiseStopCheck()
+	switch v {
+	case reraiseBySignal:
+		logger("autoup: подъём прерван стоп-сигналом — мутаций больше нет (Code-F3)" + where)
+	case reraiseByIntent:
+		logger("autoup: подъём прерван — intent=down (off-клик уважён мгновенно)" + where)
+	}
+	return v
 }
 
 // autoupDropStaleUp — снять РАННИЙ up Proxy0 (поднят ndm до готовности
@@ -2345,8 +2421,10 @@ func (d *Daemon) reraiseStillWanted(logger func(string), where string) bool {
 // опущен (живое окно владеет, ndmc/budget отклонили down, off-клик/стоп ДО
 // верба — внешнее поднятие остаётся закрытым исходом лестницы), false =
 // прерван ПОСЛЕ принятого down (Proxy0 честно внизу — стоп/off-клик).
-func (d *Daemon) autoupDropStaleUp(logger func(string)) (proceed, stillUp bool) {
-	if !d.reraiseStillWanted(logger, "до down (Proxy0 не трогаю)") {
+// ladder/step — сайт вызова (quality P3-1): решения «стоп/off-клик» идут
+// через единый шов с честной меткой места.
+func (d *Daemon) autoupDropStaleUp(logger func(string), ladder string, step int) (proceed, stillUp bool) {
+	if v := d.reraiseStillWanted(logger, reraiseSite(ladder, step, "до down — Proxy0 не трогаю")); v != reraiseProceed {
 		return false, true
 	}
 	// P2-2 (каскад-ревью 1.19.6): гейт не имеет права дропать Proxy0 внутри
@@ -2385,7 +2463,7 @@ func (d *Daemon) autoupDropStaleUp(logger func(string)) (proceed, stillUp bool) 
 		logger("autoup: переподъём: state down не подтверждён за " + bootProxySettleWait.String() +
 			" (" + strings.TrimSpace(d.proxyState()) + ") — верб up уйдёт всё равно")
 	}
-	if d.reraiseStillWanted(logger, "после down (Proxy0 остаётся внизу)") {
+	if v := d.reraiseStillWanted(logger, reraiseSite(ladder, step, "после down — Proxy0 остаётся внизу")); v == reraiseProceed {
 		return true, false
 	}
 	return false, false
@@ -2533,20 +2611,17 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		d.engineDownSurvivalLadder(logger)
 		return
 	}
-	if d.stopping.Load() {
-		return // сигнал получен, пока ждали движок — мутаций нет (Code-F3)
+	// Стоп-сигнал и off-клик, полученные, пока ждали движок, — единый шов
+	// (quality P3-1, фикс-волна 3A; раньше — два инлайна, стоп тихий).
+	// Чекпойнт 42f51a52: off-клик в 60с окне waitPort иначе затирался бы
+	// writeIntent("up") ниже — тумблер обязан уважаться.
+	if v := d.reraiseStillWanted(logger, reraiseSite("стартовый цикл, в окне ожидания движка", -1)); v != reraiseProceed {
+		return
 	}
 	// Граница готовности движка для early-up детекции (P1-2, каскад 1.19.6):
 	// waitPort вернул true только что (шаг опроса 1с — граница ±1с, окно
 	// раннего up измеряется десятками секунд, погрешность несущественна).
 	engineReadyAt := time.Now()
-	// Re-check intent ПОСЛЕ окна ожидания движка (P2 follow-up приёмки L4,
-	// чекпойнт 42f51a52): off-клик владельца в 60с окне waitPort иначе
-	// затирался бы writeIntent("up") ниже — тумблер обязан уважаться.
-	if d.intentDown() {
-		logger("autoup: пропущен — intent=down принят в окне ожидания движка (off-клик владельца уважается)")
-		return
-	}
 	// already-up Proxy0: «state: up» — operational-флаг ndm, он переживает мёртвый
 	// аплинк (поле 27.12: ndm поднял Proxy0 при буте РАНЬШЕ движка — socks5-клиент
 	// интерфейса остался на нерабочем upstream, egress был мёртв до ручного
@@ -2558,12 +2633,12 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	stale := false // ранний up снят — успешный верб ниже обязан подтвердить egress
 	if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 		d.markProxyUp(logger) // п.6: up наблюдён — adoption включается, маркера нет
-		if !d.alreadyUpReraiseNeeded("", r, engineReadyAt, logger) {
+		if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("стартовый reconcile", -1)) {
 			logger("autoup: Proxy0 уже up — стартовый верб не нужен")
 			return
 		}
 		defer d.autoupReraiseActive.Store(false) // P1-1: флаг живёт до конца переподъёма (любой терминал функции)
-		if ok, _ := d.autoupDropStaleUp(logger); !ok {
+		if ok, _ := d.autoupDropStaleUp(logger, "стартовый reconcile", -1); !ok {
 			return
 		}
 		stale = true
@@ -2590,13 +2665,10 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		logger(fmt.Sprintf("autoup: ndmc отклонил подъём Proxy0 (попытка %d/%d): %s", attempt, bootAutoupAttempts, strings.TrimSpace(out)))
 		if attempt < bootAutoupAttempts {
 			time.Sleep(bootAutoupRetryPause)
-			if d.stopping.Load() {
-				return
-			}
-			// Re-check intent между попытками (P2 follow-up 42f51a52):
+			// Re-check стоп/off между попытками (P2 follow-up 42f51a52):
 			// off-клик в retry-окне не затирается следующим вербом up.
-			if d.intentDown() {
-				logger("autoup: подъём прерван — intent=down принят между попытками (off-клик владельца уважается)")
+			// Единый шов (quality P3-1): раньше — два инлайна, стоп тихий.
+			if v := d.reraiseStillWanted(logger, reraiseSite("стартовый цикл, между попытками", -1)); v != reraiseProceed {
 				return
 			}
 		}
@@ -2607,11 +2679,21 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	logger("autoup: " + reject + " — маркер " + filepath.Base(d.autoupMarkerFile()) +
 		" записан (reason=" + autoupReasonRejected + ", ts=" + strconv.FormatInt(ts.Unix(), 10) +
 		"), запускаю лестницу ретраев из " + strconv.Itoa(len(autoupLadder)) + " шагов (≤38 мин)")
-	if d.autoupRetryLadder(logger, engineReadyAt) {
+	raised, windowStopped := d.autoupRetryLadder(logger, engineReadyAt)
+	if raised {
 		return
 	}
-	if d.stopping.Load() || d.intentDown() {
-		return // стоп-сигнал или явный off (хендлер уже снял маркер) — вердикта нет: оператор, не autoup
+	if windowStopped {
+		// лестница ОСТАНОВЛЕНА живым окном, а не исчерпана (QA P3-4):
+		// failed(rejected)-вердикт здесь лжёт атрибуцией (отказа ndm на
+		// шаге не было — верб не уходил); строку дал reraiseWindowChoke,
+		// переподъём вернётся после закрытия окна.
+		return
+	}
+	// Единый шов вместо слитой тихой ветки stopping||intentDown (drift,
+	// quality P3-1): оба сигнала теперь логируются раздельно и честно.
+	if v := d.reraiseStillWanted(logger, reraiseSite("после лестницы ретраев — вердикт за оператором, не за autoup", -1)); v != reraiseProceed {
+		return // стоп-сигнал или явный off (хендлер уже снял маркер) — failed не пишем
 	}
 	d.setAutoupFailed(autoupReasonRejected, ts)
 	logger("autoup: " + reject + "; лестница ретраев из " + strconv.Itoa(len(autoupLadder)) +
@@ -2639,17 +2721,28 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 	// egress, а не печатать обычную строку подъёма.
 	stale := false
 	for i, wait := range autoupLadder {
-		if d.stopping.Load() {
+		// Единый шов (quality P3-1): стоп/off уважаются до шага — раньше
+		// off-клик в мёртвом движком окне ловился только после waitPort
+		// (шаг ≤60с), а инлайн-проверки были безразличны к сигналу.
+		if v := d.reraiseStillWanted(logger, reraiseSite("окно дожитания", i, "ожидание движка")); v != reraiseProceed {
+			if v == reraiseByIntent {
+				d.autoupOperatorOff(logger)
+			}
 			return
 		}
 		if d.waitPort("127.0.0.1:1080", engineWaitWindow) {
-			if d.stopping.Load() {
-				return // сигнал в окне дожития — мутаций нет (Code-F3)
+			// Сигнал/off в окне дожития — тот же шов; off влечёт снятие
+			// маркера (autoupOperatorOff), стоп — нет (Code-F3).
+			if v := d.reraiseStillWanted(logger, reraiseSite("окно дожитания", i, "движок ожил, вербов шага ещё нет")); v != reraiseProceed {
+				if v == reraiseByIntent {
+					d.autoupOperatorOff(logger)
+				}
+				return
 			}
-			// off-клик владельца в окне дожития уважается мгновенно.
-			if d.intentDown() {
-				logger("autoup: лестница дожития остановлена — intent=down (off-клик владельца уважён, маркер снят)")
-				d.autoupOperatorOff(logger)
+			// QA P3-4 (фикс-волна 3A): живое окно перепроверяется перед
+			// каждым вербом шага — reinstall, начатый посреди лестницы,
+			// глушит оставшиеся вербы (уже опущенный Proxy0 остаётся внизу).
+			if !d.reraiseWindowChoke(logger, reraiseSite("окно дожитания", i)) {
 				return
 			}
 			// Граница готовности движка — момент возврата waitPort этого шага
@@ -2658,17 +2751,19 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 			engineReadyAt := time.Now()
 			if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 				d.markProxyUp(logger)
-				where := " (окно дожитания, шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")"
-				if !d.alreadyUpReraiseNeeded(where, r, engineReadyAt, logger) {
+				if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("окно дожитания", i)) {
 					logger("autoup: Proxy0 поднят внешним действием в окне дожития — лестница остановлена на шаге " +
 						strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)))
 					return
 				}
 				defer d.autoupReraiseActive.Store(false) // P1-1: сброс на любом выходе лестницы — флаг держит и оставшиеся шаги после отклонённого верба
-				if ok, _ := d.autoupDropStaleUp(logger); !ok {
+				if ok, _ := d.autoupDropStaleUp(logger, "окно дожитания", i); !ok {
 					return
 				}
 				stale = true
+				if !d.reraiseWindowChoke(logger, reraiseSite("окно дожитания", i)) {
+					return // down принят, окно открылось до up-верба — Proxy0 честно остаётся внизу
+				}
 			}
 			// toggleHandler-дисциплина: intent=up ДО верба (adoption читает
 			// файл, «intent записан, верб в полёте» не гонится).
@@ -2712,40 +2807,76 @@ var autoupLadder = []time.Duration{
 	time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute,
 }
 
-// autoupRetryLadder ведёт лестницу; true — туннель поднят (наш верб либо
-// внешнее действие), false — остановлена (сигнал/off-клик/чужое окно владеет)
-// либо исчерпана. Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
+// reraiseSite — ЕДИНЫЙ конструктор where-меток сайтов переподъёма для обоих
+// швов строк (quality P3-2, фикс-волна 3A: один способ сборки вместо трёх;
+// метка всегда печатается суффиксом строки). ladder — имя лестницы/сайта
+// ("" = без него); i — индекс шага (<0 = шага нет); phase — фаза верба
+// («до down — …», «перед up-вербом»). Пустой ввод = "" (стартовый сайт).
+func reraiseSite(ladder string, i int, phase ...string) string {
+	var parts []string
+	if ladder != "" {
+		parts = append(parts, ladder)
+	}
+	if i >= 0 {
+		parts = append(parts, fmt.Sprintf("шаг %d/%d", i+1, len(autoupLadder)))
+	}
+	for _, p := range phase {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// autoupRetryLadder ведёт лестницу; raised — туннель поднят (наш верб либо
+// внешнее действие); windowStopped — лестница ОСТАНОВЛЕНА живым окном
+// (перепроверка перед каждым вербом, QA P3-4), не исчерпана: вызывающий не
+// пишет failed-вердикт отказа подъёма (атрибуция была бы ложной).
+// Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
 // (поле 27.12): гейтится alreadyUpReraiseNeeded на общих основаниях (P3-1,
 // каскад-ревью 1.19.6 — претензия commit message ea638cf «covers both»
 // веткой не выполнялась: третий already-up-branch обходился без вердикта).
 // engineReadyAt — граница готовности движка стартового reconcile (P1-2).
-func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) bool {
+func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) (raised, windowStopped bool) {
 	staleStep := false // ранний up снят лестницей — успех шага обязан подтвердить egress
 	for i, wait := range autoupLadder {
 		time.Sleep(wait)
-		if d.stopping.Load() {
-			return false
+		// Явное kgate-действие/стоп посреди лестницы — мгновенно уважаем;
+		// единый шов (quality P3-1): раньше — два инлайна, стоп тихий.
+		if v := d.reraiseStillWanted(logger, reraiseSite("лестница ретраев", i, "перед вербами шага")); v != reraiseProceed {
+			if v == reraiseByIntent {
+				d.autoupOperatorOff(logger) // маркер снят, поле погашено (оператор, не autoup)
+			}
+			return false, false
 		}
-		if d.intentDown() { // явное kgate-действие посреди лестницы — мгновенно уважаем
-			logger("autoup: шаг лестницы " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
-				" не выполнен — intent=down (off-клик уважён мгновенно, маркер снят)")
-			d.autoupOperatorOff(logger)
-			return false
+		// QA P3-4 (фикс-волна 3A): окно, открытое ПОСЛЕ gate-решения до down,
+		// перепроверяется перед каждым вербом шага — reinstall посреди
+		// лестницы больше не игнорируется.
+		if !d.reraiseWindowChoke(logger, reraiseSite("лестница ретраев", i)) {
+			return false, true
 		}
 		if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 			d.markProxyUp(logger) // п.6: up наблюдён — факт (P3-4)
-			if !d.alreadyUpReraiseNeeded(" (шаг лестницы ретраев "+strconv.Itoa(i+1)+"/"+strconv.Itoa(len(autoupLadder))+")", r, engineReadyAt, logger) {
+			if !d.alreadyUpReraiseNeeded(r, engineReadyAt, logger, reraiseSite("лестница ретраев", i)) {
 				logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
-				return true
+				return true, false
 			}
 			defer d.autoupReraiseActive.Store(false) // P1-1: флаг до конца переподъёма (любой выход лестницы)
-			if proceed, stillUp := d.autoupDropStaleUp(logger); !proceed {
+			if proceed, stillUp := d.autoupDropStaleUp(logger, "лестница ретраев", i); !proceed {
 				if stillUp {
-					return true // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
+					return true, false // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
 				}
-				return false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
+				return false, false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
 			}
 			staleStep = true
+			// наш down принят, а окно открылось между ним и up-вербом —
+			// лестница стоп, опущенный Proxy0 честно остаётся внизу (окно).
+			if !d.reraiseWindowChoke(logger, reraiseSite("лестница ретраев", i)) {
+				return false, true
+			}
 		}
 		out := d.toggle("up")
 		d.markSelfToggle()
@@ -2753,15 +2884,15 @@ func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time)
 			d.markProxyUp(logger)
 			if staleStep {
 				d.autoupConfirmReraise(logger) // поле 27.12: state up + повторная egress-проба, результат в лог
-				return true
+				return true, false
 			}
 			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
-			return true
+			return true, false
 		}
 		logger("autoup: шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
 			" лестницы отклонён ndm: " + strings.TrimSpace(out))
 	}
-	return false
+	return false, false
 }
 
 // ---- status / verification ----
