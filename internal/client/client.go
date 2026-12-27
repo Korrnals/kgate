@@ -360,6 +360,7 @@ func WaitProxyUp(c *model.Config, timeout time.Duration) bool {
 
 func Verify(c *model.Config) {
 	b, code := api(c, "GET", "/api/v1/verify", nil)
+	b = apiAssertOK(code, b) // аудит контрактов 1.19.6 P2: HTTP-отказ (например 500 при ndmc-проблеме) раньше печатался как обычный отчёт при rc=0
 	fmt.Println("=== verify daemon (mTLS", code, ") ===")
 	fmt.Println(pretty(b))
 	ip, err := socksFetchIP(c)
