@@ -1383,19 +1383,46 @@ func (c purgeCleanliness) describe() string {
 
 // ---- атрибуция диффа running-config (do-not-touch NVRAM байт-инвариант) ----
 
+// kgatePolicyNames — доктринальное множество имён политик kgate
+// (deploy.go:206: v2 VPN/NO-VPN + legacy v1 VPN-TV/VPN-Laptops-Phones/
+// DIRECT-NOVPN; ndm-commands.sh:125-136,173-174). По ДОПУЩЕНИЮ плана purge
+// эти имена принадлежат kgate и удаляются БЕЗУСЛОВНО (одноимённая
+// владельческая политика не поддерживается — переименуй ДО purge) — поэтому
+// тело блока такой политики атрибутируется kgate. ТОЧНОЕ сравнение поля —
+// без prefix-дрейфа (урок волны-3 P3: «policy VPN» в Contains-критериях
+// остатков — отдельная свёртка, здесь она не нужна).
+var kgatePolicyNames = map[string]bool{
+	"VPN": true, "NO-VPN": true, "VPN-TV": true, "VPN-Laptops-Phones": true, "DIRECT-NOVPN": true,
+}
+
+// kgatePolicyBlockHead — top-level заголовок БЛОЧНОЙ формы политики kgate в
+// полевом рендере running-config (`ip policy VPN` + отступное тело
+// description/permit + `!`, golden internal/policy/testdata/
+// running-config-large.golden:549-557). Однострочная форма
+// `ip policy VPN description "..."` — тоже заголовок блока; её отступного
+// тела рендер не несёт.
+func kgatePolicyBlockHead(t string) bool {
+	f := strings.Fields(t)
+	return len(f) >= 3 && f[0] == "ip" && f[1] == "policy" && kgatePolicyNames[f[2]]
+}
+
 // attributeRemovedLines — ВСЕ строки running-config, исчезнувшие после purge,
 // обязаны быть kgate-атрибутуемыми. Возвращает список НЕатрибутуемых
 // (владельческих) удалённых строк — непустой = нарушение do-not-touch.
 // Атрибуция: kgate-паттерны (политики kgate, ip host множества, name-server
-// декларации/моста, маршруты множества) + целостный Proxy0-блок (top-level
-// `interface Proxy0` и его отступ-тело исчезают вместе при `no interface Proxy0`).
+// декларации/моста, маршруты множества) + целостные kgate-блоки (top-level
+// заголовок и отступ-тело исчезают вместе при `no interface Proxy0` /
+// `no ip policy <kgate-имя>`). Поле 27.12 (D2): тело кгейт-политики
+// (description/permit полевого рендера) без блок-трекинга красилось ложным
+// «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» (10 исчезновений = метаданные+описания снятых
+// политик) → skip-save по чистому на деле диффу.
 func attributeRemovedLines(before, after string, st *purgeState) []string {
 	bad := []string{}
 	afterSet := map[string]bool{}
 	for _, l := range strings.Split(after, "\n") {
 		afterSet[strings.TrimRight(l, "\r")] = true
 	}
-	inRemovedProxy0 := false
+	inRemovedKgateBlock := false
 	for _, raw := range strings.Split(before, "\n") {
 		l := strings.TrimRight(raw, "\r")
 		if l == "" {
@@ -1405,20 +1432,21 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 		indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
 		t := strings.TrimSpace(l)
 		if !indented {
-			// top-level строка: Proxy0-блок начинается/заканчивается здесь
-			if strings.HasPrefix(t, "interface Proxy0") {
-				inRemovedProxy0 = removed // блок уходит целиком при `no interface Proxy0`
+			// top-level строка: kgate-блок (Proxy0 или доктринальная политика)
+			// начинается/заканчивается здесь
+			if strings.HasPrefix(t, "interface Proxy0") || kgatePolicyBlockHead(t) {
+				inRemovedKgateBlock = removed // блок уходит целиком (`no interface Proxy0` / `no ip policy X`)
 			} else {
-				inRemovedProxy0 = false
+				inRemovedKgateBlock = false
 			}
 			if removed && !isKgateRCLine(t, st) {
 				bad = append(bad, l)
 			}
 			continue
 		}
-		// отступ-строка: атрибутуемая внутри УДАЛЁННОГО Proxy0-блока,
-		// иначе — только по явным kgate-паттернам
-		if removed && !inRemovedProxy0 && !isKgateRCLine(t, st) {
+		// отступ-строка: атрибууемая внутри УДАЛЁННОГО kgate-блока (Proxy0
+		// или тела политики kgate), иначе — только по явным kgate-паттернам
+		if removed && !inRemovedKgateBlock && !isKgateRCLine(t, st) {
 			bad = append(bad, l)
 		}
 	}

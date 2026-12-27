@@ -847,27 +847,37 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		delProxy0 = strings.Contains(script, "no interface Proxy0")
 		out := []string{}
-		inProxy0 := false
+		inRemoved := false // удаляемый kgate-блок (политика/Proxy0): тело и его `!` уходят с ним
 		for _, l := range rr.runningCfg {
 			t := strings.TrimSpace(l)
-			if strings.HasPrefix(t, "ip policy ") {
-				f := strings.Fields(t)
-				if policies[f[2]] {
+			indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+			if !indented {
+				if t == "!" {
+					if inRemoved {
+						continue // `!` удаляемого блока уходит с блоком (полевой рендер golden)
+					}
+					inRemoved = false
+					out = append(out, l)
 					continue
 				}
-			}
-			if strings.HasPrefix(t, "interface Proxy0") {
-				inProxy0 = true
-				if delProxy0 {
+				switch {
+				case strings.HasPrefix(t, "interface Proxy0"):
+					inRemoved = delProxy0
+				case strings.HasPrefix(t, "ip policy "):
+					f := strings.Fields(t)
+					inRemoved = len(f) >= 3 && policies[f[2]]
+				default:
+					inRemoved = false
+				}
+				if inRemoved {
 					continue
 				}
+				out = append(out, l)
+				continue
 			}
-			if inProxy0 && (strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")) {
-				if delProxy0 {
-					continue
-				}
+			if inRemoved {
+				continue // отступное тело (description/permit) уходит с блоком — полевой рендер golden
 			}
-			inProxy0 = false
 			out = append(out, l)
 		}
 		rr.runningCfg = out
@@ -1924,6 +1934,144 @@ func TestPurge_AttributeRemovedLines(t *testing.T) {
 	}
 	if !isKgateRCLine("ip route 0.0.0.0/0 Proxy0", st) {
 		t.Fatal("standby-маршрут через Proxy0 не атрибутирован")
+	}
+}
+
+// TestPurge_PolicyBodyAttribution — тела блоков ДОКТРИНАЛЬНЫХ политик kgate
+// (description/permit полевого рендера: `ip policy VPN` + отступное тело +
+// `!`, golden running-config) атрибутируются kgate при исчезновении блока.
+// Поле 27.12 (purge 3): 10 «исчезновений» = метаданные+описания снятых
+// политик (по 2 на политику: description + ISP-сторона permit), do-not-touch
+// дифф красил их как «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» → diffClean=false → skip-save +
+// ложные «ПОСЛЕДСТВИЯ СВЯЗНОСТИ». Исчезновение тела ВЛАДЕЛЬЧЕСКОГО блока —
+// по-прежнему нарушение (гвард от перерасширения атрибуции).
+func TestPurge_PolicyBodyAttribution(t *testing.T) {
+	st := &purgeState{
+		kgateIPs:    map[string]bool{"203.0.113.77": true},
+		kgateHosts:  map[string]string{},
+		upstreams:   []model.DNSUpstream{},
+		hotspotSegs: map[string]bool{},
+		hotspotMACs: map[string]bool{},
+	}
+	before := strings.Join([]string{
+		"ip route 185.98.80.138 ISP", // владельческий SNX-статик
+		"ip policy VPN",
+		"    description \"Туннель - весь трафик идет через VPN\"",
+		"    permit global Proxy0",
+		"    no permit global ISP",
+		"!",
+		"ip policy NO-VPN",
+		"    description \"Напрямую - весь трафик идет через провайдера, минуя VPN\"",
+		"    permit global ISP",
+		"    no permit global Proxy0",
+		"!",
+		"ip policy OwnPol",
+		"    description \"владельческая политика\"",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"!",
+	}, "\n")
+	// корректный after: kgate-политики ушли ЦЕЛИКОМ (с телами и `!`),
+	// владельческие блоки на месте
+	after := strings.Join([]string{
+		"ip route 185.98.80.138 ISP",
+		"ip policy OwnPol",
+		"    description \"владельческая политика\"",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"!",
+	}, "\n")
+	if bad := attributeRemovedLines(before, after, st); len(bad) != 0 {
+		t.Fatalf("тела kgate-политик покрашены как владельческие потери (false-positive атрибуции, поле 27.12): %v", bad)
+	}
+	// повреждение: тело владельческого блока исчезло — обязано быть нарушением
+	afterBad := strings.Join([]string{
+		"ip route 185.98.80.138 ISP",
+		"interface Bridge0",
+		"!",
+	}, "\n")
+	bad := attributeRemovedLines(before, afterBad, st)
+	found := false
+	for _, l := range bad {
+		if strings.Contains(l, "владельческая политика") || strings.Contains(l, "Домашняя сеть") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("исчезновение тела владельческого блока не поймано: %v", bad)
+	}
+}
+
+// TestPurge_FullRunBlockFormPolicies — полный прогон на БЛОЧНОЙ форме
+// полевого рендера (golden running-config): тела политик уходят с `no ip
+// policy` вербами, do-not-touch дифф обязан остаться чистым (не красить
+// описания/permit как владельческие потери), save исполняется. Однострочные
+// формы seedInstalled — слепая зона эмулятора (класс волны-3 P1).
+func TestPurge_FullRunBlockFormPolicies(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.runningCfg = []string{
+		"ip host owner-static.example 10.10.0.9", // владельческая запись
+		"ip name-server 8.8.8.8",                 // владельческий name-server
+		"ip hotspot policy ownseg OWNER-POL",     // владельческая привязка
+		"ip route 185.98.80.138 ISP",             // SNX-статик владельца
+		"ip policy VPN",
+		"    description \"Туннель - весь трафик идет через VPN\"",
+		"    permit global Proxy0",
+		"    no permit global ISP",
+		"!",
+		"ip policy NO-VPN",
+		"    description \"Напрямую - весь трафик идет через провайдера, минуя VPN\"",
+		"    permit global ISP",
+		"    no permit global Proxy0",
+		"!",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+		"    include AccessPoint_0",
+		"!",
+		"interface Proxy0",
+		"    description \"HYST VPN (sing-box)\"",
+		"    proxy protocol socks5",
+		"!",
+	}
+	rr.routeRows = []string{
+		"0.0.0.0/0 192.168.1.254 ISP",
+		"185.98.80.138/32 0.0.0.0 ISP", // SNX-статик владельца
+	}
+
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge() вернул ошибку: %v (failures=%d)", err, r.Failures())
+	}
+	if r.Failures() != 0 {
+		t.Fatalf("failures=%d — блочные тела политик kgate покрашены как владельческие потери (false-positive атрибуции, поле 27.12)", r.Failures())
+	}
+	if !rr.saw("ndm-save") {
+		t.Fatalf("save не исполнен — дифф покрашен нечистым (skip-save по ложным исчезновениям): events=%v", rr.events)
+	}
+	rc := strings.Join(rr.runningCfg, "\n")
+	for _, gone := range []string{
+		"Туннель - весь трафик идет через VPN", "Напрямую - весь трафик идет через провайдера",
+		"permit global Proxy0", "ip policy VPN", "ip policy NO-VPN", "interface Proxy0",
+	} {
+		if strings.Contains(rc, gone) {
+			t.Errorf("kgate-строка %q осталась после purge", gone)
+		}
+	}
+	for _, ownerLine := range []string{
+		"ip host owner-static.example", "ip name-server 8.8.8.8",
+		"ip hotspot policy ownseg OWNER-POL", "185.98.80.138",
+		"interface Bridge0", "Домашняя сеть", "include AccessPoint_0",
+	} {
+		if !strings.Contains(rc, ownerLine) {
+			t.Errorf("владельческая строка %q исчезла (do-not-touch!)", ownerLine)
+		}
 	}
 }
 
