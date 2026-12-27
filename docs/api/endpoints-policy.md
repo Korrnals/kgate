@@ -9,6 +9,7 @@
 
 - 🟢 [GET /api/v1/policy/list](#get-apiv1policylist) — устройства + сегменты + политики
 - 🟢 [GET /api/v1/policy/segments](#get-apiv1policysegments) — сегменты с числом устройств
+- 🟢 [GET /api/v1/policy/drift](#get-apiv1policydrift) — read-only снимки live/baseline/rejected для клиентской классификации дрейфа
 - 🔵 [POST /api/v1/policy/set-device](#post-apiv1policyset-device) — привязка устройства (MAC|hostname)
 - 🔵 [POST /api/v1/policy/set-segment](#post-apiv1policyset-segment) — привязка сегмента (Bridge|имя)
 - 🔵 [POST /api/v1/policy/all-vpn](#post-apiv1policyall-vpn) — все активные устройства → VPN
@@ -63,6 +64,56 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 
 Только блок `segments` из [list](#get-apiv1policylist): имя, описание,
 привязка, флаг активности и число устройств в сегменте.
+
+## GET /api/v1/policy/drift
+
+![GET](https://img.shields.io/badge/GET-2ea44f) `/api/v1/policy/drift`
+
+### 📖 Описание
+
+Read-only снапшот дрейфа привязок (с 1.19.2; поле `state_dir_warn` — с
+1.19.6, аудит D1): три сырых снимка — `live` (running-config), `baseline`
+(что kgate записала при прошлом успешном деплое/set-*) и `rejected` (K1:
+отказы ndm последнего деплоя из `deploy.result`). Классификация
+(keep/revert/adopt/UB) — на КЛИЕНТЕ: декларация живёт в kgate.yaml
+ноутбука, роутерный yaml — adopt-зеркало и может отставать. Эндпоинт не
+мутирует: одно чтение ndmc + два чтения файлов. CLI-эквивалент —
+`kgate policy drift`.
+
+### 📥 Пример ответа
+
+```json
+{
+  "live":     {"dev:5c:eb:f6:aa:bb:01":"VPN","seg:Bridge1":"NO-VPN"},
+  "baseline": {"dev:5c:eb:f6:aa:bb:01":"VPN"},
+  "baseline_known": true,
+  "baseline_error": "",
+  "rejected": {},
+  "result_error": "",
+  "state_dir_warn": ""
+}
+```
+
+Ключи снимков — `dev:<MAC>` / `seg:<имя сегмента>`; значения — фактическая
+ndm-политика (`VPN`/`NO-VPN`), а в `rejected` — вербальная причина отказа.
+Пустой `baseline` при `baseline_known: true` = «первый деплой».
+
+| Поле | Тип | Описание |
+|---|---|---|
+| `live` | object | живые привязки running-config (те же парсеры, что у `policy list`) |
+| `baseline` | object | снимок `policy-baseline.json` |
+| `baseline_known` | bool | `false` — baseline отсутствует/не читается → класс UB |
+| `baseline_error` | string | причина «B неизвестен» (для WARN), пуст при known |
+| `rejected` | object | K1 — отказанные привязки последнего деплоя (ключ → причина) |
+| `result_error` | string | `deploy.result` не читается — K1 пропущен (fail-soft, не 500) |
+| `state_dir_warn` | string | с 1.19.6: пуст — норма; иначе каталог state демона (производный от `SourcePath`) расходится с деплой-константами — drift/UB/K1 видят только каталог демона (слепота больше не молчаливая) |
+
+### 🚫 Ошибки
+
+| Код | Причина |
+|---|---|
+| `500` | ndmc не ответил на `show running-config` — сбой не выглядит «здоровым пустым снимком» (битые baseline/`deploy.result` — ПОЛЯ ответа, не 500) |
+| `404` | демон на роутере старше клиента (не знает путь) — обновить: `kgate deploy` |
 
 ## POST /api/v1/policy/set-device
 
