@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,9 @@ type reinstallRouter struct {
 	hasBackupTar   bool   // персистентный тар есть на флеше (от прошлого прогона)
 	backupTarCA    string // ca.crt-член тара (источник пина P4)
 	backupDigestOK bool   // digest-чек state↔тар (false = mismatch-фейк)
+	// --- каскад A1: координация (lease/штамп окна) ---
+	windowStampBody string // тело штампа reinstall.window, видимое пробе ("" = нет)
+	windowOpened    int64  // opened из последнего тела взвода (пин A1 #1)
 }
 
 func newReinstallRouter(t *testing.T) *reinstallRouter {
@@ -307,6 +311,9 @@ func (rr *reinstallRouter) upload(data []byte, remoteCmd string) error {
 
 var reinstallStagingDirRe = regexp.MustCompile(`mkdir -p (/tmp/kgate-reinstall-staging-\d+)`)
 
+// reinstallWindowOpenedRe — opened из тела взвода штампа (пин A1 #1).
+var reinstallWindowOpenedRe = regexp.MustCompile(`(?m)^opened=(\d+)$`)
+
 func (rr *reinstallRouter) dispatch(script string) (string, error) {
 	switch {
 	case strings.Contains(script, "phase:kgate-reinstall-probe"):
@@ -455,11 +462,32 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "cat > /opt/etc/kgate/reinstall.window"):
 		rr.event("window-arm")
+		if m := reinstallWindowOpenedRe.FindStringSubmatch(script); m != nil {
+			rr.windowOpened, _ = strconv.ParseInt(m[1], 10, 64)
+		}
 		return "reinstall window stamp armed", nil
 
 	case strings.Contains(script, "rm -f /opt/etc/kgate/reinstall.window"):
 		rr.event("window-clear")
 		return "reinstall window stamp cleared", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-winprobe"):
+		rr.event("window-probe")
+		if rr.windowStampBody != "" {
+			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
+		}
+		return "REINSTALL_WINDOW:ABSENT", nil
+
+	case strings.Contains(script, "phase:kgate-purge-lock"):
+		rr.event("lease-acquire")
+		if rr.leaseBusy {
+			return "LOCK:BUSY pid=4242 — purge уже идёт", fmt.Errorf("lease busy")
+		}
+		return "LOCK:ACQUIRED pid=4242", nil
+
+	case strings.Contains(script, "LOCK:RELEASED"):
+		rr.event("lease-release")
+		return "LOCK:RELEASED", nil
 
 	case strings.Contains(script, "date +%s > /opt/etc/kgate/deploy.epoch"):
 		rr.event("epoch-stamp")
@@ -809,6 +837,39 @@ func TestReinstall_LeaseBusyRefuses(t *testing.T) {
 	}
 	if rr.saw("backup") || rr.saw("window-arm") {
 		t.Error("lease-BUSY исполнил мутации")
+	}
+}
+
+// TestReinstall_WindowStampOpenedIsArmMoment — каскад A1 #1: opened штампа =
+// момент взвода окна (w0), НЕ вход в зелёную фазу. Зелёная фаза может длиться
+// минуты; TTL сторожа (12 мин, код демона) от входа в зелёную фазу стрелял бы
+// ВО ВРЕМЯ живого окна после протухания deploy.epoch — «две пары рук». Часы
+// взвода подменены далёким будущим: если бы call site передавал plan.ts
+// (вход в зелёную фазу ≈ сейчас), пин был бы красным.
+func TestReinstall_WindowStampOpenedIsArmMoment(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	armMoment := time.Now().Add(time.Hour).Unix() // «длинная зелёная фаза»: взвод ≠ вход
+	saved := reinstallWindowOpenedFn
+	reinstallWindowOpenedFn = func() int64 { return armMoment }
+	t.Cleanup(func() { reinstallWindowOpenedFn = saved })
+
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	if !rr.saw("window-arm") {
+		t.Fatal("окно не взводилось — пин недействителен")
+	}
+	if rr.windowOpened != armMoment {
+		t.Fatalf("opened штампа = %d, момент взвода окна = %d — TTL сторожа считается НЕ от взвода (каскад A1 #1)", rr.windowOpened, armMoment)
+	}
+	// и тело штампа несёт этот opened (форма писателя)
+	if !strings.Contains(reinstallWindowStampScript(armMoment, "/tmp/x"), fmt.Sprintf("opened=%d", armMoment)) {
+		t.Fatal("тело штампа не несёт opened момента взвода")
 	}
 }
 
