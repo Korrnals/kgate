@@ -104,6 +104,13 @@ func (r *Runner) SetOscPreAlive(alive bool) { r.osc.preAlive = alive }
 // ДО OscPreSnapshot.
 func (r *Runner) SetOscAxesFn(fn OscAxesFn) { r.oscAxesFn = fn }
 
+// SetOscDaemonUp — сеам API-first пробы живости демона (полевой дефект #4
+// 27.12): прод-замыкание main.go = client.PingDaemon (mTLS GET /api/v1/status,
+// любой HTTP-ответ = жив/поднимается). Обслуживает pre-оси (OscPreSnapshot —
+// проба ПЕРЕД captureOscPreAxes) и пост-окно осей (PostDeployGate принимает
+// тот же сеам параметром).
+func (r *Runner) SetOscDaemonUp(fn func() bool) { r.oscDaemonUpF = fn }
+
 // SetOscEgressProbe — сеам повторной пробы egress (самоверификация отката
 // D-5: прод-замыкание = тот же socks-пробник, что у гейта).
 func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
@@ -204,11 +211,16 @@ func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgr
 // конверт несёт ожидаемую длительность — полевой rc=143). Сумма худших окон
 // по константам гейта: бут демона GateBootWait (45s) + подтверждение подъёма
 // GateWaitUpTimeout (90s) + egress-окно subGateProbeAttempts×gateProbePause
-// (12×5s=60s) + оси PV: (gateProbeAttempts-1)×gateProbePause + settling
-// oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека: рестарт ~15s
-// + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s) ≈ 105s. Итого
-// ~415s; округление до 420s — константа с запасом на ndm-вербы.
-var oscDeployGateBudget = 420 * time.Second
+// (12×5s=60s) + оси PV: API-first проба живости демона (ступень 1
+// oscAxesBootWait 45s + ступень 2 settling oscSettlePeriod 90s — полевой
+// дефект №4 27.12) + окно осей (gateProbeAttempts-1)×gateProbePause +
+// settling oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека:
+// рестарт ~15s + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s)
+// ≈ 105s. Худший first-pass ~540s; ветка автотоггл-ретрая добавляет второй
+// gateAttempt+toggle — до ~600s (F6 фикс-раунда каскада 1e2d35b: прежние
+// 560s обрезались внешними рантаймами — класс rc=143). Константа
+// информационная: печатная строка/конверт — честная верхняя планка, не гарант.
+var oscDeployGateBudget = 600 * time.Second
 
 // OscDeployGateBudget — честный бюджет деплоя до вердикта (К7-A): печатается
 // main.go ДО гейта — полевой протокол видит ожидаемую длительность заранее
@@ -296,7 +308,20 @@ func (r *Runner) OscPreSnapshot(c *model.Config, yes bool) error {
 	// per-axis матрицы было/стало финального гейта. Best-effort: сеам не подан
 	// (старый вызывающий/тест) — матрица по egress-базе; демон не ответил
 	// (старый демон без осей / ещё не поднялся) — громко, fail-closed.
-	r.captureOscPreAxes()
+	// API-first проба ПЕРЕД снятием (F1 фикс-раунда каскада 1e2d35b — дефект
+	// #4 в новой форме через матрицу): pre-оси — одна непрогретая попытка;
+	// на свежем буте (незабинденный :9443) preAxesKnown оставался false, и
+	// любая красная post-ось голосовала «pre неизвестен → fail-closed»
+	// (oscMatrix) — откат рабочего деплоя. Те же bounded-ступени, что у
+	// пост-окна осей; живой демон → preAxesKnown=true (база матрицы
+	// доказана). Мёртвый API в обоих бюджетах → pre-оси честно не сняты
+	// громко, preAxesKnown=false — прежняя fail-closed семантика матрицы
+	// (деплой продолжается: pre-HS — ssh-снапшот, от API не зависит).
+	if r.waitOscAxesAPI(r.oscDaemonUpF) {
+		r.captureOscPreAxes()
+	} else {
+		fmt.Printf("  %s osc: pre-оси не сняты — API демона нет после обоих бюджетов API-first пробы; красная post-ось будет трактована регрессией (fail-closed, OSC-5)\n", r.warnMark())
+	}
 
 	// артефакт osc-state (crash-recovery): CLI-видимые оси (биндинги) + честные
 	// нули остальных (нулевая Axis = красная = «неизвестно», никогда не
@@ -640,6 +665,161 @@ func (r *Runner) oscRestoreBindings(hs, cur map[string]string) ([]string, error)
 	return restored, r.stepErr(fmt.Sprintf("osc: restore %d привязок из HS-захвата (+save)", n), sb.String())
 }
 
+// ---- API-first проба живости демона перед окном осей (полевой дефект №4
+// 27.12, 3 случая, карточка 9c5e13a9) ----
+
+// ось-сеамы API-first пробы (паттерн gateBootPause/gateBootDeadline: прод —
+// значения по умолчанию, тесты — нулевые окна и no-op сон).
+var (
+	// oscAxesBootWait — окно ступени 1 (то же значение, что GateBootWait:
+	// 45s покрывает штатный бут API демона с запасом).
+	oscAxesBootWait = GateBootWait
+	// oscAxesBootPause — стартовая пауза бэкоффа ступени 1 (1s → ×2 → cap
+	// gateBootPollCap; паттерн waitDaemonBoot).
+	oscAxesBootPause = time.Second
+	// oscAxesBootSleep — сеам паузы ступени 1 (паттерн oscSettleSleep).
+	oscAxesBootSleep = time.Sleep
+)
+
+// waitOscAxesAPI — API-first проба живости API демона (mTLS :9443) ПЕРЕД
+// открытием OSC-окна осей. Полевой дефект №4 (27.12, карточка 9c5e13a9):
+// после ndm-хирургии circuit-breaker даёт PTY-таймауты, на свежем буте демон
+// (S99-старт) биндит mTLS API позже осей-бюджета окна — оси «health-snapshot
+// недоступен» исчерпывали окно красными → fail-closed откат рабочего деплоя.
+// Две bounded-ступени:
+//
+//	ступень 1 — окно oscAxesBootWait с бэкоффом (паттерн waitDaemonBoot);
+//	ступень 2 — settling-бюджет: одна пауза oscSettlePeriod (тот же сеам
+//	            oscSettleSleep) и одна повторная проба — расширение settling
+//	            даёт пробе больший бюджет (вторичная ступень, НЕ
+//	            самостоятельный фикс).
+//
+// true = API зелёный — окно осей открывается. false = оба бюджета исчерпаны —
+// ЗАКОННЫЙ fail-closed путь: окно осей не открывается, вызывающий вердиктит
+// красными осями «не выполнялись» через oscAxesNotReadyVerdict — матрица
+// было/стало даёт то же распределение rollback/keep, что исчерпанное окно
+// (путь отката не менялся). Каждая ступень печатает громкую строку с её
+// именем — «какая ступень не дождалась» видна в полевом протоколе.
+// Прод-проба — daemonUp (client.PingDaemon, main.go: любой HTTP-ответ mTLS
+// API = демон жив/поднимается; транспортный отказ = ещё бутится); nil =
+// старый вызывающий (гейт гарантирует не-nil, ветка защитная) — проба
+// пропущена громко, решает окно осей.
+func (r *Runner) waitOscAxesAPI(daemonUp func() bool) bool {
+	if daemonUp == nil {
+		fmt.Printf("  %s osc-оси: сеам пробы API не подан (старый вызывающий) — API-first ступень пропущена, решает окно осей\n", r.warnMark())
+		return true
+	}
+	deadline := time.Now().Add(oscAxesBootWait)
+	pause := oscAxesBootPause
+	for attempt := 1; ; attempt++ {
+		if daemonUp() {
+			fmt.Printf("      osc-оси: API-first проба зелёная (ступень 1, попытка %d) — API демона жив, окно осей открывается\n", attempt)
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		fmt.Printf("      osc-оси: API-first проба %d: API демона не ответил — повтор через %v\n", attempt, pause)
+		oscAxesBootSleep(pause)
+		pause *= 2
+		if pause > gateBootPollCap {
+			pause = gateBootPollCap
+		}
+	}
+	fmt.Printf("  %s osc-оси: API-first ступень 1 не дождалась (%v с бэкоффом) — ступень 2: settling-бюджет %v и одна повторная проба\n",
+		r.warnMark(), oscAxesBootWait, oscSettlePeriod)
+	oscSettleSleep(oscSettlePeriod)
+	if daemonUp() {
+		fmt.Printf("      osc-оси: API-first проба зелёная (ступень 2, после settling %v) — окно осей открывается\n", oscSettlePeriod)
+		return true
+	}
+	fmt.Printf("  %s osc-оси: API демона нет после ОБЕИХ ступеней (ступень 1 %v + ступень 2 settling %v) — окно осей НЕ открывается: оси не выполнялись, вердикт по матрице было/стало (fail-closed, путь отката прежний)\n",
+		r.warnMark(), oscAxesBootWait, oscSettlePeriod)
+	return false
+}
+
+// oscAxesNotExecutedMark — маркер «измерений не было» в деталях
+// синтезированных осей oscAxesNotReadyVerdict; oscMatrix распознаёт его и
+// формулирует вердикт честно (F7 фикс-раунда каскада 1e2d35b): без
+// распознавания ось биндингов попадала в special-case «снос против pre-HS» —
+// вердикт утверждал снос без доказательств, а оси с зелёным pre подписывались
+// «было зелёным, стало красным» без измерений. Голос отката при
+// распознавании СОХРАН при любом pre (распределение rollback/keep прежнее —
+// rollback, red→red keep в этом пути недостижим).
+const oscAxesNotExecutedMark = "оси не выполнялись"
+
+func oscAxesNotExecuted(detail string) bool { return strings.Contains(detail, oscAxesNotExecutedMark) }
+
+// oscAxesNotReadyVerdict — fail-closed вердикт при исчерпанных бюджетах
+// API-first пробы: оси не выполнялись (окно не открывалось) — красные оси
+// «не выполнялись» идут в OscPostGateVerdict с tunnelUp=true (proxy0+egress
+// гейт подтвердил). Вердикт — ВСЕГДА ветка отката (fail-closed): oscMatrix
+// распознаёт маркер «оси не выполнялись» (F7) и даёт каждой красной оси
+// голос отката НЕЗАВИСИМО от pre — red→red keep здесь недостижим («было
+// красным» измерить было нельзя), как и в прежнем пути исчерпанного окна
+// на мёртвом API (ось биндингов голосовала всегда). Формулировка честная:
+// «не доказана», без приписанного сноса/регрессии измерений.
+func (r *Runner) oscAxesNotReadyVerdict(why string) error {
+	res := osc.VerifyResult{Green: false}
+	for _, name := range []string{osc.AxisNDM, osc.AxisDNSIn, osc.AxisNdnProxy, osc.AxisBindings} {
+		res.Axes = append(res.Axes, osc.AxisResult{Name: name, OK: false,
+			Detail: oscAxesNotExecutedMark + ": API демона не ожил за оба бюджета API-first пробы (ступень 1 + settling) — окно осей не открывалось"})
+	}
+	return r.OscPostGateVerdict(why, true, res)
+}
+
+// oscAxesWindowOrVerdict — общий хвост осей ОБОИХ раундов автогейта (F2
+// фикс-раунда каскада 1e2d35b: guard-блоки первой/второй попытки были
+// копипастой, retry-ветка без теста): окно осей открывается только после
+// зелёной API-first пробы; оба бюджета исчерпаны — законный fail-closed
+// (oscAxesNotReadyVerdict); зелёные оси — конверт «✓ PV»; красные —
+// OSC-вердикт с атрибуцией раунда. round — суффикс раунда для текстов
+// вердиктов ("" | " после автотоггла"). nil = гейт зелёный по осям.
+func (r *Runner) oscAxesWindowOrVerdict(daemonUp func() bool, round string) error {
+	if r.oscAxesFn == nil {
+		// Старый вызывающий (прод main.go всегда подаёт сеам): API-first
+		// ступени нет — oscGateAxes громко пропустит оси, решают
+		// proxy0+egress (конверт «✓ PV» без осей — прежняя семантика nil-пути).
+		ok, res := r.oscGateAxes()
+		if ok {
+			r.markOSCGreen(res)
+			return nil
+		}
+		return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+	}
+	r.restampDeployEpoch() // хвост гейта (проба ≤135s + окно осей ≤105s) длиннее остатка TTL 270s (F5)
+	if !r.waitOscAxesAPI(daemonUp) {
+		return r.oscAxesNotReadyVerdict("proxy0 up и egress жив" + round + ", но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
+	}
+	ok, res := r.oscGateAxes()
+	if ok {
+		r.markOSCGreen(res)
+		return nil
+	}
+	return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+}
+
+// restampDeployEpoch — пере-штамп deploy-маркера (F5 фикс-раунда каскада
+// 1e2d35b, безопасность-нога): роутерный TTL маркера — deployInFlightWindow
+// 270s (daemon: супервизор/автообновление молчат, пока штамп свеж; TTL —
+// crash-fallback смерти CLI), а хвост гейта с API-first пробой длиннее:
+// waitUp/gateAttempt ~110s + проба ≤135s (ступень 1 45s + ступень 2 settling
+// 90s) + окно осей ≤105s, ветка вердикта-отката ещё ~105-200s — без пере-
+// штампа супервизор просыпался бы в середине осей/отката. Штамп — тот же
+// deployEpochScript (healthgate.go): семантика «свежий штамп = живая
+// операция» — CLI пере-утверждает окно, пока реально жив; сам TTL не
+// поднимается (crash-fallback смерти CLI остаётся тесным). Провал
+// транспорта — громкий WARN БЕЗ вердикт-веса (маркер advisory; прецедент
+// ClearDeployEpoch deploy.go:913 — снятие тоже WARN), гейт вердиктит пробами.
+func (r *Runner) restampDeployEpoch() {
+	if r.dry {
+		return
+	}
+	if _, err := r.ssh.run(deployEpochScript); err != nil {
+		fmt.Printf("  %s osc: пере-штамп deploy-маркера не удался (%v) — хвост гейта без защиты супервизора после TTL 270s\n", r.warnMark(), err)
+	}
+}
+
 // oscGateAxes — OSC-оси финального PV (§1.2: dns-in, ndnproxy, биндинги-vs-HS,
 // ndm) в boot-tolerant окне гейта (те же attempt-константы: оси дозревают
 // после рестарта стека — урок 7219a991, НЕ одиночные пробы). Перед
@@ -764,6 +944,7 @@ func (r *Runner) rtWindowOpen() bool {
 // post — результат PV OSC-осей (пустой = оси не добрались). Возврат —
 // всегда ошибка (rc≠0 через существующий путь DeployGateFailure).
 func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyResult) error {
+	r.restampDeployEpoch() // ветка вердикта (откат+самоверификация ~105-200s) длиннее остатка TTL 270s (F5); красный keep тоже громко пере-утверждает окно
 	regress, kept, unprov := r.oscMatrix(why, tunnelUp, post)
 	if len(regress) == 0 {
 		// громкий keep (OSC-6): красное было красным и до деплоя / недоказуемо
@@ -933,6 +1114,15 @@ func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (re
 		}
 		if osc.AxisSentinel(ax.Detail) {
 			unprov = append(unprov, ax.Name)
+			continue
+		}
+		if oscAxesNotExecuted(ax.Detail) {
+			// синтезированные оси oscAxesNotReadyVerdict (F7 фикс-раунда):
+			// измерений не было — «снос против pre-HS» и «было зелёным,
+			// стало красным» были бы ложью; голос отката СОХРАН при любом
+			// pre (fail-closed: недоказуемое поле при поднятом туннеле =
+			// регрессия, прежнее распределение rollback/keep)
+			regress = append(regress, fmt.Sprintf("ось %s: не доказана — оси не выполнялись (API демона нет); fail-closed голос отката", ax.Name))
 			continue
 		}
 		if ax.Name == osc.AxisBindings {

@@ -718,6 +718,10 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 		}
 		return osc.ParseSnapshot(b)
 	})
+	// API-first проба живости демона (полевой дефект #4 27.12): тот же
+	// PingDaemon-сеам обслуживает pre-оси (OscPreSnapshot — живой демон ДО
+	// снятия базы матрицы было/стало) и пост-окно осей (PostDeployGate)
+	r.SetOscDaemonUp(func() bool { return client.PingDaemon(c) })
 	// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
 	// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
 	// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).
@@ -801,7 +805,7 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// честный бюджет деплоя до вердикта (К7-A, лег A-2в): полевой
 	// протокол видит длительность ЗАРАНЕЕ (класс rc=143 — обрыв на 120s
 	// без вердикта); при обрыве вердикт доедет в kgate status поле osc
-	fmt.Printf("→ osc: бюджет деплоя до вердикта до ~%s (бут ≤45s + подъём ≤90s + оси PV с settling 90s + egress-окно + откат с ретрай-стартами ×2) — заложи таймаут с запасом\n",
+	fmt.Printf("→ osc: бюджет деплоя до вердикта до ~%s (бут ≤45s + подъём ≤90s + API-first проба осей ≤135s + оси PV с settling 90s + egress-окно + откат с ретрай-стартами ×2; ветка автотоггл-ретрая может приблизиться к константе вплотную) — заложи таймаут с запасом\n",
 		deploy.OscDeployGateBudget().Round(time.Second))
 	gateErr := r.PostDeployGate(daemonUp, waitUp, probe)
 	// clear-on-done (v1.19.0 leg-1, архком 23.12 п.3b): вердикт
