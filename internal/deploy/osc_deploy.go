@@ -104,6 +104,13 @@ func (r *Runner) SetOscPreAlive(alive bool) { r.osc.preAlive = alive }
 // ДО OscPreSnapshot.
 func (r *Runner) SetOscAxesFn(fn OscAxesFn) { r.oscAxesFn = fn }
 
+// SetOscDaemonUp — сеам API-first пробы живости демона (полевой дефект #4
+// 27.12): прод-замыкание main.go = client.PingDaemon (mTLS GET /api/v1/status,
+// любой HTTP-ответ = жив/поднимается). Обслуживает pre-оси (OscPreSnapshot —
+// проба ПЕРЕД captureOscPreAxes) и пост-окно осей (PostDeployGate принимает
+// тот же сеам параметром).
+func (r *Runner) SetOscDaemonUp(fn func() bool) { r.oscDaemonUpF = fn }
+
 // SetOscEgressProbe — сеам повторной пробы egress (самоверификация отката
 // D-5: прод-замыкание = тот же socks-пробник, что у гейта).
 func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
@@ -298,7 +305,20 @@ func (r *Runner) OscPreSnapshot(c *model.Config, yes bool) error {
 	// per-axis матрицы было/стало финального гейта. Best-effort: сеам не подан
 	// (старый вызывающий/тест) — матрица по egress-базе; демон не ответил
 	// (старый демон без осей / ещё не поднялся) — громко, fail-closed.
-	r.captureOscPreAxes()
+	// API-first проба ПЕРЕД снятием (F1 фикс-раунда каскада 1e2d35b — дефект
+	// #4 в новой форме через матрицу): pre-оси — одна непрогретая попытка;
+	// на свежем буте (незабинденный :9443) preAxesKnown оставался false, и
+	// любая красная post-ось голосовала «pre неизвестен → fail-closed»
+	// (oscMatrix) — откат рабочего деплоя. Те же bounded-ступени, что у
+	// пост-окна осей; живой демон → preAxesKnown=true (база матрицы
+	// доказана). Мёртвый API в обоих бюджетах → pre-оси честно не сняты
+	// громко, preAxesKnown=false — прежняя fail-closed семантика матрицы
+	// (деплой продолжается: pre-HS — ssh-снапшот, от API не зависит).
+	if r.waitOscAxesAPI(r.oscDaemonUpF) {
+		r.captureOscPreAxes()
+	} else {
+		fmt.Printf("  %s osc: pre-оси не сняты — API демона нет после обоих бюджетов API-first пробы; красная post-ось будет трактована регрессией (fail-closed, OSC-5)\n", r.warnMark())
+	}
 
 	// артефакт osc-state (crash-recovery): CLI-видимые оси (биндинги) + честные
 	// нули остальных (нулевая Axis = красная = «неизвестно», никогда не

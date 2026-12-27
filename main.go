@@ -718,6 +718,10 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 		}
 		return osc.ParseSnapshot(b)
 	})
+	// API-first проба живости демона (полевой дефект #4 27.12): тот же
+	// PingDaemon-сеам обслуживает pre-оси (OscPreSnapshot — живой демон ДО
+	// снятия базы матрицы было/стало) и пост-окно осей (PostDeployGate)
+	r.SetOscDaemonUp(func() bool { return client.PingDaemon(c) })
 	// OSC фаза-1 (К2): pre-HS (ssh-снапшот) + артефакт osc-state ДО
 	// первой мутации (OSC-1); HS снять не удалось → без --yes отказ
 	// до изменений, с --yes громкое «защита ослаблена» (TL §8.4).

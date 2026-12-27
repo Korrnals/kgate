@@ -182,3 +182,78 @@ func TestPostDeployGate_OscAxesAPIFirst_DeadAPIFailClosed(t *testing.T) {
 		t.Fatalf("вердикт обязан нести диагностику ступени API-first: %v", err)
 	}
 }
+
+// ---- F1 (фикс-раунд каскада 1e2d35b): API-first проба перед pre-осями ----
+
+// Pre-снапшот при мёртвом-затем-живом API: ступень 1 исчерпана, ступень 2
+// (settling-бюджет) оживляет демона → pre-оси сняты у ЖИВОГО демона
+// (preAxesKnown=true — база матрицы было/стало доказана), ровно один снапшот.
+func TestOscPreSnapshot_APIFirstPreAxes_DeadThenLive(t *testing.T) {
+	oscPreStableSeams(t)
+	oscAPIFirstSeams(t)
+	settles := 0
+	oldSleep := oscSettleSleep
+	oscSettleSleep = func(time.Duration) { settles++ }
+	t.Cleanup(func() { oscSettleSleep = oldSleep })
+	rt := &oscTestRouter{pre: oscPreOutput(depRTCfg, depRTHotspot, true, false)}
+	tr := &fakeTransport{respond: rt.respond}
+	r := ndmTestRunner(t, tr)
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Proxy0:   osc.Axis{OK: true},
+			Bindings: map[string]string{},
+		}, nil
+	})
+	r.SetOscDaemonUp(func() bool { return settles > 0 }) // оживает только в ступени 2
+	if err := r.OscPreSnapshot(oscDetourConfig(), false); err != nil {
+		t.Fatalf("OscPreSnapshot: %v", err)
+	}
+	if !r.osc.preAxesKnown {
+		t.Fatal("после зелёной API-first пробы pre-оси обязаны быть сняты (preAxesKnown=true)")
+	}
+	if axesCalls != 1 {
+		t.Fatalf("снапшотов осей %d, хочу ровно 1 (проба — по сеаму daemonUp, не по осям)", axesCalls)
+	}
+	if settles != 1 {
+		t.Fatalf("settling-пауз %d, хочу ровно 1 (ступень 2 вернула пробу к жизни)", settles)
+	}
+}
+
+// Негатив F1: API мёртв в обоих бюджетах → pre-оси честно не сняты громко
+// (preAxesKnown=false — прежняя fail-closed семантика матрицы), при этом
+// артефакт osc-state уезжает (деплой продолжается: pre-HS — ssh-снапшот).
+func TestOscPreSnapshot_APIFirstPreAxes_DeadAPI_UnprovenLoud(t *testing.T) {
+	oscPreStableSeams(t)
+	oscAPIFirstSeams(t)
+	rt := &oscTestRouter{pre: oscPreOutput(depRTCfg, depRTHotspot, true, false)}
+	tr := &fakeTransport{respond: rt.respond}
+	r := ndmTestRunner(t, tr)
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		t.Error("оси не обязаны сниматься при мёртвом API (проба не зелёная)")
+		return osc.Snapshot{}, nil
+	})
+	r.SetOscDaemonUp(func() bool { return false })
+	var out string
+	var err error
+	out = captureStdout(t, func() {
+		err = r.OscPreSnapshot(oscDetourConfig(), false)
+	})
+	if err != nil {
+		t.Fatalf("OscPreSnapshot при мёртвом API не отказ (pre-HS от API не зависит): %v", err)
+	}
+	if r.osc.preAxesKnown {
+		t.Fatal("мёртвый API в обоих бюджетах обязан оставить preAxesKnown=false")
+	}
+	if !strings.Contains(out, "pre-оси не сняты") {
+		t.Fatalf("обязана быть громкая строка пропуска pre-осей:\n%s", out)
+	}
+	if len(tr.uploads) != 1 {
+		t.Fatalf("артефакт osc-state обязан уехать (деплой продолжается): uploads=%d", len(tr.uploads))
+	}
+}
