@@ -7,12 +7,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -924,14 +926,19 @@ func Ruexit(c *model.Config, mode string) {
 }
 
 func Reboot(c *model.Config) {
-	req, _ := http.NewRequest("POST", fmt.Sprintf("https://%s:%d/api/v1/reboot", c.Host, c.API.Port), nil)
-	resp, err := httpc(c).Do(req)
+	b, code, err := apiRaw(c, "POST", "/api/v1/reboot", nil, 0)
 	if err != nil {
-		// connection drop during reboot is expected: the daemon goes down with ndm
+		// Честное различение refused/обрыв (аудит контрактов 1.19.6 P2):
+		// connection refused — за портом нет слушателя, команда ДО демона не
+		// дошла и «принята» была бы ложью; прочий обрыв уже начавшегося
+		// обмена — ожидаемая ветка ребута (демон уходит вместе с ndm, ответ
+		// успел стартовать). Форма запинена TestReboot_Refused_LoudNotAccepted.
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			fatal("reboot: %s:%d отказ в соединении (никого не слушает) — команда НЕ принята; жив ли демон (`S99kgate status`)?", c.Host, c.API.Port)
+		}
 		fmt.Println("reboot: команда принята (обрыв соединения нормален, роутер ребутается ~2 мин); затем: kgate status")
 		return
 	}
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	b = apiAssertOK(code, b) // 500 при ndmc-отказе: демон жив и НЕ ребутится — громкий FAIL, rc≠0
 	fmt.Println("reboot:", strings.TrimSpace(string(b)))
 }

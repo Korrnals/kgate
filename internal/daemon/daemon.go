@@ -3589,6 +3589,16 @@ func (d *Daemon) serveAPI(logger func(string)) error {
 		// перезапустится, роутер НЕТ (тихий restart-loop без ребута). Форма
 		// вызова запинена: TestAPIReboot_NdmcBypassPin (source-scan).
 		out := d.ndmc("system reboot")
+		if ndmcFailed(out) {
+			// Аудит контрактов 1.19.6 P2: ndmc отклонил reboot («system
+			// failed»/ERR) — роутер НЕ ребутается, и os.Exit здесь уронил бы
+			// демон без перезагрузки роутера (тихий рестарт-loop на ровном
+			// месте). 500 уходит ДО sleep/exit: клиент честно видит отказ
+			// (apiAssertOK → rc≠0), демон остаётся жив; прецедент — wave-1 C4
+			// toggle-500. Форма запинена TestAPIReboot_NdmcFail500Pin.
+			http.Error(w, "ndmc отклонил reboot: "+strings.TrimSpace(out), http.StatusInternalServerError)
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]string{"ndmc": out})
 		time.Sleep(time.Second)
 		os.Exit(0)
