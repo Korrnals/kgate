@@ -242,10 +242,16 @@ func (rr *reinstallRouter) caOutput() string {
 		// P4: тар есть, digest-чек провален — именованный отказ (veto-класс)
 		b.WriteString("REINSTALL_CA=DIGEST-MISMATCH\n")
 	case rr.hasBackupTar:
-		// P4: источник пина — персистентный тар (digest сошёлся), отпечаток члена ca.crt
+		// P4: источник пина — персистентный тар (digest сошёлся). КАСКАД A1 #4:
+		// отпечаток члена тара ПЕРВЫЙ, отпечаток ЖИВОГО ca.crt ВТОРОЙ (порядок =
+		// семантика fps[0]/fps[1] в preflight: тройной-матч tar==live==local).
 		b.WriteString("REINSTALL_CA_SOURCE=backup-tar\n")
 		sum := sha256.Sum256([]byte(rr.backupTarCA))
-		fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+		fmt.Fprintf(&b, "%s  opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+			live := sha256.Sum256([]byte(ca))
+			fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(live[:]))
+		}
 	default:
 		if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
 			sum := sha256.Sum256([]byte(ca))
@@ -768,6 +774,50 @@ func TestReinstall_CADivergenceFailLoudBeforeWindow(t *testing.T) {
 		if rr.saw(forbidden) {
 			t.Errorf("CA-divergence исполнил %q до отказа", forbidden)
 		}
+	}
+}
+
+// TestReinstall_CATarLiveDivergenceFailLoud — каскад A1 #4: ротация CA после
+// бэкапа (тар несёт старый корень, живой ca.crt уже новый, локальный
+// выровнен с живым) = fail-loud ДО окна. Тройной-матч tar==live==local:
+// доверять тару для MustReuse нельзя — restore после ребута вернул бы старый
+// CA (инцидент x509).
+func TestReinstall_CATarLiveDivergenceFailLoud(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.hasBackupTar = true
+	rr.backupDigestOK = true
+	rr.backupTarCA = "OLD-CA-PEM-ROTATED-AWAY" // тар прошлого прогона
+	rr.files["/opt/etc/kgate/ca.crt"] = "NEW-CA-PEM-ROTATED-LIVE"
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, "NEW-CA-PEM-ROTATED-LIVE"))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОГО ca.crt") || !strings.Contains(err.Error(), "ротация CA после бэкапа") {
+		t.Fatalf("ожидался named отказ по расхождению тар↔живой (ротация), got: %v", err)
+	}
+	for _, forbidden := range []string{"backup", "payload-upload", "staging", "window-arm", "ndm-delta", "stop", "swap"} {
+		if rr.saw(forbidden) {
+			t.Errorf("расхождение тар↔живой исполнило %q до отказа", forbidden)
+		}
+	}
+}
+
+// TestReinstall_CATarLiveTripleMatchGreen — тар==живой==локальный: прогон
+// зелёный (пин семантики тройного-матча A1 #4; живой ca.crt = seed).
+func TestReinstall_CATarLiveTripleMatchGreen(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.hasBackupTar = true
+	rr.backupDigestOK = true
+	rr.backupTarCA = routerCAContent
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("тройной-матч обязан быть зелёным: %v", err)
 	}
 }
 

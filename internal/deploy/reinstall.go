@@ -839,9 +839,14 @@ func reinstallDiskWarn(out string, payloadLen int) string {
 // роутере (тара ещё нет). Отпечаток из тара = доверие к артефакту, которым
 // rollback после ребута вернёт CA, верифицируется ДО окна; digest-чек тара
 // до доверия его содержимому — вето «restore без digest» соблюдено и здесь.
-// Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse обязан
-// доказать полноту работающего комплекта, а не бэкапа). Формат вывода для
-// потребителя не изменился: первая 64-hex строка = отпечаток (oscFPFromSum).
+// КАСКАД A1 #4: в ветке backup-tar читается ОТПЕЧАТОК И ЖИВОГО ca.crt
+// (вторая sha256sum-строка) — тройной-матч tar==live==local проверяет
+// preflight: ротация CA после бэкапа (тар несёт старый корень, живой уже
+// новый) = fail-loud ДО окна, а не зелёный префлайт по устаревшему
+// отпечатку. Presence-члены продолжают читаться из ЖИВОГО дерева (MustReuse
+// обязан доказать полноту работающего комплекта, а не бэкапа). Формат вывода:
+// 64-hex строки в порядке [тар, живой] при backup-tar; [живой] иначе
+// (oscFPFromSum).
 func reinstallCARouterReadScript() string {
 	return `echo "` + reinstallPhaseMarker + `ca"
 state=` + backupStatePath + `
@@ -854,6 +859,7 @@ if [ -f "$state" ] && [ -s /opt/etc/kgate/ca.crt ]; then
     if [ "$mem" -gt 0 ]; then
       echo "REINSTALL_CA_SOURCE=backup-tar"
       tar -xzOf "$bktar" opt/etc/kgate/ca.crt 2>/dev/null | sha256sum
+      sha256sum /opt/etc/kgate/ca.crt
     else
       echo "REINSTALL_CA=TAR-MEMBER-ABSENT"
     fi
@@ -880,7 +886,8 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 	}
 	stripped := policyStrip(out)
 	localCA := certDir + "/ca.crt"
-	routerFP := ""
+	var fps []string
+	srcTar := false
 	certsAbsent := []string{}
 	for _, l := range strings.Split(stripped, "\n") {
 		l = strings.TrimSpace(l)
@@ -896,16 +903,34 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 			r.failures++
 			return fmt.Errorf("reinstall MustReuse CA: в персистентном бэкап-таре нет члена opt/etc/kgate/ca.crt — тар неполон как источник пина доверия; создай свежий бэкап или сверяй CA осознанно (kgate certs), потом reinstall (fail-loud ДО окна)")
 		}
+		if strings.Contains(l, "REINSTALL_CA_SOURCE=backup-tar") {
+			srcTar = true
+		}
 		if strings.HasPrefix(l, "REINSTALL_CERT:") && strings.HasSuffix(l, "=absent") {
 			certsAbsent = append(certsAbsent, strings.TrimSuffix(strings.TrimPrefix(l, "REINSTALL_CERT:"), "=absent"))
 		}
-		if fp := oscFPFromSum(l); fp != "" && routerFP == "" {
-			routerFP = fp // первая строка с 64-hex отпечатком = вывод sha256sum
+		if fp := oscFPFromSum(l); fp != "" {
+			fps = append(fps, fp) // порядок вывода скрипта: [тар, живой] при backup-tar; [живой] иначе
 		}
 	}
-	if routerFP == "" {
+	if len(fps) == 0 {
 		r.failures++
 		return fmt.Errorf("reinstall MustReuse CA: отпечаток роутерного ca.crt не разобран (%q) — сверка не доказуема, окно отменено ДО изменений", strings.TrimSpace(firstLine(stripped)))
+	}
+	routerFP := fps[0]
+	if srcTar {
+		// КАСКАД A1 #4: тройной-матч tar==live==local. Ротация CA после бэкапа
+		// = тар несёт старый корень при живом новом — доверять тару для
+		// MustReuse нельзя (restore после ребута вернул бы старый CA).
+		if len(fps) < 2 {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: источник backup-tar, но живой отпечаток ca.crt не прочитан (%q) — сверка не доказуема, окно отменено ДО изменений (fail-current)", strings.TrimSpace(firstLine(stripped)))
+		}
+		liveFP := fps[1]
+		if liveFP != routerFP {
+			r.failures++
+			return fmt.Errorf("reinstall MustReuse CA: отпечаток ca.crt В ТАРЕ (%s…) ≠ ЖИВОГО ca.crt роутера (%s…) — ротация CA после бэкапа: тар несёт устаревший корень, restore с него вернул бы старый CA (инцидент x509); отмена ДО окна — создай свежий бэкап осознанно (kgate purge/reinstall зелёная фаза) или сверяй CA (kgate certs) и повтори", shortFP(routerFP), shortFP(liveFP))
+		}
 	}
 	if len(certsAbsent) > 0 {
 		r.failures++
@@ -922,7 +947,11 @@ func (r *Runner) reinstallCAPreflight(certDir string) error {
 		r.failures++
 		return fmt.Errorf("reinstall MustReuse CA: отпечатки ca.crt РАСХОДЯТСЯ (локальный %s…, роутерный %s…) — замена поколения при разъехавшемся корне перетёрла бы доверие клиентов (инцидент x509): отмена ДО окна; выровняй CA (scp -P %d роутер:/opt/etc/kgate/ca.crt %s или kgate certs с осознанной ротацией) и повтори", shortFP(localFP), shortFP(routerFP), r.c.SSHPort, localCA)
 	}
-	fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), отпечатки ca.crt сходятся (%s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	if srcTar {
+		fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), тройной-матч отпечатков ca.crt (тар==живой==локальный, %s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	} else {
+		fmt.Printf("  %s MustReuse CA: комплект роутера полон (5/5), отпечатки ca.crt сходятся (%s…) — генерации не будет, клиентские серты остаются валидными\n", r.mark(true), shortFP(routerFP))
+	}
 	return nil
 }
 
