@@ -58,9 +58,9 @@ func TestOscExitCode_GarbageLoudOne(t *testing.T) {
 func TestApiRaw_TruncatedBodyIsError(t *testing.T) {
 	c := oscTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "200")
-		fmt.Fprint(w, `{"partial":`)  // заявлено 200 байт, отдано 11 — обрыв
-		w.(http.Flusher).Flush()      // заголовки + хвост уходят клиенту ДО паники
-		panic(http.ErrAbortHandler)   // рвём соединение без лога (семантика http.Server)
+		fmt.Fprint(w, `{"partial":`) // заявлено 200 байт, отдано 11 — обрыв
+		w.(http.Flusher).Flush()     // заголовки + хвост уходят клиенту ДО паники
+		panic(http.ErrAbortHandler)  // рвём соединение без лога (семантика http.Server)
 	}))
 	_, _, err := apiRaw(c, "GET", "/api/v1/whatever", nil, 0)
 	if err == nil {
