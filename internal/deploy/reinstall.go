@@ -230,23 +230,47 @@ func reinstallWindowStampAge(body string) (time.Duration, bool) {
 }
 
 // ReinstallWindowRefusal — координационный гейт по штампу окна reinstall
-// (каскад A1 #2). Штамп живёт в /opt/etc/kgate МЕЖДУ командами — это durable
-// доказательство «окно владеет файлами стека», которого межкомандный lease не
-// даёт (pid лока умирает вместе с ssh-командой). Потребители: сам reinstall
-// (отказ при живом окне ДРУГОГО reinstall) и purge (CLI pre-gate ДО фаз —
-// purge.go зарезервирован параллельной ноге A2). Отказывают ОБА состояния:
-// живой штамп (возраст < ReinstallWindowTTL) и протухший crash-leftover —
-// консервативное направление: протухший штамп может вот-вот выстрелить
-// откатом сторожа. Ошибка транспорта = fail-open + громкий WARN (координация,
-// прецедент PurgeLeaseBusy: recovery-операции не кирпичатся от flaky-чтения);
-// ПРИСУТСТВУЮЩИЙ, но непарсируемый штамп = отказ (битая форма — разбор руками).
-// dry-runner не контактирует (nil).
+// (каскад A1 #2) для reinstall: отказ при живом окне ДРУГОГО reinstall.
+// Ошибка транспорта = fail-open + громкий WARN (координация, прецедент
+// PurgeLeaseBusy: recovery-операции не кирпичатся от flaky-чтения).
 func (r *Runner) ReinstallWindowRefusal() error {
+	return r.reinstallWindowRefusal(false)
+}
+
+// purgeWindowRefusal — тот же гейт штампа окна для ДЕСТРУКТИВНОГО purge,
+// но с fail-closed политикой транспорта (волна 3B, security P3-2 + design
+// P3-4): «штамп не прочитан» не доказывает отсутствие живого окна, а под
+// живым окном purge = две пары рук на файлах стека. Ложного кирпича нет:
+// purge и так контактирует с роутером в каждой фазе — отказ при битом
+// транспорте честный, с хинтом повтора; паритет с daemon-сторожем
+// (reinstallWindowLive fail-closed), асимметрия с reinstall устранена
+// по направлению опасности операции, а не по месту вызова.
+func (r *Runner) purgeWindowRefusal() error {
+	return r.reinstallWindowRefusal(true)
+}
+
+// reinstallWindowRefusal — ядро гейта. Штамп живёт в /opt/etc/kgate МЕЖДУ
+// командами — это durable доказательство «окно владеет файлами стека»,
+// которого межкомандный lease не даёт (pid лока умирает вместе с
+// ssh-командой). Потребители: Runner.Reinstall (fail-open на транспорде) и
+// Runner.Purge (fail-closed, см. purgeWindowRefusal) — ОБА самогейтятся,
+// вызов из main.go больше не единственная линия защиты. Отказывают ОБА
+// состояния окна: живой штамп (возраст < ReinstallWindowTTL) и протухший
+// crash-leftover — консервативное направление: протухший штамп может
+// вот-вот выстрелить откатом сторожа. Ошибка транспорта: fail-open для
+// reinstall, отказ (strict) для purge. ПРИСУТСТВУЮЩИЙ, но непарсируемый
+// штамп = отказ всегда (битая форма — разбор руками). dry-runner не
+// контактирует (nil).
+func (r *Runner) reinstallWindowRefusal(strictTransport bool) error {
 	if r.dry {
 		return nil
 	}
 	out, err := r.ssh.run(reinstallWindowStampProbeScript())
 	if err != nil {
+		if strictTransport {
+			r.failures++
+			return fmt.Errorf("штамп окна reinstall на роутере не прочитан (%v) — отсутствие окна НЕ доказано, деструктивный purge отказан (fail-closed: транспортная ошибка пробы ≠ «окна нет»; роутер нужен purge-фазам в любом случае — ложного кирпича не будет): повтори kgate purge после восстановления транспорта", err)
+		}
 		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент PurgeLeaseBusy); параллельная операция недоказуема\n", r.warnMark(), err)
 		return nil
 	}
@@ -288,7 +312,7 @@ func ReinstallPlan(c *model.Config) string {
     расхождение/отсутствие = отказ; генерация сертов на этом пути НЕВОЗМОЖНА
     (certs.Ensure не вызывается — вето архкома);
   - бэкап-тар ПЕРСИСТЕНТНЫЙ (P4: /opt/etc/kgate-backup — переживает ребут,
-    digest-пин, lifetime 30д/квота 2) + NVRAM-снапшот в /tmp;
+    digest-пин, %s) + NVRAM-снапшот в /tmp;
   - staging payload нового поколения в /tmp (файлы); ndm-commands.sh —
     на диск КАК ФАЙЛ, исполнение ТОЛЬКО в окне (zero-delta ndm на живом шлюзе).
 
@@ -308,7 +332,7 @@ ADR-0005 фиксируются как ИЗМЕРЕННЫЕ величины, ф
 НЕ ТРОГАЕТСЯ: sing-box config.json и kgate.yaml (конфиг — не поколение), серты
 (MustReuse), kernel/iptables, владельческие authorized_keys, firmware ssh :22 /
 Entware dropbear :222 (путь управления не рвётся ни одной фазой).
-`, c.Host, pins)
+`, c.Host, pins, BackupRetentionPolicyText)
 }
 
 // ReinstallOutageBannerLines — строки banner громкого предупреждения confirm-пути
@@ -335,7 +359,7 @@ func ReinstallOutageBannerLines() []string {
 		"ПУТЬ ВОЗВРАТА: blue-aside в /tmp + NVRAM-снапшот в /tmp (tmpfs: при затянутом",
 		"  окне перенеси на клиент — scp по :222) + бэкап-тар ПЕРСИСТЕНТНЫЙ",
 		"  (/opt/etc/kgate-backup — переживает ребут; digest-пин в backup.state —",
-		"  restore только после digest-чека; lifetime 30д/квота 2); путь управления",
+		"  restore только после digest-чека; " + BackupRetentionPolicyText + "); путь управления",
 		"  (:22/:222) не рвётся ни одной фазой.",
 		border,
 	}
@@ -391,7 +415,13 @@ type reinstallPlan struct {
 	tWindow time.Time // взвод штампов
 	tStop   time.Time // стоп подтверждён (начало фактического разрыва туннеля)
 	tStart  time.Time // старт green подтверждён
-	tGate   time.Time // вердикт гейта
+	// tCoreGreen — момент, когда ядро гейта (proxy0 up + egress жив) дало
+	// зелёное решение, ДО осей OSC и автотоггла (волна 3B design P3-2:
+	// цель ≤60с ADR-0005 измерима только на этом отрезке; вердикт гейта
+	// целиком включает waitUp/оси и до ≤10мин — отдельное число).
+	// Нулевой = ядро не зелёное (гейт красный — отчёт не печатается).
+	tCoreGreen time.Time
+	tGate      time.Time // вердикт гейта (окончательный, с осями)
 }
 
 // ReinstallGateFailure — вердикт reinstall «замена не подтверждена»: blue
@@ -523,12 +553,12 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 	plan.snapPath = st.snapPath
 	plan.serverIP = st.serverIP
 
-	// g7: бэкап-тар (РЕЮЗ purgeBackupScript — тот же инвентарь, umask 077,
+	// g7: бэкап-тар (РЕЮЗ sharedBackupScript — тот же инвентарь, umask 077,
 	// integrity-чек tar -tzf; P4: персистентный каталог /opt/etc/kgate-backup
 	// с digest-пином в root-only стейт — тар переживает ребут, restore только
 	// после digest-чека; провал = abort до окна, fail-loud)
 	fmt.Println("→ reinstall зелёная фаза: бэкап (до окна и разрушений; персистентный каталог)")
-	bkOut, bkErr := r.ssh.run(purgeBackupScript())
+	bkOut, bkErr := r.ssh.run(sharedBackupScript())
 	bkLine := ""
 	for _, l := range strings.Split(bkOut, "\n") {
 		if strings.HasPrefix(l, "PURGE_BACKUP=") {
@@ -632,7 +662,7 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 	// w5: гейт (реюз автогейта 1.19.4: proxy0+egress+оси). Красный = полный
 	// file-level возврат blue (частичный конфиг-откат OscPostGateVerdict НЕ
 	// реюзнится — config.json reinstall не менял; см. шапку).
-	green, why := r.reinstallGate(o)
+	green, why := r.reinstallGate(o, plan)
 	plan.tGate = time.Now()
 	if !green {
 		r.reinstallRestoreBlue(plan, why)
@@ -670,9 +700,13 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 // reinstallGate — вердикт замены: реюз механики автогейта 1.19.4 (waitUp-
 // консультация → gateAttempt [proxy0 PTY + egress-стрик] → оси OSC через
 // waitOscAxesAPI/oscGateAxes → ОДИН автотоггл-ретрай). Красный = (false, why).
+// В зелёных ветках пишет plan.tCoreGreen — таймстемп ядра вердикта (proxy0 up
+// + egress жив), ДО осей/автотоггла: волна 3B design P3-2, отчёт печатает
+// измеренный «switch→green» (стоп→ядро-зелёное) — только он сопоставим с
+// целью ≤60с ADR-0005, вердикт гейта целиком (tGate−tStart, до ≤10мин) — нет.
 // OscPostGateVerdict сознательно НЕ вызывается (частичный конфиг-откат deploy —
 // чужая семантика для file-level свопа; см. шапку).
-func (r *Runner) reinstallGate(o ReinstallOptions) (bool, string) {
+func (r *Runner) reinstallGate(o ReinstallOptions, plan *reinstallPlan) (bool, string) {
 	fmt.Println("→ reinstall-гейт: жду демона и подъём туннеля (proxy0 up + egress жив + оси)")
 	raised := o.WaitUp()
 	if !raised {
@@ -680,6 +714,7 @@ func (r *Runner) reinstallGate(o ReinstallOptions) (bool, string) {
 	}
 	first := r.gateAttempt(o.Probe)
 	if first.pass {
+		plan.tCoreGreen = time.Now()
 		if ax, why := r.reinstallAxes(o); !ax {
 			return false, why
 		}
@@ -697,6 +732,7 @@ func (r *Runner) reinstallGate(o ReinstallOptions) (bool, string) {
 	}
 	second := r.gateAttempt(o.Probe)
 	if second.pass {
+		plan.tCoreGreen = time.Now() // ядро зелёное после автотоггла — тоже «switch→green»
 		if ax, why := r.reinstallAxes(o); !ax {
 			return false, why
 		}
@@ -787,21 +823,32 @@ func (r *Runner) reinstallReport(plan *reinstallPlan) {
 	fmt.Println("→ reinstall: отчёт (числа — ИЗМЕРЕННЫЕ этого прогона; бюджеты приёмки ADR-0005 ≤60с переключение / ≤10мин полный вердикт / ≤15мин всего уточняются стадией lab/поля)")
 	fmt.Printf("  зелёная фаза (пробы/бэкап/staging, ноль разрушений): %v\n", green)
 	fmt.Printf("  окно: переключение стоп→старт %v; вердикт гейта %v; окно до вердикта %v; всего %v\n", switchD, gateD, window, total)
-	fmt.Printf("  бэкап: %s (персистентный — переживает ребут; lifetime 30д/квота 2); NVRAM-снапшот: %s (tmpfs — перенеси на клиент, если нужен дольше ребута)\n", plan.backupLine, plan.snapPath)
+	// волна 3B design P3-2: сопоставимое с целью ≤60с число — стоп→зелёное
+	// ядро гейта (proxy0 up + egress жив), без waitUp/осей (те — в вердикте
+	// гейта ≤10мин). Печатается только когда ядро реально зелёное.
+	if !plan.tCoreGreen.IsZero() {
+		fmt.Printf("  switch→green (стоп → proxy0 up + egress жив, ядро без осей): %v — цель ADR-0005 ≤60с\n", plan.tCoreGreen.Sub(plan.tStop).Round(100*time.Millisecond))
+	}
+	fmt.Printf("  бэкап: %s (персистентный — переживает ребут; %s); NVRAM-снапшот: %s (tmpfs — перенеси на клиент, если нужен дольше ребута)\n", plan.backupLine, BackupRetentionPolicyText, plan.snapPath)
 	fmt.Println("  поколение обновлено: blue снесён ТОЛЬКО после подтверждённого гейтом green; CA переиспользован (MustReuse); штампы окна сняты")
 }
 
 // ---- скрипты фаз ----
 
 // reinstallProbeScript — read-only пробы зелёной фазы: живой стек (тот же
-// маркер, что gateStackProbeScript), версии, место (df -k /tmp /opt), uptime.
+// маркер, что gateStackProbeScript), версии, место (df -k /tmp /opt).
+// волна 3B quality P3-3: echo UPTIME= вырезан — поле печаталось, но не
+// потреблялось НИКЕМ (мёртвый вывод), а uptime роутера из /proc/uptime —
+// не возраст стека (S99kgate переживает ребут, kgate может быть перезапущен
+// внутри апа); печатать его в «возрасте стека» = ложная метрика. Форму
+// скрипта пинит TestReinstall_ProbeScriptShape (маркеры + отсутствие
+// мёртвых полей).
 func reinstallProbeScript() string {
 	return `echo "` + reinstallPhaseMarker + `probe"
 if [ -f /opt/etc/sing-box/config.json ] && ps w | grep -q "[s]ing-box"; then echo "KGATE_STACK=up"; else echo "KGATE_STACK=down"; fi
 v=$(/opt/sbin/kgate version 2>/dev/null | head -1); echo "KGATE_VERSION=${v:-unknown}"
 echo "SB_VERSION=$(/opt/sbin/sing-box version 2>/dev/null | head -1)"
-df -k /tmp /opt 2>/dev/null
-echo "UPTIME=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"`
+df -k /tmp /opt 2>/dev/null`
 }
 
 // reinstallProbeVersions — извлечь версии из пробы для зелёной строки.

@@ -230,8 +230,7 @@ KGATE_VERSION=kgate version vTest
 SB_VERSION=sb version 1.0
 Filesystem 1K-blocks Used Available Use%% Mounted on
 tmpfs 262144 2048 260000 1%% /tmp
-overlay 8123 4096 4000 51%% /opt
-UPTIME=123`, stack)
+overlay 8123 4096 4000 51%% /opt`, stack)
 }
 
 func (rr *reinstallRouter) caOutput() string {
@@ -1045,6 +1044,69 @@ func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
 	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
 	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
 		t.Fatalf("fail-open на транспорте пробы: %v", err)
+	}
+}
+
+// TestReinstall_ReportSwitchToGreenField — волна 3B design P3-2: отчёт
+// обязан печатать число, сопоставимое с целью ≤60с ADR-0005 — стоп→зелёное
+// ядро гейта (proxy0 up + egress жив), снятое в reinstallGate ДО осей OSC
+// и автотоггла. «Вердикт гейта» (tGate−tStart, до ≤10мин) ≤60с не измеряет;
+// без отдельного таймстемпа приёмка ADR была неверифицируема (≤60с слепая
+// зона в gateD). Пин: поле присутствует в stdout прогона и несёт
+// измеренную длительность.
+func TestReinstall_ReportSwitchToGreenField(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	out := captureStdout(t, func() {
+		if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+			t.Fatalf("Reinstall(): %v", err)
+		}
+	})
+	li := strings.Index(out, "switch→green")
+	if li < 0 {
+		t.Fatalf("отчёт потерял поле switch→green (стоп → proxy0 up + egress жив):\n%s", out)
+	}
+	if !regexp.MustCompile(`switch→green[^\n]*?\d+(\.\d+)?(ns|µs|ms|s|m)`).MatchString(out[li:]) {
+		t.Errorf("switch→green без измеренной длительности: %q", out[li:li+140])
+	}
+}
+
+// TestReinstall_ProbeScriptShape — волна 3B quality P3-3: зелёная проба
+// печатает ТОЛЬКО потребляемые поля. Мёртвый echo UPTIME= вырезан
+// (консьюмера не было; uptime роутера — не возраст стека). Пин: живые
+// маркеры на месте, UPTIME не возвращается.
+func TestReinstall_ProbeScriptShape(t *testing.T) {
+	s := reinstallProbeScript()
+	for _, want := range []string{
+		reinstallPhaseMarker + "probe",
+		"KGATE_STACK=up",
+		"KGATE_VERSION=",
+		"SB_VERSION=",
+		"df -k /tmp /opt",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("проба потеряла элемент %q", want)
+		}
+	}
+	if strings.Contains(s, "UPTIME") {
+		t.Error("эхо UPTIME= вернулось в пробу без консьюмера (волна 3B quality P3-3)")
+	}
+}
+
+// TestReinstall_RetentionPolicyTextInterpolated — волна 3B quality P3-4:
+// текстовые копии retention разведены по константе; reinstall-сайты
+// (план/banner) интерполируют BackupRetentionPolicyText, литеральная копия
+// в плане не восстаёт.
+func TestReinstall_RetentionPolicyTextInterpolated(t *testing.T) {
+	if !strings.Contains(ReinstallPlan(seedClientConfig()), BackupRetentionPolicyText) {
+		t.Error("ReinstallPlan не интерполирует константу retention")
+	}
+	if !strings.Contains(strings.Join(ReinstallOutageBannerLines(), "\n"), BackupRetentionPolicyText) {
+		t.Error("banner reinstall не интерполирует константу retention")
 	}
 }
 
