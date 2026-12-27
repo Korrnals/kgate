@@ -999,3 +999,154 @@ func TestBootAutoup_AlreadyUp_GarbageReinstallStamp_NoVerb(t *testing.T) {
 		t.Fatalf("лог обязан назвать причину (чужая/битая форма): %v", *lines)
 	}
 }
+
+// ---- P3-1 (каскад-ревью 1.19.6): третий already-up-branch (лестница ретраев) ----
+//
+// autoupRetryLadder останавливался на «Proxy0 уже поднят (внешнее действие)»
+// без egress-вердикта — тот же класс раннего up, что и сайты A/B (претензия
+// commit message ea638cf «covers both» без этой ветки не выполняется).
+
+func TestBootAutoup_RetryLadderAlreadyUp_EgressDead_ReraiseOnce(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries <= bootAutoupAttempts {
+				return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" // стартовый цикл отвергнут
+			}
+			st = "up" // на лестнице верб принят
+			return ""
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		}
+		return fake.run(cmd)
+	}
+	// Внешний подъём (ndm/веб) — между стартовым циклом и шагом 1 лестницы.
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		out := inner(cmd)
+		if cmd == "interface Proxy0 up" && upTries == bootAutoupAttempts {
+			st = "up"
+		}
+		return out
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") }) // мёртвый egress — и до, и после
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1: ровно один переподъём на ветке лестницы", dn)
+	}
+	if upTries != bootAutoupAttempts+1 {
+		t.Fatalf("up-вербов %d, want %d (отклонённый цикл + принятый переподъём, без второго переподъёма)", upTries, bootAutoupAttempts+1)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"уже up, но egress мёртв", "шаг лестницы ретраев", "второй переподъём не делаю"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "лестница остановлена") {
+		t.Fatalf("ветка с мёртвым egress не имеет права останавливать лестницу «как внешним действием»: %v", lines)
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе лестницы")
+	}
+}
+
+// Регрессия сайта C: внешний up с ЖИВОЙ egress-пробой (и недоказуемым
+// ранним up) — прежнее поведение: лестница останавливается без вербов.
+func TestBootAutoup_RetryLadderAlreadyUp_EgressOK_StopsWithoutVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries >= bootAutoupAttempts {
+				return "        state: up" // внешнее действие после отказа стартового цикла
+			}
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return nil }) // egress жив
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 0 {
+		t.Fatalf("down %d, want 0: живый egress на ветке лестницы — переподъём недопустим", dn)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "лестница остановлена") {
+		t.Fatalf("ожидалась прежняя строка остановки лестницы внешним up: %v", lines)
+	}
+}
+
+// Консистентность (P3-1, сайт B): down принят на шаге лестницы, верб up
+// отвергнут — успех на СЛЕДУЮЩЕМ шаге остаётся stale-путём и подтверждает
+// egress (переменная stale поднята над циклом).
+func TestBootAutoup_EngineDownLadder_DropThenNextStepUp_ConfirmReraise(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool {
+		calls++
+		return calls > 1 // окно бута мёртво, шаг 1 лестницы — ожил
+	}
+	st := "up"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == 1 {
+				return "[C] ndm: Cli::Main: system failed [0xcffd00d9]" // шаг 1: подъём отвергнут
+			}
+			st = "up"
+			return "" // шаг 2: принят
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if dn := verbCount(fake, "interface Proxy0 down"); dn != 1 {
+		t.Fatalf("down %d, want 1", dn)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"окно дожитания", "второй переподъём не делаю"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q (подтверждение stale-пути на отложенном шаге): %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "поднят в окне дожития") {
+		t.Fatalf("отложенный успех после нашего down не должен печатать обычную строку без egress-вердикта: %v", lines)
+	}
+}

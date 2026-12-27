@@ -2314,13 +2314,16 @@ func (d *Daemon) reraiseStillWanted(logger func(string), where string) bool {
 // autoupDropStaleUp — снять РАННИЙ up Proxy0 (поднят ndm до готовности
 // движка): первый шаг переподъёма; сам подъём делает вызывающий ШТАТНОЙ
 // дисциплиной (intent=up ДО верба, bounded-ретрай, лестница) — не второй
-// копией цикла. true = down-верб принят (state down не подтверждён за
+// копией цикла. proceed=true = down-верб принят (state down не подтверждён за
 // bootProxySettleWait — верб up всё равно уйдёт: оставить Proxy0 внизу хуже,
-// чем поднять поверх). false = переподъём не начат (ndmc отклонил down —
-// Proxy0 как был) либо прерван после down (стоп-сигнал/off-клик).
-func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
+// чем поднять поверх). proceed=false — переподъём не начат/прерван; stillUp
+// различает исходы для вызывающего (P3-1, сайт C): true = интерфейс НЕ
+// опущен (живое окно владеет, ndmc/budget отклонили down, off-клик/стоп ДО
+// верба — внешнее поднятие остаётся закрытым исходом лестницы), false =
+// прерван ПОСЛЕ принятого down (Proxy0 честно внизу — стоп/off-клик).
+func (d *Daemon) autoupDropStaleUp(logger func(string)) (proceed, stillUp bool) {
 	if !d.reraiseStillWanted(logger, "до down (Proxy0 не трогаю)") {
-		return false
+		return false, true
 	}
 	// P2-2 (каскад-ревью 1.19.6): гейт не имеет права дропать Proxy0 внутри
 	// чужого открытого окна — деплой/reinstall уже владеют машиной и своим
@@ -2331,7 +2334,7 @@ func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
 	// переподъём вернётся на следующем буте/шаге, когда окно закроется.
 	if who, owns := d.operationWindowOwns(); owns {
 		logger("autoup: ГРОМКО: окно владеет, гейт пропускает переподъём — " + who + ", down Proxy0 не шлю (штатный порядок окна не рвём)")
-		return false
+		return false, true
 	}
 	// P1-1: с этой строки наш down может уйти, а штатный подъём ещё не
 	// подтверждён — супервизор глушится флагом до выхода вызывающей функции
@@ -2341,13 +2344,16 @@ func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
 	d.markSelfToggle()
 	if ndmcFailed(out) {
 		logger("autoup: переподъём не начат — ndmc отклонил down Proxy0: " + strings.TrimSpace(out) + "; Proxy0 оставляю как есть, remedy: kgate toggle on")
-		return false
+		return false, true
 	}
 	if !d.waitProxyState("down", bootProxySettleWait) {
 		logger("autoup: переподъём: state down не подтверждён за " + bootProxySettleWait.String() +
 			" (" + strings.TrimSpace(d.proxyState()) + ") — верб up уйдёт всё равно")
 	}
-	return d.reraiseStillWanted(logger, "после down (Proxy0 остаётся внизу)")
+	if d.reraiseStillWanted(logger, "после down (Proxy0 остаётся внизу)") {
+		return true, false
+	}
+	return false, false
 }
 
 // autoupConfirmReraise — подтверждение переподъёма: state up в окне
@@ -2522,7 +2528,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 			return
 		}
 		defer d.autoupReraiseActive.Store(false) // P1-1: флаг живёт до конца переподъёма (любой терминал функции)
-		if !d.autoupDropStaleUp(logger) {
+		if ok, _ := d.autoupDropStaleUp(logger); !ok {
 			return
 		}
 		stale = true
@@ -2566,7 +2572,7 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	logger("autoup: " + reject + " — маркер " + filepath.Base(d.autoupMarkerFile()) +
 		" записан (reason=" + autoupReasonRejected + ", ts=" + strconv.FormatInt(ts.Unix(), 10) +
 		"), запускаю лестницу ретраев из " + strconv.Itoa(len(autoupLadder)) + " шагов (≤38 мин)")
-	if d.autoupRetryLadder(logger) {
+	if d.autoupRetryLadder(logger, engineReadyAt) {
 		return
 	}
 	if d.stopping.Load() || d.intentDown() {
@@ -2592,6 +2598,11 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 // ни вербов, ни переворота intent (протокол v1.19.0 п.6), статус остаётся
 // failed(engine-down-60s), remedy: kgate toggle on.
 func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
+	// stale — ранний up снят для переподъёма (поле 27.12). Поднят над циклом
+	// (P3-1 консистентность): если down этого шага принят, а подъём отклонён,
+	// успех на ЛЮБОМ следующем шаге остаётся stale-путём и обязан подтвердить
+	// egress, а не печатать обычную строку подъёма.
+	stale := false
 	for i, wait := range autoupLadder {
 		if d.stopping.Load() {
 			return
@@ -2610,7 +2621,6 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 			// (early-up детекция P1-2: подъём ndm в мёртвое движком окно бута
 			// лежит ДО этой границы и ПОСЛЕ старта демона).
 			engineReadyAt := time.Now()
-			stale := false // ранний up снят для переподъёма (поле 27.12, already-up egress-гейт)
 			if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 				d.markProxyUp(logger)
 				where := " (окно дожитания, шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")"
@@ -2620,7 +2630,7 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 					return
 				}
 				defer d.autoupReraiseActive.Store(false) // P1-1: сброс на любом выходе лестницы — флаг держит и оставшиеся шаги после отклонённого верба
-				if !d.autoupDropStaleUp(logger) {
+				if ok, _ := d.autoupDropStaleUp(logger); !ok {
 					return
 				}
 				stale = true
@@ -2668,8 +2678,14 @@ var autoupLadder = []time.Duration{
 }
 
 // autoupRetryLadder ведёт лестницу; true — туннель поднят (наш верб либо
-// внешнее действие), false — остановлена (сигнал/off-клик) либо исчерпана.
-func (d *Daemon) autoupRetryLadder(logger func(string)) bool {
+// внешнее действие), false — остановлена (сигнал/off-клик/чужое окно владеет)
+// либо исчерпана. Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
+// (поле 27.12): гейтится alreadyUpReraiseNeeded на общих основаниях (P3-1,
+// каскад-ревью 1.19.6 — претензия commit message ea638cf «covers both»
+// веткой не выполнялась: третий already-up-branch обходился без вердикта).
+// engineReadyAt — граница готовности движка стартового reconcile (P1-2).
+func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) bool {
+	staleStep := false // ранний up снят лестницей — успех шага обязан подтвердить egress
 	for i, wait := range autoupLadder {
 		time.Sleep(wait)
 		if d.stopping.Load() {
@@ -2681,16 +2697,30 @@ func (d *Daemon) autoupRetryLadder(logger func(string)) bool {
 			d.autoupOperatorOff(logger)
 			return false
 		}
-		if strings.Contains(d.proxyState(), "state: up") {
-			logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
-			d.markProxyUp(logger)
-			return true
+		if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
+			d.markProxyUp(logger) // п.6: up наблюдён — факт (P3-4)
+			if !d.alreadyUpReraiseNeeded(" (шаг лестницы ретраев "+strconv.Itoa(i+1)+"/"+strconv.Itoa(len(autoupLadder))+")", r, engineReadyAt, logger) {
+				logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
+				return true
+			}
+			defer d.autoupReraiseActive.Store(false) // P1-1: флаг до конца переподъёма (любой выход лестницы)
+			if proceed, stillUp := d.autoupDropStaleUp(logger); !proceed {
+				if stillUp {
+					return true // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
+				}
+				return false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
+			}
+			staleStep = true
 		}
 		out := d.toggle("up")
 		d.markSelfToggle()
 		if !ndmcFailed(out) {
-			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
 			d.markProxyUp(logger)
+			if staleStep {
+				d.autoupConfirmReraise(logger) // поле 27.12: state up + повторная egress-проба, результат в лог
+				return true
+			}
+			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
 			return true
 		}
 		logger("autoup: шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
