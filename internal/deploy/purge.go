@@ -818,32 +818,57 @@ const purgePhaseMarker = "phase:kgate-purge-"
 var purgeTCPAlive = tcpAlive
 
 // purgeStopStackScript — стоп стека с verified-dead ассертом (зеркало
-// destroy-скриптов deploy.go:1254-1272; stop стека снимает kernel-артефакты
+// destroy-ассерта в Destroy; stop стека снимает kernel-артефакты
 // gracefulRestore/downgrade-путями демона и S99kgate). Kill — ТОЛЬКО по
 // процессам с kgate-путями в cmdline (каскад P3-20: `killall sing-box xray`
-// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах);
-// verified-dead ассерт считает ТОЛЬКО кгate-скоупнутые процессы и смотрит
-// xray тоже (каскад P3-22).
+// убивал ЧУЖИЕ движки владельца — легаси sing-box/xray на других конфигах),
+// скоуп смотрит xray тоже (каскад P3-22); в kill-пайплайне собственный sh -c
+// вычтен (grep -v "^ *$$ ", "grep -E"): при однолинейном ps-рендере argv
+// (procps/Entware-procps) единственная ps-строка скрипта начинается с ЕГО
+// pid — без вычета скрипт убивал сам себя; embedded-строки busybox-рендера
+// дают мусорные kill-токены (kill мимо, безвредно).
+//
+// verified-dead — НЕ ps-греп: брект-трюк защищает grep от самого себя, но не
+// argv скрипта — ps-греп матчнул СОБСТВЕННУЮ cmdline стоп-скрипта (sh -c
+// несёт литералы sing-box/kgate из killall-аргументов и KGPATHS), поле
+// 27.12: killall убил стек, ассерт красил purge на МЁРТВОМ стеке (ложный
+// fail-loud «стоп не подтвердил смерть процессов»). Смерть доказывается
+// pidof-механикой: pidof матчит по ИМЕНИ процесса — sh -c не называется
+// kgate/sing-box/xray, self-match невозможен; kgate_alive поверх pidof
+// проверяет /proc/$p/cmdline — имя-класс KGSCOPE × путь-класс KGPATHS,
+// точное зеркало kill-скоупа (чужой движок владельца: имя совпало, путь
+// нет — НЕ красит, каскад P3-20). Нет pidof = смерть недоказуема →
+// fail-closed (симметрично netstat-гварду канала).
 func purgeStopStackScript() string {
 	return `echo "` + purgePhaseMarker + `stack"
+command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
 sleep 1
 KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
 KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
-for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do
+for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do
   kill -9 "$p" 2>/dev/null || true
 done
 rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
+kgate_alive() {
+  for p in $(pidof kgate sing-box xray 2>/dev/null); do
+    CL=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
+    case "$CL" in *sing-box*|*"kgate serve"*|*xray*) ;; *) continue ;; esac
+    case "$CL" in */opt/etc/kgate*|*/opt/etc/sing-box*|*/opt/sbin/kgate*|*/opt/sbin/sing-box*) return 0 ;; esac
+  done
+  return 1
+}
 i=0
 while [ $i -lt 10 ]; do
-  P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
-  [ "$P" -eq 0 ] && break
-  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
+  kgate_alive || break
+  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
   sleep 1
   i=$((i+1))
 done
-P=$(ps w | grep -E "$KGSCOPE" | grep -cE "$KGPATHS")
-[ "$P" -eq 0 ] || { echo "FAILED: пережили killall: $P процессов"; exit 1; }
+if kgate_alive; then
+  echo "FAILED: пережили killall (живой движок kgate-скоупа): $(pidof kgate sing-box xray 2>/dev/null)"
+  exit 1
+fi
 echo "stack stopped (verified dead)"`
 }
 

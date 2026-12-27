@@ -734,6 +734,75 @@ func TestDestroyWiring_MixedSweepSkippedAdvisory(t *testing.T) {
 	}
 }
 
+// TestDestroy_AssertPidofSemantics — полевая улика #2 (27.12) в destroy:
+// ассерт «процессы мертвы» — pidof (имя процесса), НЕ ps-греп (старый греп
+// матчнул собственный sh -c argv — литерал sing-box из killall-строки — и
+// красил всегда). Скоуп name-level killall kgate sing-box — ассерт
+// зеркально name-level; fail-closed-гвард на отсутствие pidof.
+func TestDestroy_AssertPidofSemantics(t *testing.T) {
+	c := &model.Config{}
+	c.Host = "router.local"
+	c.ServerIP = "192.0.2.10"
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, "openwrt_release") {
+			return "non-openwrt\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	captureStdout(t, r.Destroy)
+
+	assert := ""
+	for _, s := range tr.scripts {
+		if strings.Contains(s, "processes dead") {
+			assert = s
+		}
+	}
+	if assert == "" {
+		t.Fatal("destroy-скрипты не содержат ассерта смерти процессов")
+	}
+	if !strings.Contains(assert, "pidof kgate sing-box") {
+		t.Fatalf("ассерт смерти не на pidof-механике:\n%s", assert)
+	}
+	if strings.Contains(assert, `grep -E "[s]ing-box`) {
+		t.Fatalf("ассерт смерти остался на ps-грепе — self-match собственного sh -c argv (поле 27.12):\n%s", assert)
+	}
+	if !strings.Contains(assert, "command -v pidof") {
+		t.Fatalf("нет pidof-гварда — смерть недоказуема без fail-closed:\n%s", assert)
+	}
+}
+
+// TestDestroy_AssertLiveShellNoSelfMatch — живой shell-прогон продового
+// ассерта: его собственный sh -c argv несёт литералы kgate/sing-box (точная
+// форма поля 27.12) — pidof обязан дать маркер смерти без ложного отказа.
+func TestDestroy_AssertLiveShellNoSelfMatch(t *testing.T) {
+	if _, err := exec.LookPath("pidof"); err != nil {
+		t.Skip("pidof недоступен на хосте — живой shell-прогон невозможен")
+	}
+	if out, err := exec.Command("sh", "-c", "pidof kgate sing-box").CombinedOutput(); err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Skip("на хосте живые kgate/sing-box процессы: " + strings.TrimSpace(string(out)))
+	}
+	c := &model.Config{}
+	c.Host = "router.local"
+	r := New(c, false)
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, "processes dead") {
+			out, err := exec.Command("sh", "-c", script).CombinedOutput() // живое исполнение ассерта
+			return string(out), err
+		}
+		if strings.Contains(script, "openwrt_release") {
+			return "non-openwrt\n", nil
+		}
+		return "", nil
+	}}
+	r.ssh = tr
+	out := captureStdout(t, r.Destroy)
+	if !strings.Contains(out, "processes dead") {
+		t.Fatalf("живой ассерт не дал маркер смерти (self-match?):\n%s", out)
+	}
+}
+
 // Волна-4 (QA г): skipped дедуплицируется той же seen-мапой, что и hosts —
 // одна сломанная форма в N строках = один кандидат (счётчик советует ровно N
 // рукопроверок).
