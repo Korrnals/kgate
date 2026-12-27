@@ -731,8 +731,8 @@ func (m *dnsHealthMonitor) clearWarn(key string) { delete(m.warned, key) }
 // (interface-форма, D7 F6) ловится индентированно в ЛЮБОЙ секции — тот же
 // класс, что плоский `ip name-server` (purge-сканеры знали форму всегда,
 // парсеры-близнецы догоняют в этом же коммите). Undocumented-рендер секции
-// dns-proxy в running-config — пункт M1-чеклиста; верbatim-фикстура поля —
-// dnshealth_ndm51c_test.go.
+// dns-proxy в running-config — пункт M1-чеклиста; канон-фикстура поля —
+// internal/dnsfixture.Mixed (общий вход тройки парсеров, 4A QA P2).
 //
 // БЛИЗНЕЦЫ (канон «близнецы в одном коммите», с D7 F4 — на ТРОИХ): этот
 // парсер ↔ deploy.parseUpstreamIDs (dnsupstreams.go, field-сторона стадии)

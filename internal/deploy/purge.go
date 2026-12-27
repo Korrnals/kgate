@@ -1432,8 +1432,11 @@ func kgatePolicyBlockHead(t string) bool {
 // БЛИЗНЕЦЫ НА ТРОИХ (канон «близнецы в одном коммите», расширен D7 F4):
 // purge-сканеры (этот хелпер) ↔ deploy.parseUpstreamIDs ↔
 // daemon.parseDNSUpstreamIDs. Любая новая форма рендера dns-поверхности —
-// правится в ТРОИХ в одном коммите; верbatim-фикстура поля — fieldBlock51c
-// (дубль в purge_test.go ↔ dnshealth_ndm51c_test.go).
+// правится в ТРОИХ в одном коммите. Канон поля (фикс-волна 4A, QA P2):
+// ОДИН общий вход internal/dnsfixture.Mixed с задокументированными
+// ожиданиями тройки (WantIDs/WantLeftovers/…; sha-пин входа в
+// dnsupstreams_ndm51c_test.go) — прежние «верbatim-дубли» в трёх
+// тестовых файлах УЖЕ разъехались текстом, что и закрыто переездом.
 type dnsProxyUpstreamScan struct{ inDNSProxy bool }
 
 func (s *dnsProxyUpstreamScan) next(raw string) (payload string, member bool) {

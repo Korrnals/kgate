@@ -8,12 +8,19 @@ package daemon
 // каждые 30 с и мёртвая дрейф-реконсилиация (снятие незадекларированных
 // плеч). Парсер обязан принимать ОБЕ формы; плоские фикстуры каскада-2
 // (cascade2_*_test.go) — регрессия, обязана продолжаться.
+//
+// Фикс-волна 4A (QA P2): вход — КАНОН internal/dnsfixture.Mixed (тот же
+// байт идёт в deploy.parseUpstreamIDs и purge-сканеры; прежний локальный
+// «verbatim-дубль» разъехался с близнецами — это и был находка P2).
+// Равенство twin-разборов на общем входе пинится здесь же (test-only
+// импорт deploy; прецедент парити-пинов survivor-семьи).
 
 import (
 	"strings"
 	"testing"
 	"time"
 
+	"kgate/internal/dnsfixture"
 	"kgate/internal/model"
 )
 
@@ -23,23 +30,16 @@ func healthyProbe(model.DNSUpstream, time.Duration) (time.Duration, error) {
 
 func okNdn(time.Duration) (time.Duration, error) { return 10 * time.Millisecond, nil }
 
-// fieldBlock51c — ВЕРБАТИМ сниппета `show running-config` dns-блока с KN-1810
-// (spki замазан плейсхолдером — парсер от значения пина не зависит).
-const fieldBlock51c = `service dns-proxy
-dns-proxy
-    rebind-protect auto
-    tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki <pin-b64>
-    tls upstream 8.8.8.8 853 sni dns.google spki <pin-b64>
-    tls upstream 9.9.9.9 853 sni dns.quad9.net spki <pin-b64>
-    filter engine public
-!
-ip name-server 77.88.8.8`
-
+// Блочная форма 5.01.C на КАНОНЕ: канонический id-список фикстуры.
+// Twin-паритет (QA P2 «три парсера = один вход») — ТРАНЗИТИВЕН через
+// общий вход: этот тест и TestParseUpstreamIDs_Ndm51cBlock (deploy)
+// сверяются с ОДНИМ dnsfixture.WantIDs на ОДНОМ dnsfixture.Mixed (оба
+// — одна байтовая константа пакета, sha-пин в dnsupstreams_ndm51c_test.go
+// запрещает молчаливую правку тела).
 func TestParseDNSUpstreamIDs_Ndm51cBlock(t *testing.T) {
-	ids := parseDNSUpstreamIDs(fieldBlock51c)
-	want := []string{"dot:1.1.1.1:853", "dot:8.8.8.8:853", "dot:9.9.9.9:853", "udp:77.88.8.8"}
-	if strings.Join(ids, ",") != strings.Join(want, ",") {
-		t.Fatalf("блочная форма 5.01.C: ids=%v, want %v", ids, want)
+	ids := parseDNSUpstreamIDs(dnsfixture.Mixed)
+	if strings.Join(ids, ",") != strings.Join(dnsfixture.WantIDs, ",") {
+		t.Fatalf("блочная форма 5.01.C (канон dnsfixture.Mixed): ids=%v, want %v", ids, dnsfixture.WantIDs)
 	}
 }
 
@@ -76,9 +76,21 @@ func TestParseDNSUpstreamIDs_BlockNoPortDefaults853(t *testing.T) {
 	}
 }
 
+// Мусорный порт в рендере — тот же дефолт (канон-вектор несёт форму
+// «tls upstream 4.4.4.4 abc …»; пин в составе WantIDs + здесь отдельно,
+// чтобы класс не потерялся при правке канона).
+func TestParseDNSUpstreamIDs_GarbagePortDefaults853(t *testing.T) {
+	rc := "dns-proxy\n    tls upstream 4.4.4.4 abc sni junk\n!"
+	ids := parseDNSUpstreamIDs(rc)
+	if strings.Join(ids, ",") != "dot:4.4.4.4:853" {
+		t.Fatalf("мусорный порт не схлопнут в дефолт: ids=%v", ids)
+	}
+}
+
 // Дисциплина секции: индентированные `tls/https upstream` значимы ТОЛЬКО
 // внутри dns-proxy. Тот же токен в чужой секции не должен матчиться —
-// эквивалент старого ^-ядра.
+// эквивалент старого ^-ядра. На каноне — отдельная строка interface eth3
+// (9.9.9.9 отсутствует в WantIDs); здесь — изолированный пин класса.
 func TestParseDNSUpstreamIDs_BlockScopedToDnsProxy(t *testing.T) {
 	rc := "interface eth3\n    ip address dhcp\n" +
 		"    tls upstream 9.9.9.9 853\n" + // чужая секция — не dns-proxy
@@ -102,9 +114,9 @@ func TestParseDNSUpstreamIDs_FlatRegressionStillWorks(t *testing.T) {
 	}
 }
 
-// End-to-end последствия бага A на мониторе.
+// End-to-end последствия бага A на мониторе (вход — канон dnsfixture.Mixed).
 //
-//	(1) churn: блочный running-config УЖЕ содержит декларированные dot-плечи
+//	(1) churn: блочный running-config УЖЕ содержит декларированные плечи
 //	    → раунд НЕ должен перевыставлять add-вербы (прежде: current=[] →
 //	    перевыставление каждые 30 с вечно).
 //	(2) дрейф: незадекларированное плечо в блоке → снимается (прежде: removes=[]
@@ -112,12 +124,13 @@ func TestParseDNSUpstreamIDs_FlatRegressionStillWorks(t *testing.T) {
 func TestDNSRemediation_Ndm51cBlock_ChurnAndDrift(t *testing.T) {
 	pin := testSPKIPin()
 	t.Run("сошедшийся блок — no-op без churn", func(t *testing.T) {
-		ups := []model.DNSUpstream{
-			{Server: "1.1.1.1", Proto: model.DNSProtoDOT, SPKI: pin},
-			{Server: "8.8.8.8", Proto: model.DNSProtoDOT, SPKI: pin},
-			{Server: "9.9.9.9", Proto: model.DNSProtoDOT, SPKI: pin},
+		ups := dnsfixture.Declared()
+		for i := range ups {
+			if ups[i].Proto == model.DNSProtoDOT && ups[i].SPKI == "" {
+				ups[i].SPKI = pin
+			}
 		}
-		ndm := newHealthNDM(fieldBlock51c)
+		ndm := newHealthNDM(dnsfixture.Mixed)
 		cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
 		m := newDNSHealthMonitor(cfg, func(cmd string) string {
 			if strings.Contains(cmd, "show running-config") {
@@ -129,23 +142,19 @@ func TestDNSRemediation_Ndm51cBlock_ChurnAndDrift(t *testing.T) {
 		m.ndnFn = okNdn
 		m.round()
 		for _, v := range ndm.verbs {
-			if strings.HasPrefix(v, "dns-proxy tls upstream") {
-				t.Fatalf("churn: add-верб на сошедшемся блоке: %v", ndm.verbs)
+			if strings.HasPrefix(v, "dns-proxy tls upstream") || strings.HasPrefix(v, "dns-proxy https upstream") {
+				t.Fatalf("churn: add-верб на сошедшемся канон-блоке: %v", ndm.verbs)
 			}
 		}
 	})
 
 	t.Run("незадекларированное плечо в блоке снимается", func(t *testing.T) {
-		// декларация: только 1.1.1.1 (+ здоровое udp держит last-healthy);
-		// блок несёт ещё 9.9.9.9 — дрейф, обязан сниматься
-		ups := []model.DNSUpstream{
-			{Server: "1.1.1.1", Proto: model.DNSProtoDOT, SPKI: pin},
-			{Server: "77.88.8.8", Proto: model.DNSProtoUDP},
-		}
-		rc := "dns-proxy\n" +
-			"    tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki <pin-b64>\n" +
-			"    tls upstream 9.9.9.9 853 sni dns.quad9.net spki <pin-b64>\n!\n" +
-			"ip name-server 77.88.8.8\n"
+		// декларация = канон МИНУС dot 4.4.4.4 (мусорный порт остаётся
+		// неатрибуцированным членом блока) — дрейф обязан сниматься
+		full := dnsfixture.Declared()
+		ups := append([]model.DNSUpstream{}, full[:2]...)
+		ups = append(ups, full[3:]...)
+		rc := dnsfixture.Mixed
 		ndm := newHealthNDM(rc)
 		cfg := &model.Config{DNS: model.DNS{Upstreams: ups}}
 		m := newDNSHealthMonitor(cfg, func(cmd string) string {
@@ -157,8 +166,8 @@ func TestDNSRemediation_Ndm51cBlock_ChurnAndDrift(t *testing.T) {
 		m.probeFn = healthyProbe
 		m.ndnFn = okNdn
 		m.round()
-		if !containsID(ndm.verbs, "no dns-proxy tls upstream 9.9.9.9 853") {
-			t.Fatalf("дрейф-снятие на блочной форме мертво: verbs=%v", ndm.verbs)
+		if !containsID(ndm.verbs, "no dns-proxy tls upstream 4.4.4.4 853") {
+			t.Fatalf("дрейф-снятие на канон-блоке мертво: verbs=%v", ndm.verbs)
 		}
 	})
 }
@@ -167,7 +176,9 @@ func TestDNSRemediation_Ndm51cBlock_ChurnAndDrift(t *testing.T) {
 // udp-класс, паритет с deploy-близнецом (TestParseUpstreamIDs_BareNameServerInBlock)
 // и purge-сканерами, которые форму знали всегда. Запись участвует и в
 // дрейф-реконсиляции (снятие — плоская no-форма, прецедент блочных членов
-// dns-proxy выше), и в мост-свипе (форма host:5354).
+// dns-proxy выше), и в мост-свипе (форма host:5354). На каноне — класс
+// покрыт строкой «name-server 192.0.2.7:5354» внутри блока (WantIDs #5);
+// изолированный пин ниже сохранён (форма в ЧУЖОМ interface).
 func TestParseDNSUpstreamIDs_BareNameServerInBlock(t *testing.T) {
 	rc := "interface Home\n" +
 		"    name-server 77.88.8.8\n" +
@@ -179,5 +190,9 @@ func TestParseDNSUpstreamIDs_BareNameServerInBlock(t *testing.T) {
 	want := []string{"udp:77.88.8.8", "udp:192.0.2.1:5354", "udp:8.8.8.8"}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("bare name-server в блоке не найден: ids=%v, want %v", ids, want)
+	}
+	// канон тоже несёт класс (4A QA P2): тот же вход через twin-паритет.
+	if !strings.Contains(strings.Join(dnsfixture.WantIDs, ","), "udp:192.0.2.7:5354") {
+		t.Fatal("канон-вектор потерял класс name-server-в-блоке")
 	}
 }
