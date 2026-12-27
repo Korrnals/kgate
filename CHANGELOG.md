@@ -183,17 +183,28 @@
   `/opt/etc/kgate/survivor.log` — печать `survivor: … потреблена по
   grace`, гард разряжен и продолжает нести службу; если под штампом жила
   чужая операция — вердикт по `kgate status`.
+- **status/verify не паникуют на нечитаемом рендере uptime (фикс-волна 4A
+  quality P3; коммит d278512)** — пустой вывод `cat /proc/uptime`
+  (таймаут/отказ ssh-рендера — тот же класс, что уже защищён явным `err`
+  для pins) ронял HTTP-обработчики `/api/v1/status` и `/api/v1/verify`
+  индексом по пустому списку; требование «status must not die»
+  нарушалось. Поле `uptime` на нечитаемом рендере честно несёт `err`
+  (стиль pins-поверхности), валидный рендер — прежнее «<секунды>s»;
+  байт-пин формата и ключ-сет панели живы.
 
 ### Docs
 
 - **Man и админ-документация описывают поверхность волны D** — `kgate
   reinstall` в COMMANDS (фазы, confirm-гейт с баннером, числа приёмки,
-  lease); рецепт purge в man и uninstall.md — персистентный тар вместо
-  прежнего tmpfs-пути; API-доки — `X-Kgate-Log-Size` на каждом single-sink
-  ответе, честный отказ reboot (500), `GET /api/v1/policy/drift` с полем
-  `state_dir_warn`; operations.md — секция про персистентный бэкап-тар
-  (lifetime/квота/digest/restore-семантика — условие ADR-0005
-  «lifetime задокументирован»).
+  lease и взаимное исключение deploy↔reinstall durable-штампами окон,
+  фикс-волна 4A); рецепт purge в man и uninstall.md — персистентный тар
+  вместо прежнего tmpfs-пути; API-доки — `X-Kgate-Log-Size` на каждом
+  single-sink ответе, честный отказ reboot (500), `GET /api/v1/policy/drift`
+  с полем `state_dir_warn`, поле `uptime` статуса = `err` на нечитаемый
+  рендер (endpoints-status-verify.md, data-model.md); operations.md —
+  секция про персистентный бэкап-тар (lifetime/квота/digest/restore-семантика
+  — условие ADR-0005 «lifetime задокументирован») и survivor-гард:
+  grace-потребление чужого/битого штампа окна без отката.
 
 ## [1.19.5] - 2026-12-27
 

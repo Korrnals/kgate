@@ -96,7 +96,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `dns_rules` | счётчик правил `dpt:53` в цепочке SBREDIRECT (универсален для обеих форм — DNAT и REDIRECT-фильтр) |
 | `aaaa` | режим dns.aaaa: `allow` \| `deny (filter running)` \| `deny (filter DEAD)` \| `deny (auto: probe down)` — v6-пробника ещё нет, auto фактически = deny (окно M1) |
 | `mode` | режим движка: `Rule` / `Global` / `unknown` |
-| `uptime` | аптайм роутера в секундах |
+| `uptime` | аптайм роутера в секундах либо `err` на нечитаемый рендер `cat /proc/uptime` (таймаут/отказ ssh-шага; guard непаникующего status, 1.19.6 — раньше пустой рендер ронял обработчики `/api/v1/status`/`/api/v1/verify`) |
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
 | `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
