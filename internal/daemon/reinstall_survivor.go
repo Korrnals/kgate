@@ -55,9 +55,13 @@
 // штамп не снялся из-за смерти CLI). Откат невозможен и не нужен — гар
 // громко логирует развилку, снимает штамп (hash-гвард тот же) и оставляет
 // присмотр обычному супервизору.
-// Ребут посреди окна (tmpfs-асайд умер, штамп в /opt пережил) попадает в эту
-// же ветку — честный громкий лог про потерю материала (принятый residual
-// риск tmpfs, оговорка в banner P0).
+// Ребут посреди окна (tmpfs-асайд умер, штамп в /opt пережил) распознаётся
+// по аптайму машины меньше возраста штампа (каскад A1 #7) и логируется
+// ОТДЕЛЬНОЙ громкой веткой — это НЕ «откат не требуется»: на диске может
+// стоять неподтверждённый green, путь восстановления назван в логе
+// (restore из персистентного тара с digest-пином; принятый residual риск
+// tmpfs, оговорка в banner P0). Аптайм нечитаем — консервативный общий
+// текст (ветка ребута недоказуема).
 //
 // STATE = ДАННЫЕ, НЕ КОМАНДЫ (вето): тело штампа только парсится; битая/
 // чужая форма (op≠reinstall, не-цифры в opened, отсутствие/небезопасная форма
@@ -122,6 +126,31 @@ const (
 // PVSleep: тесты сдвигают «сейчас» вместо сна в 12 минут; TTL при этом
 // остаётся честной константой).
 var reinstallSurvivorNowFn = time.Now
+
+// reinstallSurvivorRebootMargin — запас против рассинхрона часов
+// (клиент-писатель штампа vs часы роутера) при детекте ребута: ребут
+// доказан только когда аптайм МЕНЬШЕ возраста штампа с запасом. Ложный
+// негатив (не заметили ребут) = старый общий текст — принятый остаток;
+// ложный позитив исключается запасом.
+const reinstallSurvivorRebootMargin = 2 * time.Minute
+
+// reinstallSurvivorUptimeFn — аптайм машины (тестовый шов; прод — /proc/uptime).
+// Нечитаем = false: ветка ребута недоказуема, честный общий текст.
+var reinstallSurvivorUptimeFn = func() (time.Duration, bool) {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	secs, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || secs < 0 {
+		return 0, false
+	}
+	return time.Duration(secs * float64(time.Second)), true
+}
 
 // reinstallSurvivorLaunch — сеам запуска detached-исполнителя (прод —
 // мгновенный setsid-выстрел через sh(); тесты подменяют и считают запуски,
@@ -302,7 +331,18 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 	opened := time.Unix(st.opened, 0).UTC().Format(time.RFC3339)
 	members := survivorAsideMembers(st.blue)
 	if len(members) == 0 {
-		logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), но материал отката отсутствует (%s нет или пуст) — откат невозможен и не требуется: своп не начинался (blue на диске) или green подтверждён и асайд снесён; штамп снят, присмотр за супервизором; проверь kgate status/kgate verify, бэкап-тар и NVRAM-снапшот в /tmp (tmpfs)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue))
+		// КАСКАД A1 #7: различить «откат не требуется» и «РЕБУТ ПОСРЕДИ ОКНА».
+		// Ребут после взвода ⇔ аптайм машины меньше возраста штампа (с запасом
+		// против рассинхрона часов): tmpfs-асайд погиб вместе с /tmp, на диске
+		// может стоять неподтверждённый green с незафиксированными ndm-дельтами
+		// — ЭТО НЕ «откат не требуется», путь восстановления = restore из
+		// персистентного тара (digest-пин) или ручной разбор.
+		up, upOK := reinstallSurvivorUptimeFn()
+		if upOK && up+reinstallSurvivorRebootMargin < age {
+			logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), материала отката нет (%s нет/пуст) И аптайм машины %s меньше возраста штампа — РЕБУТ ПОСРЕДИ ОКНА: tmpfs-асайд погиб, на диске может стоять неподтверждённый green (ndm-дельты окна могли не зафиксироваться); ЭТО НЕ «ОТКАТ НЕ ТРЕБУЕТСЯ»: путь восстановления — RESTORE ИЗ ПЕРСИСТЕНТНОГО ТАРА (/opt/etc/kgate-backup, digest-пин в backup.state) или ручной разбор (kgate status/kgate verify, survivor.log); штамп снят, присмотр за супервизором", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue, up.Round(time.Second)))
+		} else {
+			logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), но материал отката отсутствует (%s нет или пуст) — откат невозможен и не требуется: своп не начинался (blue на диске) или green подтверждён и асайд снесён; штамп снят, присмотр за супервизором; проверь kgate status/kgate verify, бэкап-тар и NVRAM-снапшот в /tmp (tmpfs)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue))
+		}
 		d.reinstallSurvivorConsumeStamp(path, raw, logger)
 		return
 	}

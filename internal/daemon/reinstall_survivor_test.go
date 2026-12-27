@@ -336,6 +336,76 @@ func TestReinstallSurvivor_MissingAside_LoudConsumeNoSpawn(t *testing.T) {
 	}
 }
 
+// ---- 7b. Ребут посреди окна ≠ «откат не требуется» (каскад A1 #7) ----
+
+func survivorNoMaterialCase(t *testing.T, h *survHarness, now time.Time, blue string) {
+	t.Helper()
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+}
+
+func TestReinstallSurvivor_RebootMidWindow_DistinctLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-131") // асайда нет (tmpfs умер с ребутом)
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 3 * time.Minute, true } // аптайм << возраста штампа
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") || !strings.Contains(joined, "ПЕРСИСТЕНТНОГО ТАРА") {
+		t.Fatalf("ребут-посреди-окна обязан логироваться отдельной громкой веткой с путём restore из тара: %v", h.logs)
+	}
+	if strings.Contains(joined, "откат невозможен и не требуется") {
+		t.Fatalf("ребут посреди окна не должен маскироваться под «откат не требуется»: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("ребут-ветка не запускает откат: %v", h.launch)
+	}
+	if _, err := os.Stat(h.stampPath()); !os.IsNotExist(err) {
+		t.Errorf("штамп не снят в ветке ребута: %v", err)
+	}
+}
+
+func TestReinstallSurvivor_SameBootNoMaterial_GenericLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-132")
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 48 * time.Hour, true } // аптайм >> возраста — тот же бут
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "материал отката отсутствует") || !strings.Contains(joined, "откат невозможен и не требуется") {
+		t.Fatalf("тот же бут обязан дать честный общий текст: %v", h.logs)
+	}
+	if strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
+		t.Fatalf("тот же бут ошибочно классифицирован как ребут: %v", h.logs)
+	}
+}
+
+func TestReinstallSurvivor_UptimeUnreadable_GenericLoudLog(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-133")
+	survivorNoMaterialCase(t, h, now, blue)
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 0, false } // /proc/uptime нечитаем — ветка ребута недоказуема
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.tick()
+
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "откат невозможен и не требуется") || strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
+		t.Fatalf("нечитаемый аптайм = консервативный общий текст: %v", h.logs)
+	}
+}
+
 // ---- 8. Чужое живое окно (deployInFlight) — гар молчит до его снятия ----
 
 func TestReinstallSurvivor_DeployInFlightDefersFire(t *testing.T) {
