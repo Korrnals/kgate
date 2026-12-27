@@ -189,7 +189,7 @@
   щеколда = полный громкий рендер (громкость важнее дедупликации). `kgate
   update` console-WARN остаётся безусловным — канал оператора, не тик.
 
-## [1.19.5] - unreleased
+## [1.19.5] - 2026-12-27
 
 Волны B и C после v1.19.4: kgate закрывает полный жизненный цикл стека на
 роутере — первая установка (`kgate setup`), ротация ключа учётки, откат
@@ -4201,7 +4201,7 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.4...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.5...HEAD
 [1.19.5]: https://github.com/Korrnals/kgate/compare/v1.19.4...v1.19.5
 [1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4
 [1.19.3]: https://github.com/Korrnals/kgate/compare/v1.19.2...v1.19.3
