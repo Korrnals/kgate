@@ -9,6 +9,7 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -901,5 +902,100 @@ func TestBootAutoup_EngineDown_LadderAlreadyUp_EarlyUpProven_Reraises(t *testing
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
 		}
+	}
+}
+
+// ---- P2-2 (каскад-ревью 1.19.6): down-верб гейта против живых окон ----
+//
+// Переподъём не должен дропать Proxy0 внутри чужого открытого окна
+// (deploy.epoch / reinstall.window): окно само сносит и поднимает стек в
+// правильном порядке. Живое окно → громкая строка «окно владеет, гейт
+// пропускает», ноль вербов; протухшие штампы не глушат гейт.
+
+// redProbeDaemon — уже-up + гарантированно красная проба (решение о down
+// созрело) с управляемыми штампами окон.
+func redProbeReraiseDaemon(t *testing.T) (*Daemon, *fakeNDM, func(), *[]string) {
+	t.Helper()
+	d, fake, done := autoupDaemon(t, nil)
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	return d, fake, done, &lines
+}
+
+func TestBootAutoup_AlreadyUp_DeployWindowAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	if err := os.WriteFile(d.deployEpochPath(), []byte(fmt.Sprint(time.Now().Unix())), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живой deploy.epoch владеет машиной — down шлю нельзя", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"окно владеет, гейт пропускает", "deploy.epoch"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+}
+
+func TestBootAutoup_AlreadyUp_ReinstallWindowAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живое окно reinstall владеет машиной", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	for _, sub := range []string{"окно владеет, гейт пропускает", "reinstall"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q: %v", sub, *lines)
+		}
+	}
+}
+
+// Протухшие штампы (TTL позади) окно не владеют — переподъём идёт как usual
+// (регресс против «вечной блокировки мусорным файлом»).
+func TestBootAutoup_AlreadyUp_ExpiredWindowStamps_ReraiseProceeds(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+
+	// оба штампа — за TTL (deployInFlightWindow и reinstallSurvivorTTL позади)
+	if err := os.WriteFile(d.deployEpochPath(), []byte(fmt.Sprint(time.Now().Add(-time.Hour).Unix())), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: протухшие штампы не должны глушить гейт", dn, up)
+	}
+	if strings.Contains(strings.Join(*lines, "\n"), "окно владеет") {
+		t.Fatalf("строка владения окном при протухших штампах ложна: %v", *lines)
+	}
+}
+
+// Битая/чужая форма штампа — fail-closed: окно считаем живым, down не шлю.
+func TestBootAutoup_AlreadyUp_GarbageReinstallStamp_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte("op=purge\nwhat=???\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: чужая форма штампа — fail-closed, мутацию не начинаем", got)
+	}
+	if !strings.Contains(strings.Join(*lines, "\n"), "чужой/битой формы") {
+		t.Fatalf("лог обязан назвать причину (чужая/битая форма): %v", *lines)
 	}
 }

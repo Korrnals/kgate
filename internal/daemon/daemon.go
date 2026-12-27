@@ -433,11 +433,11 @@ func New(cfg *model.Config) *Daemon {
 	daemonTZ = cfg.Daemon.LogTZ
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}}
 	d.ndmBr = ndmBreaker{armed: true, left: ndmBudgetPerTick, nowFn: time.Now}
-	d.ndmcFn = d.ndmc                  // тесты подменяют ndmcFn/resolveFn фейками
-	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
-	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
-	d.egressProbeFn = d.egressProbe    // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
-	d.singboxStartedAt = time.Now()    // движок стартует вместе с демоном
+	d.ndmcFn = d.ndmc                      // тесты подменяют ndmcFn/resolveFn фейками
+	d.resolveFn = tcpLookupIP              // endpoint-пины: DNS-over-TCP (анти- poisoning)
+	d.singboxAliveFn = procScanSingbox     // web-switch adoption: жив ли движок (тесты подменяют)
+	d.egressProbeFn = d.egressProbe        // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
+	d.singboxStartedAt = time.Now()        // движок стартует вместе с демоном
 	d.daemonStartedAt = d.singboxStartedAt // граница «подъём этого бута» для early-up детекции (P1-2)
 	d.shFn = sh
 	d.clashModeFn = d.clashMode
@@ -1822,6 +1822,54 @@ func (d *Daemon) deployEpochPath() string {
 	return filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
 }
 
+// operationWindowOwns — живой операционный окно-владелец машины (P2-2,
+// каскад-ревью 1.19.6): штамп deploy.epoch в TTL (деплой/круг мутации) или
+// окно reinstall.window. already-up гейт обязан пропустить свой down-верб,
+// пока чужое окно открыто: оно само сносит/поднимает стек в правильном
+// порядке (движок раньше подъёма).
+func (d *Daemon) operationWindowOwns() (who string, owns bool) {
+	if d.deployInFlight() {
+		return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
+	}
+	return d.reinstallWindowLive()
+}
+
+// reinstallWindowLive — живое окно reinstall по штампу reinstall.window
+// (тот же файл/парсер, что у survivor-гарда; TTL — константа гарда).
+// FAIL-CLOSED для мутационного пути: нечитаемый (не-ENOENT), чужой/битой
+// формы или свежий штамп = окно считается живым — down не шлю (цена лишнего
+// пропуска переподъёма на следующем тике/буте ниже цены сноса Proxy0 внутри
+// чужой операции). Отрицательный возраст (часы писателя впереди) — тоже
+// живое. Протухший (≥TTL) = закрытое: survivor выстрелил/окно потеряно,
+// машина свободна, переподъём легитимен.
+func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
+	raw, err := os.ReadFile(d.reinstallWindowStampPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		return "штамп reinstall.window не читается (" + err.Error() + ")", true
+	}
+	st, perr := parseReinstallWindowStamp(raw)
+	if perr != nil {
+		// Не strict-форма: survivor-семья различает legacy (свой промежуточный
+		// формат) и «чужая/битая» — обе живые формы глушат наш down; протухший
+		// legacy закрыт.
+		opened, legacy := legacyReinstallWindowStampBody(raw)
+		if !legacy {
+			return "штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()), true
+		}
+		if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
+			return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
+		}
+		return "", false
+	}
+	if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
+		return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
+	}
+	return "", false
+}
+
 // beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
 // Отказ (false): deploy-окно открыто (CLI-деплой на роутере — вслепую не
 // мутацируем) ИЛИ другой круг уже идёт (TryLock — вторая мутация отказом,
@@ -2272,6 +2320,17 @@ func (d *Daemon) reraiseStillWanted(logger func(string), where string) bool {
 // Proxy0 как был) либо прерван после down (стоп-сигнал/off-клик).
 func (d *Daemon) autoupDropStaleUp(logger func(string)) bool {
 	if !d.reraiseStillWanted(logger, "до down (Proxy0 не трогаю)") {
+		return false
+	}
+	// P2-2 (каскад-ревью 1.19.6): гейт не имеет права дропать Proxy0 внутри
+	// чужого открытого окна — деплой/reinstall уже владеют машиной и своим
+	// порядком «stop → старт → подъём после готовности движка». Дроп здесь
+	// ломал бы их гейт-логику (ReinstallWindowRefusal-семья) и добавлял бы
+	// лишний down-верб в чужую последовательность. Живое окно → громкая
+	// строка, вербов нет;
+	// переподъём вернётся на следующем буте/шаге, когда окно закроется.
+	if who, owns := d.operationWindowOwns(); owns {
+		logger("autoup: ГРОМКО: окно владеет, гейт пропускает переподъём — " + who + ", down Proxy0 не шлю (штатный порядок окна не рвём)")
 		return false
 	}
 	// P1-1: с этой строки наш down может уйти, а штатный подъём ещё не
