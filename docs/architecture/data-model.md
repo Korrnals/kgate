@@ -72,6 +72,10 @@ daemon:                  # секция демона (роутер)
 }
 ```
 
+`uptime` — секунды из рендера `cat /proc/uptime` либо `err`, если рендер
+нечитаем (guard непаникующего status, 1.19.6; детали —
+[API · status/verify](../api/endpoints-status-verify.md)).
+
 POST-тела: `/toggle` — `{"state":"on"|"off"}`; `/ruexit` — `{"mode":"global"|"rule"}`.
 Полное описание и готовые примеры — [API · Эндпоинты](../api/endpoints.md):
 карточки [status/verify](../api/endpoints-status-verify.md),
