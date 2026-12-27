@@ -83,8 +83,8 @@ type Runner struct {
 	// поверхности честно пропускаются громко (TL §8.4).
 	osc                oscState
 	oscAxesFn          OscAxesFn
-	oscDaemonUpF       func() bool // API-first проба живости демона (дефект #4 27.12): pre-оси OscPreSnapshot; пост-окно берёт тот же сеам параметром
-	oscEgressProbeF    func() bool // повторная проба egress (самоверификация отката, D-5)
+	oscDaemonUpF       func() bool                 // API-first проба живости демона (дефект #4 27.12): pre-оси OscPreSnapshot; пост-окно берёт тот же сеам параметром
+	oscEgressProbeF    func() bool                 // повторная проба egress (самоверификация отката, D-5)
 	oscEgressClassifyF func() (EgressPath, string) // классификация пути egress: tunnel|direct|dead (К7-A)
 	stackHealthProbeF  func() StackHealth          // проба ПОЛНОГО стека после отката (К7-A)
 	lastOSC            *osc.Envelope

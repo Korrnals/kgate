@@ -769,6 +769,7 @@ func (r *Runner) oscAxesWindowOrVerdict(daemonUp func() bool, round string) erro
 		}
 		return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
 	}
+	r.restampDeployEpoch() // хвост гейта (проба ≤135s + окно осей ≤105s) длиннее остатка TTL 270s (F5)
 	if !r.waitOscAxesAPI(daemonUp) {
 		return r.oscAxesNotReadyVerdict("proxy0 up и egress жив" + round + ", но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
 	}
@@ -778,6 +779,27 @@ func (r *Runner) oscAxesWindowOrVerdict(daemonUp func() bool, round string) erro
 		return nil
 	}
 	return r.OscPostGateVerdict("proxy0 up и egress жив"+round+", но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+}
+
+// restampDeployEpoch — пере-штамп deploy-маркера (F5 фикс-раунда каскада
+// 1e2d35b, безопасность-нога): роутерный TTL маркера — deployInFlightWindow
+// 270s (daemon: супервизор/автообновление молчат, пока штамп свеж; TTL —
+// crash-fallback смерти CLI), а хвост гейта с API-first пробой длиннее:
+// waitUp/gateAttempt ~110s + проба ≤135s (ступень 1 45s + ступень 2 settling
+// 90s) + окно осей ≤105s, ветка вердикта-отката ещё ~105-200s — без пере-
+// штампа супервизор просыпался бы в середине осей/отката. Штамп — тот же
+// deployEpochScript (healthgate.go): семантика «свежий штамп = живая
+// операция» — CLI пере-утверждает окно, пока реально жив; сам TTL не
+// поднимается (crash-fallback смерти CLI остаётся тесным). Провал
+// транспорта — громкий WARN БЕЗ вердикт-веса (маркер advisory; прецедент
+// ClearDeployEpoch deploy.go:913 — снятие тоже WARN), гейт вердиктит пробами.
+func (r *Runner) restampDeployEpoch() {
+	if r.dry {
+		return
+	}
+	if _, err := r.ssh.run(deployEpochScript); err != nil {
+		fmt.Printf("  %s osc: пере-штамп deploy-маркера не удался (%v) — хвост гейта без защиты супервизора после TTL 270s\n", r.warnMark(), err)
+	}
 }
 
 // oscGateAxes — OSC-оси финального PV (§1.2: dns-in, ndnproxy, биндинги-vs-HS,
@@ -904,6 +926,7 @@ func (r *Runner) rtWindowOpen() bool {
 // post — результат PV OSC-осей (пустой = оси не добрались). Возврат —
 // всегда ошибка (rc≠0 через существующий путь DeployGateFailure).
 func (r *Runner) OscPostGateVerdict(why string, tunnelUp bool, post osc.VerifyResult) error {
+	r.restampDeployEpoch() // ветка вердикта (откат+самоверификация ~105-200s) длиннее остатка TTL 270s (F5); красный keep тоже громко пере-утверждает окно
 	regress, kept, unprov := r.oscMatrix(why, tunnelUp, post)
 	if len(regress) == 0 {
 		// громкий keep (OSC-6): красное было красным и до деплоя / недоказуемо
