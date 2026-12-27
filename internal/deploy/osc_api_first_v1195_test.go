@@ -328,3 +328,48 @@ func TestPostDeployGate_OscAxesAPIFirst_RetryBranch_FailClosed(t *testing.T) {
 		t.Fatalf("вердикт retry-ветки обязан нести атрибуцию раунда: %v", err)
 	}
 }
+
+// ---- F7 (фикс-раунд каскада 1e2d35b): честная матрица синтезированных осей ----
+
+// oscMatrix распознаёт «оси не выполнялись»: формулировка «не доказана» (не
+// «снос против pre-HS», не «было зелёным, стало красным» — измерений не
+// было), голос отката СОХРАН при любом pre — зелёном и КРАСНОМ (red→red
+// keep в этом пути недостижим; прежнее распределение rollback; пин
+// безопасности-ноги на VerdictRollbackFixed-пути — интеграционный в
+// TestPostDeployGate_OscAxesAPIFirst_DeadAPIFailClosed).
+func TestOscMatrix_AxesNotExecuted_HonestWordingAndVote(t *testing.T) {
+	detail := oscAxesNotExecutedMark + ": API демона не ожил за оба бюджета API-first пробы"
+	res := osc.VerifyResult{Green: false}
+	for _, name := range []string{osc.AxisNDM, osc.AxisDNSIn, osc.AxisNdnProxy, osc.AxisBindings} {
+		res.Axes = append(res.Axes, osc.AxisResult{Name: name, OK: false, Detail: detail})
+	}
+	mk := func(preOK bool) (regress, kept []string) {
+		r := ndmTestRunner(t, &fakeTransport{})
+		r.osc.taken = true
+		r.osc.preAxesKnown = true
+		r.osc.preAxes = osc.Snapshot{
+			NDM:      osc.Axis{OK: preOK},
+			DNSIn:    osc.Axis{OK: preOK},
+			NdnProxy: osc.Axis{OK: preOK},
+			Proxy0:   osc.Axis{OK: preOK},
+		}
+		regress, kept, _ = r.oscMatrix("тест", true, res)
+		return regress, kept
+	}
+	regress, kept := mk(true)
+	if len(regress) != 4 || len(kept) != 0 {
+		t.Fatalf("pre зелёный: голос отката по всем 4 осям: regress=%v kept=%v", regress, kept)
+	}
+	for _, w := range regress {
+		if strings.Contains(w, "снос против pre-HS") || strings.Contains(w, "было зелёным") {
+			t.Fatalf("недоказанная ось не подписывается сносом/регрессией измерений: %s", w)
+		}
+		if !strings.Contains(w, "не доказана") {
+			t.Fatalf("честная формулировка «не доказана» обязана быть: %s", w)
+		}
+	}
+	regressRed, keptRed := mk(false) // pre КРАСНЫЙ: red→red keep недостижим
+	if len(regressRed) != 4 || len(keptRed) != 0 {
+		t.Fatalf("pre красный: голос отката сохранён (прежнее распределение rollback): regress=%v kept=%v", regressRed, keptRed)
+	}
+}

@@ -738,17 +738,32 @@ func (r *Runner) waitOscAxesAPI(daemonUp func() bool) bool {
 	return false
 }
 
+// oscAxesNotExecutedMark — маркер «измерений не было» в деталях
+// синтезированных осей oscAxesNotReadyVerdict; oscMatrix распознаёт его и
+// формулирует вердикт честно (F7 фикс-раунда каскада 1e2d35b): без
+// распознавания ось биндингов попадала в special-case «снос против pre-HS» —
+// вердикт утверждал снос без доказательств, а оси с зелёным pre подписывались
+// «было зелёным, стало красным» без измерений. Голос отката при
+// распознавании СОХРАН при любом pre (распределение rollback/keep прежнее —
+// rollback, red→red keep в этом пути недостижим).
+const oscAxesNotExecutedMark = "оси не выполнялись"
+
+func oscAxesNotExecuted(detail string) bool { return strings.Contains(detail, oscAxesNotExecutedMark) }
+
 // oscAxesNotReadyVerdict — fail-closed вердикт при исчерпанных бюджетах
 // API-first пробы: оси не выполнялись (окно не открывалось) — красные оси
 // «не выполнялись» идут в OscPostGateVerdict с tunnelUp=true (proxy0+egress
-// гейт подтвердил): матрица было/стало решает rollback (pre зелёный или
-// неизвестный) или громкий keep (pre красный) — то же распределение, что у
-// исчерпанного окна осей на мёртвом API (прежняя семантика fail-closed).
+// гейт подтвердил). Вердикт — ВСЕГДА ветка отката (fail-closed): oscMatrix
+// распознаёт маркер «оси не выполнялись» (F7) и даёт каждой красной оси
+// голос отката НЕЗАВИСИМО от pre — red→red keep здесь недостижим («было
+// красным» измерить было нельзя), как и в прежнем пути исчерпанного окна
+// на мёртвом API (ось биндингов голосовала всегда). Формулировка честная:
+// «не доказана», без приписанного сноса/регрессии измерений.
 func (r *Runner) oscAxesNotReadyVerdict(why string) error {
 	res := osc.VerifyResult{Green: false}
 	for _, name := range []string{osc.AxisNDM, osc.AxisDNSIn, osc.AxisNdnProxy, osc.AxisBindings} {
 		res.Axes = append(res.Axes, osc.AxisResult{Name: name, OK: false,
-			Detail: "оси не выполнялись: API демона не ожил за оба бюджета API-first пробы (ступень 1 + settling) — окно осей не открывалось"})
+			Detail: oscAxesNotExecutedMark + ": API демона не ожил за оба бюджета API-first пробы (ступень 1 + settling) — окно осей не открывалось"})
 	}
 	return r.OscPostGateVerdict(why, true, res)
 }
@@ -1099,6 +1114,15 @@ func (r *Runner) oscMatrix(why string, tunnelUp bool, post osc.VerifyResult) (re
 		}
 		if osc.AxisSentinel(ax.Detail) {
 			unprov = append(unprov, ax.Name)
+			continue
+		}
+		if oscAxesNotExecuted(ax.Detail) {
+			// синтезированные оси oscAxesNotReadyVerdict (F7 фикс-раунда):
+			// измерений не было — «снос против pre-HS» и «было зелёным,
+			// стало красным» были бы ложью; голос отката СОХРАН при любом
+			// pre (fail-closed: недоказуемое поле при поднятом туннеле =
+			// регрессия, прежнее распределение rollback/keep)
+			regress = append(regress, fmt.Sprintf("ось %s: не доказана — оси не выполнялись (API демона нет); fail-closed голос отката", ax.Name))
 			continue
 		}
 		if ax.Name == osc.AxisBindings {
