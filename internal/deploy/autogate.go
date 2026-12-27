@@ -235,12 +235,10 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	first := r.gateAttempt(probe)
 	if first.pass {
 		if r.osc.taken {
-			if ok, res := r.oscGateAxes(); ok {
-				r.markOSCGreen(res)
-			} else {
-				// оси красные при зелёном proxy0+egress: автотоггл dns/биндинги
-				// не чинит — сразу OSC-вердикт (откат по стадиям / keep)
-				return r.OscPostGateVerdict("proxy0 up и egress жив, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+			// API-first проба живости демона + окно осей + вердикт (полевой
+			// дефект №4 27.12; общий хвост обоих раундов — F2 фикс-раунда)
+			if err := r.oscAxesWindowOrVerdict(daemonUp, ""); err != nil {
+				return err
 			}
 		}
 		if first.state == "unknown" {
@@ -261,10 +259,10 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	second := r.gateAttempt(probe)
 	if second.pass {
 		if r.osc.taken {
-			if ok, res := r.oscGateAxes(); ok {
-				r.markOSCGreen(res)
-			} else {
-				return r.OscPostGateVerdict("proxy0 up и egress жив после автотоггла, но оси OSC красные (dns-in/ndnproxy/биндинги/ndm)", true, res)
+			// тот же общий хвост в retry-ветке (полевой сценарий дефекта #4
+			// обычно проходит через автотоггл)
+			if err := r.oscAxesWindowOrVerdict(daemonUp, " после автотоггла"); err != nil {
+				return err
 			}
 		}
 		if second.state == "unknown" {

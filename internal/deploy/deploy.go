@@ -83,6 +83,7 @@ type Runner struct {
 	// поверхности честно пропускаются громко (TL §8.4).
 	osc                oscState
 	oscAxesFn          OscAxesFn
+	oscDaemonUpF       func() bool                 // API-first проба живости демона (дефект #4 27.12): pre-оси OscPreSnapshot; пост-окно берёт тот же сеам параметром
 	oscEgressProbeF    func() bool                 // повторная проба egress (самоверификация отката, D-5)
 	oscEgressClassifyF func() (EgressPath, string) // классификация пути egress: tunnel|direct|dead (К7-A)
 	stackHealthProbeF  func() StackHealth          // проба ПОЛНОГО стека после отката (К7-A)
@@ -503,13 +504,16 @@ grep -q "^sshd:" /opt/etc/passwd || cat root/opt/etc/passwd >> /opt/etc/passwd
 [ -s /opt/etc/ssh/authorized_keys ] || mv -f /opt/etc/ssh/authorized_keys.new /opt/etc/ssh/authorized_keys
 rm -f /opt/etc/ssh/authorized_keys.new
 chmod +x /opt/sbin/kgate /opt/sbin/sing-box /opt/etc/init.d/S99kgate
-rm -rf /tmp/px /tmp/payload.tgz
 mkdir -p /opt/etc/kgate /opt/etc/ssh /opt/var/log /opt/var/run
 # ca-bundle: ТОЛЬКО на чистый роутер (гард не перетирает более свежий бандл
 # с ipk-релиза — тот обновляется на каждом релизе, build-ipk.sh); нужен
 # TLS-фетчу подписки демоном при отсутствии firmware /etc/ssl/certs
 # (daemonEnv SSL_CERT_FILE, daemon.go)
 [ -s /opt/etc/kgate/ca-bundle.crt ] || cp -f root/opt/etc/kgate/ca-bundle.crt /opt/etc/kgate/ca-bundle.crt
+# staging-чистка ПОСЛЕ ca-bundle cp (поле 27.12: чистый роутер после purge —
+# cp тянет root/opt/etc/kgate/ca-bundle.crt из staging; прежний порядок
+# (rm до cp) маскировался гардом upgrade-путей, где ca-bundle уже на диске)
+rm -rf /tmp/px /tmp/payload.tgz
 # version-evidence БЕЗ съеденного exit-кода (wave-1 B1): head в пайпе маскировал
 # бы падение самого бинаря
 v=$(/opt/sbin/kgate version) || { echo "kgate version FAILED"; exit 1; }
@@ -1246,6 +1250,14 @@ func (r *Runner) Destroy() {
 			"      rm -rf /etc/kgate /opt/sbin /opt/etc/kgate /opt/etc/sing-box   # /opt/* — симлинки\n" +
 			"      # ndm-объекты, если создавались: uci-шоу/удаление — см. docs/admin/uninstall.md")
 	}
+	// межкомандный lease purge (каскад волна-2 P3): destroy во время идущего
+	// purge = две пары рук на одни файлы/ndm/passwd. Доказанный BUSY (живой
+	// pid под /opt/var/run/kgate-purge.lock) = громкий отказ; недоказуемо
+	// (транспорт flaky) = не кирпичим recovery-инструмент (fail-open
+	// PurgeLeaseBusy осознан, см. комментарий там).
+	if r.PurgeLeaseBusy() {
+		r.fatal("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — destroy во время purge запрещён (две пары рук на одни файлы/ndm/passwd); дождись окончания purge")
+	}
 	serverIP := ""
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
@@ -1258,17 +1270,20 @@ echo "stack stopped"`)
 	// kgate-1.4.4: killall НЕ гарантирован (поймано 06.11: sing-box пережил
 	// destroy с удалёнными из-под него бинарём и конфигом и обслуживал дом
 	// сутки). Эскалация до -9 и ГРОМКИЙ ассерт смерти — тихий выживший =
-	// источник флапов и рассинхрона конфигов.
-	r.step("процессы мертвы (assert, SIGKILL-эскалация)", `i=0
+	// источник флапов и рассинхрона конфигов. Ассерт — pidof (имя процесса),
+	// НЕ ps-греп: ps-греп матчнул собственный sh -c argv (литерал sing-box из
+	// killall-строки) — ассерт красил всегда, поле 27.12 (та же улика, что и в
+	// purge-стопе); pidof по имени self-match не даёт. Скоуп destroy —
+	// name-level killall kgate sing-box — ассерт зеркально name-level.
+	r.step("процессы мертвы (assert, SIGKILL-эскалация)", `command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть недоказуема (fail-closed)"; exit 1; }
+i=0
 while [ $i -lt 10 ]; do
-  P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
-  [ "$P" -eq 0 ] && break
+  pidof kgate sing-box >/dev/null 2>&1 || break
   killall -9 kgate sing-box 2>/dev/null
   sleep 1
   i=$((i+1))
 done
-P=$(ps w | grep -E "[s]ing-box|[k]gate serve" | wc -l)
-[ "$P" -eq 0 ] || { echo "FAILED: пережили killall: $P процессов"; exit 1; }
+pidof kgate sing-box >/dev/null 2>&1 && { echo "FAILED: пережили killall: $(pidof kgate sing-box 2>/dev/null)"; exit 1; }
 echo "processes dead"`)
 
 	fmt.Println("→ destroy: файлы стека")

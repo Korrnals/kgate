@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"kgate/internal/deploy"
 	"kgate/internal/model"
 	"kgate/internal/subscribe"
 )
@@ -201,5 +203,150 @@ func TestPrintPassthroughReport_Form(t *testing.T) {
 	}
 	if strings.Contains(onlyUnchanged, "операторские аутбаунды сохранены") {
 		t.Fatalf("Kept-строка напечатана при пустом Kept: %q", onlyUnchanged)
+	}
+}
+
+// Спутник ревизии ADR-0004 (C1b): status/status dns/deploy без конфига
+// обязаны печатать ЕДИНЫЙ громкий указатель на `kgate setup` (прецедент
+// fatal-строк client.go), а не Connection refused из глубины клиента.
+// Текст — одна функция (setupEntryPointer); оба верба грузят конфиг только
+// через loadOrSetupPointer → гвард.
+func TestSetupPointerSingleText(t *testing.T) {
+	root := newRootCmd()
+	for _, path := range [][]string{{"status"}, {"deploy"}} {
+		cmd, _, err := root.Find(path)
+		if err != nil || cmd == nil || cmd.RunE == nil {
+			t.Fatalf("верб %v отсутствует или не исполним: %v", path, err)
+		}
+	}
+	txt := setupEntryPointer("/opt/etc/kgate/kgate.yaml")
+	for _, want := range []string{"kgate setup", "ADR-0004", "/opt/etc/kgate/kgate.yaml", "FAIL"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("указатель без %q:\n%s", want, txt)
+		}
+	}
+	if n := strings.Count(txt, "kgate setup"); n != 1 {
+		t.Errorf("указатель называет вход %d раз (ожидается один): %s", n, txt)
+	}
+}
+
+// Спутник ноги C2: `kgate setup --rotate` существует, help описывает ротацию
+// (recovery-класс: новый ключ, verify-окно, never-clobber, админ-пароль один
+// раз) — флаг без описанной семантики = недокументированный деструктив.
+func TestPurgeFlagWired(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"purge"})
+	if err != nil || cmd == nil || cmd.RunE == nil {
+		t.Fatalf("kgate purge отсутствует или не исполним: %v", err)
+	}
+	for _, flag := range []string{"yes", "dry-run"} {
+		if cmd.Flags().Lookup(flag) == nil {
+			t.Fatalf("нет флага --%s (C7: скриптовый режим / план без контакта)", flag)
+		}
+	}
+	for _, want := range []string{"data-driven", "md5-инвариантом", "Бэкап-тар", "do-not-touch", "Идемпотентно"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help purge без %q", want)
+		}
+	}
+	// каскад P3-24: HELP раскрывает аварийную политику (что продолжается при
+	// провале ndm-фазы и что прерывает прогон)
+	for _, want := range []string{"Аварийная политика", "доводятся", "бэкап"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help purge без аварийной политики %q (каскад P3-24)", want)
+		}
+	}
+}
+
+// TestPurgeYesSkipsConfirm — каскад P1: purge-RunE вызывал PurgeConfirm
+// БЕЗУСЛОВНО, флаг --yes был мёртв (скриптовый прогон всегда падал с
+// «stdin — не терминал»). Гейт обязан вызываться ТОЛЬКО без --yes.
+func TestPurgeYesSkipsConfirm(t *testing.T) {
+	saved := purgeConfirmFn
+	defer func() { purgeConfirmFn = saved }()
+	called := false
+	purgeConfirmFn = func(bool, io.Reader) (bool, error) {
+		called = true
+		return false, nil
+	}
+	// --yes ⇒ гейт не вызывается, прогон разрешён (не-TTY не мешает)
+	ok, err := purgeConfirmGate(true, false, strings.NewReader("y\n"))
+	if err != nil || !ok {
+		t.Fatalf("--yes обязан пропускать confirm: ok=%v err=%v", ok, err)
+	}
+	if called {
+		t.Fatal("purgeConfirm вызван при --yes — флаг скриптового режима мёртв (каскад P1)")
+	}
+	// без --yes ⇒ гейт вызывается; решение — за гейтом (stub: отказ ⇒
+	// прогон не начинается). Не-TTY-отказ реального PurgeConfirm покрыт
+	// в deploy TestPurge_ConfirmGate — здесь проверяется ВИРИНГ флага.
+	ok, err = purgeConfirmGate(false, false, strings.NewReader("y\n"))
+	if err != nil || ok {
+		t.Fatalf("без --yes прогон не должен начинаться без подтверждения гейта: ok=%v err=%v", ok, err)
+	}
+	if !called {
+		t.Fatal("гейт подтверждения не вызван без --yes")
+	}
+	// без --yes с TTY ⇒ решение за гейтом (stub говорит «нет» — отмена)
+	ok, err = purgeConfirmGate(false, true, strings.NewReader("n\n"))
+	if err != nil || ok {
+		t.Fatalf("typed-отказ гейта должен пробиваться: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestSetupRotateFlagWired(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"setup"})
+	if err != nil || cmd == nil || cmd.RunE == nil {
+		t.Fatalf("kgate setup отсутствует или не исполним: %v", err)
+	}
+	f := cmd.Flags().Lookup("rotate")
+	if f == nil {
+		t.Fatal("нет флага --rotate (C2: ротация ключа учётки)")
+	}
+	for _, want := range []string{"--rotate", "не append", "never-clobber", "root-канал :222"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help setup без %q", want)
+		}
+	}
+}
+
+// TestDeployLeaseRejectBeforeStages — deploy при BUSY-lease purge отклоняется
+// ДО любых стадий, свободный lease стадии пропускает (wiring dispatch-порядка
+// runDeployStages; волна-3 P3 — wiring не был тестирован; зеркало destroy-
+// ветки purge_test.go). Сухой прогон (конвенция deploy: dry не контактирует) —
+// детерминированно и без сети; lease-сеам подменён детерминированным ответом.
+func TestDeployLeaseRejectBeforeStages(t *testing.T) {
+	savedBusy, savedDry, savedOnly := deployLeaseBusyFn, dryRun, onlyStage
+	defer func() { deployLeaseBusyFn, dryRun, onlyStage = savedBusy, savedDry, savedOnly }()
+
+	c := &model.Config{}
+	c.Host = "emulated-router"
+	dryRun = true
+	onlyStage = "all"
+	stages := []string{}
+	rec := func(stage string) error {
+		stages = append(stages, stage)
+		return nil
+	}
+
+	deployLeaseBusyFn = func(*deploy.Runner) bool { return true }
+	err := runDeployStages(c, rec)
+	if err == nil || !strings.Contains(err.Error(), "kgate purge") {
+		t.Fatalf("deploy при BUSY-lease обязан быть отклонён с lease-ошибкой до стадий: err=%v stages=%v", err, stages)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("стадии начались при BUSY-lease: %v", stages)
+	}
+
+	// свободный lease: dispatch доходит до стадий (все четыре мутирующие
+	// стадии исполняются dry-печатями) и lease-верб не отклоняет
+	deployLeaseBusyFn = func(*deploy.Runner) bool { return false }
+	stages = nil
+	if err := runDeployStages(c, rec); err != nil {
+		t.Fatalf("dry-деплой при свободном lease не должен падать: %v", err)
+	}
+	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
+		t.Fatalf("стадии после свободного lease: got %v want %v", got, want)
 	}
 }

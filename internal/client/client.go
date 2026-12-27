@@ -18,6 +18,7 @@ import (
 
 	"kgate/internal/build"
 	"kgate/internal/model"
+	"kgate/internal/osc"
 )
 
 func httpc(c *model.Config) *http.Client {
@@ -142,6 +143,7 @@ type cliDnsChain struct {
 		Mode    string `json:"mode"`
 		Answers string `json:"answers"`
 		At      string `json:"at"`
+		Listen  string `json:"listen"` // yes|no|unknown — tracked-живость движка × dns-in в конфиге (C4b)
 	} `json:"dns_in"`
 	Detour    string `json:"detour"`
 	Upstreams []struct {
@@ -168,6 +170,14 @@ type cliDnsChain struct {
 		Last    string `json:"last_probe"`
 		Stale   string `json:"stale"`
 	} `json:"failover"`
+	// Cache — отрендеренные параметры dns-кэша движка (C4b: serve-stale
+	// наблюдаем; hit/miss-счётчики движок наружу не несёт — честный рендер).
+	Cache struct {
+		Mode       string `json:"mode"` // optimistic | legacy
+		Capacity   int    `json:"capacity"`
+		ServeStale string `json:"serve_stale"`
+		Strategy   string `json:"strategy"`
+	} `json:"cache"`
 }
 
 // hhmmss — RFC3339 → локальный HH:MM:SS для панели/терминала (пусто/нераспознано
@@ -203,6 +213,15 @@ func formatDNSChain(b []byte) string {
 		lines = append(lines, fmt.Sprintf("%s   [tick %s, %s]", head, hhmmss(ch.TickAt), ch.Stale))
 		if ch.DnsIn.Mode == "detour" {
 			lines = append(lines, fmt.Sprintf("dns-in:   %s — %s (проба %s)", ch.DnsIn.Addr, dnsInAnswerRu(ch.DnsIn.Answers), hhmmss(ch.DnsIn.At)))
+			// C4b (вишлист №4): «слушает ли порт» — из tracked-живости движка,
+			// не socket-проба (класс b83f0d40). unknown не печатаем: dns-in
+			// строка выше уже сказала, что inbound в конфиге нет.
+			switch ch.DnsIn.Listen {
+			case "yes":
+				lines = append(lines, "слушает:  да (движок жив, dns-in отрендерен)")
+			case "no":
+				lines = append(lines, "слушает:  НЕТ — процесс движка мёртв (tracked), порт не принимает")
+			}
 		} else {
 			lines = append(lines, "dns-in:   нет в конфиге (detour-апстримов нет)")
 		}
@@ -226,6 +245,16 @@ func formatDNSChain(b []byte) string {
 			lines = append(lines, fmt.Sprintf("ndn:      degraded since %s (p50 %dms, провалов подряд %d)", hhmmss(ch.Ndn.Since), ch.Ndn.P50Ms, ch.Ndn.Fails))
 		}
 		lines = append(lines, "detour:   "+ch.Detour)
+		// C4b (вишлист №4): serve-stale/кэш — рендер движка, за который отвечает
+		// rebuildDNSBlock; hit/miss-счётчиков движок не отдаёт — честная
+		// конфигурация, а не выдуманная статистика.
+		switch ch.Cache.Mode {
+		case "optimistic":
+			lines = append(lines, fmt.Sprintf("кэш:      optimistic, %d записей, serve-stale да (мёртвый апстрим отвечает из кэша до ~3d)%s",
+				ch.Cache.Capacity, cacheStrategySuffix(ch.Cache.Strategy)))
+		case "legacy":
+			lines = append(lines, "кэш:      legacy (детур-режима нет — serve-stale не включён)")
+		}
 		if f := ch.Failover; f != nil && f.Monitor {
 			on := "off"
 			if f.On {
@@ -258,6 +287,14 @@ func dnsInAnswerRu(a string) string {
 	default:
 		return a
 	}
+}
+
+// cacheStrategySuffix — strategy рендера в строке кэша (пусто = не задан).
+func cacheStrategySuffix(strategy string) string {
+	if strategy == "" {
+		return ""
+	}
+	return ", strategy " + strategy
 }
 
 // warnVersionMismatch: инцидент 16.11 — бинарник апгрейднули, демон остался
@@ -368,6 +405,23 @@ func socksFetchIP(c *model.Config) (string, error) {
 // решает вызывающий, паттерн apiRaw).
 func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 	return apiRaw(c, "GET", "/api/v1/health-snapshot", nil, 0)
+}
+
+// HealthSnapshot — типизированный забор осей демона (GET /api/v1/health-
+// snapshot): транспорт → HTTP-код → разбор КОНВЕРТА {schema, snapshot}
+// (osc.ParseSnapshotEnvelope). Голый ParseSnapshot на конверте — ловушка
+// «оси пустые» (v1.19.5): schema-чек проходил по верхнему полю конверта,
+// оси молча терялись в zero-value → ложный маркер OSC-2 с атрибуцией
+// «ndmc-таймаут». Потребитель: сеам осей деплоя (main.go), pre-оси там же.
+func HealthSnapshot(c *model.Config) (osc.Snapshot, error) {
+	b, code, err := HealthSnapshotRaw(c)
+	if err != nil {
+		return osc.Snapshot{}, err
+	}
+	if code >= 400 {
+		return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
+	}
+	return osc.ParseSnapshotEnvelope(b)
 }
 
 // ToggleOscWait — окно ожидания OSC-круга toggle (фаза-1 К2, TL §8.1):
@@ -527,7 +581,8 @@ func policyFetchList(c *model.Config) (policyListReply, bool) {
 }
 
 // PolicyList: устройства + сегменты + политики одним экраном (kgate policy list).
-// После таблиц — WARN панельных привязок вне декларации (area-6, Т-1Б) в
+// После таблиц — WARN доктринального затенения (явный none наследует сегмент,
+// нога C3/U4 26.12) и WARN панельных привязок вне декларации (area-6, Т-1Б) в
 // stderr: stdout остаётся машинным, rc не меняется (read-only справка).
 func PolicyList(c *model.Config) {
 	rep, ok := policyFetchList(c)
@@ -537,6 +592,7 @@ func PolicyList(c *model.Config) {
 	fmt.Println("политики:", strings.Join(rep.Policies, ", "))
 	policyPrintHosts(rep.Hosts, rep.Segments)
 	policyPrintSegments(rep.Segments)
+	policyShadowWarn(c.Policies.Devices, rep)
 	policyWarnDrift(c)
 }
 
@@ -547,6 +603,7 @@ func PolicyDevices(c *model.Config) {
 		return
 	}
 	policyPrintHosts(rep.Hosts, rep.Segments)
+	policyShadowWarn(c.Policies.Devices, rep)
 }
 
 // PolicySegments: только сегменты (kgate policy segments).
@@ -864,12 +921,6 @@ func Ruexit(c *model.Config, mode string) {
 	b = apiAssertOK(code, b) // wave-2 F3
 	fmt.Println("=== ruexit (", mode, ") ===")
 	fmt.Println(pretty(b))
-}
-
-func Logs(c *model.Config) {
-	b, code := api(c, "GET", "/api/v1/logs", nil)
-	b = apiAssertOK(code, b) // wave-2 F3: единая дисциплина exit-кодов
-	fmt.Println(string(b))
 }
 
 func Reboot(c *model.Config) {

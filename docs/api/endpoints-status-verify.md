@@ -57,7 +57,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "dns_state": "healthy",
   "dns_chain": {
     "tick_at": "2026-12-23T17:42:03Z", "stale": "ok",
-    "dns_in": {"addr": "192.168.1.1:5354", "mode": "detour", "answers": "yes", "at": "2026-12-23T17:42:03Z"},
+    "dns_in": {"addr": "192.168.1.1:5354", "mode": "detour", "answers": "yes", "at": "2026-12-23T17:42:03Z", "listen": "yes"},
     "detour": "tunnel через dns-in 192.168.1.1:5354",
     "upstreams": [
       {"id": "dot:1.1.1.1:853", "proto": "dot", "server": "1.1.1.1", "detour": "tunnel",
@@ -66,18 +66,21 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
     ],
     "ndn": {"state": "healthy", "since": "", "p50_ms": 10, "streak_fails": 0},
     "failover": {"monitor": true, "on": false, "since": "", "pending": "2/3 to ON",
-                 "last_probe": "2026-12-23T17:42:05Z", "stale": "ok"}
+                 "last_probe": "2026-12-23T17:42:05Z", "stale": "ok"},
+    "cache": {"mode": "optimistic", "capacity": 4096, "serve_stale": "yes", "strategy": "ipv4_only"}
   },
   "conntrack": "count=525/max=32768 (1%) recyc=2",
   "heap_mb": 42,
   "mem": "ok",
-  "relay_stats": {"active": 0, "close_idle": 0, "close_eof": 12, "close_reset": 1, "udp_active": 3, "close_udp_idle": 0, "close_udp_timeout": 2, "close_udp_eof": 41}
+  "relay_stats": {"active": 0, "close_idle": 0, "close_eof": 12, "close_reset": 1, "udp_active": 3, "close_udp_idle": 0, "close_udp_timeout": 2, "close_udp_eof": 41},
+  "relay_guard": "quiet (нет активных эпизодов)"
 }
 ```
 
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
 (`aaaa`, `tun`, `kill_switch`, `dns`, `failover`, `ru_mode`, `memory_limit`,
-`autoup`, `dns_state`, `dns_chain`, `conntrack`, `heap_mb`, `mem`, `relay_stats`) добавлены
+`autoup`, `dns_state`, `dns_chain`, `conntrack`, `heap_mb`, `mem`, `relay_stats`,
+`relay_guard`) добавлены
 В КОНЕЦ — клиенты, читающие JSON как есть, остаются совместимы
 (≤1.18.11 читают прежние словари `dns`/`dns_rules`/`failover` без изменений;
 `dns_state`/`dns_chain` — дериват первичной машины, 1.19.0).
@@ -99,7 +102,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
 | `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов. Словарь значений НЕ изменён и в 1.19.0 (аддитивность ≤1.18.11); изменился только ВЫХОД degraded→healthy: recoverStreak=2 + dwell ≥2 probe-раунда (одиночный транзиент = один ~2-мин эпизод вместо строба; вход 1/3 — не тронут) |
 | `dns_state` | 1.19.0 (archcom п.5, task:dns-dwell-v1190) — ПЕРВИЧНАЯ строка dns state-машины, одна на весь dns-блок: `healthy` \| `degraded(since <RFC3339>)` \| `dead(all,since <RFC3339>)` \| `failover-ON(since <RFC3339>[, pending <n>/10 to OFF])` \| `<base> \| failover-pending(<n>/3 to ON)` \| `unmanaged` \| `starting (проб не было)`. since — РАНЕЕ начало активного эпизода (по апстримам и ndn-плечу). Собрана из того же кэшированного состояния, что и дериват `dns` — рассинхрон двух полей (флап degraded↔failover, 3bd9fe18) убивается как класс |
-| `dns_chain` | 1.19.0 — chain-view вишлиста №4 (68a885ef): `{tick_at, stale: ok\|stale Ns\|never, dns_in: {addr, mode detour\|absent, answers yes\|no\|unknown\|n/a, at}, detour, upstreams: [{id, proto, server, detour, state, since, last_probe, last_ms, p50_ms, loss: «ok ok LOSS» стар→нов, backoff_rounds}], ndn: {state, since, p50_ms, streak_fails}, failover?: {monitor, on, since, pending «2/3 to ON», last_probe, stale}}`. ВСЕ поля — из кэшированного валидированного tick-состояния мониторов; живых iptables/ndm-проб в момент status нет (класс b83f0d40), протухший кэш честно помечен `stale Ns`. Ключ отсутствует при `unmanaged` (omit) |
+| `dns_chain` | 1.19.0 — chain-view вишлиста №4 (68a885ef): `{tick_at, stale: ok\|stale Ns\|never, dns_in: {addr, mode detour\|absent, answers yes\|no\|unknown\|n/a, at, listen}, detour, upstreams: [{id, proto, server, detour, state, since, last_probe, last_ms, p50_ms, loss: «ok ok LOSS» стар→нов, backoff_rounds}], ndn: {state, since, p50_ms, streak_fails}, failover?: {monitor, on, since, pending «2/3 to ON», last_probe, stale}, cache}`. ВСЕ поля — из кэшированного валидированного tick-состояния мониторов; живых iptables/ndm-проб в момент status нет (класс b83f0d40), протухший кэш честно помечен `stale Ns`. Ключ отсутствует при `unmanaged` (omit). Волна C: `dns_in.listen` — «слушает ли dns-in» из tracked-живости движка (не socket-проба): `yes` \| `no` (detour-конфиг есть, движок мёртв) \| `unknown` (dns-in нет в конфиге/живость неизвестна); процесс жив ≠ порт принял соединение — финальное доказательство несут свежие пробы `answers`. `cache` — отрендеренные параметры кэша движка (kgate владеет рендером в detour-режиме; hit/miss-счётчики движок наружу не несёт): `mode: optimistic` (serve-stale до 3d включён рендером) \| `legacy` (детур-режима нет — кэш скелета не тронут); `capacity` (4096) и `strategy` (`ipv4_only`) — только в detour-режиме; `serve_stale: yes\|no` |
 | `failover` | состояние фейловера hy2-входа (`tun.entry_failover`, тикет 4697e8f6): `off` — список `tun.entry_failover` пуст, фича выключена \| `hy2-out` — канонический тег на месте, проблем нет \| `remap: <тег>` — канонический outbound переименован merge-ом подписки, фейловер громко работает по фактическому тегу \| `blocked: <причина>` — фейловер громко остановлен (ноль или несколько кандидатов с `server`, живой конфиг нечитаем) \| `off: single` — в декларации `tun.entry_failover` единственный вход, переключаться не на что — честное off с причиной |
 | `ru_mode` | эффективная RU-ось (v1.18.10, ru_failover.go): `direct` \| `ru-node` \| `failover-tunnel` \| `—` (RU-поверхности нет) |
 | `memory_limit` | софт-лимит Go-кучи на процесс из `limits.memory_mb` (capacity v1.18.8): `NMiB` \| `off` |
@@ -108,6 +111,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `heap_mb` | HeapInuse кучи демона kgate в MiB последнего тика anti-thrash guard'а (v1.19.0, п.4a): `0` — лимит выключен либо замер ещё не случился. Куча sing-box не видна (у демона нет её MemStats) |
 | `mem` | словарь guard'а (v1.19.0, п.4a, батч-протокол acf5144d/5ead0d7f): `ok` — HeapInuse ниже границы давления \| `pressure` — HeapInuse строго больше 90 % лимита (GOMEMLIMIT ниже живой кучи, режим GC-thrash; в `kgate.log` — WARN log-once на эпизод, сброс latch ниже 70 %) \| `n/a` — `limits.memory_mb` выключен, сравнивать не с чем |
 | `relay_stats` | блок relay-TCP (v1.19.0, архком 23.12 п.1): `active` — живые pipe-сессии релея сейчас; `close_idle` — закрыто по смерти транспортного keepalive (half-open без FIN, ka-dead); `close_eof` — закрыто после чистого FIN/EOF (норма); `close_reset` — закрыто ошибкой (RST/EPIPE/прочее). Счётчики — за жизнь демона (сброс на рестарте); панельный payload поля не несёт. UDP-ассоциации (v1.19.x, board 81a8ce16 — поле v1.19.0: reap жив, «close_idle=0 всегда» был слепотой TCP-only gauge): `udp_active` — живые ассоциации сейчас; `close_udp_idle` — reap `udpIdleTimeout` при живой control-ноге; `close_udp_eof` — чистый EOF control-ноги + истёкший grace (штатное сворачивание); `close_udp_timeout` — обрыв/ошибка control-ноги либо принудительное закрытие сокета (рассинхрон ndm-потока, отказ моста) |
+| `relay_guard` | волна C — сводка guard-таблиц релея под их мьютексами (ин-мемори состояние, ноль живых проб): `rebirth: <N> tracked / <M> в backoff; quiet: <K> ключей с событиями в окне` — полевой шторм ретраев виден в статусе, не только в логе; `quiet (нет активных эпизодов)` — guard'ов без эпизодов. Чтение не материализует guard. Ручной цикл слушателя — [POST /relay/restart](endpoints-dns-relay.md#post-apiv1relayrestart) |
 
 ### 🚫 Ошибки
 

@@ -137,13 +137,13 @@ func TestOscRollbackSelfVerify_BoolSeamUnchanged(t *testing.T) {
 // Бюджет-конверт: зелёный конверт деплоя несёт ожидаемую длительность + строку
 // «вердикт будет в kgate status поле osc» (лег A-2в).
 func TestDeployEnvelopeCarriesBudget(t *testing.T) {
-	if oscDeployGateBudget != 420*time.Second {
+	if oscDeployGateBudget != 600*time.Second {
 		t.Fatalf("честная сумма окон гейта (комментарий константы): %v", oscDeployGateBudget)
 	}
 	env := osc.GreenEnvelope(osc.VerifyResult{})
 	env.Budget = oscDeployGateBudget
 	render := env.Render()
-	if !strings.Contains(render, "ожидаемая длительность: до ~7m0s") {
+	if !strings.Contains(render, "ожидаемая длительность: до ~10m0s") {
 		t.Fatalf("конверт обязан нести ожидаемую длительность: %s", render)
 	}
 	if !strings.Contains(render, "kgate status поле osc") {

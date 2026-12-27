@@ -22,6 +22,7 @@ package osc
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -50,7 +51,10 @@ type UpstreamAxis struct {
 // (б) отката (формат Bindings = захват ride-through: mac → VPN|none —
 // тот же формат, что у policy.RideThroughState.Captured). Порядок полей —
 // контракт golden-схемы (internal/osc/testdata/golden-snapshot.json):
-// менять поле = обновлять golden осознанно.
+// менять поле = обновлять golden осознанно. Golden-фикстура несёт НАСЕЛЁННЫЙ
+// bindings — снятие omitempty (v1.19.6) меняет только провод ПУСТОГО захвата
+// ("bindings":{} вместо отсутствия ключа), байты golden не меняются
+// (пересмотр осознанный, пустой провод запиннен osc_bindings_wire_test).
 type Snapshot struct {
 	Schema  string `json:"schema"`   // всегда SnapshotSchema (ParseSnapshot проверяет)
 	Cmd     string `json:"cmd"`      // имя мутирующей команды (toggle|deploy|…), "api" для read-only ноги
@@ -73,8 +77,11 @@ type Snapshot struct {
 	NDM Axis `json:"ndm"`
 	// Bindings — живой захват VPN-принадлежности (policy.CaptureRideThrough:
 	// running-config host-биндинги ∪ рендер hotspot): mac → VPN|none.
-	// Источник отката (в) «re-bind из HS-захвата» (§2 toggle).
-	Bindings map[string]string `json:"bindings,omitempty"`
+	// Источник отката (в) «re-bind из HS-захвата» (§2 toggle). omitempty
+	// ЗАПРЕЩЁН (полевой фикс №3 v1.19.6, класс (б)): пустой захват — валидный
+	// мир «0 привязок», omit съедал ключ из JSON → клиент nil → «HS-захват
+	// недоступен (—)» → матрица «снос против pre-HS» → откат пустого мира.
+	Bindings map[string]string `json:"bindings"`
 	// BindingsError — захват не удался (ndm не ответил на show-пары):
 	// снапшот обязателен, биндинги честно «неизвестны» — потребитель
 	// (pre-flight) решает: отказ или --yes-эскейп (TL §8.4).
@@ -110,9 +117,13 @@ func MarshalSnapshot(s Snapshot) ([]byte, error) {
 	return json.Marshal(s)
 }
 
-// ParseSnapshot — разбор артефакта osc-state / ответа API. Чужая или пустая
-// schema = ОШИБКА (fail-loud): rollback-исполнитель не имеет права
-// интерпретировать снапшот неизвестной схемы как «старую добрую».
+// ParseSnapshot — разбор АРТЕФАКТА osc-state (голая форма Snapshot):
+// чужая или пустая schema = ОШИБКА (fail-loud): rollback-исполнитель не
+// имеет права интерпретировать снапшот неизвестной схемы как «старую
+// добрую». НЕ принимает API-конверт {schema, snapshot}: schema-чек пройдёт
+// по верхнему полю, а оси (ключ snapshot) молча потеряются → zero-value →
+// ложный маркер OSC-2 (полевой класс «оси пустые», v1.19.5; regression-pin
+// osc_envelope_test.go) — конверт разбирает ParseSnapshotEnvelope.
 func ParseSnapshot(b []byte) (Snapshot, error) {
 	var s Snapshot
 	if err := json.Unmarshal(b, &s); err != nil {
@@ -122,6 +133,62 @@ func ParseSnapshot(b []byte) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("osc: схема снапшота %q не поддерживается (ожидаю %s)", s.Schema, SnapshotSchema)
 	}
 	return s, nil
+}
+
+// ParseSnapshotEnvelope — разбор API-конверта GET /api/v1/health-snapshot
+// (HealthSnapshotResponse{schema, snapshot}, daemon.go; контракт запинен
+// osc_state_test.go). Схема конверта обязательна и канонична; ключ
+// «snapshot» ОБЯЗАТЕЛЕН — его отсутствие/нечитаемость = fail-loud ошибка
+// (тихий пропуск оставил бы zero-value оси с nil-ошибкой — полевой класс
+// «оси пустые»). Пустое тело snapshot (нет taken_at и ни одной причины
+// осей) — тоже fail-loud: легальной пустоты нет (daemon.go ставит taken_at
+// безусловно). Внутри — обычный ParseSnapshot артефактной формы.
+func ParseSnapshotEnvelope(b []byte) (Snapshot, error) {
+	var env struct {
+		Schema   string          `json:"schema"`
+		Snapshot json.RawMessage `json:"snapshot"`
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		return Snapshot{}, fmt.Errorf("osc: конверт health-snapshot не разбирается: %w", err)
+	}
+	if env.Schema != SnapshotSchema {
+		return Snapshot{}, fmt.Errorf("osc: схема конверта %q не поддерживается (ожидаю %s)", env.Schema, SnapshotSchema)
+	}
+	if len(env.Snapshot) == 0 {
+		return Snapshot{}, fmt.Errorf("osc: в конверте health-snapshot нет ключа snapshot — оси потеряны, ответ не соответствует контракту (полевой класс «оси пустые»)")
+	}
+	s, err := ParseSnapshot(env.Snapshot)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Свёртка эвристики пустоты в парсер (re-review A1, P3-1): легальной
+	// пустоты нет — демон ставит taken_at БЕЗУСЛОВНО (daemon.go
+	// snapshotHealth), а красные оси несут причины (EnsureDetail на границе
+	// исполнителя). Валидная схема без taken_at и без единой причины =
+	// тело snapshot пустое/битое → fail-loud, а не zero-value с
+	// nil-ошибкой (класс «оси пустые»).
+	if SnapshotLooksEmpty(s) {
+		return Snapshot{}, fmt.Errorf("osc: тело snapshot в конверте пустое/битое (нет taken_at и ни одной причины осей) — демон обязан ставить taken_at безусловно; ответ не соответствует контракту")
+	}
+	return s, nil
+}
+
+// SnapshotLooksEmpty — guard defense-in-depth: валидный по схеме снапшот,
+// у которого НЕТ taken_at и ни одна ось не несёт ни вердикта, ни причины.
+// Реальный снапшот демона всегда несёт taken_at (snapshotHealth ставит
+// now) и населённые оси (EnsureDetail на границе исполнителя) — пустота
+// = контракт нарушен (класс ловушки «оси пустые», v1.19.5), потребитель
+// трактуёт как ошибку пробы (ретрай-ветка), не рендерит маркер OSC-2.
+func SnapshotLooksEmpty(s Snapshot) bool {
+	if strings.TrimSpace(s.TakenAt) != "" {
+		return false
+	}
+	for _, a := range []Axis{s.Proxy0, s.DNSIn, s.NdnProxy, s.NDM} {
+		if a.OK || strings.TrimSpace(a.Detail) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // SnapshotAge — возраст снапшота по TakenAt. Битый taken_at = ошибка:

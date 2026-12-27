@@ -1,7 +1,9 @@
 // Pure-Go ssh transport for the deployer: the workstation does not need an
 // ssh(1) binary (a bare Windows box without OpenSSH works too). Key auth
 // only, host keys verified TOFU-style (accept-new) against ~/.ssh/known_hosts
-// — a saved key mismatch fails loud instead of silently trusting.
+// (on the router path: /opt/etc/kgate/purge-transport-known_hosts — see
+// transportKnownHosts) — a saved key mismatch fails loud instead of silently
+// trusting.
 package deploy
 
 import (
@@ -39,6 +41,54 @@ func expandTilde(p string) string {
 	return p
 }
 
+// routerTransportKeyPath / routerTransportKnownHosts — пин-пути
+// детерминированного транспортного материала при запуске kgate НА РОУТЕРЕ
+// (поле 2026-12-27, purge --yes): прошивка Keenetic держит /root на squashfs
+// (read-only), а $HOME сессии недетерминирован (строка окружения ssh-сессии
+// утащила кейген в путь вида /var/home/.../home/.ssh — /var роутера = tmpfs,
+// файл умер бы при ребуте). /opt/etc/kgate — Entware, persistent RW: ключ
+// 0600, known_hosts 0600; чистка — реестр purge (purge.go) + свип purgePaths.
+// Считаются от routerKitDir НА КАЖДЫЙ вызов (var-seam setup.go: тесты и
+// оверрайды не отстают от init-порядка).
+func routerTransportKeyPath() string    { return routerKitDir + "/purge-transport-key" }
+func routerTransportKnownHosts() string { return routerKitDir + "/purge-transport-known_hosts" }
+
+// routerIptablesProbePath — seam тестов (тот же router-факт, что router-guard
+// rollback в main.go: /opt/sbin/iptables есть только на роутере).
+var routerIptablesProbePath = "/opt/sbin/iptables"
+
+// runningOnRouter — CLI исполняется на роутере (по факту файла, как
+// detectPathLocal setup.go и router-guard main.go).
+func runningOnRouter() bool {
+	_, err := os.Stat(routerIptablesProbePath)
+	return err == nil
+}
+
+// transportKeyPath — ключ транспорта: на router-пути весь генерируемый/
+// подбираемый ключевой материал пиннится в /opt/etc/kgate/purge-transport-key —
+// НЕ $HOME/.ssh, НЕ /root/.ssh (кейген по $HOME-производному пути на прошивке
+// = недетерминированный tmpfs-мусор + RO-отказы). Конфигурированные пути
+// внутри routerKitDir (setup-комплект C1: id_ed25519 и производные) отдаются
+// как есть — их pub уже установлен Д2-циклом. Probe-транспорт получает ТЕТ ЖЕ
+// функцию — один ключ на весь прогон.
+func transportKeyPath(cfgKey string) string {
+	p := expandTilde(cfgKey)
+	if runningOnRouter() && !strings.HasPrefix(p, routerKitDir+"/") {
+		return routerTransportKeyPath()
+	}
+	return p
+}
+
+// transportKnownHosts — known_hosts транспорта: router-путь пиннится в
+// /opt/etc/kgate (mkdir /root/.ssh на прошивке = «read-only file system» —
+// поле 2026-12-27, проба purge пала здесь ещё до dial).
+func transportKnownHosts() string {
+	if runningOnRouter() {
+		return routerTransportKnownHosts()
+	}
+	return expandTilde("~/.ssh/known_hosts")
+}
+
 // tofuCallback wraps a knownhosts DB with accept-new semantics: known host +
 // matching key -> ok; known host + different key -> fail loud (MITM);
 // unknown host -> accept and record for the next run.
@@ -68,12 +118,9 @@ func tofuCallback(knownPath string) (ssh.HostKeyCallback, error) {
 		// unknown host: TOFU — append "[host]:port algo base64" and proceed.
 		// NB: ssh.Dial passes the FULL addr string as hostname ("host:port"),
 		// so build the known_hosts entry from the remote address, not hostname.
-		host, portStr, _ := net.SplitHostPort(remote.String())
-		entry := host
-		if portStr != "" && portStr != "22" {
-			entry = "[" + host + "]:" + portStr
-		}
-		line := entry + " " + key.Type() + " " + base64.StdEncoding.EncodeToString(key.Marshal())
+		// (per-port entry builder is shared with the Д1 password-session
+		// callback — hostkey.go knownHostsEntry)
+		line := knownHostsEntry(remote, key)
 		if data, err := os.ReadFile(knownPath); err == nil && strings.Contains(string(data), line) {
 			return nil // already recorded (e.g. racing writers) — nothing to do
 		}
@@ -96,14 +143,14 @@ func fingerprint(key ssh.PublicKey) string {
 }
 
 func (s *sshRunner) connect() error {
-	keyPath := expandTilde(s.cfg.SSHKey)
+	keyPath := transportKeyPath(s.cfg.SSHKey)
 	// self-managed keys: the pair is generated on demand (the public half is
 	// then installed on the router via the one-time password bootstrap below)
 	signer, err := ensureKeyPair(keyPath)
 	if err != nil {
 		return fmt.Errorf("ssh key %s: %w", keyPath, err)
 	}
-	knownPath := expandTilde("~/.ssh/known_hosts")
+	knownPath := transportKnownHosts()
 	hk, err := tofuCallback(knownPath)
 	if err != nil {
 		return err
@@ -120,7 +167,10 @@ func (s *sshRunner) connect() error {
 	client, err := dial()
 	if err != nil && strings.Contains(err.Error(), "unable to authenticate") {
 		// key not installed on the router yet (fresh setup / keys clobbered):
-		// one-time password bootstrap installs the public key, append-only.
+		// one-time password bootstrap installs the marked key line, append-only.
+		// Д1 (ADR-0004): the password sessions confirm the host key BEFORE the
+		// password leaves the client (SHA256 fingerprint → yes/no → per-port
+		// pin) — the old `return nil` callback was a verified MITM hole.
 		// Chain: password on the main port -> firmware ssh+SFTP (port 22,
 		// KeeneticOS admin user, e.g. temp) — works even when the Entware
 		// keys file is clobbered/missing.
@@ -128,20 +178,20 @@ func (s *sshRunner) connect() error {
 		if perr != nil {
 			return fmt.Errorf("ssh %s@%s: %w; bootstrap недоступен: %v", s.cfg.SSHUser, addr, err, perr)
 		}
-		pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 		fmt.Println("  → bootstrap: установка ssh-ключа на роутер (одноразовый пароль)")
+		hk := PasswordHostKeyCallback(knownPath, confirmHostKeyTTY(addr))
 		var ierr error
-		if ierr = installPubKey(s.cfg, signer, pw); ierr != nil {
+		if ierr = bootstrapInstallKey(s.cfg, signer, pw, hk, knownPath); ierr != nil {
 			admin := strings.TrimSpace(os.Getenv("KGATE_SSH_ADMIN"))
 			if admin == "" {
 				admin = "temp"
 			}
-			ierr = installPubKeyViaFirmwareSftp(s.cfg, admin, pw, pub)
+			ierr = bootstrapInstallKeyViaFirmwareSftp(s.cfg, admin, pw, signer, hk, knownPath)
 		}
 		if ierr != nil {
 			return fmt.Errorf("ssh bootstrap (установка ключа): %w", ierr)
 		}
-		fmt.Println("  [OK] ssh-ключ установлен на роутер")
+		fmt.Println("  [OK] ssh-ключ установлен на роутер (строка с маркером «kgate-managed»)")
 		client, err = dial()
 	}
 	if err != nil {
@@ -157,18 +207,29 @@ func promptPassword(user, host string) (string, error) {
 	if pw := os.Getenv("KGATE_SSH_PASSWORD"); pw != "" {
 		return pw, nil
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return "", errors.New("stdin не терминал — задай KGATE_SSH_PASSWORD или установи ключ вручную")
-	}
-	defer tty.Close()
-	fmt.Fprintf(tty, "пароль %s@%s (один раз, для установки ssh-ключа): ", user, host)
-	b, err := term.ReadPassword(int(tty.Fd()))
-	fmt.Fprintln(tty)
+	b, err := readTTYPassword(fmt.Sprintf("пароль %s@%s (один раз, для установки ssh-ключа): ", user, host))
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// readTTYPassword — no-echo чтение пароля с контролирующего терминала
+// (/dev/tty). Единая механика для deploy-bootstrap и setup (Д3 ADR-0004:
+// пароль никогда не в argv/env/журнал — только auth-payload).
+func readTTYPassword(prompt string) ([]byte, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, errors.New("stdin не терминал — задай KGATE_SSH_PASSWORD (repair-only) или используй --password-stdin")
+	}
+	defer tty.Close()
+	fmt.Fprint(tty, prompt)
+	b, err := term.ReadPassword(int(tty.Fd()))
+	fmt.Fprintln(tty)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // run executes a shell script and returns combined output; a dropped
@@ -203,8 +264,13 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			continue
 		}
 		defer sess.Close()
-		var buf bytes.Buffer
-		sess.Stdout, sess.Stderr = &buf, &buf
+		// РАЗДЕЛЬНЫЕ буферы stdout/stderr: общий bytes.Buffer для обоих
+		// потоков = data race (две горутины копирования x/crypto/ssh пишут
+		// несинхронизированный буфер — вывод мог теряться, вердикты скриптов
+		// приходили пустыми). Конкатенация после sess.Run: парсеры вердиктов
+		// маркерные, порядок потоков для них не важен.
+		var buf, errBuf bytes.Buffer
+		sess.Stdout, sess.Stderr = &buf, &errBuf
 		if pty {
 			// PTY обязателен для ndmc-чтений: без tty ndmc рендерит усечённый
 			// вывод (клип хвоста running-config и второго show — парсеры слепы,
@@ -221,7 +287,7 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			go func() { done <- sess.Run(script) }()
 			select {
 			case runErr = <-done:
-				return buf.String(), runErr
+				return buf.String() + errBuf.String(), runErr
 			case <-time.After(ndmcPtyCallTimeout):
 				sess.Close()
 				select {
@@ -232,7 +298,7 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			}
 		}
 		runErr = sess.Run(script)
-		return buf.String(), runErr
+		return buf.String() + errBuf.String(), runErr
 	}
 	if runErr != nil {
 		return "", fmt.Errorf("ssh session failed twice: %w", runErr)
