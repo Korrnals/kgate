@@ -1056,16 +1056,16 @@ func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
 func TestReinstall_CAScriptShape(t *testing.T) {
 	body := reinstallCARouterReadScript()
 	for _, want := range []string{
-		"phase:kgate-reinstall-ca",                 // фазовый маркер (потребитель readState/эмулятор)
-		"-s /opt/etc/kgate/ca.crt",                 // presence-гейт живой корня передdigest-веткой
-		"tar -xzOf",                                // чтение члена ca.crt из персистентного тара
-		"REINSTALL_CA_SOURCE=backup-tar",           // именованный источник пина (A1 #4: preflight ждёт fps=[тар,живой])
-		"sha256sum /opt/etc/kgate/ca.crt",          // отпечаток ЖИВОГО корня (тройной-матч A1 #4, fallback A1 #5)
-		"REINSTALL_CA=DIGEST-MISMATCH",             // именованная ветка digest-вето
-		"REINSTALL_CA=TAR-MEMBER-ABSENT",           // именованная ветка неполного тара
-		"REINSTALL_CA=absent",                      // именованная ветка живого отсутствия (fail-loud в preflight)
-		"REINSTALL_CERT:",                          // presence всех пяти членов (неполный комплект = отказ)
-		backupStatePath,                            // digest-путь читается из стейта
+		"phase:kgate-reinstall-ca",        // фазовый маркер (потребитель readState/эмулятор)
+		"-s /opt/etc/kgate/ca.crt",        // presence-гейт живой корня передdigest-веткой
+		"tar -xzOf",                       // чтение члена ca.crt из персистентного тара
+		"REINSTALL_CA_SOURCE=backup-tar",  // именованный источник пина (A1 #4: preflight ждёт fps=[тар,живой])
+		"sha256sum /opt/etc/kgate/ca.crt", // отпечаток ЖИВОГО корня (тройной-матч A1 #4, fallback A1 #5)
+		"REINSTALL_CA=DIGEST-MISMATCH",    // именованная ветка digest-вето
+		"REINSTALL_CA=TAR-MEMBER-ABSENT",  // именованная ветка неполного тара
+		"REINSTALL_CA=absent",             // именованная ветка живого отсутствия (fail-loud в preflight)
+		"REINSTALL_CERT:",                 // presence всех пяти членов (неполный комплект = отказ)
+		backupStatePath,                   // digest-путь читается из стейта
 		`for f in ca.crt client.crt client.key server.crt server.key`, // состав комплекта
 	} {
 		if !strings.Contains(body, want) {
