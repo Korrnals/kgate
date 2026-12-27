@@ -1,0 +1,974 @@
+// reinstall_test.go — тесты `kgate reinstall` (волна D, фаза P2 контракта
+// ADR-0005 / архком KGATE/P3). Роутер — in-memory эмулятор reinstallRouter
+// (транспортный сеам; консольная механика Runner продовая — прецедент
+// purgeRouter/purge_test.go). Пины:
+//
+//	happy-path  — порядок вербов: пробы/CA/снапшот/бэкап/staging в ЗЕЛЁНОЙ
+//	              фазе, ndm-дельты ИСПРАВИТЕЛЬНО в окне (zero-delta пин),
+//	              swap → старт → гейт → СНОС blue → save → client-kit;
+//	broken-green — гейт красный: blue восстановлен байт-в-байт, Proxy0 в
+//	              running-config, честный fail-loud, СНОСА нет (zero-teardown);
+//	backup-fail — abort ДО окна (ноль мутаций);
+//	CA          — MustReuse: расхождение/отсутствие/неполнота = fail-loud ДО
+//	              окна; zero ndm в зелёной фазе; штампы окна clear-on-done.
+//
+// Слепые зоны эмулятора (честно, зеркало purge_test.go): ssh-обрывы посреди
+// скрипта не эмулируются (fault-injection по фазовым маркерам); pty-нюансы
+// ndmc-рендера не моделируются (ptyRun==run по семантике); реальный shell
+// скриптов не исполняется — диспетчер исполняет Go-зеркало эффектов.
+package deploy
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"kgate/internal/model"
+	"kgate/internal/osc"
+)
+
+// ---- эмулятор роутера ----
+
+const (
+	blueKgateContent = "BLUE-BIN-KGATE"
+	blueSbContent    = "BLUE-BIN-SINGBOX"
+	blueNdmContent   = "BLUE-NDM-SCRIPT"
+	blueS99Content   = "BLUE-S99"
+	blueConfigJSON   = "LIVE-CONFIG-JSON-OPERATOR"
+	blueKgateYAML    = "LIVE-KGATE-YAML-OPERATOR"
+	routerCAContent  = "ROUTER-CA-PEM"
+)
+
+// reinstallRouter — in-memory роутер: файлы, ndm running-config/route,
+// процессы, fault-injection по фазовым маркерам reinstall. Неизвестный
+// скрипт = fail-loud (зеркало purgeRouter).
+type reinstallRouter struct {
+	t             *testing.T
+	files         map[string]string
+	events        []string
+	runningCfg    []string
+	routeRows     []string
+	psEngineAlive bool
+	stackUp       bool
+	// greenInstalled — swap состоялся, restore ещё нет (модель «green на диске»);
+	// brokenGreen — green-поколение битое: его Proxy0 читается down.
+	greenInstalled bool
+	brokenGreen    bool
+	leaseBusy      bool
+	failBackup     bool
+	failStage      bool
+	failStop       bool
+	failSwap       bool
+	failRestore    bool
+	failNdmDelta   bool
+	stagingDir     string
+}
+
+func newReinstallRouter(t *testing.T) *reinstallRouter {
+	return &reinstallRouter{t: t, files: map[string]string{}}
+}
+
+func (rr *reinstallRouter) event(e string) { rr.events = append(rr.events, e) }
+
+func (rr *reinstallRouter) saw(e string) bool {
+	for _, x := range rr.events {
+		if x == e {
+			return true
+		}
+	}
+	return false
+}
+
+func (rr *reinstallRouter) eventIndex(e string) int {
+	for i, x := range rr.events {
+		if x == e {
+			return i
+		}
+	}
+	rr.t.Fatalf("событие %q не найдено", e)
+	return -1
+}
+
+// seedReinstallInstalled — роутер ПОСЛЕ полной установки (живой blue).
+func (rr *reinstallRouter) seedReinstallInstalled() {
+	rr.files["/opt/sbin/kgate"] = blueKgateContent
+	rr.files["/opt/sbin/sing-box"] = blueSbContent
+	rr.files["/opt/etc/ndm-commands.sh"] = blueNdmContent
+	rr.files["/opt/etc/init.d/S99kgate"] = blueS99Content
+	rr.files["/opt/etc/sing-box/config.json"] = blueConfigJSON
+	rr.files["/opt/etc/kgate/kgate.yaml"] = blueKgateYAML
+	rr.files["/opt/etc/kgate/ca.crt"] = routerCAContent
+	rr.files["/opt/etc/kgate/client.crt"] = "CLIENT-CRT"
+	rr.files["/opt/etc/kgate/client.key"] = "CLIENT-KEY"
+	rr.files["/opt/etc/kgate/server.crt"] = "SERVER-CRT"
+	rr.files["/opt/etc/kgate/server.key"] = "SERVER-KEY"
+	rr.stackUp = true
+	rr.psEngineAlive = true
+	rr.runningCfg = []string{
+		"! $$ config",
+		"ip route 0.0.0.0/0 Proxy0",
+		"ip route 77.88.8.8 Proxy0",
+		"interface Proxy0",
+		"  description kgate-tunnel",
+	}
+	rr.routeRows = []string{
+		"Destination Gateway Interface",
+		"0.0.0.0/0 192.168.1.1 Proxy0",
+		"77.88.8.8/32 192.168.1.1",
+	}
+}
+
+// localCADir — локальный клиентский комплект: ca.crt с заданным содержимым.
+func localCADir(t *testing.T, caContent string) string {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), []byte(caContent), 0o600); err != nil {
+		t.Fatalf("локальный ca.crt: %v", err)
+	}
+	return dir
+}
+
+func reinstallTestConfig(t *testing.T, caContent string) *model.Config {
+	c := seedClientConfig()
+	c.API.CA = filepath.Join(localCADir(t, caContent), "ca.crt")
+	return c
+}
+
+func newReinstallTestRunner(t *testing.T, rr *reinstallRouter, c *model.Config) *Runner {
+	return &Runner{c: c, dry: false, color: false, ssh: rr}
+}
+
+// stubReinstallTimers — нулевые паузы гейтов/проб (сеамы var, прецедент
+// gateProbePause); возвращает restore-функцию.
+func stubReinstallTimers(t *testing.T) func() {
+	savedGatePause, savedPreSleep := gateProbePause, oscPreStabilizeSleep
+	savedSettleSleep, savedBootSleep := oscSettleSleep, oscAxesBootSleep
+	gateProbePause = 0
+	oscPreStabilizeSleep = func(time.Duration) {}
+	oscSettleSleep = func(time.Duration) {}
+	oscAxesBootSleep = func(time.Duration) {}
+	t.Cleanup(func() {
+		gateProbePause = savedGatePause
+		oscPreStabilizeSleep = savedPreSleep
+		oscSettleSleep = savedSettleSleep
+		oscAxesBootSleep = savedBootSleep
+	})
+	return func() {}
+}
+
+// reinstallGreenAxes — зелёный health-снапшот осей (прод — client.HealthSnapshot).
+func reinstallGreenAxes() osc.Snapshot {
+	green := func(det string) osc.Axis { return osc.Axis{OK: true, Detail: det} }
+	return osc.Snapshot{
+		Schema: osc.SnapshotSchema, Cmd: "deploy", TakenAt: "2026-12-27T00:00:00Z",
+		Proxy0:   green("proxy0 up"),
+		DNSIn:    green("dns-in ok"),
+		NdnProxy: green("ndnproxy ok"),
+		NDM:      green("ndm ok"),
+		Bindings: map[string]string{},
+	}
+}
+
+// stubReinstallPull — перехват client-kit pull (сеть не диалится) + снятие
+// чека payload (тестовый бинарь несёт заглушку — behavioral-тесты её снимают).
+func stubReinstallPull(t *testing.T) *bool {
+	pulled := false
+	saved := reinstallPullClientKitFn
+	reinstallPullClientKitFn = func(r *Runner) error {
+		pulled = true
+		return nil
+	}
+	t.Cleanup(func() { reinstallPullClientKitFn = saved })
+	savedCheck := reinstallPayloadCheck
+	reinstallPayloadCheck = func() bool { return false }
+	t.Cleanup(func() { reinstallPayloadCheck = savedCheck })
+	return &pulled
+}
+
+func (rr *reinstallRouter) proxy0Render() string {
+	if rr.brokenGreen && rr.greenInstalled {
+		return "interface Proxy0\n  state: down"
+	}
+	return "interface Proxy0\n  state: up"
+}
+
+func (rr *reinstallRouter) oscPreOutput() string {
+	return strings.Join([]string{
+		"KGATE_OSC_PRE=start",
+		strings.Join(rr.runningCfg, "\n"),
+		oscHotspotSplit,
+		"",
+		oscTailSplit,
+		"KGATE_OSC_BAK=present",
+		"KGATE_OSC_RT=absent",
+	}, "\n") + "\n"
+}
+
+func (rr *reinstallRouter) probeOutput() string {
+	stack := "down"
+	if rr.stackUp {
+		stack = "up"
+	}
+	return fmt.Sprintf(`phase:kgate-reinstall-probe
+KGATE_STACK=%s
+KGATE_VERSION=kgate version vTest
+SB_VERSION=sb version 1.0
+Filesystem 1K-blocks Used Available Use%% Mounted on
+tmpfs 262144 2048 260000 1%% /tmp
+overlay 8123 4096 4000 51%% /opt
+UPTIME=123`, stack)
+}
+
+func (rr *reinstallRouter) caOutput() string {
+	var b strings.Builder
+	b.WriteString("phase:kgate-reinstall-ca\n")
+	if ca, ok := rr.files["/opt/etc/kgate/ca.crt"]; ok {
+		sum := sha256.Sum256([]byte(ca))
+		fmt.Fprintf(&b, "%s  /opt/etc/kgate/ca.crt\n", hex.EncodeToString(sum[:]))
+	} else {
+		b.WriteString("REINSTALL_CA=absent\n")
+	}
+	for _, f := range []string{"ca.crt", "client.crt", "client.key", "server.crt", "server.key"} {
+		if c, ok := rr.files["/opt/etc/kgate/"+f]; ok && c != "" {
+			fmt.Fprintf(&b, "REINSTALL_CERT:%s=present\n", f)
+		} else {
+			fmt.Fprintf(&b, "REINSTALL_CERT:%s=absent\n", f)
+		}
+	}
+	return b.String()
+}
+
+// stageGreen — создаёт staged-файлы нового поколения (эффект untar скрипта).
+func (rr *reinstallRouter) stageGreen() {
+	green := map[string]string{
+		"kgate-arm64":                          "GREEN-BIN-KGATE",
+		"sing-box":                             "GREEN-BIN-SINGBOX",
+		"ndm-commands.sh":                      "GREEN-NDM-SCRIPT",
+		"S99kgate":                             "GREEN-S99",
+		"root/opt/etc/sing-box/rulesets/a.srs": "GREEN-SRS",
+	}
+	for k, v := range green {
+		rr.files[rr.stagingDir+"/"+k] = v
+	}
+}
+
+func (rr *reinstallRouter) run(script string) (string, error) {
+	return rr.dispatch(script)
+}
+
+func (rr *reinstallRouter) ptyRun(script string) (string, error) {
+	switch {
+	case strings.Contains(script, oscPreMarker):
+		return rr.oscPreOutput(), nil
+	case strings.Contains(script, "show running-config"):
+		return strings.Join(rr.runningCfg, "\n") + "\nNDMC_RC=0", nil
+	case strings.Contains(script, "show ip route"):
+		return strings.Join(rr.routeRows, "\n") + "\nNDMC_RC=0", nil
+	case strings.Contains(script, "show interface Proxy0"):
+		return rr.proxy0Render() + "\nNDMC_RC=0", nil
+	}
+	return rr.dispatch(script)
+}
+
+func (rr *reinstallRouter) upload(data []byte, remoteCmd string) error {
+	switch {
+	case strings.Contains(remoteCmd, oscStateArtifact):
+		rr.event("osc-state-artifact")
+		return nil
+	case strings.Contains(remoteCmd, "cat > /tmp/kgate-reinstall-payload"):
+		rr.event("payload-upload")
+		rr.files["payload.tgz"] = string(data)
+		return nil
+	}
+	rr.t.Fatalf("upload в reinstall не ожидается: %q", remoteCmd)
+	return nil
+}
+
+var reinstallStagingDirRe = regexp.MustCompile(`mkdir -p (/tmp/kgate-reinstall-staging-\d+)`)
+
+func (rr *reinstallRouter) dispatch(script string) (string, error) {
+	switch {
+	case strings.Contains(script, "phase:kgate-reinstall-probe"):
+		rr.event("probe")
+		return rr.probeOutput(), nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-ca"):
+		rr.event("ca-read")
+		return rr.caOutput(), nil
+
+	case strings.Contains(script, "KGATE_OSC_RT="):
+		return "KGATE_OSC_RT=absent", nil
+
+	case strings.Contains(script, "PURGE_LEASE:"):
+		rr.event("lease-check")
+		if rr.leaseBusy {
+			return "PURGE_LEASE:BUSY pid=4242 — purge уже идёт", nil
+		}
+		return "PURGE_LEASE:FREE", nil
+
+	case strings.Contains(script, "phase:kgate-purge-backup"):
+		rr.event("backup")
+		if rr.failBackup {
+			return "PURGE_BACKUP=FAILED", fmt.Errorf("tar failed")
+		}
+		return "PURGE_BACKUP=/tmp/kgate-purge-backup-20261227.tar.gz size=4096", nil
+
+	case strings.Contains(script, "KGATE_SNAP_EOF"):
+		rr.event("snapshot-persist")
+		return "snapshot saved", nil
+
+	case strings.Contains(script, "OWNERKEY:"):
+		return "OWNERKEY:/opt/etc/ssh/authorized_keys:abc\nOWNERKEY:/root/.ssh/authorized_keys:def", nil
+
+	case strings.Contains(script, "KGATE_YAML_ABSENT"):
+		return "KGATE_YAML_ABSENT", nil
+
+	case strings.Contains(script, "KGATE_SUB_STATE="):
+		return "KGATE_SUB_STATE=absent", nil
+
+	case strings.Contains(script, "policy-baseline.json"):
+		return "", nil
+
+	case strings.Contains(script, "opkg list-installed"):
+		return "kgate - 1.19.5\n", nil
+
+	case strings.Contains(script, "/etc/openwrt_release"):
+		return "non-openwrt", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-staging"):
+		m := reinstallStagingDirRe.FindStringSubmatch(script)
+		if m == nil {
+			rr.t.Fatalf("staging-скрипт без каталога: %.120q", script)
+		}
+		rr.stagingDir = m[1]
+		rr.event("staging")
+		if rr.failStage {
+			return "FATAL: staging без kgate-arm64", fmt.Errorf("tar failed")
+		}
+		rr.stageGreen()
+		return "staged: kgate=100 singbox=100 ndm=100 s99=100 srs=1", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-stop"):
+		rr.event("stop")
+		if rr.failStop {
+			rr.stackUp = true
+			return "FAILED: пережили killall", fmt.Errorf("stop failed")
+		}
+		rr.stackUp = false
+		rr.psEngineAlive = false
+		return "stack stopped (verified dead)", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-swap"):
+		rr.event("swap")
+		if rr.failSwap {
+			return "FATAL: swap не совпал", fmt.Errorf("swap failed")
+		}
+		// blue-aside (cp -p live → aside) только для существующих
+		for _, p := range reinstallSwapPairs {
+			if live, ok := rr.files[p[0]]; ok {
+				rr.files[rr.blueAsideDir()+"/"+p[1]] = live
+			}
+		}
+		// install green (.new+mv): live = staged
+		for _, p := range reinstallSwapPairs {
+			src := rr.stagingDir + "/" + p[1]
+			if p[1] == "kgate" {
+				src = rr.stagingDir + "/kgate-arm64"
+			}
+			rr.files[p[0]] = rr.files[src]
+		}
+		rr.greenInstalled = true
+		return "swap-ok (blue в aside, green на диске)", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-start"):
+		rr.event("start")
+		rr.stackUp = true
+		rr.psEngineAlive = true
+		return "S99kgate running", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-restore"):
+		rr.event("restore")
+		if rr.failRestore {
+			return "FATAL: restore не совпал", fmt.Errorf("restore failed")
+		}
+		for _, p := range reinstallSwapPairs {
+			if aside, ok := rr.files[rr.blueAsideDir()+"/"+p[1]]; ok {
+				rr.files[p[0]] = aside
+			}
+		}
+		rr.greenInstalled = false
+		return "restore-ok (blue возвращён)", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-teardown"):
+		rr.event("teardown")
+		for _, p := range reinstallSwapPairs {
+			delete(rr.files, rr.blueAsideDir()+"/"+p[1])
+		}
+		for k := range rr.files {
+			if strings.HasPrefix(k, rr.stagingDir+"/") || k == "payload.tgz" {
+				delete(rr.files, k)
+			}
+		}
+		return "blue torn down", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-save"):
+		rr.event("ndm-save")
+		return "ndm switched to green (saved + intent up)", nil
+
+	case strings.Contains(script, "KGATE_SERVER_IP=") && strings.Contains(script, "ndm-commands.sh"):
+		rr.event("ndm-delta")
+		if rr.failNdmDelta {
+			return "ndm delta FAILED", fmt.Errorf("ndm failed")
+		}
+		return "ndm deltas applied (idempotent present-locked)", nil
+
+	case strings.Contains(script, "cat > /opt/etc/kgate/reinstall.window"):
+		rr.event("window-arm")
+		return "reinstall window stamp armed", nil
+
+	case strings.Contains(script, "rm -f /opt/etc/kgate/reinstall.window"):
+		rr.event("window-clear")
+		return "reinstall window stamp cleared", nil
+
+	case strings.Contains(script, "date +%s > /opt/etc/kgate/deploy.epoch"):
+		rr.event("epoch-stamp")
+		return "", nil
+
+	case strings.Contains(script, "rm -f /opt/etc/kgate/deploy.epoch"):
+		rr.event("epoch-clear")
+		return "", nil
+
+	case strings.Contains(script, "gate-toggle-ok"):
+		rr.event("toggle")
+		return "gate-toggle-ok", nil
+
+	case strings.Contains(script, "rm -rf /tmp/kgate-reinstall-staging-"):
+		rr.event("staging-cleanup")
+		return "", nil
+
+	case strings.Contains(script, "KGATE_STACK="):
+		rr.event("stack-probe")
+		if rr.stackUp {
+			return "KGATE_STACK=up", nil
+		}
+		return "KGATE_STACK=down", nil
+
+	case strings.Contains(script, "ndmc -c \"show interface Proxy0\""):
+		rr.event("proxy0-probe")
+		return rr.proxy0Render(), nil
+
+	case strings.Contains(script, "ps w"):
+		if rr.psEngineAlive {
+			return "  123 ? S 0:00 /opt/sbin/sing-box -c /opt/etc/sing-box/config.json", nil
+		}
+		return "  456 ? S 0:00 sshd", nil
+	}
+	rr.t.Fatalf("эмулятор reinstall: неизвестный скрипт (первые 120 байт): %.120q", script)
+	return "", nil
+}
+
+// blueAsideDir — aside-каталог последнего прогона (выводится из staging ts).
+func (rr *reinstallRouter) blueAsideDir() string {
+	m := regexp.MustCompile(`\d+$`).FindString(rr.stagingDir)
+	return "/tmp/kgate-reinstall-blue-" + m
+}
+
+// ---- хелперы фаз для assertion'ов ----
+
+// eventsBeforeWindow — события до взвода окна (зелёная фаза).
+func eventsBeforeWindow(events []string) []string {
+	for i, e := range events {
+		if e == "window-arm" {
+			return events[:i]
+		}
+	}
+	return events
+}
+
+// reinstallOptionsFor — дефолтные зелёные сеамы гейта (тесты переопределяют
+// поля точечно: WaitUp/Probe/DaemonUp; сеам осей заводится через
+// r.SetOscAxesFn — тот же стиль, что у прод main.go).
+func reinstallOptionsFor() ReinstallOptions {
+	return ReinstallOptions{
+		Yes:      true,
+		DaemonUp: func() bool { return true },
+		WaitUp:   func() bool { return true },
+		Probe:    func() bool { return true },
+	}
+}
+
+// TestReinstall_HappyPath — зелёная фаза → окно → swap → гейт зелёный → done.
+// Пины порядка: пробы/CA/снапшот/бэкап/staging — в ЗЕЛЁНОЙ фазе; ndm-дельты
+// ИСПРАВИТЕЛЬНО в окне (после взвода штампов); swap → старт → гейт → СНОС blue
+// → save → client-kit; штампы сняты; green на диске, конфиги/серты не тронуты.
+func TestReinstall_HappyPath(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	pulled := stubReinstallPull(t)
+
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	c := reinstallTestConfig(t, routerCAContent) // отпечаток совпадает
+	r := newReinstallTestRunner(t, rr, c)
+	o := reinstallOptionsFor()
+
+	if err := r.Reinstall(o); err != nil {
+		t.Fatalf("Reinstall() вернул ошибку: %v (failures=%d)", err, r.Failures())
+	}
+	if r.Failures() != 0 {
+		t.Fatalf("failures=%d, ожидался чистый прогон", r.Failures())
+	}
+
+	// порядок: бэкап и staging ДО окна; ndm-дельты ПОСЛЕ взвода окна
+	backup := rr.eventIndex("backup")
+	staging := rr.eventIndex("staging")
+	arm := rr.eventIndex("window-arm")
+	delta := rr.eventIndex("ndm-delta")
+	stop := rr.eventIndex("stop")
+	swap := rr.eventIndex("swap")
+	start := rr.eventIndex("start")
+	teardown := rr.eventIndex("teardown")
+	save := rr.eventIndex("ndm-save")
+
+	if !(backup < staging && staging < arm) {
+		t.Fatalf("зелёная фаза обязана завершиться до окна: %v", rr.events)
+	}
+	if delta < arm {
+		t.Fatalf("zero-delta пин: ndm-дельты обязаны идти в ОКНЕ (после взвода): %v", rr.events)
+	}
+	if !(arm < delta && delta < stop && stop < swap && swap < start) {
+		t.Fatalf("порядок окна сломан: %v", rr.events)
+	}
+	if !(start < teardown && teardown < save) {
+		t.Fatalf("снос blue обязан идти после гейта (start) и до save: %v", rr.events)
+	}
+	// zero-delta pin: ни одного ndm-верба в зелёной фазе
+	for i, e := range eventsBeforeWindow(rr.events) {
+		switch e {
+		case "ndm-delta", "ndm-save", "toggle":
+			t.Errorf("зелёная фаза исполнила ndm-мутацию %q (событие #%d) — zero-delta пин нарушен", e, i)
+		}
+	}
+	// MustReuse: ca-read ДО любых мутаций окна
+	if ca := rr.eventIndex("ca-read"); ca > arm {
+		t.Fatalf("CA-пин обязан читаться до окна: %v", rr.events)
+	}
+	// green на диске, blue-aside снесён, конфиги/серты байт-инвариантны
+	if got := rr.files["/opt/sbin/kgate"]; got != "GREEN-BIN-KGATE" {
+		t.Errorf("green не установлен: /opt/sbin/kgate=%q", got)
+	}
+	if got := rr.files["/opt/etc/sing-box/config.json"]; got != blueConfigJSON {
+		t.Errorf("config.json перетёрт reinstall'ом (конфиг — не поколение!): %q", got)
+	}
+	if got := rr.files["/opt/etc/kgate/kgate.yaml"]; got != blueKgateYAML {
+		t.Errorf("kgate.yaml перетёрт reinstall'ом: %q", got)
+	}
+	if got := rr.files["/opt/etc/kgate/ca.crt"]; got != routerCAContent {
+		t.Errorf("CA перетёрт (MustReuse нарушен): %q", got)
+	}
+	// штампы окна сняты (clear-on-done)
+	if !rr.saw("window-clear") || !rr.saw("epoch-clear") {
+		t.Fatalf("штампы окна не сняты по вердикту: %v", rr.events)
+	}
+	// client-kit по :222 до закрытия окна
+	if !*pulled {
+		t.Fatal("client-kit pull не выполнен")
+	}
+	if rr.saw("restore") {
+		t.Fatalf("happy-path не должен звать restore: %v", rr.events)
+	}
+}
+
+// TestReinstall_ZeroDeltaNdmPinnedInGreen — отдельный пин zero-delta: на живом
+// шлюзе зелёная фаза не исполняет НИ ОДНОГО ndm-верба; дельта живёт в окне.
+func TestReinstall_ZeroDeltaNdmPinnedInGreen(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	green := eventsBeforeWindow(rr.events)
+	forbidden := map[string]bool{"ndm-delta": true, "ndm-save": true, "toggle": true, "teardown": true, "stop": true, "swap": true}
+	for i, e := range green {
+		if forbidden[e] {
+			t.Errorf("зелёная фаза (до окна) исполнила разрушающее/ndm-событие %q (#%d) — ноль разрушений нарушен", e, i)
+		}
+	}
+	// и при этом дельта реально была — в окне
+	if !rr.saw("ndm-delta") {
+		t.Fatal("ndm-дельта не исполнена вовсе — окно не полное")
+	}
+}
+
+// TestReinstall_BrokenGreenKeepsBlue — гейт красный: blue НЕТРОНУТ (байт-в-байт),
+// Proxy0 в running-config, честный fail-loud, СНОСА нет (zero-teardown).
+func TestReinstall_BrokenGreenKeepsBlue(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.brokenGreen = true // green-поколение битое: Proxy0 читается down
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	o := reinstallOptionsFor()
+	o.WaitUp = func() bool { return false }
+	o.Probe = func() bool { return false }
+	o.DaemonUp = func() bool { return false }
+
+	err := r.Reinstall(o)
+	if err == nil {
+		t.Fatal("сломанная замена обязана дать fail-loud, got nil")
+	}
+	var gf *ReinstallGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("ожидалась *ReinstallGateFailure, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "zero-teardown") || !strings.Contains(err.Error(), "blue восстановлен") {
+		t.Fatalf("вердикт обязан честно назвать авто-возврат blue: %v", err)
+	}
+	// blue восстановлен байт-в-байт
+	for path, want := range map[string]string{
+		"/opt/sbin/kgate":               blueKgateContent,
+		"/opt/sbin/sing-box":            blueSbContent,
+		"/opt/etc/ndm-commands.sh":      blueNdmContent,
+		"/opt/etc/init.d/S99kgate":      blueS99Content,
+		"/opt/etc/sing-box/config.json": blueConfigJSON,
+		"/opt/etc/kgate/ca.crt":         routerCAContent,
+	} {
+		if got := rr.files[path]; got != want {
+			t.Errorf("blue повреждён: %s=%q (ожидалось %q)", path, got, want)
+		}
+	}
+	// Proxy0 в running-config (blue цел) + авто-возврат исполнен
+	if !strings.Contains(strings.Join(rr.runningCfg, "\n"), "interface Proxy0") {
+		t.Error("Proxy0 исчез из running-config — blue не цел")
+	}
+	if !rr.saw("restore") {
+		t.Fatal("авто-возврат blue не выполнен (нет события restore)")
+	}
+	// СНОСА нет: zero-teardown
+	if rr.saw("teardown") {
+		t.Fatalf("broken-green снёс blue-aside — zero-teardown нарушен: %v", rr.events)
+	}
+	if rr.saw("ndm-save") {
+		t.Fatalf("broken-green зафиксировал ndm save — дельты не подтверждались: %v", rr.events)
+	}
+	// штампы сняты (окно закрыто вердиктом)
+	if !rr.saw("window-clear") || !rr.saw("epoch-clear") {
+		t.Fatalf("штампы окна не сняты после красного вердикта: %v", rr.events)
+	}
+	// staging-мусор убран, aside НЕ снесён (extra-безопасность)
+	if !rr.saw("staging-cleanup") {
+		t.Fatal("staging не почищен после возврата blue")
+	}
+}
+
+// TestReinstall_BackupFailAbortsBeforeWindow — провал бэкап-тара = abort ДО
+// окна: ноль мутаций (нет staging/штампов/ndm/stop/swap), туннель ещё жив.
+func TestReinstall_BackupFailAbortsBeforeWindow(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failBackup = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "бэкап не создан") {
+		t.Fatalf("ожидался честный abort по бэкапу, got: %v", err)
+	}
+	for _, forbidden := range []string{"payload-upload", "staging", "window-arm", "ndm-delta", "stop", "swap", "start", "teardown"} {
+		if rr.saw(forbidden) {
+			t.Errorf("abort по бэкапу исполнил %q — мутация до окна", forbidden)
+		}
+	}
+}
+
+// TestReinstall_CADivergenceFailLoudBeforeWindow — MustReuse: расхождение
+// отпечатков = fail-loud ДО окна (ноль мутаций).
+func TestReinstall_CADivergenceFailLoudBeforeWindow(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, "LOCAL-DIFFERENT-CA"))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "РАСХОДЯТСЯ") {
+		t.Fatalf("ожидался fail-loud по расхождению CA, got: %v", err)
+	}
+	for _, forbidden := range []string{"osc-state-artifact", "backup", "payload-upload", "staging", "window-arm", "ndm-delta", "stop", "swap"} {
+		if rr.saw(forbidden) {
+			t.Errorf("CA-divergence исполнил %q до отказа", forbidden)
+		}
+	}
+}
+
+// TestReinstall_CAAbsentFailLoud — отсутствие роутерного ca.crt = не
+// reinstall-ситуация: fail-loud, генерация НЕ вызывается (вето архкома).
+func TestReinstall_CAAbsentFailLoud(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	delete(rr.files, "/opt/etc/kgate/ca.crt")
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, "LOCAL-ANY"))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ca.crt НЕТ") || !strings.Contains(err.Error(), "ЗАПРЕЩЕНА") {
+		t.Fatalf("ожидался fail-loud об отсутствии CA и запрете генерации, got: %v", err)
+	}
+	if rr.saw("backup") || rr.saw("staging") {
+		t.Error("отказ по CA исполнил мутации")
+	}
+}
+
+// TestReinstall_CAIncompleteFailLoud — неполный комплект (нет server.key) =
+// fail-loud ДО окна.
+func TestReinstall_CAIncompleteFailLoud(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	delete(rr.files, "/opt/etc/kgate/server.key")
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "server.key") || !strings.Contains(err.Error(), "неполон") {
+		t.Fatalf("ожидался fail-loud о неполном комплекте, got: %v", err)
+	}
+}
+
+// TestReinstall_DeadStackRefuses — reinstall предназначен для живого шлюза:
+// стек не работает = отказ ДО любых мутаций (это работа kgate deploy).
+func TestReinstall_DeadStackRefuses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.stackUp = false
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "живой стек не подтверждён") {
+		t.Fatalf("ожидался отказ на мёртвом стеке, got: %v", err)
+	}
+	if rr.saw("backup") || rr.saw("staging") || rr.saw("window-arm") {
+		t.Error("отказ на мёртвом стеке исполнил мутации")
+	}
+}
+
+// TestReinstall_LeaseBusyRefuses — идущий purge блокирует reinstall (две пары
+// рук на одни файлы/ndm).
+func TestReinstall_LeaseBusyRefuses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.leaseBusy = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "purge") {
+		t.Fatalf("ожидался отказ по lease purge, got: %v", err)
+	}
+	if rr.saw("backup") || rr.saw("window-arm") {
+		t.Error("lease-BUSY исполнил мутации")
+	}
+}
+
+// TestReinstall_ArmStampFailAbortsBeforeMutations — провал взвода штампа окна
+// = отмена ДО первой shared-state мутации (инвариант survivor: взвод до дельт).
+func TestReinstall_ArmStampFailAbortsBeforeMutations(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	savedArm := reinstallArmWindowStampFn
+	reinstallArmWindowStampFn = func(r *Runner, opened int64) error { return errors.New("disk full") }
+	t.Cleanup(func() { reinstallArmWindowStampFn = savedArm })
+
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "штамп окна") {
+		t.Fatalf("ожидался отказ по взводу штампа, got: %v", err)
+	}
+	if rr.saw("ndm-delta") || rr.saw("stop") || rr.saw("swap") {
+		t.Error("провал взвода штампа пропустил мутации окна")
+	}
+	if rr.saw("window-clear") {
+		t.Error("снятие штампа при несостоявшемся взводе")
+	}
+}
+
+// TestReinstall_NdmDeltaFailClosesWindowBeforeSwap — провал ndm-дельт закрывает
+// окно ДО свопа: blue файлы не тронуты (zero-swap).
+func TestReinstall_NdmDeltaFailClosesWindowBeforeSwap(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failNdmDelta = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ndm-дельты не пройдены") {
+		t.Fatalf("ожидался отказ по ndm-дельтам, got: %v", err)
+	}
+	if rr.saw("swap") || rr.saw("stop") {
+		t.Error("провал ndm-дельт дошёл до свопа")
+	}
+	if got := rr.files["/opt/sbin/kgate"]; got != blueKgateContent {
+		t.Errorf("blue файл повреждён при провале ndm-дельт: %q", got)
+	}
+	if !rr.saw("window-clear") {
+		t.Fatal("штамп окна не снят после отказа")
+	}
+}
+
+// TestReinstall_DryRunRefuses — конвенция deploy: dry не связывается с роутером.
+func TestReinstall_DryRunRefuses(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := &Runner{c: reinstallTestConfig(t, routerCAContent), dry: true, color: false, ssh: rr}
+	if err := r.Reinstall(reinstallOptionsFor()); err == nil {
+		t.Fatal("Reinstall() при dry-run обязан отказать")
+	}
+	if len(rr.events) != 0 {
+		t.Fatalf("dry-run не должен выполнять скриптов, события: %v", rr.events)
+	}
+}
+
+// TestReinstall_NilGateSeamsRefuse — гейт обязателен: nil-сеамы = отказ ДО
+// действий (тихий пропуск недопустим).
+func TestReinstall_NilGateSeamsRefuse(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(ReinstallOptions{}); err == nil || !strings.Contains(err.Error(), "сеамы") {
+		t.Fatalf("ожидался отказ по nil-сеамам, got: %v", err)
+	}
+	if len(rr.events) != 0 {
+		t.Fatalf("nil-сеамы не должны трогать роутер: %v", rr.events)
+	}
+}
+
+// TestReinstall_GateAxesRedRestoresBlue — оси OSC красные при живом proxy0/egress
+// = красный вердикт (fail-closed) → blue восстановлен, сноса нет.
+func TestReinstall_GateAxesRedRestoresBlue(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		s := reinstallGreenAxes()
+		s.DNSIn = osc.Axis{OK: false, Detail: "dns-in red"}
+		return s, nil
+	})
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil {
+		t.Fatal("красные оси обязаны дать красный вердикт")
+	}
+	if !rr.saw("restore") || rr.saw("teardown") {
+		t.Fatalf("красные оси: restore=%v teardown=%v (ожидалось true/false)", rr.saw("restore"), rr.saw("teardown"))
+	}
+	if got := rr.files["/opt/sbin/kgate"]; got != blueKgateContent {
+		t.Errorf("blue не восстановлен: %q", got)
+	}
+}
+
+// ---- пины CLI-поверхности (plan/banner/confirm) ----
+
+func TestReinstallPlanSections(t *testing.T) {
+	plan := ReinstallPlan(seedClientConfig())
+	for _, want := range []string{"ЗЕЛЁНАЯ ФАЗА", "ОКНО ПЕРЕКЛЮЧЕНИЯ", "MustReuse", "swap-after-confirm", "zero-delta", "СЛОМАННАЯ ЗАМЕНА", "survivor"} {
+		if !strings.Contains(plan, want) {
+			t.Errorf("план reinstall без секции %q", want)
+		}
+	}
+	lower := strings.ToLower(plan)
+	for _, forbidden := range []string{"password", "пароль", "token", "secret"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("план содержит подозрение на секрет: %q", forbidden)
+		}
+	}
+}
+
+func TestReinstallOutageBannerPins(t *testing.T) {
+	lines := ReinstallOutageBannerLines()
+	joined := strings.Join(lines, "\n")
+	border := strings.Repeat("=", 88)
+	if n := strings.Count(joined, border); n != 2 {
+		t.Errorf("banner без рамки сверху/снизу (границ=%d)", n)
+	}
+	for _, want := range []string{
+		"включая --yes",
+		"Цель ≤60с",
+		"≤10мин",
+		"≤15мин",
+		"BLUE ЖИВ ДО ПОДТВЕРЖДЁННОГО GREEN",
+		"zero-teardown",
+		"MustReuse",
+		"scp по :222",
+		":22/:222",
+		"Watchdog потерянного окна — P3 (survivor)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("banner reinstall без обязательного элемента %q", want)
+		}
+	}
+	lower := strings.ToLower(joined)
+	for _, forbidden := range []string{"password", "пароль", "token", "secret", "private key", "authorization"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("banner содержит подозрение на секрет: %q", forbidden)
+		}
+	}
+}
+
+func TestReinstallOutageBannerDeterministicAndIndependent(t *testing.T) {
+	a := ReinstallOutageBannerLines()
+	b := ReinstallOutageBannerLines()
+	if strings.Join(a, "\n") != strings.Join(b, "\n") {
+		t.Fatal("сеам banner'а недетерминирован")
+	}
+	if len(a) > 0 {
+		a[0] = "MUTATED"
+		if b[0] == "MUTATED" {
+			t.Fatal("вызовы сеама разделяют слайс — мутация вызывающего портит banner")
+		}
+	}
+}
+
+// TestReinstall_ConfirmGate — без TTY и без --yes = отказ; typed-ответы.
+func TestReinstall_ConfirmGate(t *testing.T) {
+	if _, err := ReinstallConfirm(false, strings.NewReader("y\n")); err == nil {
+		t.Fatal("non-TTY подтверждение должно отказать (для скриптов — --yes)")
+	} else if !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("отказ без TTY обязан подсказывать --yes, got: %v", err)
+	}
+	for _, answer := range []string{"y\n", "yes\n", "д\n", "да\n", "  Y  \n"} {
+		ok, err := ReinstallConfirm(true, strings.NewReader(answer))
+		if err != nil || !ok {
+			t.Fatalf("ответ %q должен подтверждать: ok=%v err=%v", answer, ok, err)
+		}
+	}
+	for _, answer := range []string{"n\n", "no\n", "reinstall\n", "\n"} {
+		ok, err := ReinstallConfirm(true, strings.NewReader(answer))
+		if err != nil || ok {
+			t.Fatalf("ответ %q должен отклонять (typed-гейт): ok=%v err=%v", answer, ok, err)
+		}
+	}
+}
