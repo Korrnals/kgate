@@ -242,7 +242,7 @@ type reinstallWindowStamp struct {
 // каталог, что deploy.epoch/ridethrough.json; intentPath-сеам тестов
 // переносит и его).
 func (d *Daemon) reinstallWindowStampPath() string {
-	return filepath.Join(filepath.Dir(d.intentFile()), reinstallWindowStampFile)
+	return filepath.Join(d.windowStateDir(), reinstallWindowStampFile)
 }
 
 // safeReinstallWindowPath — форма пути отката: абсолютный, только
@@ -556,7 +556,7 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 		return
 	}
 	logger(fmt.Sprintf("survivor: ОТКАТ К BLUE ПО TTL (ADR-0005 P3): окно reinstall открыто %s, TTL %s истёк (возраст %s) — подтверждений замены нет (CLI потерян до clear-on-done), асайд %s несёт %d член(ов) поколения; запускаю ЛОКАЛЬНЫЙ restore (detached, без mTLS API)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue, len(members)))
-	dir := filepath.Dir(d.intentFile())
+	dir := d.windowStateDir() // единый источник каталога штампов (4A F9)
 	script := filepath.Join(dir, reinstallSurvivorScriptName)
 	logPath := filepath.Join(dir, reinstallSurvivorLogName)
 	if err := writeSurvivorScript(script); err != nil {
