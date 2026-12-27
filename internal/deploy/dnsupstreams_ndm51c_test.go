@@ -44,3 +44,21 @@ func TestDNSUpstreamsPlan_Ndm51cBlockConverged(t *testing.T) {
 		t.Fatalf("ожидался no-op на блочном рендере, получили: %v", dnsVerbsCmds(plan))
 	}
 }
+
+// F6 (волна D7): bare `name-server <addr>` внутри блока (interface-форма) —
+// тот же udp-класс, что `ip name-server`: purge-сканеры знали форму всегда,
+// парсеры-близнецы (этот и parseDNSUpstreamIDs) обязаны ловить её здесь же,
+// иначе bind-дельта и attribution расходятся с формой рендера.
+func TestParseUpstreamIDs_BareNameServerInBlock(t *testing.T) {
+	rc := "interface Home\n" +
+		"    name-server 77.88.8.8\n" +
+		"    ip address dhcp\n!\n" +
+		"interface eth3\n" +
+		"    name-server 192.0.2.7\n!\n" +
+		"ip name-server 8.8.8.8\n"
+	ids := parseUpstreamIDs(rc)
+	want := []string{"udp:77.88.8.8", "udp:192.0.2.7", "udp:8.8.8.8"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("bare name-server в блоке не найден (deploy-близнец): ids=%v, want %v", ids, want)
+	}
+}

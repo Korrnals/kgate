@@ -36,11 +36,17 @@ import (
 // parseUpstreamIDs — записи DNS-апстримов running-config в канонические ID
 // (форма model.DNSUpstream.ID). Поле-парсер deploy-стадии; демоновский близнец
 // — parseDNSUpstreamIDs (internal/daemon/dnshealth.go): при расхождении чинить
-// ОБА в одном коммите (truth table единa). Вызывается ТОЛЬКО на вычищенном от
-// ANSI тексте (readState → StripANSI на стороне стадии). Принимает ОБЕ формы
-// рендера dns-proxy (поле 27.12, KN-1810, 5.01.C): плоскую (старые прошивки/
-// фикстуры) и блочную секцию dns-proxy; bare-паттерны tls/https матчатся
-// только внутри секции dns-proxy, indented-строки чужих секций не ловятся.
+// ОБА в одном коммите (truth table едина). С волны D7 (F4) близнецы — на ТРОИХ:
+// третий — purge-сканеры остатков/атрибуции (ndmLeftoverCount,
+// checkPurgeCleanliness, isKgateRCLine через dnsProxyUpstreamScan); канон
+// «близнецы в одном коммите» распространяется на всю тройку. Вызывается
+// ТОЛЬКО на вычищенном от ANSI тексте (readState → StripANSI на стороне
+// стадии). Принимает ОБЕ формы рендера dns-proxy (поле 27.12, KN-1810,
+// 5.01.C): плоскую (старые прошивки/фикстуры) и блочную секцию dns-proxy;
+// bare-паттерны tls/https матчатся только внутри секции dns-proxy,
+// indented-строки чужих секций не ловятся. Bare `name-server <addr>` внутри
+// блока (interface-форма, D7 F6) ловится индентированно в любой секции —
+// тот же udp-класс, что `ip name-server` (purge знал форму всегда).
 func parseUpstreamIDs(runCfg string) []string {
 	var ids []string
 	inDNSProxy := false
@@ -77,6 +83,10 @@ func parseUpstreamIDs(runCfg string) []string {
 			ids = append(ids, "dot:"+f[3]+":"+port)
 		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream":
 			ids = append(ids, "doh:"+f[3])
+		case indented && len(f) >= 2 && f[0] == "name-server":
+			// D7 F6: interface-форма `name-server <addr>` внутри блока —
+			// udp-класс, паритет с purge-сканерами и daemon-близнецом
+			ids = append(ids, "udp:"+f[1])
 		case indented && inDNSProxy && len(f) >= 3 && f[0] == "tls" && f[1] == "upstream":
 			port := "853"
 			if len(f) >= 4 {

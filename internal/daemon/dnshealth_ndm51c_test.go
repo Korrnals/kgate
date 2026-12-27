@@ -162,3 +162,22 @@ func TestDNSRemediation_Ndm51cBlock_ChurnAndDrift(t *testing.T) {
 		}
 	})
 }
+
+// F6 (волна D7): bare `name-server <addr>` внутри блока (interface-форма) —
+// udp-класс, паритет с deploy-близнецом (TestParseUpstreamIDs_BareNameServerInBlock)
+// и purge-сканерами, которые форму знали всегда. Запись участвует и в
+// дрейф-реконсиляции (снятие — плоская no-форма, прецедент блочных членов
+// dns-proxy выше), и в мост-свипе (форма host:5354).
+func TestParseDNSUpstreamIDs_BareNameServerInBlock(t *testing.T) {
+	rc := "interface Home\n" +
+		"    name-server 77.88.8.8\n" +
+		"    ip address dhcp\n!\n" +
+		"interface eth3\n" +
+		"    name-server 192.0.2.1:5354\n!\n" + // мост-форма в блоке — udp-класс с портом
+		"ip name-server 8.8.8.8\n"
+	ids := parseDNSUpstreamIDs(rc)
+	want := []string{"udp:77.88.8.8", "udp:192.0.2.1:5354", "udp:8.8.8.8"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("bare name-server в блоке не найден: ids=%v, want %v", ids, want)
+	}
+}

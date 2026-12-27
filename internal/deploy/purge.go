@@ -358,8 +358,10 @@ func purgeRedirectPorts(router, local *model.Config) []string {
 // владельческие строки (вне множеств) НЕ считаются.
 func ndmLeftoverCount(rc string, st *purgeState) int {
 	n := 0
-	for _, l := range strings.Split(rc, "\n") {
-		l = strings.TrimSpace(l)
+	scan := &dnsProxyUpstreamScan{} // D7 F4: обе формы dns-proxy (плоская и блочная 5.01.C)
+	for _, raw := range strings.Split(rc, "\n") {
+		dnsRest, dnsMember := scan.next(raw)
+		l := strings.TrimSpace(raw)
 		if l == "" {
 			continue
 		}
@@ -400,14 +402,13 @@ func ndmLeftoverCount(rc string, st *purgeState) int {
 				continue
 			}
 		}
-		// dns-proxy tls/https upstream из декларации
-		if strings.HasPrefix(l, "dns-proxy tls upstream ") || strings.HasPrefix(l, "dns-proxy https upstream ") {
-			rest := strings.TrimPrefix(l, "dns-proxy tls upstream ")
-			rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
-			if upstreamAttr(rest, st) {
-				n++
-				continue
-			}
+		// dns-proxy tls/https upstream из декларации — ОБЕ формы рендера:
+		// плоская (старые прошивки) и блочная секция 5.01.C (D7 F4; payload
+		// даёт сканер, тот же критерий атрибуции upstreamAttr, что и прежде;
+		// близнецы на троих — см. dnsProxyUpstreamScan)
+		if dnsMember && upstreamAttr(dnsRest, st) {
+			n++
+			continue
 		}
 		if strings.HasPrefix(l, "ip route ") {
 			f := strings.Fields(l)
@@ -1308,8 +1309,10 @@ type purgeCleanliness struct {
 // ТОЛЬКО kgate-атрибутуемые строки (владельческие не считаются).
 func checkPurgeCleanliness(rc, rq string, st *purgeState) purgeCleanliness {
 	c := purgeCleanliness{nsLeft: map[string]string{}, hostLeft: map[string]string{}}
-	for _, l := range strings.Split(rc, "\n") {
-		l = strings.TrimSpace(l)
+	scan := &dnsProxyUpstreamScan{} // D7 F4: обе формы dns-proxy (см. ndmLeftoverCount)
+	for _, raw := range strings.Split(rc, "\n") {
+		dnsRest, dnsMember := scan.next(raw)
+		l := strings.TrimSpace(raw)
 		if l == "" {
 			continue
 		}
@@ -1341,11 +1344,11 @@ func checkPurgeCleanliness(rc, rq string, st *purgeState) purgeCleanliness {
 			}
 		}
 		// dns-proxy tls/https upstream (dot/doh-апстримы) — та же честность
-		// остатков, что у udp-формы `ip name-server` (атрибуция P2-7 симметрична)
-		if strings.HasPrefix(l, "dns-proxy tls upstream ") || strings.HasPrefix(l, "dns-proxy https upstream ") {
-			rest := strings.TrimPrefix(l, "dns-proxy tls upstream ")
-			rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
-			if srv, ok := matchedUpstream(rest, st); ok {
+		// остатков, что у udp-формы `ip name-server` (атрибуция P2-7
+		// симметрична). D7 F4: ОБЕ формы рендера — плоская и блочная секция
+		// 5.01.C (payload со сканера, тем же критерием matchedUpstream).
+		if dnsMember {
+			if srv, ok := matchedUpstream(dnsRest, st); ok {
 				c.nsLeft[srv] = l
 			}
 		}
@@ -1412,13 +1415,90 @@ func kgatePolicyBlockHead(t string) bool {
 	return len(f) >= 3 && f[0] == "ip" && f[1] == "policy" && kgatePolicyNames[f[2]]
 }
 
+// dnsProxyUpstreamScan — D7 F4: строк-за-строком состояние секции dns-proxy
+// для purge-сканеров. ndm 5.01.C (KN-1810) рендерит dns-proxy-апстримы
+// БЛОЧНОЙ секцией (top-level заголовок `dns-proxy`, индентированные члены
+// `tls/https upstream …`, закрытие `!` или следующей top-level строкой) —
+// прежний плоский HasPrefix `dns-proxy tls upstream ` их не видел: ложный
+// green чистоты, промах HasWork-шортката, ложная атрибуция диффа.
+// Дисциплина close-строки — зеркало парсеров-близнецов parseDNSUpstreamIDs
+// (daemon/dnshealth.go) и parseUpstreamIDs (dnsupstreams.go): bare-паттерны
+// значатся ТОЛЬКО внутри открытой секции dns-proxy; плоская форма
+// (`dns-proxy <proto> upstream …`, старые прошивки/фикстуры) матчится на
+// любой строке, как прежде. Возврат payload — токены после `upstream` в обе
+// стороны от члена; атрибуция целым токеном сервера — ответственность
+// вызывающего (upstreamAttr/matchedUpstream, без дрейфа критериев).
+//
+// БЛИЗНЕЦЫ НА ТРОИХ (канон «близнецы в одном коммите», расширен D7 F4):
+// purge-сканеры (этот хелпер) ↔ deploy.parseUpstreamIDs ↔
+// daemon.parseDNSUpstreamIDs. Любая новая форма рендера dns-поверхности —
+// правится в ТРОИХ в одном коммите; верbatim-фикстура поля — fieldBlock51c
+// (дубль в purge_test.go ↔ dnshealth_ndm51c_test.go).
+type dnsProxyUpstreamScan struct{ inDNSProxy bool }
+
+func (s *dnsProxyUpstreamScan) next(raw string) (payload string, member bool) {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return "", false
+	}
+	if t == "!" {
+		s.inDNSProxy = false // явное закрытие ndm-секции
+		return "", false
+	}
+	f := strings.Fields(t)
+	indented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
+	if !indented {
+		// top-level строка перекрывает контекст секции; одиночный заголовок
+		// `dns-proxy` — вход в блочную секцию (5.01.C)
+		s.inDNSProxy = t == "dns-proxy"
+		if s.inDNSProxy {
+			return "", false
+		}
+	}
+	if len(f) >= 4 && f[0] == "dns-proxy" && (f[1] == "tls" || f[1] == "https") && f[2] == "upstream" {
+		return strings.Join(f[3:], " "), true
+	}
+	if indented && s.inDNSProxy && len(f) >= 3 && (f[0] == "tls" || f[0] == "https") && f[1] == "upstream" {
+		return strings.Join(f[2:], " "), true
+	}
+	return "", false
+}
+
+// dnsProxyKgateHeads — индексы top-level заголовков `dns-proxy`, в чьей
+// секции есть ≥1 kgate-атрибутируемый член (сервер из декларации): такая
+// секция создана kgate (dns-proxy-секция появляется от первого tls/https-
+// верба), поэтому при коллапсе блока целиком (все члены сняты — ndm
+// закрывает опустевшую секцию) заголовок и тело уходят КАК kgate-блок.
+// Без этого легитимный purge красил заголовок/владельческие служебные строки
+// «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» → skip-save по чистому диффу (урок D2 о телах
+// политик). Секции без kgate-членов (чистый владелец) в множество НЕ
+// попадают — их снос остаётся нарушением do-not-touch.
+func dnsProxyKgateHeads(before string, st *purgeState) map[int]bool {
+	heads := map[int]bool{}
+	s := &dnsProxyUpstreamScan{}
+	headIdx := -1
+	for i, raw := range strings.Split(before, "\n") {
+		t := strings.TrimSpace(raw)
+		indented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
+		if !indented && t == "dns-proxy" {
+			headIdx = i // новая секция: хвосты прежней закрыты top-level-строкой, guard ниже
+		}
+		payload, member := s.next(raw)
+		if member && headIdx >= 0 && s.inDNSProxy && upstreamAttr(payload, st) {
+			heads[headIdx] = true
+		}
+	}
+	return heads
+}
+
 // attributeRemovedLines — ВСЕ строки running-config, исчезнувшие после purge,
 // обязаны быть kgate-атрибутуемыми. Возвращает список НЕатрибутуемых
 // (владельческих) удалённых строк — непустой = нарушение do-not-touch.
 // Атрибуция: kgate-паттерны (политики kgate, ip host множества, name-server
 // декларации/моста, маршруты множества) + целостные kgate-блоки (top-level
 // заголовок и отступ-тело исчезают вместе при `no interface Proxy0` /
-// `no ip policy <kgate-имя>`). Поле 27.12 (D2): тело кгейт-политики
+// `no ip policy <kgate-имя>`; с D7 F4 — и kgate-секции dns-proxy блочного
+// рендера 5.01.C). Поле 27.12 (D2): тело кгейт-политики
 // (description/permit полевого рендера) без блок-трекинга красилось ложным
 // «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» (10 исчезновений = метаданные+описания снятых
 // политик) → skip-save по чистому на деле диффу.
@@ -1428,31 +1508,44 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 	for _, l := range strings.Split(after, "\n") {
 		afterSet[strings.TrimRight(l, "\r")] = true
 	}
+	scan := &dnsProxyUpstreamScan{}
+	kgateDNSHeads := dnsProxyKgateHeads(before, st)
 	inRemovedKgateBlock := false
-	for _, raw := range strings.Split(before, "\n") {
+	for i, raw := range strings.Split(before, "\n") {
+		dnsRest, _ := scan.next(raw)
 		l := strings.TrimRight(raw, "\r")
 		if l == "" {
+			continue
+		}
+		if strings.TrimSpace(l) == "!" {
+			// структурная закрытка ndm-секции: текстуально неатрибуцируема
+			// (одинакова у всех секций). Движение блоков ловится заголовком
+			// и телом; одиночный «исчез !» — всегда следствие правки чужого
+			// блока, а не отдельное нарушение (иначе коллапс последней
+			// секции красил бы cry-wolf). Трекинг блока закрывает, как и
+			// прежде (топ-level строка).
+			inRemovedKgateBlock = false
 			continue
 		}
 		removed := !afterSet[l]
 		indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
 		t := strings.TrimSpace(l)
 		if !indented {
-			// top-level строка: kgate-блок (Proxy0 или доктринальная политика)
-			// начинается/заканчивается здесь
-			if strings.HasPrefix(t, "interface Proxy0") || kgatePolicyBlockHead(t) {
-				inRemovedKgateBlock = removed // блок уходит целиком (`no interface Proxy0` / `no ip policy X`)
+			// top-level строка: kgate-блок (Proxy0, доктринальная политика
+			// или kgate-секция dns-proxy) начинается/заканчивается здесь
+			if strings.HasPrefix(t, "interface Proxy0") || kgatePolicyBlockHead(t) || kgateDNSHeads[i] {
+				inRemovedKgateBlock = removed // блок уходит целиком
 			} else {
 				inRemovedKgateBlock = false
 			}
-			if removed && !isKgateRCLine(t, st) {
+			if removed && !isKgateRCLine(t, st, dnsRest) && !kgateDNSHeads[i] {
 				bad = append(bad, l)
 			}
 			continue
 		}
 		// отступ-строка: атрибууемая внутри УДАЛЁННОГО kgate-блока (Proxy0
 		// или тела политики kgate), иначе — только по явным kgate-паттернам
-		if removed && !inRemovedKgateBlock && !isKgateRCLine(t, st) {
+		if removed && !inRemovedKgateBlock && !isKgateRCLine(t, st, dnsRest) {
 			bad = append(bad, l)
 		}
 	}
@@ -1463,7 +1556,11 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 // hotspot-привязки и dns-proxy-апстримы — по data-driven множествам
 // (каскад P2-7: корректное снятие привязки `no ip hotspot …` красилось
 // ложным «владельческое исчезло», т.к. атрибуция знала только политики/пины).
-func isKgateRCLine(t string, st *purgeState) bool {
+// dnsRest — payload члена dns-proxy от dnsProxyUpstreamScan (D7 F4): непустой
+// = строка уже классифицирована как upstream-запись (плоская ИЛИ блочная
+// форма 5.01.C); пустой = классификации нет, плоский HasPrefix остаётся для
+// прямых вызовов без контекста секции.
+func isKgateRCLine(t string, st *purgeState, dnsRest string) bool {
 	if strings.Contains(t, "Proxy0") ||
 		strings.Contains(t, "policy VPN") || strings.Contains(t, "policy NO-VPN") ||
 		strings.Contains(t, "DIRECT-NOVPN") { // политики kgate: VPN/VPN-TV/VPN-Laptops-Phones под «policy VPN» (волна-3 P3)
@@ -1507,7 +1604,13 @@ func isKgateRCLine(t string, st *purgeState) bool {
 		// P3: своя Contains-копия дрейфовала — 8.8.8.80 матчило под 8.8.8.8)
 		return upstreamAttr(strings.TrimPrefix(t, "name-server "), st)
 	}
-	// dns-proxy tls/https upstream (dot/doh-апстримы) — по декларации
+	// dns-proxy tls/https upstream (dot/doh-апстримы) — по декларации.
+	// D7 F4: payload от сканера (обе формы рендера, включая блочных членов
+	// 5.01.C) — первичен; для прямых вызовов без контекста секции остаётся
+	// старый плоский префикс.
+	if dnsRest != "" {
+		return upstreamAttr(dnsRest, st)
+	}
 	if strings.HasPrefix(t, "dns-proxy tls upstream ") || strings.HasPrefix(t, "dns-proxy https upstream ") {
 		rest := strings.TrimPrefix(t, "dns-proxy tls upstream ")
 		rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
