@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +38,15 @@ func newSurvHarness(t *testing.T) *survHarness {
 	h.d, _ = testDaemon(t, "203.0.113.10")
 	h.dir = t.TempDir()
 	h.d.intentPath = filepath.Join(h.dir, "intent")
+	// first-seen латчи (legacy/чужая-битая форма) — package-level память
+	// гарда; харнес изолирует тесты, сбрасывая их при создании (в проде
+	// аналог — рестарт демона, тоже честный сброс).
+	reinstallSurvivorLegacyLogged.Lock()
+	reinstallSurvivorLegacyLogged.seen = map[string]bool{}
+	reinstallSurvivorLegacyLogged.Unlock()
+	reinstallSurvivorForeignSeen.Lock()
+	reinstallSurvivorForeignSeen.first = map[string]time.Time{}
+	reinstallSurvivorForeignSeen.Unlock()
 
 	savedNow := reinstallSurvivorNowFn
 	savedLaunch := reinstallSurvivorLaunch
@@ -53,10 +64,12 @@ func newSurvHarness(t *testing.T) *survHarness {
 			if err := os.Rename(stampPath, claim); err == nil {
 				if raw, rerr := os.ReadFile(claim); rerr == nil && fmt.Sprintf("%x", sha256.Sum256(raw)) == stampSHA {
 					_ = os.Remove(claim)
-				} else if _, serr := os.Stat(stampPath); serr != nil {
-					_ = os.Rename(claim, stampPath)
-				} else {
+				} else if lerr := os.Link(claim, stampPath); lerr == nil {
+					// эксклюзивный возврат (форма ln из скрипта, 4A P3-3):
+					// Link падает на занятом слоте — свежая печать не затирается
 					_ = os.Remove(claim)
+				} else {
+					_ = os.Remove(claim) // слот занят — возврат отменён, claim снят
 				}
 			}
 		}
@@ -111,6 +124,105 @@ func (h *survHarness) tick() {
 
 func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
 
+// ---- 0c. Фикс-волна 4A QA P3-2: probe ↔ operationWindowOwns на ОДНОЙ
+// таблице входов (общий прогон, паритет verdict'ов) ----
+
+// TestWindowProbeParityWithOperationWindowOwns — fileOperationWindowProbe
+// (dnshealth.go, мониторный близнец) и Daemon.operationWindowOwns обязаны
+// давать ОДИНАКОВЫЙ вердикт на одинаковых состояниях state-каталога:
+// живой/протухший/битый/LEGACY/чужой reinstall.window, живой/протухший/
+// мусорный/нечитаемый deploy.epoch и их комбинации. До этого пина зеркало
+// сверялось только с «документированной семантикой» (pre-existing находка
+// QA), а не с оригиналом на том же входе. who сравнивается после нормализации
+// возраста (time.Since между двумя вызовами может пересечь грань Round).
+func TestWindowProbeParityWithOperationWindowOwns(t *testing.T) {
+	now := time.Now().Unix()
+	wLive := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/var/rollback/blue\n", now-60)
+	wLegacyLive := fmt.Sprintf("opened=%d\nop=reinstall\n", now-60)
+	wStale := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now-int64(reinstallSurvivorTTL.Seconds())-10)
+	wLegacyStale := fmt.Sprintf("opened=%d\nop=reinstall\n", now-int64(reinstallSurvivorTTL.Seconds())-10)
+	eLive := strconv.FormatInt(now-10, 10)
+	eStale := strconv.FormatInt(now-int64(deployInFlightWindow.Seconds())-10, 10)
+
+	rows := []struct {
+		name  string
+		epoch string // "" = нет файла; "DIR" = нечитаемый (каталог)
+		win   string // "" = нет; "DIR" = нечитаемый
+	}{
+		{"пусто", "", ""},
+		{"живой epoch", eLive, ""},
+		{"протухший epoch", eStale, ""},
+		{"мусорный epoch", "не-число", ""},
+		{"нечитаемый epoch", "DIR", ""},
+		{"живой strict window", "", wLive},
+		{"LEGACY живой window", "", wLegacyLive},
+		{"протухший strict window", "", wStale},
+		{"LEGACY протухший window", "", wLegacyStale},
+		{"битый window", "", "total junk {{{"},
+		{"чужой op window", "", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now)},
+		{"нечитаемый window", "", "DIR"},
+		{"оба живые (epoch старший)", eLive, wLive},
+		{"протухший epoch + живой window", eStale, wLive},
+		{"живой epoch + битый window", eLive, "total junk {{{"},
+		{"мусор epoch + живой LEGACY window", "junk", wLegacyLive},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.epoch == "DIR" {
+				if err := os.MkdirAll(filepath.Join(dir, "deploy.epoch"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.epoch != "" {
+				if err := os.WriteFile(filepath.Join(dir, "deploy.epoch"), []byte(tc.epoch), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.win == "DIR" {
+				if err := os.MkdirAll(filepath.Join(dir, "reinstall.window"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.win != "" {
+				if err := os.WriteFile(filepath.Join(dir, "reinstall.window"), []byte(tc.win), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe := fileOperationWindowProbe(dir)
+			d, _ := testDaemon(t, "203.0.113.10")
+			d.intentPath = filepath.Join(dir, "intent")
+
+			pWho, pOwns := probe()
+			oWho, oOwns := d.operationWindowOwns()
+			norm := regexp.MustCompile(`открыто \S+ назад`)
+			if pOwns != oOwns {
+				t.Fatalf("verdict разошёлся: probe=%v (%s), operationWindowOwns=%v (%s)", pOwns, pWho, oOwns, oWho)
+			}
+			if norm.ReplaceAllString(pWho, "открыто <AGE> назад") != norm.ReplaceAllString(oWho, "открыто <AGE> назад") {
+				t.Fatalf("формулировка владельца разошлась: probe=%q daemon=%q", pWho, oWho)
+			}
+		})
+	}
+}
+
+// Нечитаемый reinstall.window (EISDIR) — отдельная строка (в общей таблице
+// «DIR»-слот только для epoch; зеркало fail-closed обязана совпасть и тут).
+func TestWindowProbeParityUnreadableWindow(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "reinstall.window"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := testDaemon(t, "203.0.113.10")
+	d.intentPath = filepath.Join(dir, "intent")
+	pWho, pOwns := fileOperationWindowProbe(dir)()
+	oWho, oOwns := d.operationWindowOwns()
+	if !pOwns || !oOwns {
+		t.Fatalf("нечитаемый window обязан быть fail-closed у обоих: probe=%v daemon=%v", pOwns, oOwns)
+	}
+	if !strings.Contains(pWho, "не читается") || !strings.Contains(oWho, "не читается") {
+		t.Fatalf("класс ошибки разошёлся: %q / %q", pWho, oWho)
+	}
+}
+
 // ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2/#3) ----
 
 // TestReinstallSurvivor_TTLMatchesDeployMirror — TTL сторожа и TTL
@@ -119,6 +231,49 @@ func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstal
 func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
 	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
 		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
+	}
+	// фикс-волна 4A design P2-1: симметричный CLI-гейт reinstall по
+	// deploy.epoch считает живость по ЭТОМУ ЖЕ TTL, что deployInFlight, —
+	// рассинхрон = «живой по CLI штамп уже отпущен демоном» (и наоборот).
+	if deployInFlightWindow != deploy.DeployInFlightTTL {
+		t.Fatalf("deployInFlightWindow %s ≠ зеркалу deploy.DeployInFlightTTL %s — рассинхрон взаимного исключения deploy↔reinstall", deployInFlightWindow, deploy.DeployInFlightTTL)
+	}
+}
+
+// TestReinstallWindowBodyClassParityWithDaemon — фикс-волна 4A design P2-1:
+// CLI-гейты deploy (DeployWindowRefusal/refusal-core) классифицируют тело
+// штампа strict/legacy/broken по тем же правилам, что сторож
+// (parseReinstallWindowStamp + legacyReinstallWindowStampBody). Таблица —
+// сверх штатных форм ещё и граниclass-разделителей: legacy vs broken
+// («opened+op без blue» — своё; с чужим ключом — уже чужое), полные/пустые
+// тела, мусорные пути blue. Рассинхрон = разные verdict'ы CLI и демона на
+// одном роутере (класс дефекта каскада A1 #2).
+func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
+	bodies := []string{
+		"opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n",
+		"opened=1700000000\nop=reinstall\n",
+		"opened=1700000000\nop=deploy\nblue=/tmp/b\n",
+		"opened=abc\nop=reinstall\nblue=/tmp/x\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/x; rm -rf /\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/../etc\n",
+		"opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n",
+		"opened=1700000000\nopened=1700000001\nop=reinstall\nblue=/tmp/x\n",
+		"",
+		"total junk {{{",
+		"op=reinstall\nblue=/tmp/x\n",
+		"opened=1700000000\nblue=/tmp/x\n",
+		"  opened=1700000000  \n  op=reinstall  \n  blue=/tmp/x  \n",
+	}
+	for _, body := range bodies {
+		wantClass := deploy.WindowClassBroken
+		if _, err := parseReinstallWindowStamp([]byte(body)); err == nil {
+			wantClass = deploy.WindowClassStrict
+		} else if _, ok := legacyReinstallWindowStampBody([]byte(body)); ok {
+			wantClass = deploy.WindowClassLegacy
+		}
+		if _, got := deploy.ClassifyReinstallWindowBody(body); got != wantClass {
+			t.Errorf("класс тела %q: CLI=%s, демон=%s — парсеры разъехались", body, got, wantClass)
+		}
 	}
 }
 
@@ -376,20 +531,115 @@ func TestReinstallSurvivor_LegacyStamp_AlreadyExpiredConsumedOnFirstTick(t *test
 	}
 }
 
-func TestReinstallSurvivor_ForeignKeysStamp_NeverConsumedEvenExpired(t *testing.T) {
+// Перепин волны 4A (design P3-2): «никогда» честнее как «не до grace» —
+// чужой ключ НЕ legacy, потребления ни на первом тике, ни в пределах
+// bootSurvivorForeignGrace нет; после grace — громкое потребление БЕЗ
+// отката (следующий тест).
+func TestReinstallSurvivor_ForeignKeysStamp_NotConsumedBeforeGrace(t *testing.T) {
 	now := time.Now()
 	h := newSurvHarness(t)
 	body := "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n" // чужой ключ — НЕ legacy
 	path := h.writeRawStamp(t, body)
-	h.shiftNow(now.Add(2 * reinstallSurvivorTTL))
+	h.shiftNow(now)
 
-	h.tick()
+	h.tick() // first-seen: одноразовая печать, файл цел
+	h.shiftNow(now.Add(bootSurvivorForeignGrace - time.Minute))
+	h.tick() // в пределах grace: тишина, файл цел
 
 	if _, err := os.Stat(path); err != nil || string(mustRead(t, path)) != body {
-		t.Fatalf("чужая форма с неизвестным ключом не потребляется никогда (прецедент битого стейта): %v", err)
+		t.Fatalf("чужая форма с неизвестным ключом потреблена до grace: %v", err)
 	}
 	if strings.Contains(strings.Join(h.logs, "\n"), "LEGACY-формате") {
 		t.Fatalf("чужая форма ошибочно классифицирована как legacy: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("чужая форма не запускает откат никогда: %v", h.launch)
+	}
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужая форма"); n == 0 {
+		// fail-loud печать first-seen обязана быть (формулировка парсера)
+		if !strings.Contains(strings.Join(h.logs, "\n"), "неизвестный ключ") {
+			t.Fatalf("first-seen печать чужой формы отсутствует: %v", h.logs)
+		}
+	}
+}
+
+// Фикс-волна 4A design P3-2 (поведенческий red→green на старом коде):
+// чужая/битая форма логируется ОДИН РАЗ на тело (не каждые 15 с вечно) и
+// потребляется по grace с громкой строкой; откат не делается ни на одной
+// ветке; новое тело = новый цикл first-seen; потребление снимает латч.
+func TestReinstallSurvivor_ForeignStamp_OneShotLogThenGraceConsume(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	body := fmt.Sprintf("opened=%d\nop=keystone-sync\nblue=/tmp/x\n", now.Unix()) // чужой op
+	path := h.writeRawStamp(t, body)
+
+	h.shiftNow(now)
+	h.tick()
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 1 {
+		t.Fatalf("first-seen печать чужого класса отсутствует: %v", h.logs)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("штамп удалён раньше grace: %v", err)
+	}
+
+	// вечный шум мёртв: десять тиков в пределах grace — та же одна строка
+	for i := 0; i < 10; i++ {
+		h.shiftNow(now.Add(time.Duration(i) * time.Minute))
+		h.tick()
+	}
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 1 {
+		t.Fatalf("лог чужой формы не одноразовый (щеколда нарушена, тиков 11): %d", n)
+	}
+
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + time.Second))
+	h.tick()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("чужая/битая форма не потреблена по grace: %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "чужая/битая форма окна потреблена по grace") ||
+		!strings.Contains(joined, "гард разряжен") || !strings.Contains(joined, "авторазбор не делался") {
+		t.Fatalf("потребление по grace без громкой строки контрактной формы: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("grace-потребление не запускает откат (state — данные): %v", h.launch)
+	}
+
+	// латч снят потреблением: та же форма, вернувшаяся на диск, — новый
+	// цикл с первой печати (рестарт-семантика щеколды)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 2 {
+		t.Fatalf("вернувшееся тело не получило новый first-seen (латч не снят потреблением): %v", h.logs)
+	}
+}
+
+// Новое тело (другой sha) — независимый цикл щеколды: переписанный чужой
+// штамп логируется заново и получает СВОЙ grace (от своего first-seen,
+// не наследует возраст прежнего тела).
+func TestReinstallSurvivor_ForeignStamp_ChangedBodyResetsLatch(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, "junk-A\n")
+	h.shiftNow(now)
+	h.tick() // first-seen A
+	h.writeRawStamp(t, "junk-B\n")
+	h.shiftNow(now.Add(10 * time.Minute))
+	h.tick() // first-seen B (своего тела)
+	if n := strings.Count(strings.Join(h.logs, "\n"), "first-seen зафиксирован"); n != 2 {
+		t.Fatalf("смена тела не запустила новый цикл first-seen: %v", h.logs)
+	}
+	// время пересекло grace-точку A, но на диске — B со своим отсчётом
+	// (возраст от first-seen B = 10 мин < grace): потреблять нечего
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + 30*time.Second))
+	h.tick()
+	if string(mustRead(t, path)) != "junk-B\n" {
+		t.Fatalf("свежее чужое тело съедено старым grace-отсчётом")
+	}
+	if strings.Contains(strings.Join(h.logs, "\n"), "потреблена по grace") {
+		t.Fatalf("потребление раньше СВОЕГО grace: %v", h.logs)
 	}
 }
 
@@ -447,6 +697,49 @@ func TestReinstallSurvivor_ConsumeStampReArmBetweenReadAndRemove_FreshSurvives(t
 	}
 	if !strings.Contains(strings.Join(logs, "\n"), "изменился с момента решения") {
 		t.Fatalf("отказ обязан быть громким: %v", logs)
+	}
+}
+
+// Фикс-волна 4A design P3-3/security F8: нечитаемый claim возвращается на
+// original ЭКСКЛЮЗИВНО (Link): свободный слот — байты вернулись на
+// original, claim снят; занятый — возврат отменён, чужая печать не затёрта.
+func TestReinstallSurvivor_ConsumeStampUnreadableClaim_ReturnedExclusive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("под root chmod 000 не блокирует чтение (прецедент волны 3A item 7)")
+	}
+	h := newSurvHarness(t)
+	path := h.stampPath()
+	body := "opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-9\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := reinstallSurvivorConsumeHook
+	reinstallSurvivorConsumeHook = func(_, claim string) {
+		if err := os.Chmod(claim, 0o000); err != nil {
+			t.Errorf("claim не сделан нечитаемым: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		reinstallSurvivorConsumeHook = saved
+		_ = os.Chmod(path, 0o600)
+	})
+	var logs []string
+	if h.d.reinstallSurvivorConsumeStamp(path, []byte(body), func(s string) { logs = append(logs, s) }) {
+		t.Fatal("нечитаемый claim не может считаться потреблённым")
+	}
+	// Link = тот же inode: режим 000 пережил возврат (claim удалён, права на
+	// общем inode) — снимаем их перед сверкой байтов.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("вернутого original нет на месте: %v", err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != body {
+		t.Fatalf("нечитаемый claim не вернулся на original байт-в-байт: %q (%v)", b, err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("возвращённый claim остался в каталоге окна: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "штамп возвращён на original") {
+		t.Fatalf("ветка нечитаемого claim без громкой строки: %v", logs)
 	}
 }
 
@@ -536,8 +829,14 @@ func TestReinstallSurvivor_ConsumeStampSlotOccupiedByNewer_PrintUntouched(t *tes
 	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
 		t.Fatalf("устаревший claim не снят (мусор в каталоге окна): %v", err)
 	}
-	if !strings.Contains(strings.Join(logs, "\n"), "изменился с момента решения") {
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "изменился с момента решения") {
 		t.Fatalf("нет честной строки отказа: %v", logs)
+	}
+	// 4A P3-3: контрактная формулировка занятого слота (тот же текст,
+	// что в ln-ветке sh-исполнителя).
+	if !strings.Contains(joined, "слот занят свежим окном — возврат отменён, claim снят") {
+		t.Fatalf("ветка занятого слота без контрактной строки: %v", logs)
 	}
 }
 
@@ -764,14 +1063,17 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 	pins := []string{
 		// single-shot: снятие штампа первым актом через rename-claim (security
 		// P3-1, фикс-волна 3A) — сверка/удаление идут ПО claim, чужой свежий
-		// штамп возвращается на original, если слот свободен; отзыв при re-arm.
+		// штамп возвращается на original ЭКСКЛЮЗИВНО (ln — фикс-волна 4A
+		// design P3-3/security F8: занятый слот — возврат отменён, claim
+		// снят, свежая печать не затёрта); отзыв при re-arm.
 		`TAKEN="$STAMP.taken.$$"`,
 		`mv "$STAMP" "$TAKEN"`,
 		`echo "$2  $TAKEN" | sha256sum -c -`,
 		`rm -f "$TAKEN"`,
-		`[ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP"`,
+		`elif ln "$TAKEN" "$STAMP" 2>/dev/null; then`,
+		"слот занят свежим окном — возврат отменён, claim снят",
 		"авторизация отозвана",
-		"возвращён на место",
+		"возвращён на место эксклюзивно (ln)",
 		// стоп verified-dead (зеркало reinstallStopScript: скоуп kgate-путей, kill-loop, ассерт смерти)
 		"KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'",
 		"пережили killall",
@@ -791,6 +1093,11 @@ func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 		if !strings.Contains(reinstallSurvivorRestoreScript, pin) {
 			t.Errorf("в исполнителе отсутствует пин %q", pin)
 		}
+	}
+	// негативный пин 4A P3-3: прежняя «тест свободен → mv» форма запрещена
+	// (между тестом и mv свежая печать затиралась).
+	if strings.Contains(reinstallSurvivorRestoreScript, `[ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP"`) {
+		t.Error("return-claim снова не-эксклюзивен (stat-then-mv) — фикс 4A P3-3 разъехался")
 	}
 	// Исполнитель не пишет deploy.epoch (чужая семантика супервизора — скоуп-гвард).
 	if strings.Contains(reinstallSurvivorRestoreScript, "deploy.epoch") {

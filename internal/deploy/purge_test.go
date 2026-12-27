@@ -38,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"kgate/internal/dnsfixture"
 	"kgate/internal/model"
 )
 
@@ -1516,13 +1517,17 @@ func TestPurge_DryRunRefuses(t *testing.T) {
 // с Runner.Reinstall): гейт штампа окна reinstall переехал ВНУТРЬ Purge
 // (сразу после dry-guard) — раньше он жил только на call-site в main.go, и
 // прямой вызов Purge() в обход CLI проносил разрушения под живым окном.
-// Отказывают все три формы конфликта (живой/протухший/непарсируемый штамп),
+// Отказывают все формы конфликта (живой/протухший/непарсируемый штамп +
+// PARSEABLE-чужой класс операции, волна 4A QA P3-1 по образцу
+// reinstall_survivor_test.go: «opened валиден, op≠reinstall» — не живое
+// reinstall-окно, а битая/чужая форма: fail-closed с честной формулировкой),
 // и отказ происходит ДО фаз: единственное событие — проба штампа.
 func TestPurge_WindowStampRefusesDirectCall(t *testing.T) {
 	for _, tc := range []struct{ name, body, wantErr string }{
 		{"живой штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-time.Minute).Unix()), "ЖИВОЕ окно reinstall"},
 		{"протухший штамп", fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-2*ReinstallWindowTTL).Unix()), "ПРОТУХШИЙ"},
 		{"битая форма", "opened=не-число\n", "НЕПАРСИРУЕМЫЙ"},
+		{"чужой op=deploy (parseable)", fmt.Sprintf("opened=%d\nop=deploy\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-time.Minute).Unix()), "битая/чужая форма"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := newPurgeRouter(t)
@@ -3824,19 +3829,12 @@ func TestPurge_RedirectPortsUnit(t *testing.T) {
 
 // ---- F4 (волна D7): блочная форма dns-proxy (5.01.C) в purge-сканерах ----
 
-// fieldBlock51c — ВЕРБАТИМ-дубль daemon/dnshealth_ndm51c_test.go (полевая
-// фикстура KN-1810; spki — плейсхолдер). Тройка-близнец (канон «близнецы в
-// одном коммите», D7 F4): purge/dnsupstreams/dnshealth — фикстура обязана
-// держать форму рендера синхронно во всех троих.
-const fieldBlock51c = `service dns-proxy
-dns-proxy
-    rebind-protect auto
-    tls upstream 1.1.1.1 853 sni cloudflare-dns.com spki <pin-b64>
-    tls upstream 8.8.8.8 853 sni dns.google spki <pin-b64>
-    https upstream https://dns.google/dns-query dnsm spki <pin-b64>
-    filter engine public
-!
-ip name-server 77.88.8.8`
+// fieldBlock51c — ТРОЙКА-БЛИЗНЕЦ (канон «близнецы в одном коммите», D7 F4)
+// больше не держит рукописных копий: единственный вход — канон
+// internal/dnsfixture.Mixed (wave-4A QA P2: прежний «VERBATIM-дубль»
+// разъехался с daemon/inline-копиями — quad9-член vs doh dns.google vs
+// третья inline-форма; expectations — dnsfixture.Want* таблицы).
+var fieldBlock51c = dnsfixture.Mixed
 
 // Красный до фикса D7 F4: сканеры (ndmLeftoverCount / checkPurgeCleanliness /
 // attributeRemovedLines) матчали ТОЛЬКО плоский префикс `dns-proxy tls/https
@@ -3844,16 +3842,12 @@ ip name-server 77.88.8.8`
 // оставшемся блоке, HasWork-шорткат пропускает работу, исчезнувшие
 // kgate-члены красятся «владельческое».
 func TestPurge_DnsProxyBlockFormScanners(t *testing.T) {
-	st := declState("203.0.113.77", nil, []model.DNSUpstream{
-		{Server: "1.1.1.1", Proto: model.DNSProtoDOT},
-		{Server: "8.8.8.8", Proto: model.DNSProtoDOT},
-		{Server: "https://dns.google/dns-query", Proto: model.DNSProtoDOH},
-		{Server: "77.88.8.8", Proto: model.DNSProtoUDP},
-	})
+	st := declState(dnsfixture.ServerIP, nil, dnsfixture.Declared())
 
-	// 1) шорткат HasWork: 3 блочных члена + 1 плоский udp = 4 остатка.
-	if n := ndmLeftoverCount(fieldBlock51c, st); n != 4 {
-		t.Fatalf("ndmLeftoverCount на блочной форме: n=%d, хочу 4 (3 tls/https-члена блока + udp) — сканер слеп к блоку", n)
+	// 1) шорткат HasWork: канон даёт ровно WantLeftovers остатков
+	//    (4 блочных tls/https-члена + мост :5354 + 2 плоских + udp).
+	if n := ndmLeftoverCount(fieldBlock51c, st); n != dnsfixture.WantLeftovers {
+		t.Fatalf("ndmLeftoverCount на каноне: n=%d, хочу %d — сканер слеп к форме", n, dnsfixture.WantLeftovers)
 	}
 	var probe purgeProbe
 	probe.NdmLeft = ndmLeftoverCount(fieldBlock51c, st)
@@ -3861,23 +3855,21 @@ func TestPurge_DnsProxyBlockFormScanners(t *testing.T) {
 		t.Fatal("блочный dns-proxy остаток не дал HasWork (ложный «уже чисто»)")
 	}
 
-	// 2) cleanliness: nsLeft обязан нести ВСЕ четыре декларации-записи.
+	// 2) cleanliness: nsLeft обязан нести ВСЕ декларации-записи канона.
 	c := checkPurgeCleanliness(fieldBlock51c, "", st)
 	if c.clean() {
 		t.Fatal("checkPurgeCleanliness посчитала сохранившийся блок чистым (ложный green)")
 	}
-	if len(c.nsLeft) != 4 {
-		t.Fatalf("checkPurgeCleanliness: nsLeft=%d, хочу 4: %v", len(c.nsLeft), c.nsLeft)
+	if len(c.nsLeft) != dnsfixture.WantNsLeft {
+		t.Fatalf("checkPurgeCleanliness: nsLeft=%d, хочу %d: %v", len(c.nsLeft), dnsfixture.WantNsLeft, c.nsLeft)
+	}
+	if c.bridge35 != dnsfixture.WantBridge35 || c.policyLeft != dnsfixture.WantPolicyLeft {
+		t.Fatalf("канон: bridge35=%d (хочу %d) policyLeft=%d (хочу %d)", c.bridge35, dnsfixture.WantBridge35, c.policyLeft, dnsfixture.WantPolicyLeft)
 	}
 
 	// 3) атрибуция: легитимный purge снял декларированные члены, секция с
 	// владельческим телом (rebind-protect/filter engine) осталась — bad пуст.
-	after := "service dns-proxy\n" +
-		"dns-proxy\n" +
-		"    rebind-protect auto\n" +
-		"    filter engine public\n" +
-		"!\n"
-	if bad := attributeRemovedLines(fieldBlock51c, after, st); len(bad) != 0 {
+	if bad := attributeRemovedLines(fieldBlock51c, dnsfixture.AfterPurgeOwnerBody, st); len(bad) != 0 {
 		t.Fatalf("блочные kgate-члены окрашены владельческими (cry-wolf → skip-save): %v", bad)
 	}
 

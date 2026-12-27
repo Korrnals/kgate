@@ -62,8 +62,11 @@
 // была неатомарна: re-arm между сверкой и удалением лишал НОВОЕ окно гарда
 // (rm бил по чужому свежему штампу). Демон передаёт sha256 тела, НА КОТОРОЕ
 // стрелял; при несовпадении авторизация отозвана и чужой свежий штамп
-// возвращается на original (если слот свободен) — исполнитель выходит НИЧЕГО
-// не удаляя из чужого. Таким образом: (а) повторный тик после отката = no-op
+// возвращается на original ЭКСКЛЮЗИВНО (ln/link: занятый слот — возврат
+// отменён, claim снят, свежая печать не затёрта; фикс-волна 4A P3-3/F8
+// закрыл гонку «проверка свободна → mv поверх прилетевшей печати») —
+// исполнитель выходит НИЧЕГО не удаляя из чужого.
+// Таким образом: (а) повторный тик после отката = no-op
 // (штампа нет); (б) свежий re-arm никогда не съедается выстрелом по старому
 // штампу и не gets откачан чужим асайдом — и, в отличие от прежней формы,
 // переживает гонку re-arm↔снятие с целым гардом; (в) даже гибель исполнителя
@@ -89,12 +92,21 @@
 //
 // STATE = ДАННЫЕ, НЕ КОМАНДЫ (вето): тело штампа только парсится; битая/
 // чужая форма (op≠reinstall, не-цифры в opened, небезопасная форма blue,
-// неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
-// (прецедент ridethrough: битый стейт молча не удаляют). ИСКЛЮЧЕНИЕ
-// (каскад A1 #9): LEGACY-формат собственной руки (промежуточный P2-коммит:
-// валидные opened+op, blue отсутствует) — не «битая форма», а мёртвый
-// артефакт, который строгий парс отвергает БЕССРОЧНО и логировал бы каждые
-// 15 с: одноразовый лог (щеколда) + потребление после TTL с громкой печатью.
+// неизвестные ключи) = fail-loud лог БЕЗ отката (прецедент ridethrough:
+// битый стейт молча не удаляют). С волны 4A (design P3-2) «без отката»
+// больше не означает «бессрочно»: такая форма логируется ОДИН РАЗ на тело
+// (first-seen щеколда по sha256 тела — прецедент LEGACY-ветки ниже) и
+// ПОТРЕБЛЯЕТСЯ ГРОМКО по grace-константе bootSurvivorForeignGrace (20 мин
+// с первого обнаружения, памяти демона): вечный logger+return каждые 15 с
+// с вечной заморозкой гарда — отказ гарда по факту недоступности разбора,
+// а не по опасности файла. Потребление = снятие файла БЕЗ отката (state —
+// данные: их не интерпретируют), с печатью «авторазбор не делался».
+// Рестарт демона сбрасывает щеколду честно (первый тик снова логирует).
+// ИСКЛЮЧЕНИЕ (каскад A1 #9): LEGACY-формат собственной руки (промежуточный
+// P2-коммит: валидные opened+op, blue отсутствует) — не «битая форма», а
+// мёртвый артефакт, который строгий парс отвергает БЕССРОЧНО и логировал
+// бы каждые 15 с: одноразовый лог (щеколда) + потребление после TTL с
+// громкой печатью.
 // blue дополнительно валидируется формой абсолютного пути без
 // shell-метасимволов и «..» — путь идёт аргументом в исполнитель, а не
 // склейкой в команду.
@@ -132,6 +144,7 @@ package daemon
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -229,7 +242,7 @@ type reinstallWindowStamp struct {
 // каталог, что deploy.epoch/ridethrough.json; intentPath-сеам тестов
 // переносит и его).
 func (d *Daemon) reinstallWindowStampPath() string {
-	return filepath.Join(filepath.Dir(d.intentFile()), reinstallWindowStampFile)
+	return filepath.Join(d.windowStateDir(), reinstallWindowStampFile)
 }
 
 // safeReinstallWindowPath — форма пути отката: абсолютный, только
@@ -308,6 +321,27 @@ var reinstallSurvivorLegacyLogged = struct {
 	sync.Mutex
 	seen map[string]bool
 }{seen: map[string]bool{}}
+
+// bootSurvivorForeignGrace — grace от первого обнаружения до потребления
+// ЧУЖОЙ/БИТОЙ формы штампа (фикс-волна 4A, design P3-2). Значение с запасом
+// над всеми живыми окнами: reinstall.window TTL 720 с + конверт ≤900 с,
+// т.е. любая собственная живая операция к 20 мин уже закрыта или поглощена
+// штатными ветками; пережившее grace тело — точно чужое/битое, гард более
+// не обязан держать по нему бессрочный заморозок. var-сеам (тесты сдвигают;
+// в конфиге сознательно НЕ бывает — инвариант «константы гарда в коде»).
+// Отсчёт — по ПАМЯТИ демона (first-seen латч), не по mtime файла:
+// busybox-статистика границ (прецедент поля) недоступна надёжно, а рестарт
+// демона честно сбрасывает щеколду (первый тик логирует заново).
+var bootSurvivorForeignGrace = 20 * time.Minute
+
+// reinstallSurvivorForeignSeen — first-seen латч чужой/битой формы (класс
+// engineguard B3 / прецедент legacy-щеколды выше): ключ = sha256 тела,
+// значение = «сейчас» первого обнаружения. Новое тело = новый цикл
+// (одноразовая печать + свой grace); потребление снимает запись.
+var reinstallSurvivorForeignSeen = struct {
+	sync.Mutex
+	first map[string]time.Time
+}{first: map[string]time.Time{}}
 
 // legacyReinstallWindowStampBody — распознать LEGACY-формат штампа
 // (промежуточный P2-коммит до расширения blue=): ровно ключи opened+op,
@@ -421,8 +455,8 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 			d.reinstallSurvivorLegacyStamp(path, raw, opened, logger)
 			return
 		}
-		logger(err.Error() + " — штамп оставлен на месте, оператор разбирается")
-		return // битая/чужая форма: fail-loud, БЕЗ отката (state — данные, не команды)
+		d.reinstallSurvivorForeignStamp(path, raw, err, logger)
+		return // битая/чужая форма: БЕЗ отката (state — данные, не команды); одноразовая печать + потребление по grace (4A P3-2)
 	}
 	if d.deployInFlight() {
 		return // чужое/живое окно супервизора владеет машиной — гар молчит до его снятия (шапка)
@@ -458,6 +492,46 @@ func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened in
 	}
 }
 
+// reinstallSurvivorForeignStamp — ветка ЧУЖОЙ/БИТОЙ формы штампа
+// (фикс-волна 4A, design P3-2): до фикса — logger+return на КАЖДЫЙ тик
+// (шум каждые 15 с вечно) и вечная заморозка гарда по одному и тому же
+// телу. Теперь (прецедент legacy-щеколды B3-класса):
+//   - одноразовая печать на тело (first-seen латч по sha256, память демона;
+//     рестарт сбрасывает честно — первый тик нового процесса логирует);
+//   - потребление БЕЗ ОТКАТА после bootSurvivorForeignGrace с громкой
+//     строкой — файл снимается через тот же rename-claim (state — данные:
+//     тело не интерпретируется, авторазбор не делается; «битый стейт не
+//     удаляют молча» соблюдено ПЕЧАТЬЮ на первом обнаружении и печатью
+//     потребления);
+//   - между печатью и grace — тишина (окно чужой операции покрывается TTL
+//     гарда/штатными ветками раньше; re-arm новым телом = новый цикл).
+//
+// Возврат consume=false (конкурент снял файл сам) — латч остаётся: тело на
+// диске изменилось или исчезло, следующий тик решит по свежему чтению.
+func (d *Daemon) reinstallSurvivorForeignStamp(path string, raw []byte, perr error, logger func(string)) {
+	sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+	now := reinstallSurvivorNowFn()
+	reinstallSurvivorForeignSeen.Lock()
+	firstAt, seen := reinstallSurvivorForeignSeen.first[sum]
+	if !seen {
+		reinstallSurvivorForeignSeen.first[sum] = now
+	}
+	reinstallSurvivorForeignSeen.Unlock()
+	if !seen {
+		logger(perr.Error() + " — штамп оставлен на месте, оператор разбирается (first-seen зафиксирован; без разбора форма будет потреблена гардом по grace " + bootSurvivorForeignGrace.String() + " с печатью, авторазбор не делался)")
+		return
+	}
+	if now.Sub(firstAt) < bootSurvivorForeignGrace {
+		return // щеколда: до grace тишина (не вечный лог каждые 15 с)
+	}
+	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+		reinstallSurvivorForeignSeen.Lock()
+		delete(reinstallSurvivorForeignSeen.first, sum)
+		reinstallSurvivorForeignSeen.Unlock()
+		logger(fmt.Sprintf("survivor: чужая/битая форма окна потреблена по grace (%s с первого обнаружения) — гард разряжен, авторазбор не делался; файл снят БЕЗ отката (state — данные, не команды), присмотр за супервизором; если это была живая чужая операция — проверь kgate status", now.Sub(firstAt).Round(time.Second)))
+	}
+}
+
 // reinstallSurvivorFire — выстрел гарда (один на штамп, см. шапку): ветка
 // материала (detached restore) или ветка без материала (громкая развилка +
 // снятие штампа). Запуск/запись с провалом штамп НЕ снимают — следующий тик
@@ -482,7 +556,7 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 		return
 	}
 	logger(fmt.Sprintf("survivor: ОТКАТ К BLUE ПО TTL (ADR-0005 P3): окно reinstall открыто %s, TTL %s истёк (возраст %s) — подтверждений замены нет (CLI потерян до clear-on-done), асайд %s несёт %d член(ов) поколения; запускаю ЛОКАЛЬНЫЙ restore (detached, без mTLS API)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue, len(members)))
-	dir := filepath.Dir(d.intentFile())
+	dir := d.windowStateDir() // единый источник каталога штампов (4A F9)
 	script := filepath.Join(dir, reinstallSurvivorScriptName)
 	logPath := filepath.Join(dir, reinstallSurvivorLogName)
 	if err := writeSurvivorScript(script); err != nil {
@@ -497,14 +571,35 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 	logger(fmt.Sprintf("survivor: restore запущен (журнал: %s) — штамп снимает исполнитель первым актом (hash-гвард от re-arm); после подъёма blue присмотр продолжит новый демон", logPath))
 }
 
+// returnSurvivorClaim — ЭКСКЛЮЗИВНЫЙ возврат claim на original (фикс-волна
+// 4A, design P3-3 + security F8): os.Link создаёт original только когда
+// слот СВОБОДЕН (EEXIST при занятом — стат-then-rename между проверкой и
+// перемещением ЗАТИРАЛ свежий штамп чужого окна), после успеха unlink claim.
+// Возврат: (возвращён ли, транспортная ошибка кроме EEXIST).
+func returnSurvivorClaim(claim, path string) (bool, error) {
+	if err := os.Link(claim, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil // слот занят свежей печатью — НЕ трогать
+		}
+		return false, err
+	}
+	if err := os.Remove(claim); err != nil {
+		return true, fmt.Errorf("возвращённый claim %s не снят: %w", claim, err)
+	}
+	return true, nil
+}
+
 // reinstallSurvivorConsumeStamp — снятие штампа самим гардом (ветка без
-// материала / legacy после TTL) через RENAME-CLAIM (security P3-1,
-// фикс-волна 3A): прежняя форма ReadFile→Equal→Remove была неатомарна — re-arm
-// между сверкой и удалением лишал НОВОЕ окно гарда (Remove бил по чужому
-// свежему штампу). Теперь: os.Rename переносит владение в claim-файл, сверка
-// и удаление идут по claim; при несовпадении (re-arm) чужое содержимое
-// возвращается на original, если слот свободен, — свежее чужое окно остаётся
-// с гардом. Возврат = снят ли авторизованный штамп (для печати потребления).
+// материала / legacy после TTL / grace-потребление 4A) через RENAME-CLAIM
+// (security P3-1, фикс-волна 3A): прежняя форма ReadFile→Equal→Remove была
+// неатомарна — re-arm между сверкой и удалением лишал НОВОЕ окно гарда
+// (Remove бил по чужому свежему штампу). Теперь: os.Rename переносит
+// владение в claim-файл, сверка и удаление идут по claim; при несовпадении
+// (re-arm) чужое содержимое возвращается на original ЭКСКЛЮЗИВНО
+// (os.Link+unlink, фикс-волна 4A P3-3/F8: стат-гонка mv-формы затирала
+// слот) — при занятом слоте возврат ОТМЕНЁН, устаревший claim снят, чужой
+// живой штамп не тронут. Возврат = снят ли авторизованный штамп (для печати
+// потребления).
 func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) bool {
 	claim := path + ".taken"
 	if err := os.Rename(path, claim); err != nil {
@@ -521,28 +616,41 @@ func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger f
 	}
 	cur, err := os.ReadFile(claim)
 	if err != nil {
-		// claim не читается — содержимое не трогаем: возвращаем на свободный
-		// original и оставляем тикам (ветка «не читается» их обработает громко).
-		if _, serr := os.Stat(path); serr != nil {
-			_ = os.Rename(claim, path)
+		// claim не читается — содержимое не трогаем: эксклюзивно возвращаем
+		// на original и оставляем тикам (ветка «не читается» их обработает
+		// громко); занятый слот — возврат отменён, claim снят.
+		if ok, rerr := returnSurvivorClaim(claim, path); rerr != nil {
+			logger(fmt.Sprintf("survivor: claim %s не возвращён на original (%v) — разбери вручную", claim, rerr))
+		} else if !ok {
+			if rmErr := os.Remove(claim); rmErr != nil {
+				logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rmErr))
+			}
+			logger("survivor: claim не читается, слот занят свежим окном — возврат отменён, claim снят")
+		} else {
+			logger(fmt.Sprintf("survivor: claim %s не читается (%v) — штамп возвращён на original, потребление пропущено", claim, err))
 		}
-		logger(fmt.Sprintf("survivor: claim %s не читается (%v) — штамп возвращён, потребление пропущено", claim, err))
 		return false
 	}
 	if !bytes.Equal(cur, raw) {
 		// re-arm между решением и снятием: в claim — чужой свежий штамп,
-		// он уже чужое окно; оставляем его НЕТРОНУТЫМ: возвращаем на original
-		// (слот свободен) либо, если слот занят ещё более свежей печатью,
-		// снимаем устаревший claim — живой гард лежит на path и не наш.
-		if _, serr := os.Stat(path); serr != nil {
-			if rerr := os.Rename(claim, path); rerr != nil {
-				logger(fmt.Sprintf("survivor: свежий штамп не возвращён на место (%v) — чужое окно без гарда, разбери вручную: %s", rerr, claim))
+		// он уже чужое окно; оставляем его НЕТРОНУТЫМ: возвращаем на
+		// original эксклюзивно (Link: свободный слот) либо, если слот занят
+		// ещё более свежей печатью, снимаем устаревший claim — живой гард
+		// лежит на path и не наш (mv-форма в этой гонке затирала path).
+		ok, rerr := returnSurvivorClaim(claim, path)
+		switch {
+		case rerr != nil:
+			logger(fmt.Sprintf("survivor: свежий штамп не возвращён на место (%v) — чужое окно без гарда, разбери вручную: %s", rerr, claim))
+			return false
+		case ok:
+			logger("survivor: штамп изменился с момента решения (re-arm) — свежий возвращён на original эксклюзивно (link), авторизация отозвана")
+		default:
+			if rmErr := os.Remove(claim); rmErr != nil {
+				logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rmErr))
 				return false
 			}
-		} else if rerr := os.Remove(claim); rerr != nil {
-			logger(fmt.Sprintf("survivor: устаревший claim %s не снят (%v) — содержимое чужое, не трогай штампы", claim, rerr))
+			logger("survivor: штамп изменился с момента решения (re-arm) — слот занят свежим окном — возврат отменён, claim снят; чужое живое окно на original не тронуто")
 		}
-		logger("survivor: штамп изменился с момента решения (re-arm) — снятие отложено, следующий тик оценит свежее окно")
 		return false
 	}
 	if err := os.Remove(claim); err != nil {
@@ -610,17 +718,23 @@ STAMP="$3"
 # по чужому свежему штампу и лишал новое окно гарда. mv атомарно переносит
 # ВЛАДЕНИЕ в свой claim-файл (суффикс $$ — параллельные исполнители не бьются);
 # сверка идёт по claim, удалается тоже только claim.
+# Возврат при re-arm — ЭКСКЛЮЗИВНЫЙ ln, а не «[ ! -e ] && mv» (фикс-волна 4A
+# design P3-3 / security F8): между тестом на свободность и mv успевает
+# прилететь свежая печать, и mv затирает чужой живой штамп. ln падает на
+# занятом слоте (busybox ash ln есть, тот же FS — линкуем, потом снимаем
+# claim); занятый слот = возврат отменён, claim снят, чужое не тронуто.
 TAKEN="$STAMP.taken.$$"
 if mv "$STAMP" "$TAKEN" 2>/dev/null; then
   if echo "$2  $TAKEN" | sha256sum -c - >/dev/null 2>&1; then
     rm -f "$TAKEN"
     echo "survivor: штамп окна снят (single-shot consumption через rename-claim) — авторизация отката подтверждена"
-  elif [ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP" 2>/dev/null; then
-    echo "survivor: штамп окна изменился (re-arm чужой руки) — свежий возвращён на место, авторизация отозвана, НИЧЕГО не делаю"
+  elif ln "$TAKEN" "$STAMP" 2>/dev/null; then
+    rm -f "$TAKEN"
+    echo "survivor: штамп окна изменился (re-arm чужой руки) — свежий возвращён на место эксклюзивно (ln), авторизация отозвана, НИЧЕГО не делаю"
     exit 0
   else
     rm -f "$TAKEN"
-    echo "survivor: штамп окна изменился (re-arm), original уже занят ещё более свежей печатью — чужой штамп оставлен нетронутым, авторизация отозвана, НИЧЕГО не делаю"
+    echo "survivor: штамп окна изменился (re-arm) — слот занят свежим окном — возврат отменён, claim снят; чужой штамп оставлен нетронутым, авторизация отозвана, НИЧЕГО не делаю"
     exit 0
   fi
 else

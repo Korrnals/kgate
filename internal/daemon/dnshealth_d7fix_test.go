@@ -404,3 +404,87 @@ func TestDNSRemediation_WindowProbeMirrorsStamps(t *testing.T) {
 		t.Fatalf("битый reinstall.window не fail-closed: %q %v", who, owns)
 	}
 }
+
+// ---- фикс-волна 4A security F9 (+ аддендум quality): единый источник
+// каталога штампов для зонда окна dns-health ----
+
+// TestDNSHealth_WindowStateDirSingleSource — prod-wiring равенство путей:
+// windowStateDir, deployEpochPath, reinstallWindowStampPath и зонд
+// растут из ОДНОГО каталога dir(intentFile()) (гард survivor и monitorный
+// зонд не могут «видеть разные окна»).
+func TestDNSHealth_WindowStateDirSingleSource(t *testing.T) {
+	d, _ := testDaemon(t, "203.0.113.10")
+	dir := t.TempDir()
+	d.intentPath = filepath.Join(dir, "intent")
+	if got := d.windowStateDir(); got != dir {
+		t.Fatalf("windowStateDir=%q, хочу dir(intentFile)=%q", got, dir)
+	}
+	if got := filepath.Dir(d.deployEpochPath()); got != dir {
+		t.Errorf("deploy.epoch вне каталога штампов: %q", got)
+	}
+	if got := filepath.Dir(d.reinstallWindowStampPath()); got != dir {
+		t.Errorf("reinstall.window вне каталога штампов: %q", got)
+	}
+	// сам зонд — из того же каталога: живой epoch здесь обязан видеться
+	epoch := filepath.Join(dir, "deploy.epoch")
+	if err := os.WriteFile(epoch, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if who, owns := d.dnsHealthWindowProbe()(); !owns || !strings.Contains(who, "deploy.epoch") {
+		t.Fatalf("зонд от windowStateDir не увидел живой штамп: %q %v", who, owns)
+	}
+}
+
+// TestDNSHealth_WindowProbeProdWiringNotCfgDir — функциональный пин
+// прод-проводки: dnsHealthStart обязан перезаписать зонд на КАТАЛОГ ШТАМПОВ
+// ДЕМОНА. Разведённые каталоги (конфиг ≠ штампы): живой штамп в каталоге
+// демона = окно; живой штамп ТОЛЬКО в каталоге конфига = окна нет
+// (до фикса зонд читал cfg-каталог и на роутере с непривычным
+// SourcePath смотрел бы не туда).
+func TestDNSHealth_WindowProbeProdWiringNotCfgDir(t *testing.T) {
+	daemonDir, cfgDir := t.TempDir(), t.TempDir()
+	d, _ := testDaemon(t, "203.0.113.10")
+	d.intentPath = filepath.Join(daemonDir, "intent")
+	d.cfg.SourcePath = filepath.Join(cfgDir, "kgate.yaml")
+	d.cfg.DNS.Upstreams = []model.DNSUpstream{{Server: "77.88.8.8", Proto: model.DNSProtoUDP}}
+
+	// живой deploy.epoch только в каталоге конфига — зонд старта не должен
+	// на него реагировать
+	if err := os.WriteFile(filepath.Join(cfgDir, "deploy.epoch"), []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.dnsHealthStart(func(string) {})
+	t.Cleanup(d.dnsH.stop)
+	if _, owns := d.dnsH.windowOwnsFn(); owns {
+		t.Fatal("зонд читает каталог конфига, а не каталог штампов демона (F9 разъехался)")
+	}
+	// живой штамп в каталоге демона — окно видно немедленно (тот же зонд)
+	if err := os.WriteFile(filepath.Join(daemonDir, "reinstall.window"), []byte(fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/b\n", time.Now().Unix())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if who, owns := d.dnsH.windowOwnsFn(); !owns || !strings.Contains(who, "reinstall") {
+		t.Fatalf("штамп в каталоге демона не увиден зондом: %q %v", who, owns)
+	}
+}
+
+// TestDNSHealth_WindowProbeWiringShape — source-pin: dnsHealthStart вызывает
+// dnsHealthWindowProbe (исключает молчаливый возврат к конструкторному
+// cfg-фолбэку; прецедент структурного пина deploy_substate_test.go).
+func TestDNSHealth_WindowProbeWiringShape(t *testing.T) {
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	i := strings.Index(s, "func (d *Daemon) dnsHealthStart(")
+	if i < 0 {
+		t.Fatal("dnsHealthStart не найдена")
+	}
+	body := s[i:]
+	if j := strings.Index(body, "\nfunc "); j > 0 {
+		body = body[:j]
+	}
+	if !strings.Contains(body, "dnsHealthWindowProbe()") {
+		t.Fatal("dnsHealthStart больше не переподключает зонд окна к каталогу штампов демона (F9)")
+	}
+}

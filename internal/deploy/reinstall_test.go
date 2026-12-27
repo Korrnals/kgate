@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -78,6 +79,9 @@ type reinstallRouter struct {
 	// --- каскад A1: координация (lease/штамп окна) ---
 	windowStampBody string // тело штампа reinstall.window, видимое пробе ("" = нет)
 	windowOpened    int64  // opened из последнего тела взвода (пин A1 #1)
+	// --- фикс-волна 4A design P2-1: симметричный гейт deploy.epoch ---
+	deployEpochBody string // тело штампа deploy.epoch, видимое пробе ("" = нет)
+	failEpochprobe  bool   // ошибка транспорта пробы deploy.epoch (fail-open пин)
 }
 
 func newReinstallRouter(t *testing.T) *reinstallRouter {
@@ -471,7 +475,7 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		}
 		return "ndm deltas applied (idempotent present-locked)", nil
 
-	case strings.Contains(script, "cat > /opt/etc/kgate/reinstall.window"):
+	case strings.Contains(script, `mv "$T" /opt/etc/kgate/reinstall.window`):
 		rr.event("window-arm")
 		if m := reinstallWindowOpenedRe.FindStringSubmatch(script); m != nil {
 			rr.windowOpened, _ = strconv.ParseInt(m[1], 10, 64)
@@ -491,6 +495,16 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
 		}
 		return "REINSTALL_WINDOW:ABSENT", nil
+
+	case strings.Contains(script, "phase:kgate-reinstall-epochprobe"):
+		rr.event("epoch-probe")
+		if rr.failEpochprobe {
+			return "", fmt.Errorf("transport broken")
+		}
+		if rr.deployEpochBody != "" {
+			return rr.deployEpochBody + "\nDEPLOY_EPOCH:PRESENT", nil
+		}
+		return "DEPLOY_EPOCH:ABSENT", nil
 
 	case strings.Contains(script, "phase:kgate-purge-lock"):
 		rr.event("lease-acquire")
@@ -927,6 +941,46 @@ func TestReinstall_LeaseBusyRefuses(t *testing.T) {
 // ВО ВРЕМЯ живого окна после протухания deploy.epoch — «две пары рук». Часы
 // взвода подменены далёким будущим: если бы call site передавал plan.ts
 // (вход в зелёную фазу ≈ сейчас), пин был бы красным.
+// TestReinstall_WindowStampScriptAtomicArm — фикс-волна 4A design P3-3:
+// тело штампа пишется tmp+mv (атомарный арм). Прежний `cat > path` давал
+// сторожу torn-write окно («штамп пуст/битая форма» на полутеле) — корень
+// находки P3-2. Пин формы + негативный пин прямого cat, + sh -n синтаксис
+// (busybox-совместимость: никаких bash-измов в шапке арма).
+func TestReinstall_WindowStampScriptAtomicArm(t *testing.T) {
+	s := reinstallWindowStampScript(1700000000, "/tmp/kgate-reinstall-blue-1")
+	for _, want := range []string{
+		`T=/opt/etc/kgate/reinstall.window.tmp.$$`,
+		`cat > "$T" <<'KGREWEOF'`,
+		`mv "$T" /opt/etc/kgate/reinstall.window`,
+		"opened=1700000000",
+		"op=reinstall",
+		"blue=/tmp/kgate-reinstall-blue-1",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("в скрипте арма нет %q (tmp+mv форма):\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "cat > /opt/etc/kgate/reinstall.window") {
+		t.Error("прямого cat > path нет быть — torn-write корень 4A P3-2/P3-3")
+	}
+	if testing.Short() {
+		return
+	}
+	dir := t.TempDir()
+	f := filepath.Join(dir, "arm.sh")
+	if err := os.WriteFile(f, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, shell := range []string{"sh", "dash", "bash"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			continue
+		}
+		if out, err := exec.Command(shell, "-n", f).CombinedOutput(); err != nil {
+			t.Errorf("%s -n не проходит: %v\n%s", shell, err, out)
+		}
+	}
+}
+
 func TestReinstall_WindowStampOpenedIsArmMoment(t *testing.T) {
 	restore := stubReinstallTimers(t)
 	defer restore()
@@ -1044,6 +1098,100 @@ func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
 	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
 	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
 		t.Fatalf("fail-open на транспорте пробы: %v", err)
+	}
+}
+
+// ---- фикс-волна 4A design P2-1 б: симметричный гейт deploy.epoch ----
+
+// TestReinstall_DeployEpochLiveRefuses — живой штамп деплоя (возраст < TTL
+// 270 с) отказывает reinstall ДО захвата lease и ДО мутаций (0 мутаций,
+// 双向-пин к TestDeployWindowRefusal_Table).
+func TestReinstall_DeployEpochLiveRefuses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.deployEpochBody = fmt.Sprintf("%d", time.Now().Unix()-60)
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЙ штамп deploy.epoch") {
+		t.Fatalf("ожидался отказ по живому deploy.epoch, got: %v", err)
+	}
+	if rr.saw("lease-acquire") || rr.saw("backup") || rr.saw("staging") || rr.saw("window-arm") {
+		t.Fatalf("живое окно деплоя пропустило мутации: %v", rr.events)
+	}
+	if idxW, idxE := rr.eventIndex("window-probe"), rr.eventIndex("epoch-probe"); idxW < 0 || idxE < 0 || idxE < idxW {
+		t.Fatalf("гейты окна обязаны идти до epoch-гейта и lease: %v", rr.events)
+	}
+}
+
+// TestReinstall_DeployEpochStalePasses — протухший deploy.epoch (TTL
+// супервизора истёк) ≠ живое окно: гейт проходит, reinstall продолжается
+// (контракт 4A: «протухшие оба → проходят»).
+func TestReinstall_DeployEpochStalePasses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.deployEpochBody = fmt.Sprintf("%d", time.Now().Add(-2*DeployInFlightTTL).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("протухший deploy.epoch не должен отказывать reinstall: %v", err)
+	}
+}
+
+// TestReinstall_DeployEpochBrokenOrTransportFailOpen — паритет с
+// daemon.deployInFlight: мусорное тело штампа = НЕ окно; ошибка транспорта
+// пробы = координация пропущена (fail-open, прецедент ReinstallWindowRefusal).
+func TestReinstall_DeployEpochBrokenOrTransportFailOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		failTra bool
+	}{
+		{"мусорное тело", "не-число", false},
+		{"ошибка транспорта", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubReinstallTimers(t)
+			defer restore()
+			stubReinstallPull(t)
+			rr := newReinstallRouter(t)
+			rr.seedReinstallInstalled()
+			rr.deployEpochBody = tc.body
+			rr.failEpochprobe = tc.failTra
+			r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+			if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+				t.Fatalf("%s не должен отказывать reinstall (fail-open): %v", tc.name, err)
+			}
+		})
+	}
+}
+
+// TestReinstall_WindowAndEpochStaleBothPass —双向 «протухшие оба → проходят»:
+// протухшие reinstall.window И deploy.epoch одновременно — reinstall идёт
+// (штамп окна reinstall протух — для самого reinstall это отдельная, уже
+// пиненная ветка отказа; здесь — живой чужой window отсутствует, оба
+// кросс-гейта чистые).
+func TestReinstall_BothCrossGatesStalePass(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.deployEpochBody = fmt.Sprintf("%d", time.Now().Add(-2*DeployInFlightTTL).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("протухший deploy.epoch при отсутствии reinstall.window: %v", err)
+	}
+	// деплой при том же протухшем окне reinstall тоже проходит (гейт-таблица
+	// покрывает; здесь — тот же вход через DeployWindowRefusal напрямую)
+	rr2 := newReinstallRouter(t)
+	rr2.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/b\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	if err := (&Runner{color: false, ssh: rr2}).DeployWindowRefusal(); err != nil {
+		t.Fatalf("протухший reinstall.window не должен отказывать deploy: %v", err)
 	}
 }
 

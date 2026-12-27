@@ -720,6 +720,14 @@ func runCerts(dir, routerIP string, offline bool, probe func() (present, reachab
 // детерминированным ответом и доказывает «reject ДО любых стадий».
 var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() }
 
+// deployWindowRefusalFn — сеам гейта reinstall.window на входе деплоя
+// (фикс-волна 4A design P2-1): живой штамп окна владеет файлами стека/ndm —
+// деплой (и делегирующий ему setup) отказан до первой мутации. Прод —
+// Runner.DeployWindowRefusal (strict+legacy-парсер, fail-closed на
+// битом/нечитаемом, форма purgeWindowRefusal); wiring-тест подменяет
+// детерминированным ответом и доказывает порядок «lease → окно → стадии».
+var deployWindowRefusalFn = func(r *deploy.Runner) error { return r.DeployWindowRefusal() }
+
 // runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
 // (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
 // тот же OSC-снапшот и автогейт; вторая копия оркестрации не пишется).
@@ -753,6 +761,14 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// отказ до любых стадий (dry-run не контактирует — PurgeLeaseBusy false).
 	if deployLeaseBusyFn(r) {
 		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — deploy во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
+	}
+	// фикс-волна 4A design P2-1 а: durable-штамп окна reinstall (тот же
+	// класс взаимного исключения; lease межкомандно не доказывает — pid
+	// умирает с ssh-сессией, урок e2550f36). Choke — сразу после проб и
+	// lease-гейта, до OscPreSnapshot и первой мутации; setup делегирует
+	// deploy (DeployFn) и накрывается этим же choke'ом.
+	if err := deployWindowRefusalFn(r); err != nil {
+		return err
 	}
 	// сеам осей финального PV: health-snapshot демона (HealthSnapshot
 	// разбирает КОНВЕРТ {schema, snapshot} — osc.ParseSnapshotEnvelope;

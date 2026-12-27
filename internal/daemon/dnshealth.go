@@ -426,9 +426,19 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 }
 
 // dnsHealthStateDir — каталог операционных штампов для зонда окна (D7 F7):
-// каталог конфиг-файла (продакшн: /opt/etc/kgate/config.yaml → /opt/etc/kgate
-// — тот же каталог, где daemon/CLI пишут deploy.epoch и reinstall.window);
-// пустой SourcePath (программные конфиги/тесты) → каталог intent-файла.
+// ФИКС-ВОЛНА 4A (security F9 + аддендум quality-ноги): каноническим
+// источником каталога штампов в проде является КАТАЛОГ ШТАМПОВ ДЕМОНА —
+// dir(intentFile()) (Daemon.windowStateDir в daemon.go; из него же растут
+// deployEpochPath/reinstallWindowStampPath — то есть гард survivor и
+// operationWindowOwns). Прод-wiring (dnsHealthStart) ОБЯЗАН перезаписать
+// windowOwnsFn зондом от d.windowStateDir(); остающийся здесь cfg-ывод —
+// только фолбэк конструктора для ПРОГРАММНЫХ конфигов/тестов (пустой
+// SourcePath → каталог defaultIntentPath = тот же дефолт, что у демона без
+// intentPath-сеама). Расхождение каталогов «конфиг ≠ штампы демона» на
+// роутере недостижимо легальными путями (deploy пишет и config, и штампы в
+// /opt/etc/kgate), а тестовые конфиги умышленно разносят каталоги —
+// пинированный путь фолбэка (TestDNSRemediation_OperationWindowSkipsRound)
+// поэтому сохранён, но прод его не использует.
 func dnsHealthStateDir(cfg *model.Config) string {
 	if cfg != nil && cfg.SourcePath != "" {
 		return filepath.Dir(cfg.SourcePath)
@@ -721,8 +731,8 @@ func (m *dnsHealthMonitor) clearWarn(key string) { delete(m.warned, key) }
 // (interface-форма, D7 F6) ловится индентированно в ЛЮБОЙ секции — тот же
 // класс, что плоский `ip name-server` (purge-сканеры знали форму всегда,
 // парсеры-близнецы догоняют в этом же коммите). Undocumented-рендер секции
-// dns-proxy в running-config — пункт M1-чеклиста; верbatim-фикстура поля —
-// dnshealth_ndm51c_test.go.
+// dns-proxy в running-config — пункт M1-чеклиста; канон-фикстура поля —
+// internal/dnsfixture.Mixed (общий вход тройки парсеров, 4A QA P2).
 //
 // БЛИЗНЕЦЫ (канон «близнецы в одном коммите», с D7 F4 — на ТРОИХ): этот
 // парсер ↔ deploy.parseUpstreamIDs (dnsupstreams.go, field-сторона стадии)

@@ -1837,10 +1837,31 @@ func (d *Daemon) deployInFlight() bool {
 	return time.Since(time.Unix(epoch, 0)) < deployInFlightWindow
 }
 
+// windowStateDir — ЕДИНЫЙ источник каталога операционных штампов демона
+// (фикс-волна 4A, security F9): dir(intentFile()). Из него деривируются
+// deployEpochPath и reinstallWindowStampPath (гард survivor,
+// operationWindowOwns), и им же обязан пользоваться мониторный зонд окна
+// (dnsHealthWindowProbe) — «зонд читает не тот каталог, где гард/писатели»
+// исключён по построению (прецедент расхождения D1-5 закрыт выбором
+// источника, а не divergence-логом: второй легальный каталог штампов на
+// роутере отсутствует).
+func (d *Daemon) windowStateDir() string {
+	return filepath.Dir(d.intentFile())
+}
+
+// dnsHealthWindowProbe — prod-wiring зонда окна dns-health: тот же
+// каталог штампов, что у operationWindowOwns/survivor (windowStateDir), НЕ
+// каталог конфига (аддендум quality-ноги 4A). Пины: равенство путей
+// источника и функциональная ветка «штамп в каталоге демона ≠ каталогу
+// конфига» (dnshealth_d7fix_test.go).
+func (d *Daemon) dnsHealthWindowProbe() func() (string, bool) {
+	return fileOperationWindowProbe(d.windowStateDir())
+}
+
 // deployEpochPath — путь штампа deploy.epoch (рядом с intent-файлом; тот же
 // файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
 func (d *Daemon) deployEpochPath() string {
-	return filepath.Join(filepath.Dir(d.intentFile()), "deploy.epoch")
+	return filepath.Join(d.windowStateDir(), "deploy.epoch")
 }
 
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,
@@ -3097,6 +3118,26 @@ func (d *Daemon) exitIPCached() string {
 	return d.exitIP
 }
 
+// uptimeStatusField — поле uptime статуса из рендера `cat /proc/uptime`
+// (фикс-волна 4A, quality P3, паника): прежний `strings.Fields(up)[0]+"s"`
+// падал index-out-of-range на пустом рендере — sh()/seam возвращает "" по
+// таймауту/отколу (тот же источник, что уже защищён для pins через «err»),
+// а status() живёт в HTTP-хендлерах /api/v1/status и /api/v1/verify:
+// паника здесь = смерть опроса стека (production-требование «статус не
+// должен умирать»). Пустой/нечитаемый (не-числовой) рендер = честное
+// «err» (стиль pins-поверхности выше), валидный — прежнее «<секунды>s»
+// (байт-пин daemon_test.go:929).
+func uptimeStatusField(raw string) string {
+	f := strings.Fields(raw)
+	if len(f) == 0 {
+		return "err"
+	}
+	if _, err := strconv.ParseFloat(f[0], 64); err != nil {
+		return "err"
+	}
+	return f[0] + "s"
+}
+
 func (d *Daemon) status() Status {
 	// pins/debugRaw — через ndm-seam, НЕ через sh с вложенным /bin/ndmc:
 	// wedged core вешал CombinedOutput навсегда (у sh() таймаута не было) и
@@ -3173,7 +3214,7 @@ func (d *Daemon) status() Status {
 		DNSRules:    strings.TrimSpace(dns),
 		AAAA:        aaaaMode,
 		Mode:        d.clashState(),
-		Uptime:      strings.Fields(up)[0] + "s",
+		Uptime:      uptimeStatusField(up),
 		Debug:       d.debugStatusField(debugRaw, proxyRead),
 		Tun:         tunState,
 		KillSwitch:  killSwitch,
@@ -3444,6 +3485,11 @@ func (d *Daemon) dnsHealthStart(logger func(string)) {
 		return
 	}
 	d.dnsH = newDNSHealthMonitor(d.cfg, d.ndm, logger)
+	// фикс-волна 4A security F9 (+ аддендум quality): prod-wiring зонда окна
+	// — КАТАЛОГ ШТАМПОВ ДЕМОНА (dir(intentFile())), не каталог конфига;
+	// конструкторный cfg-фолбэк здесь перезаписывается явно (шапка
+	// dnsHealthStateDir в dnshealth.go).
+	d.dnsH.windowOwnsFn = d.dnsHealthWindowProbe()
 	go d.dnsH.run()
 	// волна-15: обе цифры — декларация vs рабочий набор: при сработавшем
 	// state-load гварде (poisonFreeUpstreams) числа расходятся, и старт-строка
