@@ -431,7 +431,7 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 // dir(intentFile()) (Daemon.windowStateDir в daemon.go; из него же растут
 // deployEpochPath/reinstallWindowStampPath — то есть гард survivor и
 // operationWindowOwns). Прод-wiring (dnsHealthStart) ОБЯЗАН перезаписать
-// windowOwnsFn зондом от d.windowStateDir(); остающийся здесь cfg-ывод —
+// windowOwnsFn зондом от d.windowStateDir(); остающийся здесь cfg-вывод —
 // только фолбэк конструктора для ПРОГРАММНЫХ конфигов/тестов (пустой
 // SourcePath → каталог defaultIntentPath = тот же дефолт, что у демона без
 // intentPath-сеама). Расхождение каталогов «конфиг ≠ штампы демона» на
