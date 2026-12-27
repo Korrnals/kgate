@@ -89,12 +89,21 @@
 //
 // STATE = ДАННЫЕ, НЕ КОМАНДЫ (вето): тело штампа только парсится; битая/
 // чужая форма (op≠reinstall, не-цифры в opened, небезопасная форма blue,
-// неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
-// (прецедент ridethrough: битый стейт молча не удаляют). ИСКЛЮЧЕНИЕ
-// (каскад A1 #9): LEGACY-формат собственной руки (промежуточный P2-коммит:
-// валидные opened+op, blue отсутствует) — не «битая форма», а мёртвый
-// артефакт, который строгий парс отвергает БЕССРОЧНО и логировал бы каждые
-// 15 с: одноразовый лог (щеколда) + потребление после TTL с громкой печатью.
+// неизвестные ключи) = fail-loud лог БЕЗ отката (прецедент ridethrough:
+// битый стейт молча не удаляют). С волны 4A (design P3-2) «без отката»
+// больше не означает «бессрочно»: такая форма логируется ОДИН РАЗ на тело
+// (first-seen щеколда по sha256 тела — прецедент LEGACY-ветки ниже) и
+// ПОТРЕБЛЯЕТСЯ ГРОМКО по grace-константе bootSurvivorForeignGrace (20 мин
+// с первого обнаружения, памяти демона): вечный logger+return каждые 15 с
+// с вечной заморозкой гарда — отказ гарда по факту недоступности разбора,
+// а не по опасности файла. Потребление = снятие файла БЕЗ отката (state —
+// данные: их не интерпретируют), с печатью «авторазбор не делался».
+// Рестарт демона сбрасывает щеколду честно (первый тик снова логирует).
+// ИСКЛЮЧЕНИЕ (каскад A1 #9): LEGACY-формат собственной руки (промежуточный
+// P2-коммит: валидные opened+op, blue отсутствует) — не «битая форма», а
+// мёртвый артефакт, который строгий парс отвергает БЕССРОЧНО и логировал
+// бы каждые 15 с: одноразовый лог (щеколда) + потребление после TTL с
+// громкой печатью.
 // blue дополнительно валидируется формой абсолютного пути без
 // shell-метасимволов и «..» — путь идёт аргументом в исполнитель, а не
 // склейкой в команду.
@@ -309,6 +318,27 @@ var reinstallSurvivorLegacyLogged = struct {
 	seen map[string]bool
 }{seen: map[string]bool{}}
 
+// bootSurvivorForeignGrace — grace от первого обнаружения до потребления
+// ЧУЖОЙ/БИТОЙ формы штампа (фикс-волна 4A, design P3-2). Значение с запасом
+// над всеми живыми окнами: reinstall.window TTL 720 с + конверт ≤900 с,
+// т.е. любая собственная живая операция к 20 мин уже закрыта или поглощена
+// штатными ветками; пережившее grace тело — точно чужое/битое, гард более
+// не обязан держать по нему бессрочный заморозок. var-сеам (тесты сдвигают;
+// в конфиге сознательно НЕ бывает — инвариант «константы гарда в коде»).
+// Отсчёт — по ПАМЯТИ демона (first-seen латч), не по mtime файла:
+// busybox-статистика границ (прецедент поля) недоступна надёжно, а рестарт
+// демона честно сбрасывает щеколду (первый тик логирует заново).
+var bootSurvivorForeignGrace = 20 * time.Minute
+
+// reinstallSurvivorForeignSeen — first-seen латч чужой/битой формы (класс
+// engineguard B3 / прецедент legacy-щеколды выше): ключ = sha256 тела,
+// значение = «сейчас» первого обнаружения. Новое тело = новый цикл
+// (одноразовая печать + свой grace); потребление снимает запись.
+var reinstallSurvivorForeignSeen = struct {
+	sync.Mutex
+	first map[string]time.Time
+}{first: map[string]time.Time{}}
+
 // legacyReinstallWindowStampBody — распознать LEGACY-формат штампа
 // (промежуточный P2-коммит до расширения blue=): ровно ключи opened+op,
 // op=reinstall, opened — валидная unix-секунда, blue ОТСУТСТВУЕТ, чужих
@@ -421,8 +451,8 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 			d.reinstallSurvivorLegacyStamp(path, raw, opened, logger)
 			return
 		}
-		logger(err.Error() + " — штамп оставлен на месте, оператор разбирается")
-		return // битая/чужая форма: fail-loud, БЕЗ отката (state — данные, не команды)
+		d.reinstallSurvivorForeignStamp(path, raw, err, logger)
+		return // битая/чужая форма: БЕЗ отката (state — данные, не команды); одноразовая печать + потребление по grace (4A P3-2)
 	}
 	if d.deployInFlight() {
 		return // чужое/живое окно супервизора владеет машиной — гар молчит до его снятия (шапка)
@@ -455,6 +485,46 @@ func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened in
 	}
 	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
 		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL (возраст %s; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
+	}
+}
+
+// reinstallSurvivorForeignStamp — ветка ЧУЖОЙ/БИТОЙ формы штампа
+// (фикс-волна 4A, design P3-2): до фикса — logger+return на КАЖДЫЙ тик
+// (шум каждые 15 с вечно) и вечная заморозка гарда по одному и тому же
+// телу. Теперь (прецедент legacy-щеколды B3-класса):
+//   - одноразовая печать на тело (first-seen латч по sha256, память демона;
+//     рестарт сбрасывает честно — первый тик нового процесса логирует);
+//   - потребление БЕЗ ОТКАТА после bootSurvivorForeignGrace с громкой
+//     строкой — файл снимается через тот же rename-claim (state — данные:
+//     тело не интерпретируется, авторазбор не делается; «битый стейт не
+//     удаляют молча» соблюдено ПЕЧАТЬЮ на первом обнаружении и печатью
+//     потребления);
+//   - между печатью и grace — тишина (окно чужой операции покрывается TTL
+//     гарда/штатными ветками раньше; re-arm новым телом = новый цикл).
+//
+// Возврат consume=false (конкурент снял файл сам) — латч остаётся: тело на
+// диске изменилось или исчезло, следующий тик решит по свежему чтению.
+func (d *Daemon) reinstallSurvivorForeignStamp(path string, raw []byte, perr error, logger func(string)) {
+	sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+	now := reinstallSurvivorNowFn()
+	reinstallSurvivorForeignSeen.Lock()
+	firstAt, seen := reinstallSurvivorForeignSeen.first[sum]
+	if !seen {
+		reinstallSurvivorForeignSeen.first[sum] = now
+	}
+	reinstallSurvivorForeignSeen.Unlock()
+	if !seen {
+		logger(perr.Error() + " — штамп оставлен на месте, оператор разбирается (first-seen зафиксирован; без разбора форма будет потреблена гардом по grace " + bootSurvivorForeignGrace.String() + " с печатью, авторазбор не делался)")
+		return
+	}
+	if now.Sub(firstAt) < bootSurvivorForeignGrace {
+		return // щеколда: до grace тишина (не вечный лог каждые 15 с)
+	}
+	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+		reinstallSurvivorForeignSeen.Lock()
+		delete(reinstallSurvivorForeignSeen.first, sum)
+		reinstallSurvivorForeignSeen.Unlock()
+		logger(fmt.Sprintf("survivor: чужая/битая форма окна потреблена по grace (%s с первого обнаружения) — гард разряжен, авторазбор не делался; файл снят БЕЗ отката (state — данные, не команды), присмотр за супервизором; если это была живая чужая операция — проверь kgate status", now.Sub(firstAt).Round(time.Second)))
 	}
 }
 

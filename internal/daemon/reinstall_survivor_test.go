@@ -36,6 +36,15 @@ func newSurvHarness(t *testing.T) *survHarness {
 	h.d, _ = testDaemon(t, "203.0.113.10")
 	h.dir = t.TempDir()
 	h.d.intentPath = filepath.Join(h.dir, "intent")
+	// first-seen латчи (legacy/чужая-битая форма) — package-level память
+	// гарда; харнес изолирует тесты, сбрасывая их при создании (в проде
+	// аналог — рестарт демона, тоже честный сброс).
+	reinstallSurvivorLegacyLogged.Lock()
+	reinstallSurvivorLegacyLogged.seen = map[string]bool{}
+	reinstallSurvivorLegacyLogged.Unlock()
+	reinstallSurvivorForeignSeen.Lock()
+	reinstallSurvivorForeignSeen.first = map[string]time.Time{}
+	reinstallSurvivorForeignSeen.Unlock()
 
 	savedNow := reinstallSurvivorNowFn
 	savedLaunch := reinstallSurvivorLaunch
@@ -419,20 +428,115 @@ func TestReinstallSurvivor_LegacyStamp_AlreadyExpiredConsumedOnFirstTick(t *test
 	}
 }
 
-func TestReinstallSurvivor_ForeignKeysStamp_NeverConsumedEvenExpired(t *testing.T) {
+// Перепин волны 4A (design P3-2): «никогда» честнее как «не до grace» —
+// чужой ключ НЕ legacy, потребления ни на первом тике, ни в пределах
+// bootSurvivorForeignGrace нет; после grace — громкое потребление БЕЗ
+// отката (следующий тест).
+func TestReinstallSurvivor_ForeignKeysStamp_NotConsumedBeforeGrace(t *testing.T) {
 	now := time.Now()
 	h := newSurvHarness(t)
 	body := "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n" // чужой ключ — НЕ legacy
 	path := h.writeRawStamp(t, body)
-	h.shiftNow(now.Add(2 * reinstallSurvivorTTL))
+	h.shiftNow(now)
 
-	h.tick()
+	h.tick() // first-seen: одноразовая печать, файл цел
+	h.shiftNow(now.Add(bootSurvivorForeignGrace - time.Minute))
+	h.tick() // в пределах grace: тишина, файл цел
 
 	if _, err := os.Stat(path); err != nil || string(mustRead(t, path)) != body {
-		t.Fatalf("чужая форма с неизвестным ключом не потребляется никогда (прецедент битого стейта): %v", err)
+		t.Fatalf("чужая форма с неизвестным ключом потреблена до grace: %v", err)
 	}
 	if strings.Contains(strings.Join(h.logs, "\n"), "LEGACY-формате") {
 		t.Fatalf("чужая форма ошибочно классифицирована как legacy: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("чужая форма не запускает откат никогда: %v", h.launch)
+	}
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужая форма"); n == 0 {
+		// fail-loud печать first-seen обязана быть (формулировка парсера)
+		if !strings.Contains(strings.Join(h.logs, "\n"), "неизвестный ключ") {
+			t.Fatalf("first-seen печать чужой формы отсутствует: %v", h.logs)
+		}
+	}
+}
+
+// Фикс-волна 4A design P3-2 (поведенческий red→green на старом коде):
+// чужая/битая форма логируется ОДИН РАЗ на тело (не каждые 15 с вечно) и
+// потребляется по grace с громкой строкой; откат не делается ни на одной
+// ветке; новое тело = новый цикл first-seen; потребление снимает латч.
+func TestReinstallSurvivor_ForeignStamp_OneShotLogThenGraceConsume(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	body := fmt.Sprintf("opened=%d\nop=keystone-sync\nblue=/tmp/x\n", now.Unix()) // чужой op
+	path := h.writeRawStamp(t, body)
+
+	h.shiftNow(now)
+	h.tick()
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 1 {
+		t.Fatalf("first-seen печать чужого класса отсутствует: %v", h.logs)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("штамп удалён раньше grace: %v", err)
+	}
+
+	// вечный шум мёртв: десять тиков в пределах grace — та же одна строка
+	for i := 0; i < 10; i++ {
+		h.shiftNow(now.Add(time.Duration(i) * time.Minute))
+		h.tick()
+	}
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 1 {
+		t.Fatalf("лог чужой формы не одноразовый (щеколда нарушена, тиков 11): %d", n)
+	}
+
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + time.Second))
+	h.tick()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("чужая/битая форма не потреблена по grace: %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "чужая/битая форма окна потреблена по grace") ||
+		!strings.Contains(joined, "гард разряжен") || !strings.Contains(joined, "авторазбор не делался") {
+		t.Fatalf("потребление по grace без громкой строки контрактной формы: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("grace-потребление не запускает откат (state — данные): %v", h.launch)
+	}
+
+	// латч снят потреблением: та же форма, вернувшаяся на диск, — новый
+	// цикл с первой печати (рестарт-семантика щеколды)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if n := strings.Count(strings.Join(h.logs, "\n"), "чужой класс операции"); n != 2 {
+		t.Fatalf("вернувшееся тело не получило новый first-seen (латч не снят потреблением): %v", h.logs)
+	}
+}
+
+// Новое тело (другой sha) — независимый цикл щеколды: переписанный чужой
+// штамп логируется заново и получает СВОЙ grace (от своего first-seen,
+// не наследует возраст прежнего тела).
+func TestReinstallSurvivor_ForeignStamp_ChangedBodyResetsLatch(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, "junk-A\n")
+	h.shiftNow(now)
+	h.tick() // first-seen A
+	h.writeRawStamp(t, "junk-B\n")
+	h.shiftNow(now.Add(10 * time.Minute))
+	h.tick() // first-seen B (своего тела)
+	if n := strings.Count(strings.Join(h.logs, "\n"), "first-seen зафиксирован"); n != 2 {
+		t.Fatalf("смена тела не запустила новый цикл first-seen: %v", h.logs)
+	}
+	// время пересекло grace-точку A, но на диске — B со своим отсчётом
+	// (возраст от first-seen B = 10 мин < grace): потреблять нечего
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + 30*time.Second))
+	h.tick()
+	if string(mustRead(t, path)) != "junk-B\n" {
+		t.Fatalf("свежее чужое тело съедено старым grace-отсчётом")
+	}
+	if strings.Contains(strings.Join(h.logs, "\n"), "потреблена по grace") {
+		t.Fatalf("потребление раньше СВОЕГО grace: %v", h.logs)
 	}
 }
 
