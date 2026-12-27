@@ -13,7 +13,12 @@ package daemon
 //   - offset=N + ОДИН sink — дельта байт от offset (follow-протокол клиента:
 //     размер файла возвращается в X-Kgate-Log-Size, клиент ведёт offset
 //     следующего опроса; ротация на лету исключена — размер приходит с
-//     каждым ответом).
+//     каждым ответом). Размер ставится при ОДНОМ sink НЕЗАВИСИМО от offset:
+//     ПЕРВЫЙ poll follow клиента шлёт file=&lines= без offset и сразу
+//     требует заголовок (internal/client/opsview.go logsFollow) — без него
+//     клиент уходит в ветку «демон без follow-протокола» и follow молча
+//     деградирует в one-shot tail (находка P1 аудита 1.19.6, карточка
+//     a9903148; пин-проба logs_follow_header_probe_test.go).
 //
 // Ловушки поля учтены на КЛИЕНТЕ (internal/client/logs.go): ANSI/CR/NUL
 // вычищаются при выводе (полевые логи несут \x1b[K — grep по сырым байтам
@@ -98,21 +103,42 @@ func (d *Daemon) logsAPI(q url.Values, hdr http.Header) string {
 		}
 	}
 
-	// follow-дельта: ровно один sink, offset > 0 — байтовый хвост + размер
-	// в заголовке (клиент ведёт offset; мульти-sink дельта не выражается
-	// одним числом — клиенту отказано на этапе валидации следом за этим).
-	if offset > 0 && len(sinks) == 1 {
+	// follow-протокол: ровно один sink — размер файла идёт в X-Kgate-Log-Size
+	// с КАЖДЫМ ответом, НЕЗАВИСИМО от offset: ПЕРВЫЙ poll follow клиента шлёт
+	// file=&lines= без offset и сразу требует заголовок (находка P1 аудита
+	// 1.19.6; пин-проба logs_follow_header_probe_test.go). offset > 0 — тело
+	// байтовый хвост от offset (мульти-sink дельта одним числом не выражается —
+	// заголовок и дельта только при одном sink; мульти-sink отказ клиенту даёт
+	// его собственная валидация перед запросом). Файла нет — sink ещё не писал:
+	// размер 0 (follow ведёт счёт с нуля), тело ниже честно скажет «файла нет».
+	if len(sinks) == 1 {
 		p := sinks[0].path
-		sizeOut := d.shp(fmt.Sprintf("wc -c < %s", shQuote(p)))
-		size, cerr := strconv.Atoi(strings.TrimSpace(sizeOut))
-		if cerr != nil || size < 0 {
-			return fmt.Sprintf("(размер %s не читается: %s)", p, strings.TrimSpace(sizeOut))
+		size := -1
+		rawErr := ""
+		if _, serr := os.Stat(p); serr != nil {
+			size = 0
+		} else {
+			sizeOut := d.shp(fmt.Sprintf("wc -c < %s", shQuote(p)))
+			if n, cerr := strconv.Atoi(strings.TrimSpace(sizeOut)); cerr == nil && n >= 0 {
+				size = n
+			} else {
+				rawErr = strings.TrimSpace(sizeOut)
+			}
 		}
-		hdr.Set("X-Kgate-Log-Size", strconv.Itoa(size))
-		if offset >= size {
-			return "" // новых байт нет — пустое тело честнее повторного хвоста
+		if size >= 0 {
+			hdr.Set("X-Kgate-Log-Size", strconv.Itoa(size))
 		}
-		return d.shp(fmt.Sprintf("tail -c +%d %s", offset+1, shQuote(p)))
+		if offset > 0 {
+			if size < 0 {
+				return fmt.Sprintf("(размер %s не читается: %s)", p, rawErr)
+			}
+			if offset >= size {
+				return "" // новых байт нет — пустое тело честнее повторного хвоста
+			}
+			return d.shp(fmt.Sprintf("tail -c +%d %s", offset+1, shQuote(p)))
+		}
+		// offset == 0 (первый poll follow / обычный lines-хвост): тело ниже —
+		// обычный хвост lines.
 	}
 
 	var b strings.Builder
