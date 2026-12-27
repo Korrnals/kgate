@@ -88,6 +88,11 @@ type reinstallRouter struct {
 	// cat обрезает тело, mv переносит обрезок успешно («armed» rc=0) —
 	// read-back обязан отказать по классу, не по presence.
 	armCatFails bool
+	// blueProbeRaw — верbatim-ответ blue-зонда при rc=0 (фикс-волна 5C
+	// security P3: вывод без REINSTALL_BLUE:ABSENT/PRESENT = материал
+	// отката НЕ доказан как отсутствующий → гейт обязан отказать).
+	// nil = поведение по умолчанию (по seeded-файлам).
+	blueProbeRaw *string
 	// --- фикс-волна 4A design P2-1: симметричный гейт deploy.epoch ---
 	deployEpochBody string // тело штампа deploy.epoch, видимое пробе ("" = нет)
 	failEpochprobe  bool   // ошибка транспорта пробы deploy.epoch (fail-open пин)
@@ -531,6 +536,11 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		rr.event("blue-probe")
 		if rr.failBlueprobe {
 			return "", fmt.Errorf("transport broken")
+		}
+		// blueProbeRaw — верbatim-вывод зонда rc=0 (фикс-волна 5C security
+		// P3: пустой/обрезанный вывод без обоих маркеров).
+		if rr.blueProbeRaw != nil {
+			return *rr.blueProbeRaw, nil
 		}
 		m := reinstallBlueProbeDirRe.FindStringSubmatch(script)
 		if m != nil {

@@ -660,9 +660,21 @@ func (r *Runner) windowGate(op windowGateOp) error {
 			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, %s отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
 				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, berr, op.noun)
 		}
-		if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
+		stripped := policyStrip(bout)
+		if strings.Contains(stripped, "REINSTALL_BLUE:PRESENT") {
 			r.failures++
 			return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), %s отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, op.noun)
+		}
+		// Фикс-волна 5C security P3: WARN-pass легален ТОЛЬКО при доказанном
+		// ABSENT. Пустой/обрезанный вывод (rc=0 без обоих маркеров) —
+		// «материала нет» НЕ доказано: та же дисциплина, что у основного
+		// зонда (readReinstallWindowGate: PRESENT без тела → fail-closed).
+		// Прежняя ветка красила такой вывод как пустой асайд и пропускала
+		// вход поверх потенциально живого материала отката.
+		if !strings.Contains(stripped, "REINSTALL_BLUE:ABSENT") {
+			r.failures++
+			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), а blue-асайд %s НЕ классифицирован (проба вернулась без REINSTALL_BLUE:ABSENT/PRESENT — пустой/обрезанный вывод) — отсутствие материала отката НЕ доказано, %s отказан (fail-closed, фикс-волна 5C security P3): проверь транспорт/диск и дождись вердикта сторожа",
 				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, op.noun)
 		}
 	}

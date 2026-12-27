@@ -724,7 +724,7 @@ var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() 
 // (фикс-волна 4A design P2-1): живой штамп окна владеет файлами стека/ndm —
 // деплой (и делегирующий ему setup) отказан до первой мутации. Прод —
 // Runner.DeployWindowRefusal (strict+legacy-парсер, fail-closed на
-// битом/нечитаемом, форма purgeWindowRefusal); wiring-тест подменяет
+// битом/нечитаемом/непроклассифицированном blue-материале, форма purgeWindowRefusal); wiring-тест подменяет
 // детерминированным ответом и доказывает порядок «lease → окно → стадии».
 var deployWindowRefusalFn = func(r *deploy.Runner) error { return r.DeployWindowRefusal() }
 

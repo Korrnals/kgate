@@ -285,3 +285,51 @@ func TestReinstallWindowClassParitySurface(t *testing.T) {
 		t.Fatalf("чужой op не признан broken: %s", class)
 	}
 }
+
+// TestReinstallWindowGate_StaleBlue_UnclassifiedProbe_Refused — фикс-волна
+// 5C security P3: blue-зонд с rc=0, но БЕЗ обоих маркеров (пусто/обрезано/
+// мусор) — «материала нет» НЕ доказано. WARN-pass легален только при явном
+// REINSTALL_BLUE:ABSENT; иначе = broken-проба → fail-closed отказ (та же
+// дисциплина, что основного зонда: PRESENT без извлекаемого тела).
+// Red до фикса: пустой вывод молча классифицировался как пустой асайд.
+func TestReinstallWindowGate_StaleBlue_UnclassifiedProbe_Refused(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+	}{
+		{"empty", ""},
+		{"truncated", "REINSTALL_BLUE:PRE"},
+		{"garbage", "some router noise"},
+	}
+	stale := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-92\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := newReinstallRouter(t)
+			rr.windowStampBody = stale
+			out := tc.out
+			rr.blueProbeRaw = &out
+			err := (&Runner{color: false, ssh: rr}).DeployWindowRefusal()
+			if err == nil {
+				t.Fatalf("blue-проба без маркеров (%q) пропущена как ABSENT — fail-closed нарушен (5C security P3)", tc.out)
+			}
+			if !strings.Contains(err.Error(), "НЕ классифицирован") {
+				t.Errorf("отказ обязан называть непроклассифицированную пробу: %v", err)
+			}
+			if !strings.Contains(err.Error(), "отказан") {
+				t.Errorf("отказ обязан блокировать вход: %v", err)
+			}
+		})
+	}
+}
+
+// Явный ABSENT остаётся легальным WARN-pass (пин против регресса в сторону
+// вечного кирпича: 5A design F2 semantics preserved).
+func TestReinstallWindowGate_StaleBlue_ExplicitAbsent_StillPasses(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-93\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	absent := "REINSTALL_BLUE:ABSENT"
+	rr.blueProbeRaw = &absent
+	if err := (&Runner{color: false, ssh: rr}).DeployWindowRefusal(); err != nil {
+		t.Fatalf("явный ABSENT обязан проходить (WARN-pass 5A F2): %v", err)
+	}
+}
