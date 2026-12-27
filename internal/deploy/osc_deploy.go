@@ -204,11 +204,13 @@ func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgr
 // конверт несёт ожидаемую длительность — полевой rc=143). Сумма худших окон
 // по константам гейта: бут демона GateBootWait (45s) + подтверждение подъёма
 // GateWaitUpTimeout (90s) + egress-окно subGateProbeAttempts×gateProbePause
-// (12×5s=60s) + оси PV: (gateProbeAttempts-1)×gateProbePause + settling
-// oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека: рестарт ~15s
-// + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s) ≈ 105s. Итого
-// ~415s; округление до 420s — константа с запасом на ndm-вербы.
-var oscDeployGateBudget = 420 * time.Second
+// (12×5s=60s) + оси PV: API-first проба живости демона (ступень 1
+// oscAxesBootWait 45s + ступень 2 settling oscSettlePeriod 90s — полевой
+// дефект №4 27.12) + окно осей (gateProbeAttempts-1)×gateProbePause +
+// settling oscSettlePeriod (3×5+90=105s) + откат с ретрай-стартами стека:
+// рестарт ~15s + 2×(start+oscStackBootPause 20s) + повторные оси (3×5=15s)
+// ≈ 105s. Итого ~540s; округление до 560s — константа с запасом на ndm-вербы.
+var oscDeployGateBudget = 560 * time.Second
 
 // OscDeployGateBudget — честный бюджет деплоя до вердикта (К7-A): печатается
 // main.go ДО гейта — полевой протокол видит ожидаемую длительность заранее
@@ -638,6 +640,94 @@ func (r *Runner) oscRestoreBindings(hs, cur map[string]string) ([]string, error)
 	sortedOscStrings(restored)
 	sb.WriteString(`ndmc -c "system configuration save"` + "\necho osc-rebind-ok\n")
 	return restored, r.stepErr(fmt.Sprintf("osc: restore %d привязок из HS-захвата (+save)", n), sb.String())
+}
+
+// ---- API-first проба живости демона перед окном осей (полевой дефект №4
+// 27.12, 3 случая, карточка 9c5e13a9) ----
+
+// ось-сеамы API-first пробы (паттерн gateBootPause/gateBootDeadline: прод —
+// значения по умолчанию, тесты — нулевые окна и no-op сон).
+var (
+	// oscAxesBootWait — окно ступени 1 (то же значение, что GateBootWait:
+	// 45s покрывает штатный бут API демона с запасом).
+	oscAxesBootWait = GateBootWait
+	// oscAxesBootPause — стартовая пауза бэкоффа ступени 1 (1s → ×2 → cap
+	// gateBootPollCap; паттерн waitDaemonBoot).
+	oscAxesBootPause = time.Second
+	// oscAxesBootSleep — сеам паузы ступени 1 (паттерн oscSettleSleep).
+	oscAxesBootSleep = time.Sleep
+)
+
+// waitOscAxesAPI — API-first проба живости API демона (mTLS :9443) ПЕРЕД
+// открытием OSC-окна осей. Полевой дефект №4 (27.12, карточка 9c5e13a9):
+// после ndm-хирургии circuit-breaker даёт PTY-таймауты, на свежем буте демон
+// (S99-старт) биндит mTLS API позже осей-бюджета окна — оси «health-snapshot
+// недоступен» исчерпывали окно красными → fail-closed откат рабочего деплоя.
+// Две bounded-ступени:
+//
+//	ступень 1 — окно oscAxesBootWait с бэкоффом (паттерн waitDaemonBoot);
+//	ступень 2 — settling-бюджет: одна пауза oscSettlePeriod (тот же сеам
+//	            oscSettleSleep) и одна повторная проба — расширение settling
+//	            даёт пробе больший бюджет (вторичная ступень, НЕ
+//	            самостоятельный фикс).
+//
+// true = API зелёный — окно осей открывается. false = оба бюджета исчерпаны —
+// ЗАКОННЫЙ fail-closed путь: окно осей не открывается, вызывающий вердиктит
+// красными осями «не выполнялись» через oscAxesNotReadyVerdict — матрица
+// было/стало даёт то же распределение rollback/keep, что исчерпанное окно
+// (путь отката не менялся). Каждая ступень печатает громкую строку с её
+// именем — «какая ступень не дождалась» видна в полевом протоколе.
+// Прод-проба — daemonUp (client.PingDaemon, main.go: любой HTTP-ответ mTLS
+// API = демон жив/поднимается; транспортный отказ = ещё бутится); nil =
+// старый вызывающий (гейт гарантирует не-nil, ветка защитная) — проба
+// пропущена громко, решает окно осей.
+func (r *Runner) waitOscAxesAPI(daemonUp func() bool) bool {
+	if daemonUp == nil {
+		fmt.Printf("  %s osc-оси: сеам пробы API не подан (старый вызывающий) — API-first ступень пропущена, решает окно осей\n", r.warnMark())
+		return true
+	}
+	deadline := time.Now().Add(oscAxesBootWait)
+	pause := oscAxesBootPause
+	for attempt := 1; ; attempt++ {
+		if daemonUp() {
+			fmt.Printf("      osc-оси: API-first проба зелёная (ступень 1, попытка %d) — API демона жив, окно осей открывается\n", attempt)
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		fmt.Printf("      osc-оси: API-first проба %d: API демона не ответил — повтор через %v\n", attempt, pause)
+		oscAxesBootSleep(pause)
+		pause *= 2
+		if pause > gateBootPollCap {
+			pause = gateBootPollCap
+		}
+	}
+	fmt.Printf("  %s osc-оси: API-first ступень 1 не дождалась (%v с бэкоффом) — ступень 2: settling-бюджет %v и одна повторная проба\n",
+		r.warnMark(), oscAxesBootWait, oscSettlePeriod)
+	oscSettleSleep(oscSettlePeriod)
+	if daemonUp() {
+		fmt.Printf("      osc-оси: API-first проба зелёная (ступень 2, после settling %v) — окно осей открывается\n", oscSettlePeriod)
+		return true
+	}
+	fmt.Printf("  %s osc-оси: API демона нет после ОБЕИХ ступеней (ступень 1 %v + ступень 2 settling %v) — окно осей НЕ открывается: оси не выполнялись, вердикт по матрице было/стало (fail-closed, путь отката прежний)\n",
+		r.warnMark(), oscAxesBootWait, oscSettlePeriod)
+	return false
+}
+
+// oscAxesNotReadyVerdict — fail-closed вердикт при исчерпанных бюджетах
+// API-first пробы: оси не выполнялись (окно не открывалось) — красные оси
+// «не выполнялись» идут в OscPostGateVerdict с tunnelUp=true (proxy0+egress
+// гейт подтвердил): матрица было/стало решает rollback (pre зелёный или
+// неизвестный) или громкий keep (pre красный) — то же распределение, что у
+// исчерпанного окна осей на мёртвом API (прежняя семантика fail-closed).
+func (r *Runner) oscAxesNotReadyVerdict(why string) error {
+	res := osc.VerifyResult{Green: false}
+	for _, name := range []string{osc.AxisNDM, osc.AxisDNSIn, osc.AxisNdnProxy, osc.AxisBindings} {
+		res.Axes = append(res.Axes, osc.AxisResult{Name: name, OK: false,
+			Detail: "оси не выполнялись: API демона не ожил за оба бюджета API-first пробы (ступень 1 + settling) — окно осей не открывалось"})
+	}
+	return r.OscPostGateVerdict(why, true, res)
 }
 
 // oscGateAxes — OSC-оси финального PV (§1.2: dns-in, ndnproxy, биндинги-vs-HS,

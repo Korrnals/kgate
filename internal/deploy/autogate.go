@@ -235,6 +235,13 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	first := r.gateAttempt(probe)
 	if first.pass {
 		if r.osc.taken {
+			// API-first проба живости демона (osc_deploy.go, полевой дефект №4
+			// 27.12): окно осей открывается только после зелёной пробы mTLS API;
+			// оба бюджета пробы исчерпаны — законный fail-closed (оси «не
+			// выполнялись», вердикт по матрице было/стало, путь отката прежний).
+			if r.oscAxesFn != nil && !r.waitOscAxesAPI(daemonUp) {
+				return r.oscAxesNotReadyVerdict("proxy0 up и egress жив, но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
+			}
 			if ok, res := r.oscGateAxes(); ok {
 				r.markOSCGreen(res)
 			} else {
@@ -261,6 +268,10 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 	second := r.gateAttempt(probe)
 	if second.pass {
 		if r.osc.taken {
+			// API-first проба и в retry-ветке (тот же полевой дефект №4 27.12)
+			if r.oscAxesFn != nil && !r.waitOscAxesAPI(daemonUp) {
+				return r.oscAxesNotReadyVerdict("proxy0 up и egress жив после автотоггла, но API демона не ожил за оба бюджета API-first пробы — окно осей не открывалось")
+			}
 			if ok, res := r.oscGateAxes(); ok {
 				r.markOSCGreen(res)
 			} else {

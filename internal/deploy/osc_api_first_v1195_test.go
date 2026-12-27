@@ -1,0 +1,184 @@
+package deploy
+
+// osc_api_first_v1195_test — API-first проба живости API демона перед
+// открытием OSC-окна осей (полевой дефект №4 27.12, карточка 9c5e13a9:
+// после ndm-хирургии свежий бут биндит mTLS :9443 позже осей-бюджета окна —
+// оси «health-snapshot недоступен» красные → fail-closed откат рабочего
+// деплоя). Контракты: хэппи-путь — проба зелёная → окно осей открывается;
+// ступень 2 (settling-бюджет) возвращает пробу к жизни; оба бюджета
+// исчерпаны → законный fail-closed (окно НЕ открывается — оси не
+// выполнялись, вердикт по матрице было/стало, путь отката прежний).
+// Детерминизм: окна/паузы — сеамы (oscAxesBootWait/oscAxesBootPause/
+// oscAxesBootSleep, oscSettlePeriod/oscSettleSleep), живых сокетов нет —
+// daemonUp/oscAxesFn инжекятся (паттерн oscAxesFn/oscEgressProbeF).
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"kgate/internal/osc"
+)
+
+// oscAPIFirstSeams — нулевые окна API-first пробы (паттерн gateTestRunner:
+// прод — значения по умолчанию, тесты — мгновенный дедлайн и no-op сон).
+func oscAPIFirstSeams(t *testing.T) {
+	t.Helper()
+	oldWait, oldPause, oldSleep := oscAxesBootWait, oscAxesBootPause, oscAxesBootSleep
+	oscAxesBootWait, oscAxesBootPause = 5*time.Millisecond, 0
+	oscAxesBootSleep = func(time.Duration) {}
+	oldSettle, oldSettleSleep := oscSettlePeriod, oscSettleSleep
+	oscSettlePeriod, oscSettleSleep = 0, func(time.Duration) {}
+	t.Cleanup(func() {
+		oscAxesBootWait, oscAxesBootPause, oscAxesBootSleep = oldWait, oldPause, oldSleep
+		oscSettlePeriod, oscSettleSleep = oldSettle, oldSettleSleep
+	})
+}
+
+// Хэппи-путь ступени 1: API жив с первой пробы — ровно один запрос, true
+// (зелёный путь деплоя не удлиняется).
+func TestWaitOscAxesAPI_GreenFirstProbe(t *testing.T) {
+	oscAPIFirstSeams(t)
+	r := ndmTestRunner(t, &fakeTransport{})
+	probes := 0
+	ok := r.waitOscAxesAPI(func() bool { probes++; return true })
+	if !ok {
+		t.Fatal("живой API обязан дать зелёную пробу с первого раза")
+	}
+	if probes != 1 {
+		t.Fatalf("проб = %d, хочу ровно 1 (зелёный путь без задержек)", probes)
+	}
+}
+
+// Ступень 2 (settling-бюджет): ступень 1 исчерпана мёртвым API, после одной
+// settling-паузы проба зеленеет → true (расширение settling даёт пробе
+// больший бюджет — вторичная ступень).
+func TestWaitOscAxesAPI_SettleStageRecovers(t *testing.T) {
+	oscAPIFirstSeams(t)
+	settles := 0
+	oldSleep := oscSettleSleep
+	oscSettleSleep = func(time.Duration) { settles++ }
+	t.Cleanup(func() { oscSettleSleep = oldSleep })
+	r := ndmTestRunner(t, &fakeTransport{})
+	ok := r.waitOscAxesAPI(func() bool { return settles > 0 }) // оживает только после settling
+	if !ok {
+		t.Fatal("API, оживший в settling-бюджете, обязан дать зелёную пробу (ступень 2)")
+	}
+	if settles != 1 {
+		t.Fatalf("settling-пауз %d, хочу ровно 1 (одна осознанная пауза, не шторм)", settles)
+	}
+}
+
+// Оба бюджета исчерпаны → false — законный fail-closed: settling исполнен
+// ровно один раз (повторных пауз нет), проб больше нет.
+func TestWaitOscAxesAPI_BothStagesExhausted(t *testing.T) {
+	oscAPIFirstSeams(t)
+	settles := 0
+	oldSleep := oscSettleSleep
+	oscSettleSleep = func(time.Duration) { settles++ }
+	t.Cleanup(func() { oscSettleSleep = oldSleep })
+	r := ndmTestRunner(t, &fakeTransport{})
+	if ok := r.waitOscAxesAPI(func() bool { return false }); ok {
+		t.Fatal("мёртвый API в обоих бюджетах обязан дать false (fail-closed)")
+	}
+	if settles != 1 {
+		t.Fatalf("settling-пауз %d, хочу ровно 1 (ступень 2 — одна повторная проба)", settles)
+	}
+}
+
+// Защитный контракт: сеам не подан (старый вызывающий) — проба пропущена,
+// решает окно осей (true), поведение прежнее.
+func TestWaitOscAxesAPI_NilSeam_PassThrough(t *testing.T) {
+	oscAPIFirstSeams(t)
+	r := ndmTestRunner(t, &fakeTransport{})
+	if !r.waitOscAxesAPI(nil) {
+		t.Fatal("nil-сеам обязан пропустить API-first ступень (прежнее поведение)")
+	}
+}
+
+// Интеграция PostDeployGate, хэппи-путь: проба зелёная → окно осей ОТКРЫЛОСЬ
+// (oscAxesFn вызывался), гейт прошёл, конверт зелёный.
+func TestPostDeployGate_OscAxesAPIFirst_GreenOpensWindow(t *testing.T) {
+	oscAPIFirstSeams(t)
+	proxyCalls := 0
+	r := gateTestRunner(t, respondStack(true, respondProxy0(&proxyCalls, "state: up", "state: up")))
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{
+			Schema:   osc.SnapshotSchema,
+			NDM:      osc.Axis{OK: true},
+			DNSIn:    osc.Axis{OK: true},
+			NdnProxy: osc.Axis{OK: true},
+			Bindings: map[string]string{},
+		}, nil
+	})
+	probes := 0
+	err := r.PostDeployGate(func() bool { probes++; return true }, seamUp, seamUp)
+	if err != nil {
+		t.Fatalf("гейт с живым API обязан пройти: %v", err)
+	}
+	if probes != 1 {
+		t.Fatalf("API-first проб = %d, хочу ровно 1 (живой API — нулевая задержка)", probes)
+	}
+	if axesCalls == 0 {
+		t.Fatal("после зелёной пробы окно осей обязано открыться (оси выполнялись)")
+	}
+	if r.lastOSC == nil || r.lastOSC.Verdict != osc.VerdictGreen {
+		t.Fatalf("зелёный гейт обязан оставить зелёный конверт: %+v", r.lastOSC)
+	}
+}
+
+// Интеграция PostDeployGate, fail-путь: API демона мёртв в ОБОИХ бюджетах →
+// окно осей НЕ открывалось (oscAxesFn ни разу не вызван), вердикт fail-closed
+// как раньше (*DeployGateFailure; pre зелёный → регрессия → ветка отката,
+// .bak нет → NO-BACKUP keep громко — семантика OscPostGateVerdict не менялась).
+func TestPostDeployGate_OscAxesAPIFirst_DeadAPIFailClosed(t *testing.T) {
+	oscAPIFirstSeams(t)
+	proxyCalls := 0
+	respond := func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "KGATE_STACK"):
+			return "KGATE_STACK=up\n", nil
+		case strings.Contains(script, "show interface Proxy0") && !strings.Contains(script, "interface Proxy0 up"):
+			proxyCalls++
+			return "state: up", nil
+		case strings.Contains(script, "config.json.bak"):
+			return "NO-BACKUP\n", nil
+		}
+		return "", nil
+	}
+	r := gateTestRunner(t, respond)
+	r.osc.taken = true
+	r.osc.bindings = map[string]string{}
+	// pre-оси зелёные: матрица обязана увидеть регрессию (путь отката)
+	r.osc.preAxes = osc.Snapshot{
+		NDM:      osc.Axis{OK: true},
+		DNSIn:    osc.Axis{OK: true},
+		NdnProxy: osc.Axis{OK: true},
+		Proxy0:   osc.Axis{OK: true},
+	}
+	r.osc.preAxesKnown = true
+	axesCalls := 0
+	r.SetOscAxesFn(func() (osc.Snapshot, error) {
+		axesCalls++
+		return osc.Snapshot{}, nil
+	})
+	err := r.PostDeployGate(func() bool { return false }, seamUp, seamUp) // API мёртв всегда
+	var gf *DeployGateFailure
+	if !errors.As(err, &gf) {
+		t.Fatalf("исчерпанная API-first проба обязана дать fail-closed *DeployGateFailure: %v", err)
+	}
+	if axesCalls != 0 {
+		t.Fatalf("оси не обязаны выполняться при мёртвом API (окно не открывается): вызовов %d", axesCalls)
+	}
+	if r.lastOSC == nil || r.lastOSC.Verdict != osc.VerdictRollbackFailed {
+		t.Fatalf("верб красного гейта обязан доехать до конверта (NO-BACKUP keep): %+v", r.lastOSC)
+	}
+	if !strings.Contains(err.Error(), "API-first") {
+		t.Fatalf("вердикт обязан нести диагностику ступени API-first: %v", err)
+	}
+}
