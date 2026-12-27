@@ -333,7 +333,9 @@ authorized_keys и NVRAM, чужие пакеты Entware, клиентские 
 staging payload в \fI/tmp\fR; ни одного ndm\-верба в зелёной фазе на живом
 шлюзе (zero\-delta — доказанная дельта уходит в окно). Окно: ndm\-дельты →
 стоп стека (verified dead) → swap → старт замены → гейт (proxy0 up + egress
-жив + оси OSC) → снос blue\-aside → \fIsystem configuration save\fR →
+жив + оси OSC) → \fIsystem configuration save\fR (дельты фиксируются после
+подтверждённого green) → снос blue\-aside (последний акт окна; провал save
+— blue\-aside СОХРАНЁН, материал отката живёт дольше save) →
 client\-kit по \fB:222\fR до закрытия окна; цель ≤60 с, полный вердикт гейта
 ≤10 мин, худший случай ≤15 мин — числа ADR\-0005, печатаются измеренными в
 отчёте. Красный гейт: blue восстанавливается из aside и верифицируется,
