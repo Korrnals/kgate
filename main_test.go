@@ -351,6 +351,102 @@ func TestPurgeBannerEmittedOncePerGateCall(t *testing.T) {
 	}
 }
 
+// TestReinstallYesSkipsConfirm — волна D P2 (ADR-0005): гейт подтверждения
+// reinstall вызывается ТОЛЬКО без --yes (зеркало TestPurgeYesSkipsConfirm).
+func TestReinstallYesSkipsConfirm(t *testing.T) {
+	saved := reinstallConfirmFn
+	defer func() { reinstallConfirmFn = saved }()
+	called := false
+	reinstallConfirmFn = func(bool, io.Reader) (bool, error) {
+		called = true
+		return false, nil
+	}
+	ok, err := reinstallConfirmGate(true, false, strings.NewReader("y\n"))
+	if err != nil || !ok {
+		t.Fatalf("--yes обязан пропускать confirm: ok=%v err=%v", ok, err)
+	}
+	if called {
+		t.Fatal("reinstallConfirm вызван при --yes — флаг скриптового режима мёртв")
+	}
+	ok, err = reinstallConfirmGate(false, false, strings.NewReader("y\n"))
+	if err != nil || ok {
+		t.Fatalf("без --yes прогон не должен начинаться без подтверждения гейта: ok=%v err=%v", ok, err)
+	}
+	if !called {
+		t.Fatal("гейт подтверждения reinstall не вызван без --yes")
+	}
+}
+
+// Волна D P2 (ADR-0005): banner reinstall печатается ВСЕГДА, включая --yes,
+// ДО решения гейта; напечатанное — рендер сеама deploy.ReinstallOutageBannerLines
+// (литеральных копий нет); liveness-гейт — решение/flow/rc не меняет.
+func TestReinstallBannerAlwaysPrintedInConfirmPath(t *testing.T) {
+	joinedSeam := strings.Join(deploy.ReinstallOutageBannerLines(), "\n")
+
+	out := captureStdout(t, func() {
+		ok, err := reinstallConfirmGate(true, false, strings.NewReader(""))
+		if err != nil || !ok {
+			t.Fatalf("--yes: ok=%v err=%v — banner изменил flow (liveness-гейт)", ok, err)
+		}
+	})
+	if !strings.Contains(out, joinedSeam) {
+		t.Fatal("--yes: banner reinstall не напечатан или расходится с сеамом deploy.ReinstallOutageBannerLines")
+	}
+
+	out = captureStdout(t, func() {
+		ok, err := reinstallConfirmGate(false, true, strings.NewReader("n\n"))
+		if err != nil || ok {
+			t.Fatalf("typed-отказ пробился иначе: ok=%v err=%v — banner изменил flow", ok, err)
+		}
+	})
+	if !strings.Contains(out, joinedSeam) {
+		t.Fatal("без --yes banner reinstall не напечатан или расходится с сеамом")
+	}
+	bi := strings.Index(out, "BLUE ЖИВ ДО ПОДТВЕРЖДЁННОГО GREEN")
+	pi := strings.Index(out, "Введи y для продолжения")
+	if bi < 0 || pi < 0 || bi > pi {
+		t.Fatalf("banner reinstall обязан печататься ДО typed-промпта confirm (banner@%d, prompt@%d)", bi, pi)
+	}
+}
+
+// Тот же wiring счётчиком: ровно один вызов печати banner reinstall на гейт.
+func TestReinstallBannerEmittedOncePerGateCall(t *testing.T) {
+	calls := 0
+	saved := reinstallOutageBannerFn
+	defer func() { reinstallOutageBannerFn = saved }()
+	reinstallOutageBannerFn = func() { calls++ }
+
+	ok, err := reinstallConfirmGate(true, false, strings.NewReader(""))
+	if !ok || err != nil || calls != 1 {
+		t.Fatalf("--yes: ok=%v err=%v вызовов=%d (ожидается 1, flow без изменений)", ok, err, calls)
+	}
+	calls = 0
+	ok, err = reinstallConfirmGate(false, true, strings.NewReader("n\n"))
+	if ok || err != nil || calls != 1 {
+		t.Fatalf("typed-отказ: ok=%v err=%v вызовов=%d (ожидается 1, flow без изменений)", ok, err, calls)
+	}
+}
+
+// TestReinstallCommandWired — команда зарегистрирована, флаги на месте,
+// help несёт контракт ADR-0005 P2 честно (формула, MustReuse, путь возврата).
+func TestReinstallCommandWired(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"reinstall"})
+	if err != nil || cmd == nil || cmd.RunE == nil {
+		t.Fatalf("kgate reinstall отсутствует или не исполним: %v", err)
+	}
+	for _, flag := range []string{"yes", "dry-run"} {
+		if cmd.Flags().Lookup(flag) == nil {
+			t.Errorf("нет флага --%s у reinstall", flag)
+		}
+	}
+	for _, want := range []string{"swap-after-confirm", "MustReuse", "СЛОМАННАЯ ЗАМЕНА", "zero-delta", "фаза P3 (survivor на роутере)", ":222"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("help reinstall без %q", want)
+		}
+	}
+}
+
 func TestSetupRotateFlagWired(t *testing.T) {
 	root := newRootCmd()
 	cmd, _, err := root.Find([]string{"setup"})
