@@ -1158,7 +1158,9 @@ kernel-остатки или живой :2222. Одновременно идёт
 только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
 pid при следующем прогоне). Lease межкомандный: deploy и destroy при
 живом lease purge отказываются стартовать (две пары рук на одни
-файлы/ndm/passwd недопустимы).`,
+файлы/ndm/passwd недопустимы). Живое или протухшее окно reinstall
+(штамп /opt/etc/kgate/reinstall.window) отказывает purge ДО фаз —
+окно владеет файлами стека, purge под ним = две пары рук.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
@@ -1168,6 +1170,12 @@ pid при следующем прогоне). Lease межкомандный: d
 			}
 			r := deploy.New(c, false)
 			r.Preflight()
+			// каскад A1 #2: живой/протухший штамп окна reinstall = отказ ДО
+			// любых фаз (окно владеет файлами стека; дешёвые гейты первыми)
+			if err := r.ReinstallWindowRefusal(); err != nil {
+				fmt.Printf("purge ОТКАЗАН: %v\n", err)
+				os.Exit(1)
+			}
 			// идемпотентность: чистый роутер = «уже чисто» без подтверждения
 			probe, perr := r.PurgeProbeLive()
 			if perr != nil {
@@ -1230,7 +1238,11 @@ system configuration save → client-kit по :222 до закрытия окн�
 
 НЕ трогается: sing-box config.json и kgate.yaml (конфиг — не поколение),
 серты (MustReuse), kernel/iptables, владельческие authorized_keys, путь
-управления (:22/:222). Конкурирующий purge блокируется lease-локом.`,
+управления (:22/:222). Взаимное исключение двустороннее: reinstall сам
+занимает lease-лок на всю операцию (зелёная фаза → закрытие окна); идущий
+purge или живое окно другого reinstall (штамп /opt/etc/kgate/reinstall.window)
+отказывают reinstall, живой штамп окна отказывает и purge — две пары рук
+на одни файлы/ndm запрещены.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := load()
 			fmt.Println(deploy.ReinstallPlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением

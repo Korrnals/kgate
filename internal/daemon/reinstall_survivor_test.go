@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kgate/internal/deploy" // test-only: парити-пины зеркал (бинарь демона не растёт)
 )
 
 // survHarness — демон с intentPath в t.TempDir + перехваченные швы гарда
@@ -101,6 +103,17 @@ func (h *survHarness) tick() {
 }
 
 func (h *survHarness) stampPath() string { return filepath.Join(h.dir, "reinstall.window") }
+
+// ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2) ----
+
+// TestReinstallSurvivor_TTLMatchesDeployMirror — TTL сторожа и TTL
+// CLI-гейтов взаимного исключения (deploy.ReinstallWindowTTL) обязаны
+// совпадать: рассинхрон = «живой» по CLI штамп уже стреляет у сторожа.
+func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
+	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
+		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
+	}
+}
 
 // ---- 1. TTL-истечение → откат к blue (mock исполнителя, штамп снят, лог громкий) ----
 

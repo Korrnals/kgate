@@ -63,6 +63,7 @@ type reinstallRouter struct {
 	greenInstalled bool
 	brokenGreen    bool
 	leaseBusy      bool
+	failWinprobe   bool // ошибка транспорта пробы штампа окна (fail-open пин A1 #2)
 	failBackup     bool
 	failStage      bool
 	failStop       bool
@@ -473,6 +474,9 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, "phase:kgate-reinstall-winprobe"):
 		rr.event("window-probe")
+		if rr.failWinprobe {
+			return "", fmt.Errorf("transport broken")
+		}
 		if rr.windowStampBody != "" {
 			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
 		}
@@ -870,6 +874,99 @@ func TestReinstall_WindowStampOpenedIsArmMoment(t *testing.T) {
 	// и тело штампа несёт этот opened (форма писателя)
 	if !strings.Contains(reinstallWindowStampScript(armMoment, "/tmp/x"), fmt.Sprintf("opened=%d", armMoment)) {
 		t.Fatal("тело штампа не несёт opened момента взвода")
+	}
+}
+
+// TestReinstall_LeaseHeldForWholeOperation — каскад A1 #2: reinstall ЗАНИМАЕТ
+// lease (по образцу purge-лока) на всю операцию — acquire ДО зелёной фазы,
+// release ПОСЛЕ окна (clear-on-done), а не до конца зелёной фазы.
+func TestReinstall_LeaseHeldForWholeOperation(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	acquire := rr.eventIndex("lease-acquire")
+	backup := rr.eventIndex("backup")
+	arm := rr.eventIndex("window-arm")
+	release := rr.eventIndex("lease-release")
+	if !(acquire < backup && backup < arm && arm < release) {
+		t.Fatalf("lease обязан жить acquire→зелёная фаза→окно→release: %v", rr.events)
+	}
+}
+
+// TestReinstall_LeaseReleasedOnGreenAbort — clear-on-done и по error-выходу:
+// abort зелёной фазы (провал бэкапа) всё равно снимает lease.
+func TestReinstall_LeaseReleasedOnGreenAbort(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failBackup = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err == nil {
+		t.Fatal("ожидался abort по бэкапу")
+	}
+	if !rr.saw("lease-acquire") || !rr.saw("lease-release") {
+		t.Fatalf("lease не освобождён по error-выходу (clear-on-done нарушен): %v", rr.events)
+	}
+}
+
+// TestReinstall_SecondReinstallRefusedWhileWindowLive — каскад A1 #2: живой
+// штамп окна (другой reinstall) отказывает второй reinstall ДО мутаций и ДО
+// захвата lease (durable-гейт — штамп живёт в /opt между командами).
+func TestReinstall_SecondReinstallRefusedWhileWindowLive(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-time.Minute).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ЖИВОЕ окно reinstall") {
+		t.Fatalf("ожидался отказ по живому окну reinstall, got: %v", err)
+	}
+	if rr.saw("lease-acquire") || rr.saw("backup") || rr.saw("staging") || rr.saw("window-arm") {
+		t.Errorf("живое окно другого reinstall пропустило мутации: %v", rr.events)
+	}
+}
+
+// TestReinstall_StaleWindowStampRefuses — протухший штамп (crash-leftover)
+// тоже отказывает: сторож может вот-вот выстрелить откатом (консервативное
+// направление); в сообщении — рецепт разбора.
+func TestReinstall_StaleWindowStampRefuses(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.windowStampBody = fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1\n", time.Now().Add(-2*ReinstallWindowTTL).Unix())
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	err := r.Reinstall(reinstallOptionsFor())
+	if err == nil || !strings.Contains(err.Error(), "ПРОТУХШИЙ") {
+		t.Fatalf("ожидался отказ по протухшему штампу, got: %v", err)
+	}
+}
+
+// TestReinstall_WindowStampRefusalFailOpenOnTransport — ошибка транспорта
+// пробы = координационная проверка пропущена (fail-open, прецедент
+// PurgeLeaseBusy), reinstall продолжается.
+func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	rr.failWinprobe = true
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("fail-open на транспорте пробы: %v", err)
 	}
 }
 

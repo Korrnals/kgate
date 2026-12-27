@@ -80,6 +80,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,6 +186,79 @@ echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstal
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`
 
+// ReinstallWindowTTL — зеркало TTL сторожа окна (reinstallSurvivorTTL в
+// internal/daemon/reinstall_survivor.go; парити-пин
+// TestReinstallSurvivor_TTLMatchesDeployMirror — рассинхрон = дефект:
+// классификация «живой/протухший» в CLI-гейтах разъедется со сторожем).
+// Используется координационными гейтами взаимного исключения (каскад A1 #2).
+const ReinstallWindowTTL = 12 * time.Minute
+
+// reinstallWindowStampProbeScript — read-only чтение штампа окна
+// (координация, не мутация): тело штампа + именованный маркер presence.
+func reinstallWindowStampProbeScript() string {
+	return `echo "` + reinstallPhaseMarker + `winprobe"
+if [ -f ` + reinstallWindowStampPath + ` ]; then
+  cat ` + reinstallWindowStampPath + `
+  echo "REINSTALL_WINDOW:PRESENT"
+else
+  echo "REINSTALL_WINDOW:ABSENT"
+fi`
+}
+
+// reinstallWindowStampAge — возраст окна из тела штампа (частичный парс для
+// координации: строгая валидация формы живёт в демоне-стороже, здесь нужен
+// только opened; нечитаемая форма = ok=false).
+func reinstallWindowStampAge(body string) (time.Duration, bool) {
+	for _, l := range strings.Split(body, "\n") {
+		if v, found := strings.CutPrefix(strings.TrimSpace(l), "opened="); found {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			return time.Since(time.Unix(n, 0)), true
+		}
+	}
+	return 0, false
+}
+
+// ReinstallWindowRefusal — координационный гейт по штампу окна reinstall
+// (каскад A1 #2). Штамп живёт в /opt/etc/kgate МЕЖДУ командами — это durable
+// доказательство «окно владеет файлами стека», которого межкомандный lease не
+// даёт (pid лока умирает вместе с ssh-командой). Потребители: сам reinstall
+// (отказ при живом окне ДРУГОГО reinstall) и purge (CLI pre-gate ДО фаз —
+// purge.go зарезервирован параллельной ноге A2). Отказывают ОБА состояния:
+// живой штамп (возраст < ReinstallWindowTTL) и протухший crash-leftover —
+// консервативное направление: протухший штамп может вот-вот выстрелить
+// откатом сторожа. Ошибка транспорта = fail-open + громкий WARN (координация,
+// прецедент PurgeLeaseBusy: recovery-операции не кирпичатся от flaky-чтения);
+// ПРИСУТСТВУЮЩИЙ, но непарсируемый штамп = отказ (битая форма — разбор руками).
+// dry-runner не контактирует (nil).
+func (r *Runner) ReinstallWindowRefusal() error {
+	if r.dry {
+		return nil
+	}
+	out, err := r.ssh.run(reinstallWindowStampProbeScript())
+	if err != nil {
+		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент PurgeLeaseBusy); параллельная операция недоказуема\n", r.warnMark(), err)
+		return nil
+	}
+	stripped := policyStrip(out)
+	if strings.Contains(stripped, "REINSTALL_WINDOW:ABSENT") {
+		return nil
+	}
+	age, ok := reinstallWindowStampAge(stripped)
+	if !ok {
+		r.failures++
+		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: операция запрещена; разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, reinstallWindowStampPath)
+	}
+	if age < ReinstallWindowTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm (две пары рук запрещены, каскад A1 #2): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL)
+	}
+	r.failures++
+	return fmt.Errorf("на роутере лежит ПРОТУХШИЙ штамп окна reinstall (%s, возраст %s > TTL %s) — crash-leftover: сторож поглотит его своим тиком (≤15 с) или уже откатил; проверь kgate status и /opt/etc/kgate/survivor.log, сними штамп осознанно (rm %s) и повтори", reinstallWindowStampPath, age.Round(time.Second), ReinstallWindowTTL, reinstallWindowStampPath)
+}
+
 // ---- CLI-поверхность: план / banner / confirm ----
 
 // ReinstallPlan — полный план переустановки (печатается ВСЕГДА первым —
@@ -196,6 +270,9 @@ func ReinstallPlan(c *model.Config) string {
 	}
 	return fmt.Sprintf(`План ПЕРЕУСТАНОВКИ поколения стека на живом шлюзе %s (ADR-0005 P2, overlap-окно / swap-after-confirm):
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
+Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
+  закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
+  reinstall, и purge — две пары рук на одни файлы/ndm запрещены (каскад A1 #2).
 
 ЗЕЛЁНАЯ ФАЗА (до окна, ноль разрушений):
   - read-only пробы: живой стек, версии, место в /tmp и /opt;
@@ -339,6 +416,34 @@ func (r *Runner) Reinstall(o ReinstallOptions) error {
 	if reinstallPayloadCheck() {
 		return errors.New("reinstall: встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate reinstall")
 	}
+
+	// g2 (переехало из зелёной фазы, каскад A1 #2): взаимное исключение
+	// ОБОИМИ сторонами. Раньше reinstall только ПРОВЕРЯЛ lease purge, сам не
+	// ставя его — два параллельных reinstall не исключались. Теперь: (а)
+	// busy-проба с честным сообщением (purge ИЛИ другой reinstall); (б)
+	// durable-гейт штампа окна (reinstall.window живёт в /opt между командами
+	// — закрывает то, чего lease межкомандно не доказывает: pid лока умирает
+	// вместе с ssh-командой); (в) reinstall ЗАНИМАЕТ lease (по образцу
+	// purge-лока, те же скрипты) на всю операцию — зелёная фаза → clear-on-done.
+	if r.PurgeLeaseBusy() {
+		r.failures++
+		return errors.New("на роутере идёт kgate purge или другой reinstall (lease /opt/var/run/kgate-purge.lock, живой pid) — reinstall запрещён (две пары рук на одни файлы/ndm); дождись окончания операции")
+	}
+	if err := r.ReinstallWindowRefusal(); err != nil {
+		return err
+	}
+	lockOut, lerr := r.ssh.run(purgeLeaseAcquireScript())
+	if lerr != nil || !strings.Contains(lockOut, "LOCK:ACQUIRED") {
+		r.failures++
+		return fmt.Errorf("reinstall: lease не захвачен (%s, %v) — на роутере идёт purge или другой reinstall; дождись окончания (stale-лок берётся takeover по мёртвому pid, прецедент purge)", strings.TrimSpace(firstLine(lockOut)), lerr)
+	}
+	fmt.Printf("  %s lease занят (reinstall владеет взаимным исключением до закрытия окна)\n", r.mark(true))
+	defer func() {
+		if _, err := r.ssh.run(purgeLeaseReleaseScript()); err != nil {
+			fmt.Printf("  %s release lease reinstall не удался (%v) — /opt/var/run/kgate-purge.lock остался; следующий прогон сделает takeover по мёртвому pid\n", r.warnMark(), err)
+		}
+	}()
+
 	plan, err := r.reinstallGreenPhase(o)
 	if err != nil {
 		return err
@@ -368,12 +473,9 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 		return nil, errors.New("reinstall на OpenWrt НЕ поддержан (reinstall описан под Keenetic/Entware — инвентарь, ndm и init-скрипты Entware)")
 	}
 
-	// g2: lease purge (каскад P2-18 — две пары рук на одни файлы/ndm недопустимы;
-	// реюз межкомандной стороны purge-лока, как у deploy)
-	if r.PurgeLeaseBusy() {
-		r.failures++
-		return nil, errors.New("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — reinstall во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
-	}
+	// g2 (lease/штамп-гейты взаимного исключения) переехал в Reinstall —
+	// lease обязан жить от взвода до clear-on-done ВСЕЙ операции, а не до
+	// конца зелёной фазы (каскад A1 #2).
 
 	// g3: read-only пробы живого шлюза (стек/версии/место)
 	out = r.step("пробы живого шлюза (стек/версии/место — read-only)", reinstallProbeScript())
