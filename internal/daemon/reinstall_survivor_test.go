@@ -43,13 +43,20 @@ func newSurvHarness(t *testing.T) *survHarness {
 
 	h.shiftNow(time.Now())
 	reinstallSurvivorLaunch = func(scriptPath, blueDir, stampSHA, stampPath, logPath string) error {
-		// Эмуляция первого акта исполнителя (hash-гвардованное снятие штампа):
-		// сходится отпечаток — штамп снят; разошёлся — исполнитель отозван.
-		// Провал запуска = исполнитель НЕ стартовал: ничего не потреблено.
+		// Эмуляция первого акта исполнителя (security P3-1, фикс-волна 3A:
+		// rename-claim, как в скрипте): штамп атомарно перемещается в claim,
+		// сверка идёт ПО CLAIM. Сходится отпечаток — claim удалён (потребление);
+		// разошёлся — чужой свежий штамп возвращён на original, исполнитель
+		// отозван. Провал запуска = исполнитель НЕ стартовал: ничего не потреблено.
 		if h.launchErr == nil {
-			if raw, err := os.ReadFile(stampPath); err == nil {
-				if fmt.Sprintf("%x", sha256.Sum256(raw)) == stampSHA {
-					_ = os.Remove(stampPath)
+			claim := stampPath + ".taken.test"
+			if err := os.Rename(stampPath, claim); err == nil {
+				if raw, rerr := os.ReadFile(claim); rerr == nil && fmt.Sprintf("%x", sha256.Sum256(raw)) == stampSHA {
+					_ = os.Remove(claim)
+				} else if _, serr := os.Stat(stampPath); serr != nil {
+					_ = os.Rename(claim, stampPath)
+				} else {
+					_ = os.Remove(claim)
 				}
 			}
 		}
@@ -412,6 +419,128 @@ func TestReinstallSurvivor_ReArmFreshStampResetsTTL(t *testing.T) {
 	}
 }
 
+// ---- 5b. security P3-1 (фикс-волна 3A): атомарность потребления штампа ----
+//
+// Прежняя форма «сверка по пути → Remove» теряла гард НОВОГО окна при re-arm
+// в этом зазоре (Remove бил по чужому свежему штампу). Renam-claim: сверка и
+// удаление идут по .taken; чужое содержимое возвращается на original.
+
+func TestReinstallSurvivor_ConsumeStampReArmBetweenReadAndRemove_FreshSurvives(t *testing.T) {
+	h := newSurvHarness(t)
+	path := h.stampPath()
+	authored := "opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n"
+	fresh := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-fresh\n", time.Now().Unix())
+	// Состояние гонки: тик решил по authored, а к моменту снятия на диске —
+	// уже свежий штамп чужого окна (re-arm между ReadFile решения и Remove).
+	if err := os.WriteFile(path, []byte(fresh), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	if h.d.reinstallSurvivorConsumeStamp(path, []byte(authored), func(s string) { logs = append(logs, s) }) {
+		t.Fatal("потребление при изменившемся штампе недопустимо")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != fresh {
+		t.Fatalf("новый штамп не выжил на original: %q (%v)", b, err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("claim .taken остался в каталоге: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "изменился с момента решения") {
+		t.Fatalf("отказ обязан быть громким: %v", logs)
+	}
+}
+
+// Тот же re-arm в ветке БЕЗ МАТЕРИАЛА (гард снимает штамп сам): инъекция
+// перезарядки — в логгер между решением тика и reinstallSurvivorConsumeStamp.
+func TestReinstallSurvivor_NoMaterialBranchReArmMidConsume_FreshSurvives(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-141") // асайда нет — ветка без материала
+	path := h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+	fresh := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-fresh\n", now.Unix())
+	rearmed := false
+	h.d.reinstallSurvivorTick(func(s string) {
+		h.logs = append(h.logs, s)
+		if strings.Contains(s, "материал отката отсутствует") && !rearmed {
+			// re-arm чужой руки прилетает ровно в зазор «решение → снятие»
+			rearmed = true
+			if err := os.WriteFile(path, []byte(fresh), 0o600); err != nil {
+				t.Errorf("re-arm не записан: %v", err)
+			}
+		}
+	})
+	if !rearmed {
+		t.Fatalf("инъекция re-arm не сработала (ветка без материала не залогиждена): %v", h.logs)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != fresh {
+		t.Fatalf("re-arm между сверкой и удалением съеден (новый штамп обязан выжить на original): %q (%v)", b, err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("claim .taken остался в каталоге окна: %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "изменился с момента решения") {
+		t.Fatalf("гард обязан отложить снятие с печатью: %v", h.logs)
+	}
+}
+
+// Совпадение тела: потребление идёт через claim — штамп снят, .taken не
+// оставляет мусора (гард legacy/без-материала веток жив).
+func TestReinstallSurvivor_ConsumeStampMatchRemovesClaimCleanly(t *testing.T) {
+	h := newSurvHarness(t)
+	path := h.stampPath()
+	body := "opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !h.d.reinstallSurvivorConsumeStamp(path, []byte(body), func(s string) { h.logs = append(h.logs, s) }) {
+		t.Fatalf("совпавший штамп не потреблён: %v", h.logs)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("штамп не снят: %v", err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("claim остался: %v", err)
+	}
+}
+
+// Двойной re-arm (слот занят ещё более свежей печатью к моменту возврата):
+// чужой живой штамп на original не трогается, устаревший claim снимается.
+// Второй re-arm инъецируется швом гонки — без injection ветка недостижима.
+func TestReinstallSurvivor_ConsumeStampSlotOccupiedByNewer_PrintUntouched(t *testing.T) {
+	h := newSurvHarness(t)
+	path := h.stampPath()
+	authored := "opened=1700000000\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-1700000000\n"
+	second := "opened=1700000001\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-second\n"
+	third := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-third\n", time.Now().Unix())
+	// Первый re-arm: к моменту потребления на диске — second (не authored).
+	if err := os.WriteFile(path, []byte(second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := reinstallSurvivorConsumeHook
+	reinstallSurvivorConsumeHook = func(p, claim string) {
+		// второй re-arm: ещё свежая печать прилетает на original ПОСЛЕ того,
+		// как claim уже взят, до решения о возврате
+		if err := os.WriteFile(p, []byte(third), 0o600); err != nil {
+			t.Errorf("третий штамп не записан: %v", err)
+		}
+	}
+	t.Cleanup(func() { reinstallSurvivorConsumeHook = saved })
+	var logs []string
+	if h.d.reinstallSurvivorConsumeStamp(path, []byte(authored), func(s string) { logs = append(logs, s) }) {
+		t.Fatal("несовпавший штамп потреблён")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != third {
+		t.Fatalf("ещё более свежая печать (уже чужое окно) задета: %q (%v)", b, err)
+	}
+	if _, err := os.Stat(path + ".taken"); !os.IsNotExist(err) {
+		t.Fatalf("устаревший claim не снят (мусор в каталоге окна): %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "изменился с момента решения") {
+		t.Fatalf("нет честной строки отказа: %v", logs)
+	}
+}
+
 // ---- 6. Единственный тик: повторный тик после отката = no-op ----
 
 func TestReinstallSurvivor_SingleShot_SecondTickNoOp(t *testing.T) {
@@ -633,9 +762,16 @@ func TestParseReinstallWindowStamp_AcceptsP2Body(t *testing.T) {
 
 func TestReinstallSurvivor_ScriptPins(t *testing.T) {
 	pins := []string{
-		// single-shot: hash-гвардованное снятие штампа первым актом + отзыв при re-arm
-		"sha256sum -c -",
+		// single-shot: снятие штампа первым актом через rename-claim (security
+		// P3-1, фикс-волна 3A) — сверка/удаление идут ПО claim, чужой свежий
+		// штамп возвращается на original, если слот свободен; отзыв при re-arm.
+		`TAKEN="$STAMP.taken.$$"`,
+		`mv "$STAMP" "$TAKEN"`,
+		`echo "$2  $TAKEN" | sha256sum -c -`,
+		`rm -f "$TAKEN"`,
+		`[ ! -e "$STAMP" ] && mv "$TAKEN" "$STAMP"`,
 		"авторизация отозвана",
+		"возвращён на место",
 		// стоп verified-dead (зеркало reinstallStopScript: скоуп kgate-путей, kill-loop, ассерт смерти)
 		"KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'",
 		"пережили killall",
