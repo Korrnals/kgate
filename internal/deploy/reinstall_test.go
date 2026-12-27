@@ -613,8 +613,10 @@ func TestReinstall_HappyPath(t *testing.T) {
 	if !(arm < delta && delta < stop && stop < swap && swap < start) {
 		t.Fatalf("порядок окна сломан: %v", rr.events)
 	}
-	if !(start < teardown && teardown < save) {
-		t.Fatalf("снос blue обязан идти после гейта (start) и до save: %v", rr.events)
+	// каскад A1 #6: save ДО сноса — провал save не оставляет green с
+	// незафиксированными дельтами без материала отката
+	if !(start < save && save < teardown) {
+		t.Fatalf("save обязан идти после гейта (start) и ДО сноса blue: %v", rr.events)
 	}
 	// zero-delta pin: ни одного ndm-верба в зелёной фазе
 	for i, e := range eventsBeforeWindow(rr.events) {
@@ -738,6 +740,27 @@ func TestReinstall_BrokenGreenKeepsBlue(t *testing.T) {
 	// staging-мусор убран, aside НЕ снесён (extra-безопасность)
 	if !rr.saw("staging-cleanup") {
 		t.Fatal("staging не почищен после возврата blue")
+	}
+}
+
+// TestReinstall_SaveBeforeTeardown — каскад A1 #6: снос blue-aside — ПОСЛЕДНИЙ
+// мутирующий акт окна, строго после save. Порядок прежний (снос → save) при
+// провале save оставлял green с незафиксированными дельтами и БЕЗ материала
+// отката.
+func TestReinstall_SaveBeforeTeardown(t *testing.T) {
+	restore := stubReinstallTimers(t)
+	defer restore()
+	stubReinstallPull(t)
+	rr := newReinstallRouter(t)
+	rr.seedReinstallInstalled()
+	r := newReinstallTestRunner(t, rr, reinstallTestConfig(t, routerCAContent))
+	if err := r.Reinstall(reinstallOptionsFor()); err != nil {
+		t.Fatalf("Reinstall(): %v", err)
+	}
+	save := rr.eventIndex("ndm-save")
+	teardown := rr.eventIndex("teardown")
+	if !(save < teardown) {
+		t.Fatalf("save обязан предшествовать сносу blue-aside (каскад A1 #6): %v", rr.events)
 	}
 }
 

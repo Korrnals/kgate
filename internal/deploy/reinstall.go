@@ -24,8 +24,10 @@
 //	ОКНО ПЕРЕКЛЮЧЕНИЯ = ndm-дельты + Services stop/start + ГЕЙТ (реюз
 //	автогейта 1.19.4 deploy/rollback: proxy0+egress+оси) + reinstall-свитч:
 //	staging → поднять green (swap blue-aside → green на диск) → verify гейтом
-//	→ СНОС blue → switch ndm на green (system configuration save только
-//	после подтверждённого green).
+//	→ switch ndm на green (system configuration save только после
+//	подтверждённого green) → СНОС blue (каскад A1 #6: save ДО сноса —
+//	провал save не оставляет green с незафиксированными дельтами без
+//	материала отката).
 //
 //	СЛОМАННАЯ ЗАМЕНА (гейт красный): blue НЕТРОНУТ — восстанавливается из
 //	aside и верифицируется; честный fail-loud; снос НЕ выполняется
@@ -296,7 +298,8 @@ ADR-0005 фиксируются как ИЗМЕРЕННЫЕ величины, ф
   2. ndm-дельты поколения (идемпотентный прогон staged ndm-commands.sh);
   3. стоп стека (verified dead) → swap (blue в /tmp aside, green на диск) → старт;
   4. гейт автогейта 1.19.4: proxy0 up + egress жив + оси OSC (dns-in/ndnproxy/ndm/биндинги);
-  5. green подтверждён → снос blue-aside → system configuration save (switch ndm на green);
+  5. green подтверждён → system configuration save (switch ndm на green) → снос
+     blue-aside (каскад A1 #6: save ДО сноса — при провале save материал отката цел);
   6. client-kit по :222 до закрытия окна (серты переиспользуются — комплект остаётся валидным).
 
 СЛОМАННАЯ ЗАМЕНА (гейт красный): blue восстанавливается из aside и верифицируется,
@@ -636,19 +639,22 @@ func (r *Runner) reinstallWindowPhase(plan *reinstallPlan, o ReinstallOptions) e
 		return &ReinstallGateFailure{fmt.Errorf("reinstall: замена НЕ подтверждена (%s) — blue восстановлен из aside и верифицирован, поколение НЕ обновлено, снос НЕ выполнялся (zero-teardown; P2-гарантия авто-возврата при живом канале; watchdog потерянного окна — P3/survivor); бэкап %s; диагностика: kgate status, kgate verify, kgate logs", why, plan.backupLine)}
 	}
 
-	// w6: СНОС blue — ТОЛЬКО после подтверждённого подъёма замены (формула)
-	if err := r.stepErr("снос blue-aside (замена подтверждена гейтом)", reinstallTeardownScript(plan.blueDir, plan.stagingDir, plan.stagingTgz)); err != nil {
-		return fmt.Errorf("reinstall: green подтверждён и работает, но снос blue-aside не подтвердился — снеси руками: rm -rf %s %s %s (fail-loud на недоказанной уборке)", plan.blueDir, plan.stagingDir, plan.stagingTgz)
-	}
-
-	// w7: switch ndm на green — save ТОЛЬКО после подтверждённого green
+	// w6: switch ndm на green — save ТОЛЬКО после подтверждённого green
 	// (дельты ndm фиксируются во flash, когда замена доказана; зеркало хвоста
 	// NDM-стадии deploy: save → intent=up с громким предупреждением переворота).
 	// Детект провала — по обоим сигналам ndmStep (watchdog-ошибка ИЛИ failures),
-	// как в w1.
+	// как в w1. ПОРЯДОК (каскад A1 #6): save ИДЁТ ДО сноса blue-aside —
+	// провал save после сноса оставлял бы green с незафиксированными дельтами
+	// БЕЗ материала отката; теперь aside цел, пока дельты не зафиксированы.
 	before = r.failures
 	if _, err := r.ndmStep("system configuration save (switch ndm на green; дельты фиксируются после подтверждённого green)", reinstallNdmSaveScript(), ndmSaveBudget); err != nil || r.failures > before {
-		return fmt.Errorf("reinstall: save ndm не подтвердился — green работает, но ndm-дельты НЕ зафиксированы во flash (ребут воскресит pre-дельты): %w", stepFailureOrTimeout(err))
+		return fmt.Errorf("reinstall: save ndm не подтвердился — green работает, но ndm-дельты НЕ зафиксированы во flash (ребут воскресит pre-дельты); blue-aside %s СОХРАНЁН — материал отката на месте (откат вручную: стоп → файлы из aside на места → старт; или повтори save: ndmc -c \"system configuration save\"): %w", plan.blueDir, stepFailureOrTimeout(err))
+	}
+
+	// w7: СНОС blue — ТОЛЬКО после подтверждённого подъёма замены (формула)
+	// И зафиксированных save-дельт (каскад A1 #6: снос — последний акт окна).
+	if err := r.stepErr("снос blue-aside (замена подтверждена гейтом, дельты зафиксированы save)", reinstallTeardownScript(plan.blueDir, plan.stagingDir, plan.stagingTgz)); err != nil {
+		return fmt.Errorf("reinstall: green подтверждён и работает, но снос blue-aside не подтвердился — снеси руками: rm -rf %s %s %s (fail-loud на недоказанной уборке)", plan.blueDir, plan.stagingDir, plan.stagingTgz)
 	}
 
 	// w8: client-kit pull по :222 до закрытия окна (MustReuse: комплект
