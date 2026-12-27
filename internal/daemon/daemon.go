@@ -332,8 +332,9 @@ type Daemon struct {
 	stackMode atomic.Value // stackModeMark
 	// circleMu — guard круга мутации (каскад-ревью GUARD, спека §4 «вторая
 	// мутация при открытом окне = отказ»): toggle-круг и policy set/all-круги
-	// сериализуются им; вторая мутация при открытом круге (или при
-	// deploy-окне deployInFlight) отказывается ДО любых вербов. Под этим же
+	// сериализуются им; вторая мутация при открытом круге (или при живом
+	// операционном окне — deploy.epoch/реinstall.window, design P2
+	// фикс-волны 3A) отказывается ДО любых вербов. Под этим же
 	// mutex'ом выполняются baseline-писатели read-modify-write
 	// (policy_persist.go recordPolicyBinding) — конкуренция двух записей
 	// baseline физически исключена. circleStamp — содержимое штампа
