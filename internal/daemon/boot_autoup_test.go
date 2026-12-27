@@ -986,7 +986,10 @@ func TestBootAutoup_AlreadyUp_EarlyUpProven_GreenProbe_StillReraise(t *testing.T
 		t.Fatalf("вербы down=%d up=%d, want 1/1: доказанный ранний up обязан вызвать переподъём вопреки зелёной пробе (ровно один)", dn, up)
 	}
 	joined := strings.Join(lines, "\n")
-	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён"} {
+	// QA P3-2 (фикс-волна 3A): диагвостика рендера обязана попадать в
+	// громкую строку (link=/connected= из того же строгого рендера — поле
+	// test2 при залипшем клиенте).
+	for _, sub := range []string{"ДОКАЗАН по данным ndm", "переподнимаю", "egress подтверждён", "link=up", "connected=yes"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
 		}
@@ -1594,6 +1597,129 @@ func TestBootAutoup_EngineDownLadder_WindowOpensMidLadder_StopsRemainingVerbs(t 
 	}
 	if strings.Contains(joined, "лестница дожития исчерпана") {
 		t.Fatalf("остановка окном ≠ исчерпание лестницы: %v", lines)
+	}
+}
+
+// ---- QA P3-1/2/3 (фикс-волна 3A): пины парсера uptime, диагвостика, ветки
+// reinstallWindowLive ----
+
+// P3-1: parseProxy0Uptime — нечитаемое/отрицательное значение uptime не даёт
+// вердикта раннего up (таблица; интеграция «вербов ноль» уже пинена в
+// NoUptimeField/RideThrough семействах — здесь уровень парсера).
+func TestParseProxy0Uptime_Table(t *testing.T) {
+	cases := []struct {
+		name   string
+		render string
+		want   time.Duration
+		ok     bool
+	}{
+		{"обычное", "        state: up\n          uptime: 42\n", 42 * time.Second, true},
+		{"дробное", "uptime: 1.5", 1500 * time.Millisecond, true},
+		{"ноль", "uptime: 0", 0, true},
+		{"нечитаемое (3d)", "uptime: 3d", 0, false},
+		{"отрицательное (-1)", "uptime: -1", 0, false},
+		{"пустое значение", "uptime:", 0, false},
+		{"мусор в слове", "uptime: yes", 0, false},
+		{"поля нет", "        state: up\n           link: up\n", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := parseProxy0Uptime(c.render)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: parseProxy0Uptime = (%v, %v), want (%v, %v)", c.name, got, ok, c.want, c.ok)
+		}
+	}
+	// Негативные строки обязаны оставлять вердикт «ранний up недоказан» —
+	// прямой пин связки парсер→гейт через alreadyUpReraiseNeeded.
+	for _, bad := range []string{"uptime: 3d", "uptime: -1"} {
+		d, _, done := autoupDaemon(t, nil)
+		ready := time.Now()
+		d.daemonStartedAt = ready.Add(-2 * time.Minute)
+		var lines []string
+		if d.alreadyUpReraiseNeeded(ifaceRead{Render: "        state: up\n          " + bad + "\n"}, ready, func(s string) { lines = append(lines, s) }, "") {
+			t.Fatalf("%s: ранний up НЕ доказан (green-мира нет — пробы без вердикта), а вердикт true: %v", bad, lines)
+		}
+		done()
+	}
+}
+
+// P3-2: proxy0RenderDiag — три формы рендера + попадание диагностики в
+// громкую строку переподъёма.
+func TestProxy0RenderDiag_ThreeForms(t *testing.T) {
+	if got := proxy0RenderDiag("link: up\nconnected: yes\n"); got != " link=up connected=yes" {
+		t.Errorf("обе поля: %q, want \" link=up connected=yes\"", got)
+	}
+	if got := proxy0RenderDiag("connected: no\n"); got != " connected=no" {
+		t.Errorf("одно поле: %q, want \" connected=no\"", got)
+	}
+	if got := proxy0RenderDiag("state: up\nuptime: 5\n"); got != "" {
+		t.Errorf("нет диаг-полей: %q, want \"\"", got)
+	}
+	// порядок детерминированный (link до connected), мусор по краям — нет
+	if got := proxy0RenderDiag("  connected: yes  \n   link: down "); got != " link=down connected=yes" {
+		t.Errorf("поле/порядок: %q, want \" link=down connected=yes\"", got)
+	}
+}
+
+// P3-3: reinstallWindowLive — ветки EACCES (fail-closed) и LEGACY-формы
+// (живая глушит down, протухшая выпускает переподъём) в daemon-контексте.
+
+func TestBootAutoup_AlreadyUp_UnreadableReinstallStamp_EACCES_NoVerb(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root читает chmod 000 мимо битов — ветка EACCES недостижима")
+	}
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", time.Now().Unix())
+	path := d.reinstallWindowStampPath()
+	if err := os.WriteFile(path, []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0000); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: нечитаемый штамп — fail-closed, окно считается живым", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "не читается") || !strings.Contains(joined, "окно владеет") {
+		t.Fatalf("лог обязан назвать причину (штамп не читается): %v", *lines)
+	}
+	_ = os.Chmod(path, 0600) // TempDir переживает cleanup в читаемом виде
+}
+
+func TestBootAutoup_AlreadyUp_LegacyReinstallStampAlive_NoVerb(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	// LEGACY-форма (промежуточный P2-коммит без blue=): живой opened — окно
+	// считается живым (fail-closed для мутационного пути).
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: живая LEGACY-форма владеет окном", got)
+	}
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "LEGACY-окно") || !strings.Contains(joined, "окно владеет") {
+		t.Fatalf("лог обязан назвать LEGACY-форму: %v", *lines)
+	}
+}
+
+func TestBootAutoup_AlreadyUp_LegacyReinstallStampExpired_ReraiseProceeds(t *testing.T) {
+	d, fake, done, lines := redProbeReraiseDaemon(t)
+	defer done()
+	stamp := fmt.Sprintf("opened=%d\nop=reinstall\n", time.Now().Add(-reinstallSurvivorTTL-time.Minute).Unix())
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(stamp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAutoup(d, lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, want 1/1: протухший LEGACY-штамп закрыт, переподъём легитимен", dn, up)
+	}
+	if strings.Contains(strings.Join(*lines, "\n"), "окно владеет") {
+		t.Fatalf("протухший LEGACY не имеет права глушить гейт: %v", *lines)
 	}
 }
 
