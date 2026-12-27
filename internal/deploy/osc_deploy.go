@@ -367,6 +367,11 @@ func (r *Runner) captureOscPreAxes() {
 		return // сеам не подан (старый вызывающий/тест) — матрица по egress-базе
 	}
 	snap, err := r.oscAxesFn()
+	if err == nil && osc.SnapshotLooksEmpty(snap) {
+		// defense-in-depth «оси пустые» (v1.19.5): та же ловушка на pre-ноге —
+		// zero-value снапшот не становится базой матрицы (Known=false громко)
+		err = fmt.Errorf("health-snapshot пуст (нет taken_at и ни одной причины осей) — ответ не соответствует контракту конверта")
+	}
 	if err != nil {
 		fmt.Printf("  %s osc: pre-оси демона не сняты (%s) — матрица было/стало осей недоказуема: красная ось после деплоя = регрессия (fail-closed, OSC-5)\n",
 			r.warnMark(), firstLine(err.Error()))
@@ -849,6 +854,14 @@ func (r *Runner) oscGateAxes() (bool, osc.VerifyResult) {
 			oscSettleSleep(oscSettlePeriod)
 		}
 		snap, err := r.oscAxesFn()
+		if err == nil && osc.SnapshotLooksEmpty(snap) {
+			// defense-in-depth «оси пустые» (v1.19.5): валидный по схеме ответ
+			// без taken_at и без единой причины/вердикта оси = контракт
+			// конверта нарушен (голый ParseSnapshot на конверте давал
+			// zero-value оси и ложный маркер OSC-2 «ndmc-таймаут»).
+			// Трактуем как err — ретрай-ветка бут-окна, маркер не рендерим.
+			err = fmt.Errorf("health-snapshot пуст (нет taken_at и ни одной причины осей) — ответ не соответствует контракту конверта")
+		}
 		if err != nil {
 			// API демона ещё поднимается (бут-окно) — ретрай, не вердикт
 			probed = []oscAxisProbe{

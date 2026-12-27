@@ -704,19 +704,15 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	if deployLeaseBusyFn(r) {
 		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — deploy во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
 	}
-	// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
-	// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
-	// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
-	// демона — база per-axis матрицы было/стало красного гейта.
+	// сеам осей финального PV: health-snapshot демона (HealthSnapshot
+	// разбирает КОНВЕРТ {schema, snapshot} — osc.ParseSnapshotEnvelope;
+	// ошибка = бут-окно, гейт ретраит; чужая схема / ключ без snapshot =
+	// fail-loud). ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются
+	// pre-оси демона — база per-axis матрицы было/стало красного гейта.
+	// Голый osc.ParseSnapshot здесь — ловушка «оси пустые» (v1.19.5):
+	// schema-чек проходил по верхнему полю конверта, оси терялись молча.
 	r.SetOscAxesFn(func() (osc.Snapshot, error) {
-		b, code, err := client.HealthSnapshotRaw(c)
-		if err != nil {
-			return osc.Snapshot{}, err
-		}
-		if code >= 400 {
-			return osc.Snapshot{}, fmt.Errorf("health-snapshot: HTTP %d: %s", code, strings.TrimSpace(string(b)))
-		}
-		return osc.ParseSnapshot(b)
+		return client.HealthSnapshot(c)
 	})
 	// API-first проба живости демона (полевой дефект #4 27.12): тот же
 	// PingDaemon-сеам обслуживает pre-оси (OscPreSnapshot — живой демон ДО
