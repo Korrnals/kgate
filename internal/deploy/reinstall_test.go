@@ -79,6 +79,10 @@ type reinstallRouter struct {
 	// --- каскад A1: координация (lease/штамп окна) ---
 	windowStampBody string // тело штампа reinstall.window, видимое пробе ("" = нет)
 	windowOpened    int64  // opened из последнего тела взвода (пин A1 #1)
+	// armFakeOk — эмуляция прежнего false-armed скрипта (фикс-волна 5A design
+	// F1): текст «armed» напечатан, штамп на диске НЕ появился (EROFS/ENOSPC
+	// под mv); caller read-back обязан это поймать.
+	armFakeOk bool
 	// --- фикс-волна 4A design P2-1: симметричный гейт deploy.epoch ---
 	deployEpochBody string // тело штампа deploy.epoch, видимое пробе ("" = нет)
 	failEpochprobe  bool   // ошибка транспорта пробы deploy.epoch (fail-open пин)
@@ -329,6 +333,18 @@ var reinstallStagingDirRe = regexp.MustCompile(`mkdir -p (/tmp/kgate-reinstall-s
 // reinstallWindowOpenedRe — opened из тела взвода штампа (пин A1 #1).
 var reinstallWindowOpenedRe = regexp.MustCompile(`(?m)^opened=(\d+)$`)
 
+// reinstallArmHeredocRe — тело штампа из heredoc скрипта арма (Go-зеркало
+// эффекта `cat > "$T" <<'KGREWEOF' … KGREWEOF` для эмулятора; фикс-волна 5A
+// design F1 — read-back проба после взвода видит ровно это тело).
+var reinstallArmHeredocRe = regexp.MustCompile(`(?s)<<'KGREWEOF'\n(.*)\nKGREWEOF`)
+
+func reinstallArmScriptBody(script string) string {
+	if m := reinstallArmHeredocRe.FindStringSubmatch(script); m != nil {
+		return m[1] + "\n"
+	}
+	return ""
+}
+
 func (rr *reinstallRouter) dispatch(script string) (string, error) {
 	switch {
 	case strings.Contains(script, "phase:kgate-reinstall-probe"):
@@ -480,10 +496,18 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		if m := reinstallWindowOpenedRe.FindStringSubmatch(script); m != nil {
 			rr.windowOpened, _ = strconv.ParseInt(m[1], 10, 64)
 		}
+		// Фикс-волна 5A design F1: эмуляция РЕАЛЬНОГО эффекта арма — mv
+		// публикует штамп, и последующая read-back проба обязана видеть
+		// тело. armFakeOk имитирует прежний false-armed (текст есть, файла
+		// нет) — на нём caller-assert обязан отказывать.
+		if !rr.armFakeOk {
+			rr.windowStampBody = reinstallArmScriptBody(script)
+		}
 		return "reinstall window stamp armed", nil
 
 	case strings.Contains(script, "rm -f /opt/etc/kgate/reinstall.window"):
 		rr.event("window-clear")
+		rr.windowStampBody = ""
 		return "reinstall window stamp cleared", nil
 
 	case strings.Contains(script, "phase:kgate-reinstall-winprobe"):
@@ -978,6 +1002,68 @@ func TestReinstall_WindowStampScriptAtomicArm(t *testing.T) {
 		if out, err := exec.Command(shell, "-n", f).CombinedOutput(); err != nil {
 			t.Errorf("%s -n не проходит: %v\n%s", shell, err, out)
 		}
+	}
+}
+
+// TestReinstall_WindowStampArm_ROCatalog_IsNotFakeArmed — фикс-волна 5A
+// design F1 + security P3-1 (КОНВЕРГЕНТНО, класс инцидента ADR-0005): прежний
+// хвост скрипта `mv … \necho armed` давал rc=0 и строку «armed» при EROFS/
+// ENOSPC/EACCES на mv — мутирующее окно открывалось БЕЗ survivor-гарда, гейты
+// deploy/purge слепли. Поведенческий sh-зонд: каталог штампа read-only
+// (chmod 555 — эмуляция RO-ФС для непозида), эффект — ошибка rc, печать
+// FAIL, штамп НЕ создан, tmp НЕ оставлен. Красный до фикса (rc=0 + armed).
+func TestReinstall_WindowStampArm_ROCatalog_IsNotFakeArmed(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "kgate")
+	if err := os.MkdirAll(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) // TempDir-уборка на RO-каталоге
+	s := strings.ReplaceAll(reinstallWindowStampScript(1700000000, "/tmp/kgate-reinstall-blue-1"), "/opt/etc/kgate", dir)
+	f := filepath.Join(base, "arm.sh")
+	if err := os.WriteFile(f, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if testing.Short() {
+		t.Skip("ш-зонд")
+	}
+	out, err := exec.Command("sh", f).CombinedOutput()
+	stripped := policyStrip(string(out))
+	if strings.Contains(stripped, "reinstall window stamp armed") {
+		t.Errorf("false-armed: печать «armed» при неизданном mv (RO каталог):\n%s", out)
+	}
+	if err == nil {
+		t.Errorf("false-armed: rc=0 при незаписанном штампе — вызывающий слепо к окну без гарда:\n%s", out)
+	}
+	if !strings.Contains(stripped, "FAILED") {
+		t.Errorf("провал арма обязан печататься громко (FAILED): %s", out)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "reinstall.window")); serr == nil {
+		t.Error("штамп всё же создан под RO-каталогом — зонд нерабочий")
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.tmp.*")); len(leftovers) > 0 {
+		t.Errorf("мусорный tmp не убран: %v", leftovers)
+	}
+}
+
+// TestReinstall_WindowStampArm_FakeArmed_ReadBackRefuses — та же находка,
+// уровень вызывающего: эмулятор печатает «armed» (как прежний скрипт при
+// EROFS), но штамп на диске НЕ появляется. Caller обязан asserted маркер
+// PRESENT read-back'ом и ОТКАЗАТЬ взвод (окно не открывается). Красный до
+// фикса: прежний caller смотрел только err → nil.
+func TestReinstall_WindowStampArm_FakeArmed_ReadBackRefuses(t *testing.T) {
+	rr := newReinstallRouter(t)
+	rr.armFakeOk = true
+	r := &Runner{color: false, ssh: rr}
+	err := reinstallArmWindowStampFn(r, time.Now().Unix(), "/tmp/kgate-reinstall-blue-1")
+	if err == nil {
+		t.Fatal("armed-текст без подтверждённого PRESENT — окно без survivor-гарда (ADR-0005 класс); caller обязан отказывать")
+	}
+	if !rr.saw("window-arm") || !rr.saw("window-probe") {
+		t.Errorf("read-back не выполнен: %v", rr.events)
+	}
+	if rr.windowStampBody != "" {
+		t.Error("отказанное окно не должно публиковать штамп")
 	}
 }
 

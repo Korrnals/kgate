@@ -147,9 +147,34 @@ var reinstallPullClientKitFn = func(r *Runner) error {
 // «свежий штамп = живое окно» — инвариант ADR. blueDir — путь blue-aside
 // (P3-нога: штамп несёт источник отката КАК ДАННЫЕ — демон-сторож не
 // угадывает артефактные пути, см. шапку штампа ниже).
+// Взвод считается состоявшимся ТОЛЬКО когда штамп виден на роутере после
+// записи (фикс-волна 5A design F1 + security P3-1): прежде caller смотрел
+// исключительно err, а скрипт при EROFS/ENOSPC/EACCES на mv печатал «armed»
+// с rc=0 — окно открывалось без survivor-гарда (класс ADR-0005: мутирующее
+// окно без пути возврата, гейты deploy/purge слепы). Две линии: честный rc
+// скрипта (mv && armed || FAILED+exit 1) И read-back проба PRESENT — вторая
+// ловит даже «тихий» провал транспорта (rc не доехал, вывод пуст). Провал
+// = окно НЕ открывается (вызывающий отменяет окно ДО мутаций).
 var reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) error {
-	if _, err := r.ssh.run(reinstallWindowStampScript(opened, blueDir)); err != nil {
+	out, err := r.ssh.run(reinstallWindowStampScript(opened, blueDir))
+	if err != nil {
 		return err
+	}
+	if !strings.Contains(policyStrip(out), "reinstall window stamp armed") {
+		return fmt.Errorf("взвод штампа окна не подтверждён выводом (%s) — окно НЕ открывается", strings.TrimSpace(firstLine(policyStrip(out))))
+	}
+	probeOut, err := r.ssh.run(reinstallWindowStampProbeScript())
+	if err != nil {
+		// read-back НЕ читается — отказом не является (прецедент fail-open на
+		// flaky-транспорте координационных проб, PurgeLeaseBusy/A1 #2): сам
+		// взвод подтверждён честным rc+«armed» (фикс скрипта выше), а
+		// транспортная ошибка отдельного чтения — не доказательство отсутствия.
+		// Громкий WARN: окно открыто с подтверждением по rc, без read-back.
+		fmt.Printf("  %s read-back штампа окна не читается (%v) — взвод подтверждён rc/«armed», окно открыто (fail-open на транспорте, прецедент A1 #2)\n", r.warnMark(), err)
+		return nil
+	}
+	if !strings.Contains(policyStrip(probeOut), "REINSTALL_WINDOW:PRESENT") {
+		return fmt.Errorf("штамп окна после взвода НЕ виден на роутере (read-back: ABSENT при armed rc=0) — окно НЕ открывается (false-armed, фикс-волна 5A design F1)")
 	}
 	return nil
 }
@@ -188,6 +213,12 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 // форма» и до 4A вешало гард на вечный лог/заморозку). Суффикс $$ —
 // параллельные прогоны не затирают tmp друг друга; mv в тот же каталог —
 // одна ФС, rename атомарен.
+// УСПЕХ ПЕЧАТАЕТСЯ ТОЛЬКО ПОСЛЕ ИЗДАНИЯ mv (фикс-волна 5A design F1 +
+// security P3-1, конвергентно; класс инцидента ADR-0005): прежний хвост
+// `mv …; echo armed` давал rc=0 и «armed» при EROFS/ENOSPC/EACCES —
+// мутирующее окно открывалось БЕЗ survivor-гарда (слепые гейты
+// deploy/purge). Теперь: mv&&armed, провал — rm tmp, печать FAILED, rc=1;
+// caller дополнительно сверяет PRESENT read-back'ом (см. seam ниже).
 func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
 T=%s.tmp.$$
@@ -196,8 +227,7 @@ opened=%d
 op=%s
 blue=%s
 KGREWEOF
-mv "$T" %s
-echo "reinstall window stamp armed"`, reinstallWindowStampPath, opened, reinstallWindowStampOp, blueDir, reinstallWindowStampPath)
+mv "$T" %s && echo "reinstall window stamp armed" || { rm -f "$T"; echo "reinstall window stamp arm FAILED"; exit 1; }`, reinstallWindowStampPath, opened, reinstallWindowStampOp, blueDir, reinstallWindowStampPath)
 }
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`
