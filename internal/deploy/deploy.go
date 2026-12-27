@@ -503,13 +503,16 @@ grep -q "^sshd:" /opt/etc/passwd || cat root/opt/etc/passwd >> /opt/etc/passwd
 [ -s /opt/etc/ssh/authorized_keys ] || mv -f /opt/etc/ssh/authorized_keys.new /opt/etc/ssh/authorized_keys
 rm -f /opt/etc/ssh/authorized_keys.new
 chmod +x /opt/sbin/kgate /opt/sbin/sing-box /opt/etc/init.d/S99kgate
-rm -rf /tmp/px /tmp/payload.tgz
 mkdir -p /opt/etc/kgate /opt/etc/ssh /opt/var/log /opt/var/run
 # ca-bundle: ТОЛЬКО на чистый роутер (гард не перетирает более свежий бандл
 # с ipk-релиза — тот обновляется на каждом релизе, build-ipk.sh); нужен
 # TLS-фетчу подписки демоном при отсутствии firmware /etc/ssl/certs
 # (daemonEnv SSL_CERT_FILE, daemon.go)
 [ -s /opt/etc/kgate/ca-bundle.crt ] || cp -f root/opt/etc/kgate/ca-bundle.crt /opt/etc/kgate/ca-bundle.crt
+# staging-чистка ПОСЛЕ ca-bundle cp (поле 27.12: чистый роутер после purge —
+# cp тянет root/opt/etc/kgate/ca-bundle.crt из staging; прежний порядок
+# (rm до cp) маскировался гардом upgrade-путей, где ca-bundle уже на диске)
+rm -rf /tmp/px /tmp/payload.tgz
 # version-evidence БЕЗ съеденного exit-кода (wave-1 B1): head в пайпе маскировал
 # бы падение самого бинаря
 v=$(/opt/sbin/kgate version) || { echo "kgate version FAILED"; exit 1; }
