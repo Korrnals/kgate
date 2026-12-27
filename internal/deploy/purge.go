@@ -140,7 +140,7 @@ func purgeRegistry() []purgeItem {
 		// 0700, файлы 0600, sha256-пин в backup.state), НЕ удаляются и в
 		// свип-остатки не входят намеренно; снос старых таров — retention
 		// бэкап-фазы (lifetime 30 дней, квота «новый + новейший предыдущий»)
-		{ID: "persistent-backup-tar", Kind: purgeRun, Path: "/opt/etc/kgate-backup/kgate-backup-*.tar.gz", Source: "internal/deploy/backup.go:purgeBackupScript (P4)", Note: "создаётся purge/reinstall зелёной фазой, остаётся владельцу (переживает ребут); retention: квота 2 + lifetime 30д при создании нового"},
+		{ID: "persistent-backup-tar", Kind: purgeRun, Path: "/opt/etc/kgate-backup/kgate-backup-*.tar.gz", Source: "internal/deploy/backup.go:purgeBackupScript (P4)", Note: "создаётся purge/reinstall зелёной фазой, остаётся владельцу (переживает ребут); retention create-then-trim (волна-2): новый+digest-стейт сначала, снос старших только после — провал создания = abort без сноса; квота 2 + lifetime 30д"},
 		{ID: "persistent-backup-state", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state", Source: "internal/deploy/backup.go:purgeBackupScript (P4 digest-пин)", Note: "root-only стейт sha256 тара; restore без digest-чека запрещён навсегда (вето ADR-0005)"},
 		{ID: "persistent-backup-state-transit", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state.new", Source: "internal/deploy/backup.go:purgeBackupScript (P4 mv-транзит)", Note: "транзит mv-атомарной записи стейта; обрыв посреди записи оставляет .new (restore его не читает — стейт без .new), следующий прогон перезапишет/снесёт"},
 		// внутренний lock purge (один оператор на роутер); снимается release-фазой,
@@ -1614,7 +1614,9 @@ func (r *Runner) Purge() error {
 	} else {
 		fmt.Printf("  %s %s\n", r.mark(true), bkLine)
 		// P4 инвентарная строка: операция знает о существующих тарах —
-		// retention (квота 2 + lifetime 30д) честно отчитается сносом
+		// retention (create-then-trim, волна-2: снос старших только ПОСЛЕ
+		// успешного digest+state нового; квота 2 + lifetime 30д) честно
+		// отчитается сносом
 		if ret := parseBackupRetentionLine(bkOut); ret != "" {
 			fmt.Printf("  %s инвентарь тара: %s — персистентный каталог %s (переживает ребут; lifetime 30 дней, квота «новый + новейший предыдущий»; снос старых — здесь)\n", r.mark(true), ret, backupPersistentDir)
 		}
