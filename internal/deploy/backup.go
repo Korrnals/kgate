@@ -200,6 +200,24 @@ func backupRefuse(format string, args ...any) error {
 	return &BackupRestoreRefused{Reason: fmt.Sprintf(format, args...)}
 }
 
+// backupDigestHexOK — точная форма sha256: РОВНО 64 строчных hex [0-9a-f]
+// (алфавит вывода sha256sum). Digest уходит в одинарно-квоченные sh-литералы
+// обоих restore-скриптов (`[ "$S" = '<digest>' ]`) — длины мало (SEC P3-1,
+// каскад волна-2): 64-символьная строка с кавычкой/`;` ломала кавычение и
+// интерполировалась в sh. Стейт с чужой digest-строкой — повреждённый
+// digest-стейт: отказ на разборе, ДО всякого sh.
+func backupDigestHexOK(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // parseBackupState — разбор стейта (прецедент parsePurgeProbe: StripANSI на
 // входе). Отсутствие/неполнота digest = veto-отказ, не «тихий пропуск».
 func parseBackupState(content string) (*backupState, error) {
@@ -241,8 +259,8 @@ func parseBackupState(content string) (*backupState, error) {
 		// доказуемый литерал charset'а [A-Za-z0-9._/-]
 		return nil, backupRefuse("restore запрещён: путь тара в стейте %q содержит символ вне [A-Za-z0-9._/-] — интерполяция в sh недоказуема (подмена стейта?)", st.Tar)
 	}
-	if len(st.Digest) != 64 {
-		return nil, backupRefuse("restore запрещён (вето): digest в стейте не sha256-hex (64): %q", st.Digest)
+	if !backupDigestHexOK(st.Digest) {
+		return nil, backupRefuse("restore запрещён (вето ADR-0005 P4): digest-стейт повреждён — digest не sha256-hex-литерал (64 символа [0-9a-f]): %q — интерполяция в sh недоказуема (подмена стейта?)", st.Digest)
 	}
 	if st.Floor == "" {
 		st.Floor = backupFormatFloor
@@ -447,9 +465,13 @@ true`
 // F5 TOCTOU: тар, заменённый между Go-сверкой и распаковкой, рвёт
 // RECHECK-MISMATCH → отказ). Целая замена passwd/group из тара здесь
 // НЕВОЗМОЖНА ПО ПОСТРОЕНИЮ (в скрипте нет ни одного пути «член → файл
-// целиком»).
+// целиком»). Первой строкой — umask 077 (SEC P3-2, каскад волна-2):
+// транзитные .restore несут passwd/group-хэши — под дефолтным umask 022
+// файл создаётся world-readable до chmod (окно); итоговые chmod 0644
+// passwd/group не меняются (поведение то же).
 func backupAccountRestoreScript(tar, digest string) string {
-	return `echo "phase:kgate-backup-restore-account"
+	return `umask 077
+echo "phase:kgate-backup-restore-account"
 S=$(sha256sum '` + tar + `' 2>/dev/null | cut -d' ' -f1)
 [ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }
 p=/opt/etc/passwd
@@ -509,10 +531,16 @@ echo "acct-restore:done restored=$restored"`
 // извлечения (честный BK_DIR-отчёт). mkdir -p целивает РОДИТЕЛЬСКИЙ каталог
 // файла, не сам файл (путь файла mkdir'ом = каталог-фантом на месте файла,
 // mv уехал бы ВНУТРЬ него). passwd/group сюда НЕ попадают никогда (вето,
-// см. backupSurgicalMembers).
+// см. backupSurgicalMembers). Первой строкой — umask 077 (SEC P3-2, каскад
+// волна-2): и mkdir whitelist-каталогов, и транзитные .new (секреты поколения:
+// ключи/церты) не должны рождаться под world-writable-umask; режим каждого
+// файла по классу задаёт явный chmod ниже (поведение не меняется). Блоки
+// членов — развёрнутые top-level if/else без `continue` (P3-POSIX, design-pre:
+// на busybox ash top-level continue = syntax error, см. комментарий цикла).
 func backupFilesRestoreScript(tar, digest string, dirs, members []string) string {
 	var b strings.Builder
-	b.WriteString(`echo "phase:kgate-backup-restore-files"
+	b.WriteString(`umask 077
+echo "phase:kgate-backup-restore-files"
 S=$(sha256sum '` + tar + `' 2>/dev/null | cut -d' ' -f1)
 [ "$S" = '` + digest + `' ] || { echo "BK_DIGEST=RECHECK-MISMATCH"; exit 1; }
 set -e
@@ -526,13 +554,30 @@ echo "BK_DIR=created:%s"
 		norm, _ := validateBackupMember(m) // гвард уже прошла — литерал для скрипта
 		parent := norm[:strings.LastIndex(norm, "/")]
 		mode := backupFileMode(norm)
+		// Блок члена — самодостаточный if/elif/else БЕЗ `continue` (ad hoc P3-POSIX,
+		// design-pre волна-2): блоки развёрнуты на top-level скрипта, а top-level
+		// continue на busybox ash (таргет-роутер) = syntax error → весь restore
+		// мёртв на поле (тот же класс F1, что busybox-tar); bash/dash спасало лишь
+		// то, что ошибка рождалась внутри `||`-ветки. Тот же отчёт (ERR-extract /
+		// ERR-empty / ERR-mv / restored), та же чистка .new на каждой красной
+		// ветке; set -e не срабатывает в условиях if.
 		fmt.Fprintf(&b, `mkdir -p '%s'
-tar -xzOf '%s' '%s' > '%s.new' || { echo "BK_FILE=ERR-extract:%s"; rm -f '%s.new'; continue; }
-[ -s '%s.new' ] || { echo "BK_FILE=ERR-empty:%s"; rm -f '%s.new'; continue; }
-chmod %s '%s.new' 2>/dev/null || true
-mv -f '%s.new' '%s' || { echo "BK_FILE=ERR-mv:%s"; rm -f '%s.new'; continue; }
-echo "BK_FILE=restored:%s"
-`, parent, tar, m, norm, m, norm, norm, m, norm, mode, norm, norm, norm, m, norm, m)
+if ! tar -xzOf '%s' '%s' > '%s.new'; then
+  echo "BK_FILE=ERR-extract:%s"
+  rm -f '%s.new' 2>/dev/null || true
+elif [ ! -s '%s.new' ]; then
+  echo "BK_FILE=ERR-empty:%s"
+  rm -f '%s.new' 2>/dev/null || true
+else
+  chmod %s '%s.new' 2>/dev/null || true
+  if mv -f '%s.new' '%s'; then
+    echo "BK_FILE=restored:%s"
+  else
+    echo "BK_FILE=ERR-mv:%s"
+    rm -f '%s.new' 2>/dev/null || true
+  fi
+fi
+`, parent, tar, m, norm, m, norm, norm, m, norm, mode, norm, norm, norm, m, m, norm)
 	}
 	b.WriteString(`echo "BK_FILES=done"
 true`)
