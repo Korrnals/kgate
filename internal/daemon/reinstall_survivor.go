@@ -64,11 +64,16 @@
 // текст (ветка ребута недоказуема).
 //
 // STATE = ДАННЫЕ, НЕ КОМАНДЫ (вето): тело штампа только парсится; битая/
-// чужая форма (op≠reinstall, не-цифры в opened, отсутствие/небезопасная форма
-// blue, неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
-// (прецедент ridethrough: битый стейт молча не удаляют). blue дополнительно
-// валидируется формой абсолютного пути без shell-метасимволов и «..» — путь
-// идёт аргументом в исполнитель, а не склейкой в команду.
+// чужая форма (op≠reinstall, не-цифры в opened, небезопасная форма blue,
+// неизвестные ключи) = fail-loud лог БЕЗ отката, файл оставлен на месте
+// (прецедент ridethrough: битый стейт молча не удаляют). ИСКЛЮЧЕНИЕ
+// (каскад A1 #9): LEGACY-формат собственной руки (промежуточный P2-коммит:
+// валидные opened+op, blue отсутствует) — не «битая форма», а мёртвый
+// артефакт, который строгий парс отвергает БЕССРОЧНО и логировал бы каждые
+// 15 с: одноразовый лог (щеколда) + потребление после TTL с громкой печатью.
+// blue дополнительно валидируется формой абсолютного пути без
+// shell-метасимволов и «..» — путь идёт аргументом в исполнитель, а не
+// склейкой в команду.
 //
 // ЧУЖОЕ ОКНО МОЛЧИТ: пока deployInFlight() (штамп deploy.epoch свеж —
 // идёт deploy/apply/круг мутации демона), гар не стреляет: живая операция
@@ -97,6 +102,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -254,6 +260,57 @@ func parseReinstallWindowStamp(raw []byte) (reinstallWindowStamp, error) {
 	return st, nil
 }
 
+// reinstallSurvivorLegacyLogged — щеколда одноразового лога legacy-штампа
+// (каскад A1 #9, класс engineguard B3: битый/промежуточный стейт не логируют
+// каждые 15 с бессрочно). Ключ = отпечаток тела штампа; per-process (рестарт
+// демона даст один повторный лог — приемлемо, состояние не теряется).
+var reinstallSurvivorLegacyLogged = struct {
+	sync.Mutex
+	seen map[string]bool
+}{seen: map[string]bool{}}
+
+// legacyReinstallWindowStampBody — распознать LEGACY-формат штампа
+// (промежуточный P2-коммит до расширения blue=): ровно ключи opened+op,
+// op=reinstall, opened — валидная unix-секунда, blue ОТСУТСТВУЕТ, чужих
+// ключей нет. Всё прочее (мусор, чужие ключи, чужой op) — не legacy: остаётся
+// в strict-ветке fail-loud без потребления (прецедент «битый стейт не удаляют
+// молча» для НАСТОЯЩЕ битых форм сохраняется).
+func legacyReinstallWindowStampBody(raw []byte) (int64, bool) {
+	var opened int64
+	sawOpened, sawOp := false, false
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			return 0, false
+		}
+		switch k {
+		case "opened":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			opened, sawOpened = n, true
+		case "op":
+			if v != reinstallWindowStampOpExpected {
+				return 0, false
+			}
+			sawOp = true
+		case "blue":
+			return 0, false // blue есть — это не legacy-форма (штатный парс разберёт или отвергнет)
+		default:
+			return 0, false // неизвестный ключ — чужая/битая форма, не legacy
+		}
+	}
+	if !sawOpened || !sawOp {
+		return 0, false
+	}
+	return opened, true
+}
+
 // survivorAsideMembers — члены blue-aside, существующие на диске (зеркало
 // манифеста поколения internal/deploy/reinstall.go ReinstallSwapPairs:
 // aside-имя → live-путь). Пусто = материала отката нет (своп не начинался
@@ -316,6 +373,14 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 	}
 	st, err := parseReinstallWindowStamp(raw)
 	if err != nil {
+		// КАСКАД A1 #9: legacy-формат (промежуточный P2-коммит без blue=) —
+		// не «битая форма», а штамп собственной руки с потерянным путём
+		// асайда: одноразовый лог (щеколда) + потребление после TTL с печатью;
+		// остаётся fail-loud без потребления.
+		if opened, legacy := legacyReinstallWindowStampBody(raw); legacy {
+			d.reinstallSurvivorLegacyStamp(path, raw, opened, logger)
+			return
+		}
 		logger(err.Error() + " — штамп оставлен на месте, оператор разбирается")
 		return // битая/чужая форма: fail-loud, БЕЗ отката (state — данные, не команды)
 	}
@@ -327,6 +392,30 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 		return // окно молодо: вердикт гейта обязан успеть, clear-on-done снимет штамп раньше TTL
 	}
 	d.reinstallSurvivorFire(path, raw, st, age, logger)
+}
+
+// reinstallSurvivorLegacyStamp — ветка legacy-штампа (каскад A1 #9): лог
+// ОДИН РАЗ на тело штампа (щеколда по классу engineguard B3), после TTL —
+// потребление с громкой печатью. Откат по legacy-штампу невозможен по
+// построению (пути асайда в теле нет), ждать бессрочно нечего: после TTL
+// окно заведомо закрыто, штамп — мёртвый артефакт; «битый стейт не удаляют
+// молча» соблюдено ПЕЧАТЬЮ (потребление громко).
+func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened int64, logger func(string)) {
+	sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+	reinstallSurvivorLegacyLogged.Lock()
+	first := !reinstallSurvivorLegacyLogged.seen[sum]
+	reinstallSurvivorLegacyLogged.seen[sum] = true
+	reinstallSurvivorLegacyLogged.Unlock()
+	if first {
+		logger(fmt.Sprintf("survivor: штамп окна %s в LEGACY-формате (P2-коммит без blue=): opened=%d, op=reinstall — откат по нему невозможен (пути асайда в теле нет); гар ждёт TTL %s, затем потребит штамп с печатью", path, opened, reinstallSurvivorTTL))
+	}
+	age := reinstallSurvivorNowFn().Sub(time.Unix(opened, 0))
+	if age < reinstallSurvivorTTL {
+		return // окно заведомо может быть живым (для писателя без blue путь неизвестен) — ждём TTL
+	}
+	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL (возраст %s; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
+	}
 }
 
 // reinstallSurvivorFire — выстрел гарда (один на штамп, см. шапку): ветка
@@ -369,20 +458,23 @@ func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWind
 }
 
 // reinstallSurvivorConsumeStamp — снятие штампа самим гардом (ветка без
-// материала): файл удаляется ТОЛЬКО если тело не изменилось с момента
-// решения (hash-гвард от re-arm — свежий штамп чужой руки не съедается).
-func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) {
+// материала / legacy после TTL): файл удаляется ТОЛЬКО если тело не изменилось
+// с момента решения (hash-гвард от re-arm — свежий штамп чужой руки не
+// съедается). Возврат = снят ли штамп (для печати потребления).
+func (d *Daemon) reinstallSurvivorConsumeStamp(path string, raw []byte, logger func(string)) bool {
 	cur, err := os.ReadFile(path)
 	if err != nil {
-		return // исчез сам — снимать нечего
+		return false // исчез сам — снимать нечего
 	}
 	if !bytes.Equal(cur, raw) {
 		logger("survivor: штамп изменился с момента решения (re-arm) — снятие отложено, следующий тик оценит свежее окно")
-		return
+		return false
 	}
 	if err := os.Remove(path); err != nil {
 		logger(fmt.Sprintf("survivor: штамп %s не снят (%v) — тик повторит", path, err))
+		return false
 	}
+	return true
 }
 
 // writeSurvivorScript — исполнитель отката на диск (tmp+rename, 0700:

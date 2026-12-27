@@ -237,7 +237,9 @@ func TestReinstallSurvivor_BrokenOrForeignStamp_FailLoudNoRollback(t *testing.T)
 		{"чужой класс операции", "opened=1700000000\nop=deploy\nblue=/tmp/kgate-reinstall-blue-1\n", "чужой класс операции"},
 		{"не-цифры в opened", "opened=abc\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
 		{"отрицательный opened", "opened=-5\nop=reinstall\nblue=/tmp/x\n", "не unix-секунда"},
-		{"blue отсутствует", "opened=1700000000\nop=reinstall\n", "штамп неполон"},
+		// NB: случай «opened+op валидны, blue отсутствует» — НЕ битая форма,
+		// а LEGACY-формат (каскад A1 #9, отдельный тест ниже): одноразовый лог
+		// + потребление после TTL.
 		{"blue с метасимволами", "opened=1700000000\nop=reinstall\nblue=/tmp/x; rm -rf /\n", "безопасной формы"},
 		{"blue с подъёмом по дереву", "opened=1700000000\nop=reinstall\nblue=/tmp/../etc\n", "безопасной формы"},
 		{"неизвестный ключ", "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n", "неизвестный ключ"},
@@ -265,6 +267,78 @@ func TestReinstallSurvivor_BrokenOrForeignStamp_FailLoudNoRollback(t *testing.T)
 				t.Fatalf("штамп повреждён/изменён гарда: %v, %q", err, string(raw))
 			}
 		})
+	}
+}
+
+// ---- 4b. Legacy-формат штампа: одноразовый лог + потребление после TTL (каскад A1 #9) ----
+
+func TestReinstallSurvivor_LegacyStamp_OneShotLogThenConsumedAfterTTL(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix())) // валидные opened+op, blue нет
+
+	h.shiftNow(now)
+	h.tick() // первый тик: одноразовый лог, штамп жив (TTL не истёк)
+	if len(h.launch) != 0 {
+		t.Fatalf("legacy-штамп молодого окна не откатывается: %v", h.launch)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "LEGACY-формате") {
+		t.Fatalf("одноразовый лог legacy-формата отсутствует: %v", h.logs)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("штамп потреблён раньше TTL: %v", err)
+	}
+
+	h.tick() // второй тик ДО TTL: щеколда — новых логов нет
+	if logs := strings.Join(h.logs, "\n"); strings.Count(logs, "LEGACY-формате") != 1 {
+		t.Fatalf("лог legacy-штампа не одноразовый (щеколда нарушена): %v", h.logs)
+	}
+
+	h.shiftNow(now.Add(reinstallSurvivorTTL + time.Minute))
+	h.tick() // TTL истёк: потребление с печатью
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("legacy-штамп не потреблён после TTL: %v", err)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "потреблён после TTL") {
+		t.Fatalf("потребление без громкой печати: %v", h.logs)
+	}
+	if len(h.launch) != 0 {
+		t.Fatalf("legacy-ветка не запускает откат: %v", h.launch)
+	}
+}
+
+func TestReinstallSurvivor_LegacyStamp_AlreadyExpiredConsumedOnFirstTick(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	path := h.writeRawStamp(t, fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-2*reinstallSurvivorTTL).Unix()))
+	h.shiftNow(now)
+
+	h.tick()
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("уже протухший legacy-штамп потреблён первым тиком: %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "LEGACY-формате") || !strings.Contains(joined, "потреблён после TTL") {
+		t.Fatalf("первый тик обязан дать одноразовый лог + печать потребления: %v", h.logs)
+	}
+}
+
+func TestReinstallSurvivor_ForeignKeysStamp_NeverConsumedEvenExpired(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	body := "opened=1700000000\nop=reinstall\nblue=/tmp/x\ncmd=reboot\n" // чужой ключ — НЕ legacy
+	path := h.writeRawStamp(t, body)
+	h.shiftNow(now.Add(2 * reinstallSurvivorTTL))
+
+	h.tick()
+
+	if _, err := os.Stat(path); err != nil || string(mustRead(t, path)) != body {
+		t.Fatalf("чужая форма с неизвестным ключом не потребляется никогда (прецедент битого стейта): %v", err)
+	}
+	if strings.Contains(strings.Join(h.logs, "\n"), "LEGACY-формате") {
+		t.Fatalf("чужая форма ошибочно классифицирована как legacy: %v", h.logs)
 	}
 }
 
