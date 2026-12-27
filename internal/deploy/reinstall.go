@@ -581,6 +581,29 @@ func deployEpochBodyFromProbe(out string) (string, bool) {
 	return "", false
 }
 
+// ParseDeployEpochBody — разбор тела deploy.epoch (фикс-волна 5A quality
+// P3-1 + design F3): TO ПОЛЕ после TrimSpace, зеркало daemon.deployInFlight
+// (internal/daemon/daemon.go — strconv.ParseInt(strings.TrimSpace(string(b)),
+// 10, 64)). Прежний CLI-разбор брал firstLine — вердикты расходились на
+// «\nN» (живой у демона, проходимый у CLI = reinstall в чужое окно) и на
+// «N\njunk» (мёртвый у демона, отказываемый CLI). Кросс-пакетный паритет
+// пинится таблицей body→verdict на стороне демона
+// (TestDeployEpochParseParityWithDaemon; демон не может импортировать deploy
+// в проде, deploy не импортирует демон — зеркало + пин, прецедент классов
+// окна). Экспортирован для пина (test-only потребитель), как
+// ClassifyReinstallWindowBody.
+func ParseDeployEpochBody(body string) (int64, error) {
+	s := strings.TrimSpace(body)
+	if s == "" {
+		return 0, errors.New("пустое тело deploy.epoch — не окно")
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("deploy.epoch %q не читается как единое целое — не окно", s)
+	}
+	return n, nil
+}
+
 // DeployEpochRefusal — симметричный гейт reinstall (вход Reinstall, g2) по
 // живому штампу деплоя: живой deploy.epoch (возраст < DeployInFlightTTL —
 // strict-разбор единственного целого, как daemon.deployInFlight/
@@ -606,7 +629,7 @@ func (r *Runner) DeployEpochRefusal() error {
 	if !present {
 		body = stripped
 	}
-	epoch, perr := strconv.ParseInt(strings.TrimSpace(firstLine(body)), 10, 64)
+	epoch, perr := ParseDeployEpochBody(body)
 	if perr != nil {
 		// мусорное тело = НЕ окно (паритет deployInFlight: parse-error не
 		// latch'ит); живёт это в ведении супервизора, reinstall не судит

@@ -1228,6 +1228,46 @@ func TestReinstall_DeployEpochStalePasses(t *testing.T) {
 	}
 }
 
+// TestReinstall_DeployEpochParseParityEdges — фикс-волна 5A quality P3-1 +
+// design F3 (КОНВЕРГЕНТНО): разбор deploy.epoch разъехался CLI↔демон.
+// Демон (deployInFlight) парсит ПОЛНОЕ поле после TrimSpace; прежний CLI
+// брал firstLine — на «\nN» (пустая первая строка + число) штамп ЖИВОЙ у
+// демона, а reinstall проходил (отказоопасная сторона дыры — две пары рук),
+// на «N\nмусор» — наоборот, CLI отказывал там, где демон окно не видит.
+// CLI приведён к демонскому whole-field; кросс-пакетный паритет тела
+// пинится таблицей на стороне демона (TestDeployEpochParseParityWithDaemon).
+func TestReinstall_DeployEpochParseParityEdges(t *testing.T) {
+	live := time.Now().Unix() - 60
+	stale := time.Now().Add(-2 * time.Duration(DeployInFlightTTL.Seconds()) * time.Second).Unix()
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantRefuse bool
+	}{
+		{"пустая первая строка + живое число (живой у демона)", fmt.Sprintf("\n%d", live), true},
+		{"число + мусор второй строкой (не парсится у демона)", fmt.Sprintf("%d\njunk", live), false},
+		{"пробелы вокруг числа", fmt.Sprintf("  %d  ", live), true},
+		{"пустая первая строка + протухшее число", fmt.Sprintf("\n%d", stale), false},
+		{"мусор", "не-число", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := newReinstallRouter(t)
+			rr.deployEpochBody = tc.body
+			r := &Runner{color: false, ssh: rr}
+			err := r.DeployEpochRefusal()
+			if tc.wantRefuse {
+				if err == nil || !strings.Contains(err.Error(), "ЖИВОЙ штамп deploy.epoch") {
+					t.Fatalf("ожидался отказ (whole-field паритет с демоном), got: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("пропуск ожидался (не-окно по демонской семантике), got: %v", err)
+			}
+		})
+	}
+}
+
 // TestReinstall_DeployEpochBrokenOrTransportFailOpen — паритет с
 // daemon.deployInFlight: мусорное тело штампа = НЕ окно; ошибка транспорта
 // пробы = координация пропущена (fail-open, прецедент ReinstallWindowRefusal).

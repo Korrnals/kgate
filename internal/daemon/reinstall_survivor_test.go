@@ -277,6 +277,45 @@ func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
 	}
 }
 
+// TestDeployEpochParseParityWithDaemon — фикс-волна 5A quality P3-1 + design
+// F3 (КОНВЕРГЕНТНО): табличный пин body→verdict для ОБОИХ реализаций
+// разбора deploy.epoch — демон (deployInFlight: TrimSpace + ParseInt по
+// ПОЛНУЮ полю, реальное время) и CLI (deploy.ParseDeployEpochBody + тот же
+// TTL). Прежний CLI брал firstLine: «\nN» — живой у демона, проходимый у
+// reinstall (отказоопасная сторона); «N\njunk» — наоборот. Пишем тело в
+// штатный путь штампа харнеса, verdict'ы сравниваем построчно (форма пина
+// классов окна выше; импорт deploy — test-only).
+func TestDeployEpochParseParityWithDaemon(t *testing.T) {
+	dir := t.TempDir()
+	d := &Daemon{intentPath: filepath.Join(dir, "intent")}
+	ep := filepath.Join(dir, "deploy.epoch")
+	now := time.Now().Unix()
+	fresh, stale := now-60, now-int64(deployInFlightWindow.Seconds())-130
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"целое + перевод строки", fmt.Sprint(fresh) + "\n"},
+		{"пробелы вокруг", "  " + fmt.Sprint(fresh) + "  "},
+		{"пустая первая строка + число", "\n" + fmt.Sprint(fresh)},
+		{"число + мусор второй строкой", fmt.Sprint(fresh) + "\njunk"},
+		{"мусор", "не-число"},
+		{"пусто", ""},
+		{"протухшее целое", fmt.Sprint(stale) + "\n"},
+		{"часы писателя впереди", fmt.Sprint(now + 60)},
+	} {
+		if err := os.WriteFile(ep, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want := d.deployInFlight()
+		epoch, err := deploy.ParseDeployEpochBody(tc.body)
+		got := err == nil && time.Since(time.Unix(epoch, 0)) < deploy.DeployInFlightTTL
+		if got != want {
+			t.Errorf("verdict тела %q (%s): CLI=%v, демон=%v — разбор разъехался (5A quality P3-1)", tc.body, tc.name, got, want)
+		}
+	}
+}
+
 // TestReinstallSwapManifestParityWithDeploy — каскад A1 #3: манифест
 // поколения в демоне (reinstallSwapPairs) обязан быть ПОЭЛЕМЕНТНО равен
 // первичнику deploy.ReinstallSwapPairs; строки restore_member исполнителя
