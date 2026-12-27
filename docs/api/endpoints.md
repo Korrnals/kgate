@@ -42,6 +42,7 @@
 
 - 🟢 `GET /api/v1/policy/list` — таблица привязок: устройства + сегменты + политики
 - 🟢 `GET /api/v1/policy/segments` — сегменты с числом устройств
+- 🟢 `GET /api/v1/policy/drift` — read-only снимки live/baseline/rejected + `state_dir_warn` (классификация на клиенте)
 - 🔵 `POST /api/v1/policy/set-device` — привязка устройства (MAC|hostname) к VPN/NO-VPN/none
 - 🔵 `POST /api/v1/policy/set-segment` — привязка сегмента (Bridge|имя)
 - 🔵 `POST /api/v1/policy/all-vpn` — все активные устройства → VPN
