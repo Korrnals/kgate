@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -78,6 +79,22 @@ var templateMarkers = []string{"203.0.113.10"}
 // tty-гейт destroy-подтверждения.
 func stdinIsTTY() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+// purgeConfirmFn — сеам гейта подтверждения purge (зеркало destroy-подтверждения).
+// Каскад P1: purge-RunE вызывал PurgeConfirm БЕЗУСЛОВНО — флаг --yes был
+// мёртв, скриптовая инвокация всегда падала с «stdin — не терминал».
+var purgeConfirmFn = deploy.PurgeConfirm
+
+// purgeConfirmGate — гейт подтверждения purge: --yes пропускает typed-
+// подтверждение (скриптовая инвокация), иначе — гейт с его отказом без TTY.
+// tty/in — параметры (не глобальный stdin): детерминированный сеам теста
+// (реальный stdin в тест-среде бывает TTY — предсказать нельзя).
+func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	if assumeYes {
+		return true, nil
+	}
+	return purgeConfirmFn(tty, in)
 }
 
 func stdoutIsTTY() bool {
@@ -648,6 +665,11 @@ func runCerts(dir, routerIP string, offline bool, probe func() (present, reachab
 	return nil
 }
 
+// deployLeaseBusyFn — сеам wiring-теста dispatch-порядка (волна-3 P3, зеркало
+// destroy-ветки): продовая реализация — Runner.PurgeLeaseBusy; тест подменяет
+// детерминированным ответом и доказывает «reject ДО любых стадий».
+var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() }
+
 // runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
 // (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
 // тот же OSC-снапшот и автогейт; вторая копия оркестрации не пишется).
@@ -676,6 +698,12 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	r.SetPolicyResolution(res)
 	r.SetAutoYes(deployYes)
 	r.Preflight()
+	// межкомандный lease purge (каскад волна-2 P3): deploy во время идущего
+	// purge = две пары рук на одни файлы/ndm. Доказанный BUSY = громкий
+	// отказ до любых стадий (dry-run не контактирует — PurgeLeaseBusy false).
+	if deployLeaseBusyFn(r) {
+		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — deploy во время purge запрещён (две пары рук на одни файлы/ndm); дождись окончания purge")
+	}
 	// сеам осей финального PV: health-snapshot демона (osc.ParseSnapshot
 	// fail-loud на чужой схеме; ошибка = бут-окно, гейт ретраит).
 	// ДО OscPreSnapshot (каскад D-1): тем же сеамом снимаются pre-оси
@@ -1065,6 +1093,73 @@ kgate_authorized_keys одной маркерной строкой (старый
 	destroy.Flags().BoolVar(&assumeYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
 	destroy.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений")
 	root.AddCommand(destroy)
+
+	purge := &cobra.Command{
+		Use:     "purge",
+		Aliases: []string{"uninstall"},
+		Short:   "ПОЛНОЕ удаление kgate с роутера (destroy-класс: стек, ndm, kernel, :2222, учётка, файлы; подтверждение обязательно)",
+		Long: `ПОЛНОЕ удаление ВСЕХ следов kgate с роутера: стек (S99kgate, бинари,
+конфиги, логи), ndm-объекты (Proxy0, политики, пины, dns-записи — ТОЛЬКО
+data-driven множества kgate: NVRAM-статики владельца не трогаются),
+kernel-артефакты (KILLSWITCH/KGEXITNAT/SBREDIRECT, ip rules, таблицы),
+канал учётки :2222 (ревизия), учётка kgate (passwd/group/home/spool с
+md5-инвариантом чужих строк), файлы инвентаря. Бэкап-тар в /tmp ДО ЛЮБЫХ
+удалений; финальный свип (инвентарь отсутствует, do-not-touch цел) и
+отчёт «удалено / сохранено / НЕ тронуто (владельческое)». openssh-server
+удаляется ТОЛЬКО если живых чужих ssh-демонов нет (установщики — kgate);
+iptables остаётся всегда. Идемпотентно: чистый роутер = «уже чисто».
+Аварийная политика: фазы канала :2222, бэкапа, учётки и файлов доводятся
+до конца даже при провале ndm-фазы (итог красится ошибками, полный список
+хвостов — в отчёте); прерывают прогон только полумёртвый стек, неснятые
+kernel-остатки, живой :2222 или несозданный бэкап. Одновременно идёт
+только один purge (lease-лок; брошенный обрывом лок снимается по мёртвому
+pid при следующем прогоне). Lease межкомандный: deploy и destroy при
+живом lease purge отказываются стартовать (две пары рук на одни
+файлы/ndm/passwd недопустимы).`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := load()
+			fmt.Println(deploy.PurgePlan(c)) // полный план всегда первым — и в dry-run, и перед подтверждением
+			if dryRun {
+				fmt.Println("DRY-RUN — изменений не будет (план не сверялся с живым состоянием роутера).")
+				return nil
+			}
+			r := deploy.New(c, false)
+			r.Preflight()
+			// идемпотентность: чистый роутер = «уже чисто» без подтверждения
+			probe, perr := r.PurgeProbeLive()
+			if perr != nil {
+				return fmt.Errorf("purge: проба состояния роутера не выполнилась: %w", perr)
+			}
+			if !probe.HasWork() {
+				fmt.Println("\nроутер уже чист: ни одного объекта инвентаря не найдено (идемпотентный повтор — мутаций не было)")
+				return nil
+			}
+			fmt.Printf("\nживая проба: файлов/каталогов=%d, kernel-остатков=%d, учётка opt=%d/group=%d, :2222 слушает=%v\n",
+				probe.PresentCount(), probe.Kernel, probe.AcctOpt, probe.AcctGroup, probe.ChanList)
+			// typed-подтверждение (прецедент destroy/rollback): без TTY — только --yes
+			// (каскад P1: гейт вызывается ТОЛЬКО без --yes — флаг скриптового
+			// режима больше не мёртв)
+			ok, cerr := purgeConfirmGate(assumeYes, stdinIsTTY(), os.Stdin)
+			if cerr != nil {
+				return cerr
+			}
+			if !ok {
+				return nil // «отменено» уже напечатано гейтом
+			}
+			if err := r.Purge(); err != nil {
+				fmt.Printf("purge ПРЕРВАН: %v\n", err)
+				os.Exit(1)
+			}
+			if r.Failures() > 0 {
+				fmt.Printf("purge завершён С ОШИБКАМИ (%d шагов) — см. лог выше и отчёт\n", r.Failures())
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	purge.Flags().BoolVar(&assumeYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
+	purge.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений (роутер не контактируется)")
+	root.AddCommand(purge)
 
 	manCmd := &cobra.Command{
 		Use:   "man",
