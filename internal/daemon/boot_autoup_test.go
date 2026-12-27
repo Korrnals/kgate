@@ -446,10 +446,12 @@ func TestBootAutoup_AlreadyUp_EgressOK_NoVerb(t *testing.T) {
 	defer done()
 	d.waitPortFn = func(string, time.Duration) bool { return true }
 	proxy0Stateful(fake, d, "up")
+	probes := 0
 	wireEgress(d, func(addr string) error {
 		if addr != "127.0.0.1:1090" {
 			t.Errorf("проба обязана идти через relay (socks5-upstream Proxy0), получила %q", addr)
 		}
+		probes++
 		return nil
 	})
 	var lines []string
@@ -457,10 +459,64 @@ func TestBootAutoup_AlreadyUp_EgressOK_NoVerb(t *testing.T) {
 	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
 		t.Fatalf("вербов %d, want 0: egress жив — переподъём недопустим", got)
 	}
+	// QA P2-2 (фикс-подсрез): счётчик проб в замыкании — зелёная ПЕРВАЯ
+	// закрывает гейт без пауз и без дозаполнения окна (мутант «всегда
+	// bootEgressProbeAttempts проб» краснеет здесь)
+	if probes != 1 {
+		t.Fatalf("egress-проб %d, want ровно 1: первая зелёная закрывает гейт (окно не дозаполняется)", probes)
+	}
 	joined := strings.Join(lines, "\n")
-	for _, sub := range []string{"уже up — стартовый верб не нужен", "зелёная"} {
+	for _, sub := range []string{"уже up — стартовый верб не нужен", "зелёная (попытка 1/3)"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "попытка 2/") {
+		t.Fatalf("вторая проба при зелёной первой — окно дозаполняется вопреки контракту: %v", lines)
+	}
+}
+
+// QA P2-2 (фикс-подсрез): длина окна — контракт, а не деталь реализации
+// (прецедент «ровно 5» лестницы): красный путь ≈ attempts×5s(таймаут пробника)
+// + (attempts-1)×pause ≈ 25s — потолок бут-окна. Смена константы обязана
+// пройти через этот пин осознанно (тесты окна/счётчики ниже от неё же
+// считаются).
+func TestBootAutoup_EgressProbeAttemptsPin(t *testing.T) {
+	if bootEgressProbeAttempts != 3 {
+		t.Fatalf("bootEgressProbeAttempts=%d, want ровно 3: окно «стрик, не одна проба» (поле KN-1810); мутанты attempts=1 и «вердикт по первой красной» должны краснеть также на счётчиках EgressOK/StillDead/PartialWarmup", bootEgressProbeAttempts)
+	}
+}
+
+// already-up + первая проба красная (data-plane прогревается), вторая зелёная
+// → вердикта нет: ноль вербов, ровно ДВЕ пробы (окно закрыто первой
+// зелёной). Мутанты: attempts=1 («вердикт по первой красной» — ушёл бы в
+// переподъём) и «требовать все 3 зелёные» (ушёл бы в 3 пробы + вербы) —
+// оба красные на этом кейсе.
+func TestBootAutoup_AlreadyUp_EgressPartialWarmup_NoVerb(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0Stateful(fake, d, "up")
+	probes := 0
+	wireEgress(d, func(string) error {
+		probes++
+		if probes == 1 {
+			return errors.New("EOF") // прогрев движка после открытия порта — не вердикт
+		}
+		return nil // вторая зелёная — гейт закрыт
+	})
+	var lines []string
+	runAutoup(d, &lines)
+	if probes != 2 {
+		t.Fatalf("egress-проб %d, want ровно 2: первая красная — не вердикт, первая зелёная закрывает окно (не 1 — мутант «вердикт по одной пробе», не 3 — «всегда attempts»)", probes)
+	}
+	if got := verbCount(fake, "interface Proxy0 up") + verbCount(fake, "interface Proxy0 down"); got != 0 {
+		t.Fatalf("вербов %d, want 0: egress ожил на второй пробе — движок прогрет, переподъём нарушает «жив → верба нет»", got)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"egress-проба 1/3 через 127.0.0.1:1090 красная", "зелёная (попытка 2/3)", "уже up — стартовый верб не нужен"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("в логах нет %q (красная → зелёная должна быть видна поштучно): %v", sub, lines)
 		}
 	}
 }
@@ -602,15 +658,29 @@ func TestBootAutoup_EgressProbe_AfterWaitPort(t *testing.T) {
 func TestBootAutoup_AlreadyUp_EgressDead_StillDead_LoudNoLoop(t *testing.T) {
 	d, fake, done, lines := reraiseTestDaemon(t, true)
 	defer done()
+	probes := 0
+	inner := d.egressProbeFn
+	d.egressProbeFn = func(a string) error { probes++; return inner(a) }
 	runAutoup(d, lines)
 	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
 		t.Fatalf("вербы down=%d up=%d, хочу ровно 1/1: второй переподъём недопустим", dn, up)
 	}
+	// QA P2-2 (фикс-подсрез): «мёртв» = ВСЁ окно красное — красный путь жгут
+	// ровно bootEgressProbeAttempts проб (окно до переподъёма + окно
+	// подтверждения). Мутант attempts=1 («вердикт по первой красной») краснеет
+	// здесь структурой, плюс на пине «ровно 3» и на EgressOK/PartialWarmup.
+	if probes != 2*bootEgressProbeAttempts {
+		t.Fatalf("egress-проб %d, want %d (два полных окна): мёртвый egress обязан жечь окно целиком, не первую пробу", probes, 2*bootEgressProbeAttempts)
+	}
 	joined := strings.Join(*lines, "\n")
-	for _, sub := range []string{"ГРОМКО", "второй переподъём не делаю", "S99kgate restart"} {
+	for _, sub := range []string{"ГРОМКО", "второй переподъём не делаю", "S99kgate restart",
+		"egress-проба 3/3", "3 красных проб"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, *lines)
 		}
+	}
+	if n := strings.Count(joined, " красная"); n != probes {
+		t.Fatalf("красных строк в логе %d, проб %d — окно рапортовано нечестно", n, probes)
 	}
 }
 
@@ -656,5 +726,115 @@ func TestBootAutoup_EngineDown_LadderAlreadyUp_EgressDead_Reraise(t *testing.T) 
 	}
 	if st := d.autoupStatusField(); !strings.Contains(st, "ok") {
 		t.Fatalf("статус autoup после переподъёма в окне дожитания обязан быть ok: %q", st)
+	}
+}
+
+// ---- QA P2-3 (фикс-подсрез): ветки waitProxyState-таймаутов ----
+//
+// У proxy0Stateful обе ветки ожидания недостижимы: принятый верб мгновенно
+// переворачивает чтение, waitProxyState подтверждает с первого шага. Ветки
+// daemon.go «state down не подтверждён — верб up уйдёт всё равно» и
+// «ГРОМКО: state up не подтверждён — egress не проверял» требуют фейка, где
+// верб ПРИНЯТ (ndm его исполняет — счётчики вербов живут), а `show interface
+// Proxy0` залип на показаниях.
+
+// proxy0StuckShow — залипший показ Proxy0 при принятых вербах:
+// mode "up": чтение навечно "state: up" (down не подтверждается никогда);
+// mode "down-after-down": до принятого down читается "up", после — навечно
+// "down" (up-верб принят, подтверждение подъёма не приходит — интерфейс
+// застрял в configuring/dead аплинка). ndmc-отказы (failOn) работают как в
+// proxy0Stateful.
+func proxy0StuckShow(fake *fakeNDM, d *Daemon, mode string) {
+	fake.responses = nil
+	st := "up"
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "interface Proxy0 down", "interface Proxy0 up":
+			out := fake.run(cmd)
+			if mode == "down-after-down" && cmd == "interface Proxy0 down" && !ndmcFailed(out) {
+				st = "down"
+			}
+			return out
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		}
+		return fake.run(cmd)
+	}
+}
+
+// Ветка «down не подтверждён» (autoupDropStaleUp): залипший up в показаниях
+// при принятом down — ветка рапортует таймаут И всё равно отпускает up-верб
+// (контракт daemon.go: оставить Proxy0 внизу хуже, чем поднять поверх).
+// Мутант «unconfirmed down = отмена переподъёма» краснеет на up=1.
+func TestBootAutoup_AlreadyUp_DownUnconfirmed_UpVerbStillGoes(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StuckShow(fake, d, "up")
+	raised := false
+	inner := d.ndmcFn
+	d.ndmcFn = func(cmd string) string {
+		out := inner(cmd)
+		if cmd == "interface Proxy0 up" && !ndmcFailed(out) {
+			raised = true
+		}
+		return out
+	}
+	probes := 0
+	wireEgress(d, func(string) error {
+		probes++
+		if !raised {
+			return errors.New("EOF") // мёртв до переподъёма — гейт открывает окно
+		}
+		return nil // переподняли после готовности — подтверждение зелёное
+	})
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, хочу 1/1: неподтверждённый down не обязан отменять up-верб", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"state down не подтверждён", "верб up уйдёт всё равно"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("ветка «down не подтверждён за bootProxySettleWait» не покрыта (нет %q): %v", sub, lines)
+		}
+	}
+	if probes != bootEgressProbeAttempts+1 {
+		t.Fatalf("egress-проб %d, want %d (полное красное окно до + первая зелёная в подтверждении): структура ветки съехала", probes, bootEgressProbeAttempts+1)
+	}
+	if !strings.Contains(joined, "egress подтверждён") {
+		t.Fatalf("после переподъёма подтверждение обязано дойти до зелёной пробы (state up в залипшем чтении есть): %v", lines)
+	}
+}
+
+// Ветка «up не подтверждён» (autoupConfirmReraise): переподъём ушёл, а
+// показ завис в down — ГРОМКО «state up не подтверждён» + «egress не
+// проверял» и возврат: вторая волна проб на неподтверждённом состоянии
+// запрещена (иначе громкая строка врёт). Мутант «confirm считает успехом
+// любой исход» краснеет на probes == attempts.
+func TestBootAutoup_AlreadyUp_RaiseUnconfirmed_LoudNoEgressRecheck(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	proxy0StuckShow(fake, d, "down-after-down")
+	probes := 0
+	wireEgress(d, func(string) error { probes++; return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if dn, up := verbCount(fake, "interface Proxy0 down"), verbCount(fake, "interface Proxy0 up"); dn != 1 || up != 1 {
+		t.Fatalf("вербы down=%d up=%d, хочу 1/1 (down здесь подтверждён — залипание начинается после него)", dn, up)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"ГРОМКО", "state up не подтверждён", "egress не проверял", "remedy: kgate toggle on"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("ветка «up не подтверждён» не покрыта (нет %q): %v", sub, lines)
+		}
+	}
+	if probes != bootEgressProbeAttempts {
+		t.Fatalf("egress-проб %d, want %d (только окно до переподъёма): на неподтверждённом state up пробу жечь запрещено — строка «egress не проверял» обязана быть правдой", probes, bootEgressProbeAttempts)
+	}
+	if strings.Contains(joined, "state down не подтверждён") {
+		t.Fatalf("окно down здесь подтверждено (залипание — на up), ветка :2156 не должна сработать: %v", lines)
 	}
 }
