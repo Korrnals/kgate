@@ -86,11 +86,26 @@ func stdinIsTTY() bool {
 // мёртв, скриптовая инвокация всегда падала с «stdin — не терминал».
 var purgeConfirmFn = deploy.PurgeConfirm
 
+// purgeOutageBannerFn — сеам печати banner громкого предупреждения confirm-
+// пути purge (волна D, фаза P0 контракта ADR-0005 / архком KGATE/P3). Ночная
+// фактура 27.12: purge с --yes обесточил туннель на ~5 часов — оператор не
+// видел предупреждения, поэтому banner печатается ВСЕГДА, включая --yes, ДО
+// решения гейта. Он информационный: решение гейта, flow и rc не меняет
+// (liveness-гейт: recovery-путь операции не блокируется). Строки — только
+// deploy.PurgeOutageBannerLines (сеам для help-тестов/пинов, литеральных
+// копий нет).
+var purgeOutageBannerFn = func() {
+	for _, l := range deploy.PurgeOutageBannerLines() {
+		fmt.Println(l)
+	}
+}
+
 // purgeConfirmGate — гейт подтверждения purge: --yes пропускает typed-
 // подтверждение (скриптовая инвокация), иначе — гейт с его отказом без TTY.
 // tty/in — параметры (не глобальный stdin): детерминированный сеам теста
 // (реальный stdin в тест-среде бывает TTY — предсказать нельзя).
 func purgeConfirmGate(assumeYes bool, tty bool, in io.Reader) (bool, error) {
+	purgeOutageBannerFn() // громкое предупреждение ДО решения — обе ветки, --yes тоже (ADR-0005 P0)
 	if assumeYes {
 		return true, nil
 	}

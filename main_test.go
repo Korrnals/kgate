@@ -294,6 +294,63 @@ func TestPurgeYesSkipsConfirm(t *testing.T) {
 	}
 }
 
+// Волна D P0 (ADR-0005, архком KGATE/P3): banner громкого предупреждения в
+// confirm-пути purge печатается ВСЕГДА, включая --yes (ночная фактура 27.12:
+// purge с --yes обесточил туннель на ~5 часов, оператор не видел
+// предупреждения). Пины: печатается на обеих ветках гейта, ДО решения
+// (banner раньше typed-промпта); напечатанное — рендер сеама
+// deploy.PurgeOutageBannerLines (литеральных копий нет); liveness-гейт —
+// banner информационный, решение/flow/rc не меняет.
+func TestPurgeBannerAlwaysPrintedInConfirmPath(t *testing.T) {
+	joinedSeam := strings.Join(deploy.PurgeOutageBannerLines(), "\n")
+
+	// --yes: banner напечатан, гейт пропущен (ok=true — flow не изменён)
+	out := captureStdout(t, func() {
+		ok, err := purgeConfirmGate(true, false, strings.NewReader(""))
+		if err != nil || !ok {
+			t.Fatalf("--yes: ok=%v err=%v — banner изменил flow (liveness-гейт)", ok, err)
+		}
+	})
+	if !strings.Contains(out, joinedSeam) {
+		t.Fatal("--yes: banner не напечатан или расходится с сеамом deploy.PurgeOutageBannerLines")
+	}
+
+	// без --yes (TTY, typed-отказ «n»): banner ДО промпта, решение пробивается
+	out = captureStdout(t, func() {
+		ok, err := purgeConfirmGate(false, true, strings.NewReader("n\n"))
+		if err != nil || ok {
+			t.Fatalf("typed-отказ пробился иначе: ok=%v err=%v — banner изменил flow", ok, err)
+		}
+	})
+	if !strings.Contains(out, joinedSeam) {
+		t.Fatal("без --yes banner не напечатан или расходится с сеамом")
+	}
+	bi := strings.Index(out, "ТРИ ПЛОСКОСТИ СВЯЗИ")
+	pi := strings.Index(out, "Введи y для продолжения")
+	if bi < 0 || pi < 0 || bi > pi {
+		t.Fatalf("banner обязан печататься ДО typed-промпта confirm (banner@%d, prompt@%d)", bi, pi)
+	}
+}
+
+// Тот же wiring счётчиком: ровно один вызов печати banner на гейт, на обеих
+// ветках (не продублирован в PurgeConfirm и не потерян на --yes).
+func TestPurgeBannerEmittedOncePerGateCall(t *testing.T) {
+	calls := 0
+	saved := purgeOutageBannerFn
+	defer func() { purgeOutageBannerFn = saved }()
+	purgeOutageBannerFn = func() { calls++ }
+
+	ok, err := purgeConfirmGate(true, false, strings.NewReader(""))
+	if !ok || err != nil || calls != 1 {
+		t.Fatalf("--yes: ok=%v err=%v вызовов=%d (ожидается 1, flow без изменений)", ok, err, calls)
+	}
+	calls = 0
+	ok, err = purgeConfirmGate(false, true, strings.NewReader("n\n"))
+	if ok || err != nil || calls != 1 {
+		t.Fatalf("typed-отказ: ok=%v err=%v вызовов=%d (ожидается 1, flow без изменений)", ok, err, calls)
+	}
+}
+
 func TestSetupRotateFlagWired(t *testing.T) {
 	root := newRootCmd()
 	cmd, _, err := root.Find([]string{"setup"})
