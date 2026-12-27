@@ -1,6 +1,8 @@
 // purge_test.go — тесты kgate purge (C7 + каскад-фикс волна): полнота плана
 // по инвентарю, confirm-гейт (TTY/--yes), dry-run отказ, идемпотентность,
-// байт-инварианты do-not-touch, бэкап-до-удалений (0600+integrity), свип-
+// байт-инварианты do-not-touch, бэкап-до-стопа/удалений (P1 ADR-0005:
+// порядок-тест тар/снапшот-до-разрушений + abort нулевых вербов;
+// 0600+integrity), свип-
 // вердикт, критерий openssh-server (fail-closed, живой ps), kernel-чистка
 // (OUTPUT REDIRECT по полной спецификации), атрибуция диффа running-config
 // (hotspot ∪ dns-proxy множества), save-после-верификации, lease-лок,
@@ -1265,9 +1267,12 @@ func TestPurge_FullRun(t *testing.T) {
 	if r.Failures() != 0 {
 		t.Fatalf("failures=%d, ожидался чистый прогон", r.Failures())
 	}
-	// порядок: бэкап ДО учётки и файлов; стоп стека после сбора состояния и
-	// снапшота; save — после ревербов, до стопа канала
+	// порядок (P1 ADR-0005): бэкап ДО стопа стека и удалений; стоп стека
+	// после сбора состояния и снапшота; save — после ревербов, до стопа канала
 	backup := rr.eventIndex("backup")
+	if backup > rr.eventIndex("stack-stop") {
+		t.Fatalf("бэкап обязан идти ДО стопа стека (P1 ADR-0005): events=%v", rr.events)
+	}
 	if backup > rr.eventIndex("acct:done") || backup > rr.eventIndex("files-rm") {
 		t.Fatalf("бэкап обязан идти до удалений: events=%v", rr.events)
 	}
@@ -1593,6 +1598,52 @@ func TestPurge_KernelRedirectNotCountedAsForeign(t *testing.T) {
 }
 
 // TestPurge_BackupFailAborts — провал бэкапа останавливает purge ДО удалений.
+// purgeDestructiveEvents — события эмулятора, означающие СТОП/ndm-верб/
+// удаление (всё, чего при abort-е бэкапа не должно быть ни одного).
+var purgeDestructiveEvents = []string{
+	"stack-stop", "kernel-clean",
+	"policy-bindings-revert", "pins-revert", "dns-revert", "bridge-sweep",
+	"ndm-objects-revert", "ndm-save",
+	"chan-stop", "chan-stop-clean", "openssh-remove",
+	"acct:passwd", "acct:group", "acct:done",
+	"kgate-remove", "files-rm",
+}
+
+// assertBackupAbortClean — abort-семантика P1 (ADR-0005): провал бэкапа на
+// новой позиции (фаза 1, до стопа стека) обязан прервать purge с НУЛЁВЫМ
+// числом стопов/ndm-вербов/удалений — ни стек, ни туннель (Proxy0), ни
+// файлы не тронуты; lease снят defer'ом.
+func assertBackupAbortClean(t *testing.T, rr *purgeRouter) {
+	t.Helper()
+	for _, e := range purgeDestructiveEvents {
+		if rr.saw(e) {
+			t.Fatalf("abort бэкапа (P1): разрушающий верб %q исполнен — события: %v", e, rr.events)
+		}
+	}
+	if _, ok := rr.files["/opt/etc/kgate/kgate.yaml"]; !ok {
+		t.Error("файлы удалены при провальном бэкапе!")
+	}
+	if got := rr.files["/opt/etc/passwd"]; !strings.Contains(got, "kgate:") {
+		t.Error("passwd изменён при провальном бэкапе (строка kgate исчезла до фазы учётки)")
+	}
+	proxy0Alive := false
+	for _, l := range rr.runningCfg {
+		if strings.Contains(l, "interface Proxy0") {
+			proxy0Alive = true
+			break
+		}
+	}
+	if !proxy0Alive {
+		t.Error("Proxy0 снесён при провальном бэкапе — abort НЕ до разрушений (P1 нарушен)")
+	}
+	if !rr.saw("lock-released") {
+		t.Error("lease не снят после abort бэкапа")
+	}
+}
+
+// TestPurge_BackupFailAborts — провал тара на позиции P1 (фаза 1, ДО стопа
+// стека) = честный ABORT: ноль стопов/ndm-вербов/удалений, туннель жив
+// (сегодня-до-P1 abort приходил после сноса Proxy0 — в этом смысл P1).
 func TestPurge_BackupFailAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -1605,16 +1656,12 @@ func TestPurge_BackupFailAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("провал бэкапа обязан прервать purge (fail-loud)")
 	}
-	if rr.saw("acct:done") || rr.saw("files-rm") {
-		t.Fatalf("удаления начались при провальном бэкапе: %v", rr.events)
-	}
-	if _, ok := rr.files["/opt/etc/kgate/kgate.yaml"]; !ok {
-		t.Error("файлы удалены при провальном бэкапе!")
-	}
+	assertBackupAbortClean(t, rr)
 }
 
 // TestPurge_BackupIntegrityFailAborts — провал tar -tzf (integrity) тоже
-// останавливает удаления (каскад P2-6: size>100 не доказывает читаемость).
+// останавливает удаления (каскад P2-6: size>100 не доказывает читаемость)
+// и на позиции P1 даёт ту же чистую abort-семантику.
 func TestPurge_BackupIntegrityFailAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -1627,8 +1674,47 @@ func TestPurge_BackupIntegrityFailAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("провал integrity бэкапа обязан прервать purge")
 	}
-	if rr.saw("acct:done") || rr.saw("files-rm") {
-		t.Fatalf("удаления начались при провальном integrity: %v", rr.events)
+	assertBackupAbortClean(t, rr)
+}
+
+// TestPurge_BackupAndSnapshotBeforeAnyDestruction — ТЕСТ ПОРЯДКА P1
+// (ADR-0005): на полном прогоне бэкап-тар и NVRAM-снапшот стоят строго ДО
+// первого стопа (стек/канал), первого ndm-верба (привязки/пины/dns/мосты/
+// политики/Proxy0/save) и первых удалений (учётка/пакеты/файлы).
+func TestPurge_BackupAndSnapshotBeforeAnyDestruction(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v (failures=%d)", err, r.Failures())
+	}
+	// прогон полон — порядок проверяем на настоящей последовательности фаз
+	for _, e := range []string{"backup", "snapshot-persist", "stack-stop", "ndm-objects-revert", "chan-stop", "files-rm"} {
+		if !rr.saw(e) {
+			t.Fatalf("полнота прогона: события %q нет: %v", e, rr.events)
+		}
+	}
+	backup := rr.eventIndex("backup")
+	snap := rr.eventIndex("snapshot-persist")
+	firstDestructive := -1
+	firstName := ""
+	for i, e := range rr.events {
+		if slices.Contains(purgeDestructiveEvents, e) {
+			firstDestructive = i
+			firstName = e
+			break
+		}
+	}
+	if firstDestructive < 0 {
+		t.Fatalf("разрушающих событий нет вовсе — прогон неполный: %v", rr.events)
+	}
+	if backup > firstDestructive || snap > firstDestructive {
+		t.Fatalf("P1 порядок нарушен: %q (idx %d) раньше бэкапа (idx %d) или снапшота (idx %d): %v",
+			firstName, firstDestructive, backup, snap, rr.events)
 	}
 }
 
@@ -2244,8 +2330,9 @@ func TestPurge_LeaseLock(t *testing.T) {
 	}
 }
 
-// TestPurge_FailStackAborts — процессы пережили killall ⇒ abort ДО бэкапа и
-// удалений (каскад P2-17).
+// TestPurge_FailStackAborts — процессы пережили killall ⇒ abort ДО удалений
+// (каскад P2-17). Бэкап на позиции P1 (до стопа) к этому моменту уже создан —
+// это норма (тар до разрушений); канарейка abort-а — события УДАЛЕНИЙ.
 func TestPurge_FailStackAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -2258,15 +2345,16 @@ func TestPurge_FailStackAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("полумёртвый стек обязан прервать purge")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при непроверенном стопе: %s в %v", e, rr.events)
 		}
 	}
 }
 
-// TestPurge_FailChanStopAborts — :2222 продолжает слушать ⇒ abort ДО бэкапа
-// и удалений (каскад P2-17).
+// TestPurge_FailChanStopAborts — :2222 продолжает слушать ⇒ abort ДО
+// удалений (каскад P2-17). Бэкап на позиции P1 (до стопа) уже создан —
+// канарейка abort-а — события УДАЛЕНИЙ.
 func TestPurge_FailChanStopAborts(t *testing.T) {
 	savedAlive := purgeTCPAlive
 	purgeTCPAlive = func(string, int) bool { return true }
@@ -2279,7 +2367,7 @@ func TestPurge_FailChanStopAborts(t *testing.T) {
 	if err := r.Purge(); err == nil {
 		t.Fatal("живой :2222 обязан прервать purge")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при живом канале: %s в %v", e, rr.events)
 		}
@@ -2946,7 +3034,9 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 	if r.Failures() == 0 {
 		t.Fatal("failures=0 при отсутствующем netstat")
 	}
-	for _, e := range []string{"backup", "acct:done", "files-rm"} {
+	// бэкап на позиции P1 (до стопа) уже создан — канарейка abort-а — события
+	// УДАЛЕНИЙ (учётка/пакет/файлы)
+	for _, e := range []string{"acct:done", "files-rm", "kgate-remove"} {
 		if rr.saw(e) {
 			t.Fatalf("удаления начались при непроверенном :2222 (нет netstat): %s в %v", e, rr.events)
 		}

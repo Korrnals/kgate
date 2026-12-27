@@ -1,6 +1,7 @@
 // purge.go — kgate purge (C7, wave C): ПОЛНОЕ удаление ВСЕХ следов kgate
 // с роутера (destroy-класс, recovery/destroy-семантика) с интерактивным
-// подтверждением, бэкапом перед удалениями и финальным свипом.
+// подтверждением, бэкапом ДО стопа стека и удалений (P1 ADR-0005) и
+// финальным свипом.
 //
 // Отличия от Destroy (deploy.go): Destroy снимает СТЕК (файлы + ndm), но не
 // знает о ревизии ADR-0004 (учётка kgate, канал :2222, openssh-server),
@@ -9,22 +10,24 @@
 // миграции (.disabled). Purge закрывает ПОЛНЫЙ инвентарь (см. purgeRegistry)
 // и НЕИЗМЕННО держит do-not-touch список владельческих поверхностей.
 //
-// Порядок исполнения (мандат C7 §4 + каскад-фикс волна):
+// Порядок исполнения (мандат C7 §4 + каскад-фикс волна + переупорядочение
+// P1 ADR-0005: бэкап-тар и NVRAM-снапшот — ДО стопа стека и ndm-ревербов,
+// провал тара = честный ABORT до любых разрушений):
 //  0. платформа (OpenWrt → честный отказ) → lease оператора (один прогон
-//     на роутер) → сбор состояния + NVRAM-снапшот в /tmp (recovery при
-//     обрыве) →
-//  1. стоп стека (verified dead, kill только по kgate-cmdline) →
-//  2. kernel: iptables/ip rules чистятся стопом стека — верифицируем,
+//     на роутер) → сбор состояния (read-only) + NVRAM-снапшот в /tmp →
+//  1. БЭКАП-тар в /tmp (ПЕРВАЯ мутация, 0600 + tar -tzf; abort-семантика
+//     P1: провал — до стопа стека, туннель ещё жив) →
+//  2. стоп стека (verified dead, kill только по kgate-cmdline) →
+//  3. kernel: iptables/ip rules чистятся стопом стека — верифицируем,
 //     остатки снимаем явными вербами (OUTPUT REDIRECT — по полной
 //     спецификации с --to-ports листенера) →
-//  3. ndm-ревербы (каждый с verify; пины/записи снимаются ТОЛЬКО по
+//  4. ndm-ревербы (каждый с verify; пины/записи снимаются ТОЛЬКО по
 //     data-driven множеству kgate — NVRAM-статики владельца неприкосновенны,
 //     blanket /32-свип destroy здесь ЗАПРЕЩЁН) → verify (cleanliness +
 //     атрибуция диффа) → system configuration save ТОЛЬКО при чистом
 //     диффе (иначе skip-save: ребут восстановит NVRAM) →
-//  4. стоп инстанса :2222 → критерий openssh-server (fail-closed на
+//  5. стоп инстанса :2222 → критерий openssh-server (fail-closed на
 //     нечитаемом ps) →
-//  5. БЭКАП-тар в /tmp (до ЛЮБЫХ удалений, 0600 + tar -tzf) →
 //  6. удаление учётки (passwd/group атомарно mv, md5-инвариант, home,
 //     spool) →
 //  7. удаление файлов →
@@ -186,11 +189,13 @@ func PurgePlan(c *model.Config) string {
 		pins = "—"
 	}
 	fmt.Fprintf(&b, `План ПОЛНОГО удаления kgate с роутера %s (destroy-класс):
-Порядок: стоп стека (verified) → kernel-остатки (iptables/ip rules) →
+Порядок: бэкап-тар в /tmp + NVRAM-снапшот (ДО любых разрушений; провал
+тара = abort до стопа стека — ничего не снесено) → стоп стека (verified) →
+kernel-остатки (iptables/ip rules) →
 ndm-ревербы (каждый с verify; маршруты/записи — ТОЛЬКО из data-driven
 множества kgate: server_ip %s + Resolved подписки + 77.88.8.8) →
-стоп инстанса :2222 → критерий openssh-server → бэкап-тар в /tmp →
-удаление учётки (passwd/group/home/spool) → удаление файлов → финальный свип.
+стоп инстанса :2222 → критерий openssh-server → удаление учётки
+(passwd/group/home/spool) → удаление файлов → финальный свип.
 
 ИНВЕНТАРЬ (удаляется / реверсится / верифицируется):
 `, c.Host, pins)
@@ -1063,8 +1068,10 @@ func opensshCriterion(sshdLines []string) (remove bool, reason string) {
 	return true, "живых чужих ssh-демонов нет; установщики пакета — только kgate (deploy.go:448, setup_revision.go:243)"
 }
 
-// purgeBackupScript — бэкап-тар в /tmp ДО ЛЮБЫХ удалений (мандат §4: passwd/
-// group уезжают в бэкап до правки учётки; логи — в бэкап, потом удалить).
+// purgeBackupScript — бэкап-тар в /tmp (мандат §4 + переупорядочение P1
+// ADR-0005: фаза 1, ПЕРВАЯ мутация — до стопа стека, ndm-ревербов и ЛЮБЫХ
+// удалений; passwd/group уезжают в бэкап до правки учётки; логи — в бэкап,
+// потом удалить).
 // Бинари /opt/sbin НЕ включаются (воспроизводимы из payload; в тар идут
 // конфиги/стейты/логи/учётный мир — в них СЕКРЕТЫ: ключи, церки, passwd —
 // каскад P2-6: umask 077 + chmod 600, не 0644). Целостность проверяется
@@ -1560,11 +1567,12 @@ func matchedUpstream(line string, st *purgeState) (string, bool) {
 // (конвенция deploy: dry не связывается с роутером); прямые вызовы с dry —
 // громкий отказ. Шаги репортятся консольной механикой step/ndmStep.
 //
-// Порядок и аварийная политика: провал ndm-фазы НЕ прерывает фазы 4–8
-// (канал/бэкап/учётка/файлы/свип доводятся до конца — итог красится
-// failures, владелец видит полный список хвостов); прерывают прогон только
-// фазы, после которых продолжение опаснее остановки (стек полумёртв,
-// kernel не снят, канал :2222 жив, бэкап не создан).
+// Порядок и аварийная политика (P1 ADR-0005: тар и снапшот — первыми,
+// abort до разрушений): провал ndm-фазы НЕ прерывает фазы 5–8 (канал/
+// учётка/файлы/свип доводятся до конца — итог красится failures, владелец
+// видит полный список хвостов); прерывают прогон только фазы, после
+// которых продолжение опаснее остановки (бэкап не создан — ДО стопа стека,
+// стек полумёртв, kernel не снят, канал :2222 жив).
 func (r *Runner) Purge() error {
 	if r.dry {
 		return errors.New("purge: dry-run не исполняется (конвенция deploy: dry не связывается с роутером); план — kgate purge --dry-run")
@@ -1609,7 +1617,29 @@ func (r *Runner) Purge() error {
 	r.persistPurgeSnapshot(st)
 	redirectPorts := st.redirectPorts
 
-	// --- фаза 1: стоп стека (verified dead) ---
+	// --- фаза 1: бэкап-тар (P1 ADR-0005: ПЕРВАЯ мутация — до стопа стека,
+	// ndm-ревербов и любых удалений; провал = честный ABORT, туннель и стек
+	// ещё живы, роутер не тронут) ---
+	fmt.Println("→ purge: бэкап (до стопа и удалений)")
+	bkOut, bkErr := r.ssh.run(purgeBackupScript())
+	bkLine := ""
+	for _, l := range strings.Split(bkOut, "\n") {
+		if strings.HasPrefix(l, "PURGE_BACKUP=") {
+			bkLine = strings.TrimSpace(l)
+		}
+	}
+	if bkErr != nil || strings.Contains(bkOut, "PURGE_BACKUP=FAILED") || strings.Contains(bkOut, "PURGE_BACKUP=EMPTY") || strings.Contains(bkOut, "PURGE_BACKUP=INTEGRITY") {
+		r.failures++
+		fmt.Printf("  %s бэкап не создан (%v): %s — purge ОТМЕНЕН до стопа стека и ndm-ревербов (fail-loud: без бэкапа разрушения не начинаются; P1: abort на этой позиции безопасен — ничего ещё не снесено)\n", r.mark(false), bkErr, strings.TrimSpace(bkOut))
+		return fmt.Errorf("purge: бэкап не создан")
+	}
+	if bkLine == "PURGE_BACKUP=NONE (нечего бэкапить)" {
+		fmt.Printf("  %s бэкап: удалять нечего (роутер уже чист по файлам)\n", r.mark(true))
+	} else {
+		fmt.Printf("  %s %s\n", r.mark(true), bkLine)
+	}
+
+	// --- фаза 2: стоп стека (verified dead) ---
 	fmt.Println("→ purge: стоп стека")
 	if out, err := r.ssh.run(purgeStopStackScript()); err != nil || !strings.Contains(out, "stack stopped (verified dead)") {
 		r.failures++
@@ -1618,7 +1648,7 @@ func (r *Runner) Purge() error {
 	}
 	fmt.Printf("  %s стек остановлен (verified dead)\n", r.mark(true))
 
-	// --- фаза 2: kernel-остатки (probe → cleanup → re-probe) ---
+	// --- фаза 3: kernel-остатки (probe → cleanup → re-probe) ---
 	fmt.Println("→ purge: kernel-артефакты (iptables/ip rules/utkg)")
 	if err := r.purgeKernelPhase(redirectPorts); err != nil {
 		r.failures++
@@ -1626,7 +1656,7 @@ func (r *Runner) Purge() error {
 		return fmt.Errorf("purge: kernel-остатки не сняты: %w", err)
 	}
 
-	// --- фаза 3: ndm-ревербы (data-driven; каждый с verify) ---
+	// --- фаза 4: ndm-ревербы (data-driven; каждый с verify) ---
 	fmt.Println("→ purge: ndm-ревербы")
 	// привязки политик (D∪B) — ДО удаления политик (ndm-контракт: ndm
 	// отказывается удалять политику с активными привязками); baseline прочитан
@@ -1692,7 +1722,7 @@ func (r *Runner) Purge() error {
 		fmt.Printf("  %s system configuration save (дифф верифицирован чистым — фиксируем)\n", r.mark(true))
 	}
 
-	// --- фаза 4: инстанс :2222 + критерий openssh-server ---
+	// --- фаза 5: инстанс :2222 + критерий openssh-server ---
 	fmt.Println("→ purge: инстанс :2222 (ревизия ADR-0004)")
 	if out, err := r.ssh.run(purgeChanStopScript()); err != nil || !strings.Contains(out, "chan:stopped-verified") {
 		r.failures++
@@ -1738,26 +1768,6 @@ func (r *Runner) Purge() error {
 		default:
 			fmt.Printf("  %s openssh-server ОСТАВЛЕН (%s)\n", r.warnMark(), reason)
 		}
-	}
-
-	// --- фаза 5: бэкап-тар (ДО любых удалений) ---
-	fmt.Println("→ purge: бэкап (до удалений)")
-	bkOut, err := r.ssh.run(purgeBackupScript())
-	bkLine := ""
-	for _, l := range strings.Split(bkOut, "\n") {
-		if strings.HasPrefix(l, "PURGE_BACKUP=") {
-			bkLine = strings.TrimSpace(l)
-		}
-	}
-	if err != nil || strings.Contains(bkOut, "PURGE_BACKUP=FAILED") || strings.Contains(bkOut, "PURGE_BACKUP=EMPTY") || strings.Contains(bkOut, "PURGE_BACKUP=INTEGRITY") {
-		r.failures++
-		fmt.Printf("  %s бэкап не создан (%v): %s — удаления ОТМЕНЕНЫ (fail-loud: без бэкапа файлы не трогаем)\n", r.mark(false), err, strings.TrimSpace(bkOut))
-		return fmt.Errorf("purge: бэкап не создан")
-	}
-	if bkLine == "PURGE_BACKUP=NONE (нечего бэкапить)" {
-		fmt.Printf("  %s бэкап: удалять нечего (роутер уже чист по файлам)\n", r.mark(true))
-	} else {
-		fmt.Printf("  %s %s\n", r.mark(true), bkLine)
 	}
 
 	// --- фаза 6: учётка (passwd/group/home/spool, md5-инвариант) ---
