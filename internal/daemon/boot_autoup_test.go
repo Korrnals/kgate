@@ -1232,7 +1232,7 @@ func TestBootAutoup_RetryLadderAlreadyUp_EgressDead_ReraiseOnce(t *testing.T) {
 		t.Fatalf("up-вербов %d, want %d (отклонённый цикл + принятый переподъём, без второго переподъёма)", upTries, bootAutoupAttempts+1)
 	}
 	joined := strings.Join(lines, "\n")
-	for _, sub := range []string{"уже up, но egress мёртв", "шаг лестницы ретраев", "второй переподъём не делаю"} {
+	for _, sub := range []string{"уже up, но egress мёртв", "лестница ретраев", "второй переподъём не делаю"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, lines)
 		}
@@ -1482,5 +1482,115 @@ func TestBeginMutationCircle_ReinstallWindowAlive_Refuses(t *testing.T) {
 	d.endMutationCircle()
 	if _, err := os.Stat(d.deployEpochPath()); !os.IsNotExist(err) {
 		t.Fatalf("endMutationCircle не снял свой штамп: %v", err)
+	}
+}
+
+// ---- QA P3-4 (фикс-волна 3A): перепроверка окна ПОСЛЕ принятого down ----
+//
+// Раньше operationWindowOwns проверялся один раз до down; reinstall, начатый
+// посреди лестницы, игнорировался — оставшиеся шаги шлили Proxy0 в чужой
+// операции. Теперь перед каждым вербом шага — живой choke: «окно владеет»,
+// оставшихся up-вербов ноль, уже опущенный Proxy0 честно остаётся внизу,
+// failed-атрибуция «исчерпана» запрещена (лестница остановлена, не исчерпана).
+
+func reinstallWindowStampBody(opened time.Time) string {
+	return fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/etc/kgate/blue-aside\n", opened.Unix())
+}
+
+// Лестница ретраев (после отказа стартового цикла): reinstall.window открыт
+// после первого отвергнутого up-верба лестницы — оставшихся up-вербов ноль,
+// честная стопа, терминал «исчерпана» не печатается.
+func TestBootAutoup_RetryLadder_WindowOpensMidLadder_StopsRemainingVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	d.waitPortFn = func(string, time.Duration) bool { return true }
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == bootAutoupAttempts+1 {
+				// первый up лестницы отвергнут — ровно в этот шаг стартует reinstall
+				if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(reinstallWindowStampBody(time.Now())), 0600); err != nil {
+					t.Errorf("штамп окна не записан: %v", err)
+				}
+			}
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		case "interface Proxy0 down":
+			fake.cmds = append(fake.cmds, cmd)
+			st = "down"
+			return ""
+		}
+		return fake.run(cmd)
+	}
+	wireEgress(d, func(string) error { return errors.New("EOF") })
+	var lines []string
+	runAutoup(d, &lines)
+	if upTries != bootAutoupAttempts+1 {
+		t.Fatalf("up-вербов %d, want %d (стартовый цикл + шаг 1): после живого окна лестница не имеет права слать вербы", upTries, bootAutoupAttempts+1)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"живое окно владеет", "reinstall", "лестница ретраев"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("честная строка choke не содержит %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "исчерпана — туннель не поднят") {
+		t.Fatalf("лестница, остановленная окном, не исчерпана: ложная failed-атрибуция: %v", lines)
+	}
+	if d.autoupReraiseActive.Load() {
+		t.Fatal("флаг переподъёма обязан быть сброшен на выходе лестницы")
+	}
+}
+
+// Лестница дожитания движка: тот же сигнал на её шагах — движок ожил, первый
+// up лестницы отклонён и в этот момент открыто окно — оставшихся вербов ноль.
+func TestBootAutoup_EngineDownLadder_WindowOpensMidLadder_StopsRemainingVerbs(t *testing.T) {
+	d, fake, done := autoupDaemon(t, nil)
+	defer done()
+	calls := 0
+	d.waitPortFn = func(string, time.Duration) bool {
+		calls++
+		return calls > 1 // окно бута мёртво — лестница; на шагах движок «ожил»
+	}
+	st := "down"
+	fake.responses = nil
+	upTries := 0
+	d.ndmcFn = func(cmd string) string {
+		switch cmd {
+		case "show interface Proxy0":
+			fake.cmds = append(fake.cmds, cmd)
+			return "        state: " + st
+		case "interface Proxy0 up":
+			upTries++
+			fake.cmds = append(fake.cmds, cmd)
+			if upTries == 1 {
+				if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(reinstallWindowStampBody(time.Now())), 0600); err != nil {
+					t.Errorf("штамп окна не записан: %v", err)
+				}
+			}
+			return "[C] ndm: Cli::Main: system failed [0xcffd00d9]"
+		}
+		return fake.run(cmd)
+	}
+	var lines []string
+	runAutoup(d, &lines)
+	if upTries != 1 {
+		t.Fatalf("up-вербов %d, want 1: окно, открытое на шаге 1, глушит все оставшиеся вербы лестницы дожитания", upTries)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, sub := range []string{"живое окно владеет", "окно дожитания"} {
+		if !strings.Contains(joined, sub) {
+			t.Fatalf("честная строка choke не содержит %q: %v", sub, lines)
+		}
+	}
+	if strings.Contains(joined, "лестница дожития исчерпана") {
+		t.Fatalf("остановка окном ≠ исчерпание лестницы: %v", lines)
 	}
 }

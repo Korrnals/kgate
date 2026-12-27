@@ -1893,6 +1893,23 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 	return "", false
 }
 
+// reraiseWindowChoke — перепроверка живого окна перед КАЖДЫМ вербом
+// переподъёмной лестницы (QA P3-4, фикс-волна 3A): раньше operationWindowOwns
+// проверялся один раз до down-верба; reinstall, начатый посреди лестницы,
+// игнорировался — оставшиеся шаги роняли/поднимали Proxy0 внутри чужой
+// операции. Живое окно → стоп с громкой строкой «окно владеет»: уже
+// опущенный Proxy0 честно остаётся внизу (окно поднимет его своим порядком),
+// переподъём вернётся после закрытия окна. where — метка сайта лестницы.
+// false = продолжать нельзя.
+func (d *Daemon) reraiseWindowChoke(logger func(string), where string) bool {
+	if who, owns := d.operationWindowOwns(); owns {
+		logger("autoup: переподъём остановлен — живое окно владеет машиной: " + who + where +
+			" — вербов больше нет, Proxy0 остаётся как есть (окно поднимет своим порядком; переподъём вернётся после закрытия окна)")
+		return false
+	}
+	return true
+}
+
 // beginMutationCircle — вход в круг мутации (каскад-ревью GUARD, спека §4).
 // Отказ (false): живое операционное окно открыто (deploy.epoch — CLI-деплой,
 // или reinstall.window — survivor-окно P2; design P2, фикс-волна 3A: вслепую
@@ -2626,7 +2643,15 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	logger("autoup: " + reject + " — маркер " + filepath.Base(d.autoupMarkerFile()) +
 		" записан (reason=" + autoupReasonRejected + ", ts=" + strconv.FormatInt(ts.Unix(), 10) +
 		"), запускаю лестницу ретраев из " + strconv.Itoa(len(autoupLadder)) + " шагов (≤38 мин)")
-	if d.autoupRetryLadder(logger, engineReadyAt) {
+	raised, windowStopped := d.autoupRetryLadder(logger, engineReadyAt)
+	if raised {
+		return
+	}
+	if windowStopped {
+		// лестница ОСТАНОВЛЕНА живым окном, а не исчерпана (QA P3-4):
+		// failed(rejected)-вердикт здесь лжёт атрибуцией (отказа ndm на
+		// шаге не было — верб не уходил); строку дал reraiseWindowChoke,
+		// переподъём вернётся после закрытия окна.
 		return
 	}
 	if d.stopping.Load() || d.intentDown() {
@@ -2671,13 +2696,19 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 				d.autoupOperatorOff(logger)
 				return
 			}
+			// QA P3-4 (фикс-волна 3A): живое окно перепроверяется перед
+			// каждым вербом шага — reinstall, начатый посреди лестницы,
+			// глушит оставшиеся вербы (уже опущенный Proxy0 остаётся внизу).
+			if !d.reraiseWindowChoke(logger, reraiseSite("окно дожитания", i)) {
+				return
+			}
 			// Граница готовности движка — момент возврата waitPort этого шага
 			// (early-up детекция P1-2: подъём ndm в мёртвое движком окно бута
 			// лежит ДО этой границы и ПОСЛЕ старта демона).
 			engineReadyAt := time.Now()
 			if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 				d.markProxyUp(logger)
-				where := " (окно дожитания, шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + ")"
+				where := reraiseSite("окно дожитания", i)
 				if !d.alreadyUpReraiseNeeded(where, r, engineReadyAt, logger) {
 					logger("autoup: Proxy0 поднят внешним действием в окне дожития — лестница остановлена на шаге " +
 						strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)))
@@ -2688,6 +2719,9 @@ func (d *Daemon) engineDownSurvivalLadder(logger func(string)) {
 					return
 				}
 				stale = true
+				if !d.reraiseWindowChoke(logger, reraiseSite("окно дожитания", i)) {
+					return // down принят, окно открылось до up-верба — Proxy0 честно остаётся внизу
+				}
 			}
 			// toggleHandler-дисциплина: intent=up ДО верба (adoption читает
 			// файл, «intent записан, верб в полёте» не гонится).
@@ -2731,40 +2765,65 @@ var autoupLadder = []time.Duration{
 	time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute,
 }
 
-// autoupRetryLadder ведёт лестницу; true — туннель поднят (наш верб либо
-// внешнее действие), false — остановлена (сигнал/off-клик/чужое окно владеет)
-// либо исчерпана. Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
+// reraiseSite — конструктор where-метки сайта лестницы/переподъёма для всех
+// швов строки (единый способ сборки — quality P3-2).
+func reraiseSite(ladder string, i int) string {
+	if ladder == "" {
+		return ""
+	}
+	if i < 0 {
+		return " (" + ladder + ")"
+	}
+	return fmt.Sprintf(" (%s, шаг %d/%d)", ladder, i+1, len(autoupLadder))
+}
+
+// autoupRetryLadder ведёт лестницу; raised — туннель поднят (наш верб либо
+// внешнее действие); windowStopped — лестница ОСТАНОВЛЕНА живым окном
+// (перепроверка перед каждым вербом, QA P3-4), не исчерпана: вызывающий не
+// пишет failed-вердикт отказа подъёма (атрибуция была бы ложной).
+// Ветка «Proxy0 уже поднят» шага — тот же класс раннего up
 // (поле 27.12): гейтится alreadyUpReraiseNeeded на общих основаниях (P3-1,
 // каскад-ревью 1.19.6 — претензия commit message ea638cf «covers both»
 // веткой не выполнялась: третий already-up-branch обходился без вердикта).
 // engineReadyAt — граница готовности движка стартового reconcile (P1-2).
-func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) bool {
+func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time) (raised, windowStopped bool) {
 	staleStep := false // ранний up снят лестницей — успех шага обязан подтвердить egress
 	for i, wait := range autoupLadder {
 		time.Sleep(wait)
 		if d.stopping.Load() {
-			return false
+			return false, false
 		}
 		if d.intentDown() { // явное kgate-действие посреди лестницы — мгновенно уважаем
 			logger("autoup: шаг лестницы " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
 				" не выполнен — intent=down (off-клик уважён мгновенно, маркер снят)")
 			d.autoupOperatorOff(logger)
-			return false
+			return false, false
+		}
+		// QA P3-4 (фикс-волна 3A): окно, открытое ПОСЛЕ gate-решения до down,
+		// перепроверяется перед каждым вербом шага — reinstall посреди
+		// лестницы больше не игнорируется.
+		if !d.reraiseWindowChoke(logger, reraiseSite("лестница ретраев", i)) {
+			return false, true
 		}
 		if r := d.ndmInterfaceRead("Proxy0"); strings.Contains(r.proxyLine(), "state: up") {
 			d.markProxyUp(logger) // п.6: up наблюдён — факт (P3-4)
-			if !d.alreadyUpReraiseNeeded(" (шаг лестницы ретраев "+strconv.Itoa(i+1)+"/"+strconv.Itoa(len(autoupLadder))+")", r, engineReadyAt, logger) {
+			if !d.alreadyUpReraiseNeeded(reraiseSite("лестница ретраев", i), r, engineReadyAt, logger) {
 				logger("autoup: Proxy0 уже поднят (внешнее действие) — лестница остановлена на шаге " + strconv.Itoa(i+1))
-				return true
+				return true, false
 			}
 			defer d.autoupReraiseActive.Store(false) // P1-1: флаг до конца переподъёма (любой выход лестницы)
 			if proceed, stillUp := d.autoupDropStaleUp(logger); !proceed {
 				if stillUp {
-					return true // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
+					return true, false // Proxy0 не опущен (окно владеет / отказ верба / off-клик до верба) — внешнее поднятие остаётся в силе
 				}
-				return false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
+				return false, false // прерван ПОСЛЕ нашего down (стоп/off-клик): интерфейс честно внизу, это не «внешний up»
 			}
 			staleStep = true
+			// наш down принят, а окно открылось между ним и up-вербом —
+			// лестница стоп, опущенный Proxy0 честно остаётся внизу (окно).
+			if !d.reraiseWindowChoke(logger, reraiseSite("лестница ретраев", i)) {
+				return false, true
+			}
 		}
 		out := d.toggle("up")
 		d.markSelfToggle()
@@ -2772,15 +2831,15 @@ func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time)
 			d.markProxyUp(logger)
 			if staleStep {
 				d.autoupConfirmReraise(logger) // поле 27.12: state up + повторная egress-проба, результат в лог
-				return true
+				return true, false
 			}
 			logger("autoup: Proxy0 поднят на шаге " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) + " лестницы — autoup ok")
-			return true
+			return true, false
 		}
 		logger("autoup: шаг " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(autoupLadder)) +
 			" лестницы отклонён ndm: " + strings.TrimSpace(out))
 	}
-	return false
+	return false, false
 }
 
 // ---- status / verification ----
