@@ -1048,6 +1048,40 @@ func TestReinstall_WindowStampRefusalFailOpenOnTransport(t *testing.T) {
 	}
 }
 
+// TestReinstall_CAScriptShape — QA-пин формы CA-скрипта (каскад A1 #12,
+// прецедент TestPurge_BackupScriptShape/TestBackup_ScriptShapePersistent):
+// правки тела не должны молча потерять ни источник пина (digest-путь тара,
+// тройной-матч A1 #4 — обе sha256sum-строки), ни именованные ветки отказа,
+// ни fallback-ветку живого корня.
+func TestReinstall_CAScriptShape(t *testing.T) {
+	body := reinstallCARouterReadScript()
+	for _, want := range []string{
+		"phase:kgate-reinstall-ca",                 // фазовый маркер (потребитель readState/эмулятор)
+		"-s /opt/etc/kgate/ca.crt",                 // presence-гейт живой корня передdigest-веткой
+		"tar -xzOf",                                // чтение члена ca.crt из персистентного тара
+		"REINSTALL_CA_SOURCE=backup-tar",           // именованный источник пина (A1 #4: preflight ждёт fps=[тар,живой])
+		"sha256sum /opt/etc/kgate/ca.crt",          // отпечаток ЖИВОГО корня (тройной-матч A1 #4, fallback A1 #5)
+		"REINSTALL_CA=DIGEST-MISMATCH",             // именованная ветка digest-вето
+		"REINSTALL_CA=TAR-MEMBER-ABSENT",           // именованная ветка неполного тара
+		"REINSTALL_CA=absent",                      // именованная ветка живого отсутствия (fail-loud в preflight)
+		"REINSTALL_CERT:",                          // presence всех пяти членов (неполный комплект = отказ)
+		backupStatePath,                            // digest-путь читается из стейта
+		`for f in ca.crt client.crt client.key server.crt server.key`, // состав комплекта
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("CA-скрипт потерял пин формы %q", want)
+		}
+	}
+	// порядок отпечатков в backup-tar-ветке: тар ПЕРВЫЙ, живой ВТОРОЙ
+	// (семантика fps[0]/fps[1] в reinstallCAPreflight — каскад A1 #4)
+	iTar := strings.Index(body, "REINSTALL_CA_SOURCE=backup-tar")
+	iTarSum := strings.Index(body[iTar:], "tar -xzOf \"$bktar\" opt/etc/kgate/ca.crt 2>/dev/null | sha256sum")
+	iLive := strings.Index(body[iTar:], "sha256sum /opt/etc/kgate/ca.crt\n")
+	if iTar < 0 || iTarSum < 0 || iLive < 0 || iTarSum > iLive {
+		t.Errorf("backup-tar-ветка: порядок отпечатков tar→live нарушен (iTarSum=%d iLive=%d) — preflight читает fps[0]=тар, fps[1]=живой", iTarSum, iLive)
+	}
+}
+
 // TestReinstall_StopScriptSharedBuilder — каскад A1 #10: копии стоп-скрипта
 // purge и reinstall собираются ЕДИНЫМ билдером StackStopVerifiedDeadScript
 // (разъехавшиеся рукописные копии — дефект волны); различие ровно в
