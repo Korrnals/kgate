@@ -7,12 +7,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -76,7 +78,13 @@ func apiRaw(c *model.Config, method, path string, body io.Reader, timeout time.D
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	out, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		// аудит контрактов 1.19.6 P3: обрыв тела не маскировался — вызывающий
+		// получал урезанное тело как успех; теперь это транспортная ошибка
+		// (api → fatal, apiRaw-вызывающие решают сами, паттерн toggle-окна)
+		return nil, resp.StatusCode, fmt.Errorf("тело ответа не дочитано: %w", rerr)
+	}
 	return out, resp.StatusCode, nil
 }
 
@@ -358,6 +366,7 @@ func WaitProxyUp(c *model.Config, timeout time.Duration) bool {
 
 func Verify(c *model.Config) {
 	b, code := api(c, "GET", "/api/v1/verify", nil)
+	b = apiAssertOK(code, b) // аудит контрактов 1.19.6 P2: HTTP-отказ (например 500 при ndmc-проблеме) раньше печатался как обычный отчёт при rc=0
 	fmt.Println("=== verify daemon (mTLS", code, ") ===")
 	fmt.Println(pretty(b))
 	ip, err := socksFetchIP(c)
@@ -519,7 +528,14 @@ func Toggle(c *model.Config, state string) int {
 	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
 	var rep toggleReply
-	if json.Unmarshal(b, &rep) != nil || (rep.Osc == "" && rep.OscReport == "") {
+	if json.Unmarshal(b, &rep) != nil {
+		// аудит контрактов 1.19.6 P3: не-JSON при живом ответе — мусор, а не
+		// «старый демон» (легаси отвечает валидным JSON без osc-полей);
+		// молчаливый rc=0 на мусоре — ложный успех мутации
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" && rep.OscReport == "" {
 		// демон без OSC-полей (старая версия) — прежний вывод байт-в-байт
 		fmt.Println(pretty(b))
 		return 0
@@ -701,13 +717,19 @@ func PolicyAllDirect(c *model.Config) int {
 
 // oscExitCode — rc из osc-полей ответа (зеркало toggleReply-логики Toggle):
 // зелёный = 0, словарный не-зелёный = 1 (рендер конверта печатается следом),
-// поле отсутствует (старый демон) = 0 — прежнее поведение.
+// поле отсутствует (старый демон, валидный JSON) = 0 — прежнее поведение;
+// не-JSON (мусор при живом ответе) = 1 с громким FAIL — мусор не легаси-демон,
+// молчаливый rc=0 был ложным успехом (аудит контрактов 1.19.6 P3).
 func oscExitCode(b []byte) int {
 	var rep struct {
 		Osc       string `json:"osc"`
 		OscReport string `json:"osc_report"`
 	}
-	if json.Unmarshal(b, &rep) != nil || rep.Osc == "" {
+	if json.Unmarshal(b, &rep) != nil {
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" {
 		return 0
 	}
 	if rep.OscReport != "" {
@@ -924,14 +946,19 @@ func Ruexit(c *model.Config, mode string) {
 }
 
 func Reboot(c *model.Config) {
-	req, _ := http.NewRequest("POST", fmt.Sprintf("https://%s:%d/api/v1/reboot", c.Host, c.API.Port), nil)
-	resp, err := httpc(c).Do(req)
+	b, code, err := apiRaw(c, "POST", "/api/v1/reboot", nil, 0)
 	if err != nil {
-		// connection drop during reboot is expected: the daemon goes down with ndm
+		// Честное различение refused/обрыв (аудит контрактов 1.19.6 P2):
+		// connection refused — за портом нет слушателя, команда ДО демона не
+		// дошла и «принята» была бы ложью; прочий обрыв уже начавшегося
+		// обмена — ожидаемая ветка ребута (демон уходит вместе с ndm, ответ
+		// успел стартовать). Форма запинена TestReboot_Refused_LoudNotAccepted.
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			fatal("reboot: %s:%d отказ в соединении (никого не слушает) — команда НЕ принята; жив ли демон (`S99kgate status`)?", c.Host, c.API.Port)
+		}
 		fmt.Println("reboot: команда принята (обрыв соединения нормален, роутер ребутается ~2 мин); затем: kgate status")
 		return
 	}
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	b = apiAssertOK(code, b) // 500 при ndmc-отказе: демон жив и НЕ ребутится — громкий FAIL, rc≠0
 	fmt.Println("reboot:", strings.TrimSpace(string(b)))
 }

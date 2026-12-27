@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -37,5 +38,7 @@ func FetchExitIP(proxyAddr string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(b), nil
+	// TrimSpace (аудит контрактов 1.19.6 P3): пробельные хвосты тела рвали
+	// сравнения exit-ip и рендер панели.
+	return strings.TrimSpace(string(b)), nil
 }

@@ -40,18 +40,43 @@ import (
 	"kgate/internal/policy"
 )
 
-// policyBaselineFilePath — путь baseline-файла: каталог исходника конфига
-// демона (тот же приём, что persistRU → ruexit.WriteFile(SourcePath):
-// на роутере SourcePath = /opt/etc/kgate/kgate.yaml → путь совпадает с
-// deploy-константой bindings.BaselinePath БУКВАЛЬНО; тесты и dev-прогоны
-// управляют им через SourcePath, отдельного seam-поля не заводим —
-// pin-дисциплина daemon.go). SourcePath пуст (конфиг не из файла) —
-// прод-путь как дефолт.
+// policyBaselineFilePath / policyDeployResultPath — ЕДИНЫЙ источник путей
+// state-файлов (аудит контрактов 1.19.6 D1-5): базовое имя — из
+// bindings-констант (писатель/читатель deploy — ровно те же имена), каталог —
+// каталог исходника конфига демона (тот же приём, что persistRU →
+// ruexit.WriteFile(SourcePath): на роутере SourcePath =
+// /opt/etc/kgate/kgate.yaml → пути совпадают с deploy-константами БУКВАЛЬНО;
+// тесты и dev-прогоны управляют ими через SourcePath, отдельного seam-поля
+// не заводим — pin-дисциплина daemon.go). SourcePath пуст (конфиг не из
+// файла) — прод-пути как дефолт. НЕ выводить новые пути state-файлов иначе,
+// чем через эту пару (вместо инлайн-конкатенаций — симметрия защищена пином
+// TestStatePaths_EqualityWithBindings).
 func (d *Daemon) policyBaselineFilePath() string {
 	if d.cfg != nil && d.cfg.SourcePath != "" {
 		return filepath.Join(filepath.Dir(d.cfg.SourcePath), filepath.Base(bindings.BaselinePath))
 	}
 	return bindings.BaselinePath
+}
+
+func (d *Daemon) policyDeployResultPath() string {
+	if d.cfg != nil && d.cfg.SourcePath != "" {
+		return filepath.Join(filepath.Dir(d.cfg.SourcePath), filepath.Base(bindings.DeployResultPath))
+	}
+	return bindings.DeployResultPath
+}
+
+// stateDirDivergence — честный WARN при нестандартном SourcePath (D1-5):
+// демону state-файлы видны в Dir(SourcePath), деплой пишет константами
+// /opt/etc/kgate — при расхождении каталогов drift/UB/K1 слепнут (читают
+// другой каталог) и раньше молчали об этом. Пусто = каталоги совпадают.
+func (d *Daemon) stateDirDivergence() string {
+	if d.cfg == nil || d.cfg.SourcePath == "" {
+		return ""
+	}
+	if filepath.Dir(d.cfg.SourcePath) == filepath.Dir(bindings.BaselinePath) {
+		return ""
+	}
+	return "пути state производны от SourcePath (" + filepath.Dir(d.cfg.SourcePath) + "), а деплой пишет константами (" + filepath.Dir(bindings.BaselinePath) + ") — drift/UB/K1 видят только каталог демона"
 }
 
 // persistPolicySet — фиксация успешного set-* в baseline + декларацию
