@@ -1002,6 +1002,13 @@ func newRootCmd() *cobra.Command {
 				return fmt.Errorf("rollback: %w", err)
 			}
 			if rollbackPrint {
+				// Колесо 6 security P3-2: --print сам по себе read-only, но
+				// типовой потребитель вывода — `| ssh router 'sh -s -'`, т.е.
+				// ИСПОЛНЕНИЕ В ОБХОД координационного гейта (он ниже и на
+				// печати не chạyтся). Предупреждение — в STDERR: stdout
+				// обязан оставаться чистым хвостом (доки: «печатает ТОЛЬКО
+				// sh-хвост»), иначе строка уедет в ssh как команда.
+				fmt.Fprintln(os.Stderr, "WARNING: печать sh-хвоста; исполнение на роутере идёт В ОБХОД координационного гейта (гейт только на локальном запуске) — только вручную, зная окно reinstall/deploy (kgate status, survivor.log)")
 				fmt.Print(script)
 				return nil
 			}
@@ -1017,7 +1024,8 @@ func newRootCmd() *cobra.Command {
 			// рук», что deploy/apply/rollback/purge под живым reinstall.window
 			// и живым deploy.epoch. Lease тут не писатель (локальный CLI),
 			// поэтому гейт — durable-штампы (Daemon.RoutesRollbackCoordinationRefusal,
-			// политика windowGate). --print выше не гейтится (read-only).
+			// политика windowGate). --print выше не гейтится (read-only), но
+			// печатает предупреждение об обходе (stderr, колесо 6 security P3-2).
 			if err := daemon.New(load()).RoutesRollbackCoordinationRefusal(func(s string) { fmt.Println("  WARN " + s) }); err != nil {
 				return err
 			}

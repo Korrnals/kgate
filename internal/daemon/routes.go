@@ -1040,7 +1040,9 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 //     deployInFlight: мусорное тело = не окно).
 //
 // Вызывается ДО первой мутации (main.go: до netlink-очистки и sh-хвоста);
-// `--print` не гейтится — read-only вывод для оператора.
+// `--print` не гейтится — read-only вывод для оператора, НО с предупреждением
+// в stderr о том, что исполняемый по пайпу хвост идёт мимо этого гейта
+// (колесо 6 security P3-2).
 func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
 	raw, err := os.ReadFile(d.reinstallWindowStampPath())
 	switch {
