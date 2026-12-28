@@ -47,11 +47,13 @@ func withKitDir(t *testing.T, dir string) {
 // производная форма → фикс /opt/etc/kgate/purge-transport-key.
 func TestTransportKeyPath_RouterPinEnvInvariant(t *testing.T) {
 	withRouterFact(t, true)
-	homes := []string{t.TempDir(), "/root", "/var/home/abyss/.distrobox/vscode-box/home", ""}
+	// синтетика нейтральная (колесо 8, nit same_pattern-4B: путь владельца в
+	// тесте — машинный артефакт; форма «container-home» важна, имя — нет)
+	homes := []string{t.TempDir(), "/root", "/home/user/.distrobox/vscode-box/home", ""}
 	keys := []string{
 		"~/.ssh/kgate-ed25519",
 		"~/.kgate/id_ed25519",
-		"/var/home/abyss/.distrobox/vscode-box/home/.ssh/kgate-ed25519",
+		"/home/user/.distrobox/vscode-box/home/.ssh/kgate-ed25519",
 		"/root/.ssh/kgate-ed25519",
 		"relative-junk",
 	}

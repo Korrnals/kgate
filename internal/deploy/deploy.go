@@ -876,8 +876,13 @@ func (r *Runner) Services() {
 # deploy-маркер: супервизор/автообновление ≤4.5 мин НЕ делают web-switch
 # adoption (TTL — crash-fallback; CLI снимает маркер по любому вердикту —
 # «деплой кончился = тик свободен»). Окно рестарта движка выглядит как
-# «внешнее выключение» — поле 2026-11-11
-date +%s > /opt/etc/kgate/deploy.epoch
+# «внешнее выключение» — поле 2026-11-11. REFRESH — атомарной формой
+# (колесо 8 design P3-1, nit-2 колеса 7): голая date>файл = truncate, обрыв
+# дозаполнения оставлял пустое тело = «не окно» = fail-open супервизора;
+# tmp+mv оставляет либо старое значение, либо новое. mkdir здесь не нужен —
+# каталог создан входным взводом (main.go deployEpochStampFn до стадий,
+# вкл. --only services; провал взвода = отказ деплоя).
+` + deployEpochRefreshScript + `
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true; sleep 1
 killall -9 sing-box xray 2>/dev/null || true
 rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid
@@ -919,7 +924,28 @@ const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 // имели всегда. Read-back strict-числом закрывает и «рваное тело»: пустое
 // после оборванной записи — не «не окно», а отказ взвода (5C security P2
 // дисциплина, применённая теперь ко всем писателям одним байтом).
-const deployEpochStampScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+// Запись — tmp+mv (колесо 8 design P3-1, nit-2 колеса 7): truncate-then-write
+// на живом файле оставлял наблюдателю пустое тело в окне между truncate и
+// дозаполнением («не окно» = fail-open супервизора); rename атомарен — файл
+// всегда несёт либо прежнее, либо полное новое значение. Read-back оставлен
+// поясом: mv не обязан был состояться при мёртвом date, а честный шаг
+// проверяет результат, а не путь к нему.
+const deployEpochStampScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ && mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch /opt/etc/kgate/deploy.epoch.tmp.$$; echo "deploy epoch stamp FAILED"; exit 1; }`
+
+// deployEpochRefreshScript — REFRESH живого штампа (TTL-перезабив): Services()
+// перед рестартом движка и head стоп-скрипта reinstall-круга
+// (StackStopVerifiedDeadScript, refresh=true; окно рестарта = «внешнее
+// выключение», поле 2026-11-11). Та же tmp+mv-атомарность, что у входного
+// взвода (колесо 8 design P3-1): прежняя голая `date +%s > файл` при обрыве
+// оставляла ПУСТОЕ тело — «не окно» для супервизора, ровно тот fail-open,
+// против которого взвод и ставился; обрыв дозаполнения refresh-файла теперь
+// оставляет СТАРОЕ значение окна. Без mkdir: каталог гарантирован входным
+// взводом (Services — только после deployEpochStampFn в main.go, провал
+// взвода отказывает деплой до стадий; reinstall-круг штампует
+// deployEpochScript до стоп-скрипта). Read-back числом + FAILED/exit 1 —
+// шаг честен и под set -e (обе поверхности вызова), но вето на развилку
+// оператора не переносит: провал refresh = провал шага, не «тихая дыра».
+const deployEpochRefreshScript = `date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ && mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch || { rm -f /opt/etc/kgate/deploy.epoch.tmp.$$; echo "deploy epoch refresh FAILED"; exit 1; }`
 
 // StampDeployEpoch — взвод deploy.epoch на ВХОДЕ деплоя, сразу за
 // window/lease choke'ом и до первой мутации (фикс-волна 5C design P2-1;

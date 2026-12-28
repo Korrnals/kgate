@@ -271,7 +271,10 @@ hostname→IP последнего резолва, last_attempt/last_result, в�
 штампами, что deploy/apply/rollback, — живой \fIreinstall.window\fR,
 протухший strict с живым blue\-материалом и живой \fIdeploy.epoch\fR
 отказывают до первой мутации (битая/нечитаемая форма — отказ); \fB\-\-print\fR
-(read\-only вывод ш\-хвоста) не гейтится.
+(read\-only вывод ш\-хвоста) не гейтится: хвост пишется в stdout, а
+предупреждение об исполнении по пайпу (\fB| ssh router \(aqsh -s -\(aq\fR) —
+в stderr, чтобы строка не уехала в ssh командой; исполнение в обход гейта —
+только вручную, зная окно (kgate status, survivor.log).
 .TP
 .B rollback
 одно\-командный откат ЖИВОГО конфига движка на предыдущее поколение
@@ -385,13 +388,16 @@ durable\-штампам в \fI/opt/etc/kgate\fR (≥1.19.6, фикс\-волна
 живой \fIreinstall.window\fR отказывает и второй reinstall, и purge, и
 destroy (оба — fail\-closed и на протухший/нечитаемый штамп), и deploy/setup,
 и subscribe update (apply), и rollback, и локальный \fBroutes rollback\fR на
-роутере (\fB\-\-print\fR не гейтится) — всем до первой мутации; протухший
+роутере (\fB\-\-print\fR не гейтится — warning об исполнении по пайпу в
+stderr, исполнение в обход гейта только вручную; см. секцию routes rollback)
+— всем до первой мутации; протухший
 strict\-штамп с живым, нечитаемым или непроклассифицированным blue\-асайдом —
 тоже отказ (гард ещё должен откатить к blue), пропуск с громким WARN — только
 без материала (доказанный ABSENT) или LEGACY;
 живой \fIdeploy.epoch\fR (окно деплоя/мутирующего круга, взводится на входе
 deploy до первой мутации, TTL 4.5 мин)
-отказывает reinstall до захвата lease. В пределах операции жив и lease\-лок
+отказывает reinstall (до захвата lease) и локальный \fBroutes rollback\fR
+(до первой мутации — гейт читает тот же штамп). В пределах операции жив и lease\-лок
 \fI/opt/var/run/kgate\-purge.lock\fR. НЕ трогаются: \fIconfig.json\fR и \fIkgate.yaml\fR (конфиг — не
 поколение), серты, kernel/iptables, владельческие authorized_keys, путь
 управления \fB:22\fR/\fB:222\fR.

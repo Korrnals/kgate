@@ -72,8 +72,10 @@ const (
 	// Колесо 6 security P3-1: прежняя форма (голые mkdir+date без rc/read-back)
 	// осознанно заменена на единую честную (алиас deployEpochStampScript):
 	// оборванная запись читалась потребителями как «не окно» (пустое тело).
-	// Пин остаётся байт-в-байт — не ослаблен, обновлён на канон-текст.
-	wantEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+	// Колесо 8 design P3-1: запись переведена на tmp+mv (truncate-then-write
+	// на живом файле оставлял «не окно» в окне между truncate и дозаполнением)
+	// — форма РАСШИРЕНА осознанно, пин остаётся байт-в-байт, не ослаблен.
+	wantEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ && mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch /opt/etc/kgate/deploy.epoch.tmp.$$; echo "deploy epoch stamp FAILED"; exit 1; }`
 	wantGateRemedy  = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
 )
 
@@ -88,33 +90,43 @@ func TestHealthGate_ScriptsByteExact(t *testing.T) {
 		t.Fatalf("рестарт-цепочка изменилась против пина (верифицирующий recycle S99):\n%s", s99RestartChain)
 	}
 	if deployEpochScript != wantEpochScript {
-		t.Fatalf("epoch-штамп изменился против пина (единая честная форма: mkdir-этап + date + read-back числом + FAILED/exit 1):\n%s", deployEpochScript)
+		t.Fatalf("epoch-штамп изменился против пина (единая честная форма: mkdir-этап + tmp+mv-запись + read-back числом + FAILED/exit 1):\n%s", deployEpochScript)
 	}
 	if gateRemedy != wantGateRemedy {
 		t.Fatalf("remedy-строка изменилась против пина (операторский рецепт подъёма туннеля при принятом intent=down):\n%s", gateRemedy)
 	}
 }
 
-// TestDeployEpoch_SingleHonestFormatAcrossWriters — колесо 6 security P3-1:
-// у ВСЕХ CLI-писателей deploy.epoch один байт честной формы. apply
-// (healthgate.go), второй круг/пере-штамп (osc_deploy.go restampDeployEpoch),
-// rollback (rollback.go), reinstall-круг (reinstall.go) пишут через общий
-// алиас deployEpochScript; полный деплой — через сам deployEpochStampScript.
+// TestDeployEpoch_SingleHonestFormatAcrossWriters — колесо 6 security P3-1 +
+// колесо 8 design P3-1: у ВСЕХ писателей deploy.epoch один байт честной
+// формы, и ни у кого нет ГОЛОГО truncate-write. apply (healthgate.go), второй
+// круг/пере-штамп (osc_deploy.go restampDeployEpoch), rollback (rollback.go),
+// reinstall-круг (reinstall.go) пишут через общий алиас deployEpochScript;
+// полный деплой (взвод) — через сам deployEpochStampScript; inline-
+// перезабиватели (Services в deploy.go, head стоп-скрипта в purge.go) —
+// через deployEpochRefreshScript.
 // (а) алиас байт-равен канону (константная тождественность — пин против
 // будущего «своей» формы у отдельного писателя);
 // (б) общий байт несёт все элементы честности: mkdir-этап (голый деплой без
-// kit-каталога), read-back строгим числом (рваное/пустое тело не рождается),
-// FAILED-маркер и exit 1 (провал — отказ, не «успех с тихой дыркой»);
-// (в) source-пин: в файлах-писателях нет голого date-литерала — новый
-// писатель обязан взять константу, а не скопировать строку (прецедент
-// копирования в Services до 5C closed by design P2-1).
+// kit-каталога), tmp+mv-запись (обрыв не оставляет пустое/рваное тело),
+// read-back строгим числом, FAILED-маркер и exit 1 (провал — отказ, не
+// «успех с тихой дыркой»); refresh-байт — та же tmp+mv/read-back/exit-1
+// дисциплина без mkdir (каталог создан входным взводом) и без «успешной»
+// печати (молчаливый refresh — прежняя семантика inline-строки);
+// (в) source-пин по ВСЕМ файлам-писателям (колесо 8: deploy.go и purge.go
+// включены — раньше их «голые date» ловил только живой разбор оператора):
+// нет вхождений epoch-записи БЕЗ tmp-формы и нет tmp-литералов вне строк
+// определений констант — новый писатель обязан взять константу, а не
+// скопировать строку (прецедент копирования в Services до 5C closed by
+// design P2-1; дискриминатор «копия строки» сохранён и на tmp-форме).
 func TestDeployEpoch_SingleHonestFormatAcrossWriters(t *testing.T) {
 	if deployEpochScript != deployEpochStampScript {
 		t.Fatalf("писатели разошлись по форме epoch (алиас ≠ канон):\nalias: %s\ncanon: %s", deployEpochScript, deployEpochStampScript)
 	}
 	for _, want := range []string{
 		"mkdir -p /opt/etc/kgate && ",
-		"date +%s > /opt/etc/kgate/deploy.epoch",
+		"date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$",
+		"mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch",
 		"grep -q '[0-9]' /opt/etc/kgate/deploy.epoch",
 		`echo "deploy epoch stamped"`,
 		`echo "deploy epoch stamp FAILED"`,
@@ -124,13 +136,49 @@ func TestDeployEpoch_SingleHonestFormatAcrossWriters(t *testing.T) {
 			t.Errorf("в единой форме epoch нет %q:\n%s", want, deployEpochStampScript)
 		}
 	}
-	for _, file := range []string{"healthgate.go", "rollback.go", "reinstall.go", "osc_deploy.go"} {
+	// refresh-константа: та же атомарность/честность, но без mkdir (входной
+	// взвод обязан предшествовать — см. комментарий константы) и без
+	// «успешной» печати (ветки failEpochstamp/«deploy epoch stamped» в
+	// фейковом роутере различают взвод; молчаливый refresh — семантика
+	// прежней inline-строки).
+	for _, want := range []string{
+		"date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$",
+		"mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch",
+		"grep -q '[0-9]' /opt/etc/kgate/deploy.epoch",
+		`echo "deploy epoch refresh FAILED"`,
+		"exit 1",
+	} {
+		if !strings.Contains(deployEpochRefreshScript, want) {
+			t.Errorf("в refresh-форме epoch нет %q:\n%s", want, deployEpochRefreshScript)
+		}
+	}
+	if strings.Contains(deployEpochRefreshScript, "mkdir") {
+		t.Errorf("refresh не обязан нести mkdir — каталог создаёт входной взвод (провал взвода отказывает деплой до стадий):\n%s", deployEpochRefreshScript)
+	}
+	if strings.Contains(deployEpochRefreshScript, `"deploy epoch stamped"`) {
+		t.Errorf("refresh не печатает успех взвода — фейковый роутер различает взвод/перезабив по этому маркеру:\n%s", deployEpochRefreshScript)
+	}
+	const lit = "date +%s > /opt/etc/kgate/deploy.epoch"
+	for _, file := range []string{"healthgate.go", "rollback.go", "reinstall.go", "osc_deploy.go", "deploy.go", "purge.go"} {
 		raw, err := os.ReadFile(filepath.Join(".", file))
 		if err != nil {
 			t.Fatalf("писатель %s не читается: %v", file, err)
 		}
-		if strings.Contains(string(raw), "date +%s > /opt/etc/kgate/deploy.epoch") {
-			t.Errorf("%s: голый date-литерал epoch вне константы — писатель обязан использовать единый алиас (колесо 6 security P3-1)", file)
+		for _, ln := range strings.Split(string(raw), "\n") {
+			for off := 0; ; {
+				i := strings.Index(ln[off:], lit)
+				if i < 0 {
+					break
+				}
+				i += off
+				tail := ln[i+len(lit):]
+				if !strings.HasPrefix(tail, ".tmp.$$") {
+					t.Errorf("%s: голое truncate-write epoch (без tmp+mv) — писатель обязан взять честную константу (колесо 8 design P3-1): %s", file, ln)
+				} else if !strings.HasPrefix(strings.TrimSpace(ln), "const deployEpoch") {
+					t.Errorf("%s: копия строки epoch-записи вне определения константы — пиши через deployEpochStampScript/deployEpochRefreshScript (дискриминатор колеса 6 security P3-1 на tmp-форме): %s", file, ln)
+				}
+				off = i + len(lit)
+			}
 		}
 	}
 }

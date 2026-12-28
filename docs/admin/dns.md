@@ -18,8 +18,8 @@ running-config, исполняются только недостающие ве�
 ```yaml
 dns:
   hosts:
-    nas.abyss.lab: 192.168.1.10
-    vpn.abyss.lab: 203.0.113.10
+    nas.example.lab: 192.168.1.10
+    vpn.example.lab: 203.0.113.10
 ```
 
 ## Валидация

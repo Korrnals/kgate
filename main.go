@@ -1947,8 +1947,8 @@ kgate dns list (таблично).`,
 через российский узел (ru-exit), остальные — RU напрямую.
 
   kgate ru devices list            текущий список
-  kgate ru devices add abyss       abyss — через RU-узел
-  kgate ru devices remove abyss    abyss — обратно RU напрямую
+  kgate ru devices add kids-tv     kids-tv — через RU-узел
+  kgate ru devices remove kids-tv  kids-tv — обратно RU напрямую
 
 Правила существуют при включённом режиме (kgate ru on) и для устройств,
 резолвящихся в VPN-политику; нерезолвленное имя шумит громкой строкой в логе

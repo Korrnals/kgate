@@ -381,12 +381,14 @@ func TestDeployEpoch_StampedAtEntry_RefusesReinstallBeforeMutations(t *testing.T
 
 // Форма скрипта — честный rc/печать (5A F1 / 5C P2 дисциплина), mkdir-этап
 // (колесо 6 design P3-1: голый деплой без kit-каталога умирал «stamp FAILED»
-// до стадий) и зеркалируемый путь; dry не контактирует; провал не выставляет
-// флаг.
+// до стадий), tmp+mv-запись (колесо 8 design P3-1: обрыв truncate- дозаполнения
+// не должен оставлять пустое тело = «не окно») и зеркалируемый путь; dry не
+// контактирует; провал не выставляет флаг.
 func TestDeployEpoch_StampScriptFormAndDryAndFail(t *testing.T) {
 	for _, want := range []string{
 		"mkdir -p /opt/etc/kgate && ",
-		"date +%s > /opt/etc/kgate/deploy.epoch",
+		"date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$",
+		"mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch",
 		`grep -q '[0-9]' /opt/etc/kgate/deploy.epoch`,
 		`echo "deploy epoch stamped"`,
 		`rm -f /opt/etc/kgate/deploy.epoch`,

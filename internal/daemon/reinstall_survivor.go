@@ -120,12 +120,15 @@
 // осей) откладывает выстрел на ≤270s. Честно (колесо 6 quality P3-4): при
 // арифметике конверта выше (last restamp ≤ opened+630s) в ≤15 мин
 // укладывается МОМЕНТ ОГНЯ, а завершение restore — сверху ещё бюджет
-// restore (стоп+восстановление+старт+verify, десятки секунд), та же
-// семантика, что в §3/§7 ADR-0005: в штатном пути (fire на opened+720s)
-// этот бюджет вмещается в остаток ~3 мин того же конверта, на краевой
-// границе (restamp съел весь запас 630s) завершение может выйти за
-// ≤15 мин на десятки секунд; прежняя формулировка смешивала момент
-// выстрела с завершением исполнителя.
+// restore (стоп+восстановление+старт+verify, десятки секунд). Факт, а не
+// ссылка на ADR (колесо 8, nit quality-ноги: прежняя атрибуция «та же
+// семантика, что в §3/§7 ADR-0005» была сильнее источника — §7 говорит про
+// ОГОНЬ, развязки огонь/завершение в нём нет; §3 — инвариант «тайм-аут =
+// откат», тоже не про эту арифметику): в штатном пути (fire на opened+720s)
+// бюджет вмещается в остаток ~3 мин того же конверта, на краевой границе
+// (restamp съел весь запас 630s) завершение может выйти за ≤15 мин на
+// десятки секунд; прежняя формулировка смешивала момент выстрела с
+// завершением исполнителя.
 // deploy.epoch гар НЕ ПИШЕТ и НЕ СНИМАЕТ (чужая семантика супервизора —
 // скоуп-гвард: только reinstall.window).
 //
@@ -346,8 +349,8 @@ const survivorLatchCap = 16
 
 // survivorLatchesReset — окно исчезло (clear-on-done, исполнитель, rm
 // оператора): все first-seen записи относились к пропавшему файлу, новая
-// форма = новый цикл с нуля. Вызывается на тике отсутствия (штатно — обе
-// карты пусты, no-op под блокировками).
+// форма = новый цикл с нуля. Вызывается на тике отсутствия (штатно — все
+// три карты (legacy/foreign/нечитаемый-асайд) пусты, no-op под блокировками).
 func survivorLatchesReset() {
 	reinstallSurvivorLegacyLogged.Lock()
 	for k := range reinstallSurvivorLegacyLogged.seen {
@@ -359,6 +362,11 @@ func survivorLatchesReset() {
 		delete(reinstallSurvivorForeignSeen.first, k)
 	}
 	reinstallSurvivorForeignSeen.Unlock()
+	reinstallSurvivorAsideUnreadSeen.Lock()
+	for k := range reinstallSurvivorAsideUnreadSeen.first {
+		delete(reinstallSurvivorAsideUnreadSeen.first, k)
+	}
+	reinstallSurvivorAsideUnreadSeen.Unlock()
 }
 
 // bootSurvivorForeignGrace — grace от первого обнаружения до потребления
@@ -388,6 +396,47 @@ var reinstallSurvivorForeignSeen = struct {
 	sync.Mutex
 	first map[string]time.Time
 }{first: map[string]time.Time{}}
+
+// reinstallSurvivorAsideUnreadSeen — once-латч печати «материал не прочитан»
+// для ветки нечитаемого blue-асайда при выстреле гарда (колесо 7 design
+// P3-2, закрытие колеса 8): штамп НЕ потребляется и висит, тик — каждые 15 с,
+// без щеколды печать стала бы вечным спамом. Ключ = sha256 тела штампа (новое
+// тело = новый одноразовый цикл), cap/eviction — общий survivorLatchCap,
+// сброс — survivorLatchesReset при исчезновении окна (третья first-seen карта
+// гарда; унификация шести once-щеколд — по-прежнему кандидат отдельной волны,
+// см. комментарий reinstallSurvivorLegacyLogged).
+var reinstallSurvivorAsideUnreadSeen = struct {
+	sync.Mutex
+	first map[string]time.Time
+}{first: map[string]time.Time{}}
+
+// survivorAsideUnreadFirstSeen — щеколда одноразовой печати по телу штампа:
+// true = видим впервые (печатать), false = уже печатали (тишина до смены
+// тела/исчезновения окна). Выпаривание сверх cap — самое старое first-seen,
+// текущему ключу ничего не грозит (прецедент foreign-латча, 5A quality P3-3).
+func survivorAsideUnreadFirstSeen(sum string, now time.Time) bool {
+	reinstallSurvivorAsideUnreadSeen.Lock()
+	defer reinstallSurvivorAsideUnreadSeen.Unlock()
+	if _, seen := reinstallSurvivorAsideUnreadSeen.first[sum]; seen {
+		return false
+	}
+	reinstallSurvivorAsideUnreadSeen.first[sum] = now
+	if len(reinstallSurvivorAsideUnreadSeen.first) > survivorLatchCap {
+		victim, victimAt := "", time.Time{}
+		for k, v := range reinstallSurvivorAsideUnreadSeen.first {
+			if k == sum {
+				continue
+			}
+			if victim == "" || v.Before(victimAt) {
+				victim, victimAt = k, v
+			}
+		}
+		if victim != "" {
+			delete(reinstallSurvivorAsideUnreadSeen.first, victim)
+		}
+	}
+	return true
+}
 
 // legacyReinstallWindowStampBody — распознать LEGACY-формат штампа
 // (промежуточный P2-коммит до расширения blue=): ровно ключи opened+op,
@@ -437,6 +486,10 @@ func legacyReinstallWindowStampBody(raw []byte) (int64, bool) {
 // наружу probeErr, вызывающий обязан fail-closed (WARN-pass на «членов нет»
 // легален только при доказанном отсутствии; зеркало CLI-side windowGate,
 // где непроклассифицированная проба асайда = отказ с 5C security P3).
+// Оба потребителя fail-closed закрыты кругом колеса 7/8: routes-гейт
+// (отказ, 2b67c78) и выстрел гарда (штамп НЕ потребляется, design P3-2 —
+// прежний survivorAsideMembers глушил stat-ошибки в «материала нет» и
+// consumption без отката против ADR-0005 §3).
 func survivorAsideMembersProbe(blue string) (members [][2]string, probeErr error) {
 	var out [][2]string
 	for _, p := range reinstallSwapPairs {
@@ -453,23 +506,11 @@ func survivorAsideMembersProbe(blue string) (members [][2]string, probeErr error
 	return out, nil
 }
 
-// survivorAsideMembers — члены blue-aside, существующие на диске (зеркало
-// манифеста поколения internal/deploy/reinstall.go ReinstallSwapPairs:
-// aside-имя → live-путь). Пусто = материала отката нет (своп не начинался
-// или green подтверждён и асайд снесён). Ошибки stat, НЕ равные ENOENT,
-// здесь сливаются в «нет члена» — осознанно для гарда-исполнителя (ветка
-// «материала нет» и так не откатывает вслепую); гейты-потребители, где
-// отсутствие обязано быть ДОКАЗАНЫМ, зондируют survivorAsideMembersProbe.
-func survivorAsideMembers(blue string) [][2]string {
-	out, _ := survivorAsideMembersProbe(blue)
-	return out
-}
-
 // reinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ (зеркало internal/deploy/
 // reinstall.go ReinstallSwapPairs, «поколение = 4 файла»). Демон-сторож не
 // может импортировать deploy-пакет (клиентская поверхность в бинаре роутера
 // не нужна), поэтому пары объявлены здесь. КАСКАД A1 #3: копий состава больше
-// нет — потребители в этом пакете (survivorAsideMembers, строки
+// нет — потребители в этом пакете (survivorAsideMembersProbe, строки
 // restore_member исполнителя) выводятся ИЗ ЭТОГО манифеста, а расхождение с
 // первичником ловит парити-пин TestReinstallSwapManifestParityWithDeploy
 // (test-only импорт deploy — бинарь демона не растёт). РАСХОЖДЕНИЕ С
@@ -508,8 +549,9 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 		// был тихо разоружён. Теперь громкий лог, ретрай следующим тиком.
 		if os.IsNotExist(err) {
 			// фикс-волна 5A quality P3-3: окна нет — записи first-seen
-			// (legacy/foreign) относились к исчезнувшему телу; следующая
-			// форма = новый цикл с честной одноразовой печатью.
+			// (legacy/foreign/нечитаемый-асайд) относились к исчезнувшему
+			// телу; следующая форма = новый цикл с честной одноразовой
+			// печатью.
 			survivorLatchesReset()
 		} else {
 			logger(fmt.Sprintf("survivor: штамп окна %s не читается (%v) — гар разоружён на этот тик (ретрай следующим); не-ENOENT ошибка = права/FS, разбери", path, err))
@@ -658,12 +700,30 @@ func (d *Daemon) reinstallSurvivorForeignStamp(path string, raw []byte, perr err
 }
 
 // reinstallSurvivorFire — выстрел гарда (один на штамп, см. шапку): ветка
-// материала (detached restore) или ветка без материала (громкая развилка +
-// снятие штампа). Запуск/запись с провалом штамп НЕ снимают — следующий тик
-// повторит (self-heal), двойной выстрел исключён hash-гвардом исполнителя.
+// материала (detached restore), ветка без материала (громкая развилка +
+// снятие штампа) или ветка НЕЧИТАЕМОГО материала (стат-ошибка ≠ ENOENT —
+// колесо 7 design P3-2, закрытие круга колеса 8): штамп остаётся, TTL НЕ
+// потребляется, одноразовая печать по телу (латч). Запуск/запись с провалом
+// штамп НЕ снимают — следующий тик повторит (self-heal), двойной выстрел
+// исключён hash-гвардом исполнителя.
 func (d *Daemon) reinstallSurvivorFire(path string, raw []byte, st reinstallWindowStamp, age time.Duration, logger func(string)) {
 	opened := time.Unix(st.opened, 0).UTC().Format(time.RFC3339)
-	members := survivorAsideMembers(st.blue)
+	members, merr := survivorAsideMembersProbe(st.blue)
+	if merr != nil {
+		// «Отсутствия материала» ДОКАЗАТЬ нельзя: stat вернул не ENOENT, а
+		// отказ (EACCES/ENOTDIR/IO) — под материалом может стоять живой
+		// blue. Прежняя форма (survivorAsideMembers, глушившая ошибку в
+		// пустоту) съедала TTL без отката против ADR-0005 §3 «тайм-аут
+		// ВСЕГДА = откат»: расходился не момент, а сам факт разворота.
+		// Честный исход — не потреблять и не откатывать вслепую; штамп
+		// остаётся до ручного разбора (гейты-мутации на этом штампе уже
+		// fail-closed своей веткой «не читается» — форма паритетная).
+		sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+		if survivorAsideUnreadFirstSeen(sum, reinstallSurvivorNowFn()) {
+			logger(fmt.Sprintf("survivor: окно reinstall открыто %s, TTL %s истёк (возраст %s), но материал не прочитан — штамп остаётся до ручного разбора: stat blue-асайда %s дал НЕ-ENOENT ошибку (%v); отсутствие материала отката не доказано, TTL не потреблён, откат не запускался вслепую (ADR-0005 §3); разбери права/ФС на %s; печать одноразовая на тело штампа (рестарт гарда сбрасывает)", opened, reinstallSurvivorTTL, age.Round(time.Second), st.blue, merr, st.blue))
+		}
+		return
+	}
 	if len(members) == 0 {
 		// КАСКАД A1 #7: различить «откат не требуется» и «РЕБУТ ПОСРЕДИ ОКНА».
 		// Ребут после взвода ⇔ аптайм машины меньше возраста штампа (с запасом
