@@ -149,26 +149,39 @@ func TestWindowProbeParityWithOperationWindowOwns(t *testing.T) {
 	eStale := strconv.FormatInt(now-int64(deployInFlightWindow.Seconds())-10, 10)
 
 	rows := []struct {
-		name  string
-		epoch string // "" = нет файла; "DIR" = нечитаемый (каталог)
-		win   string // "" = нет; "DIR" = нечитаемый
+		name     string
+		epoch    string        // "" = нет файла; "DIR" = нечитаемый (каталог)
+		win      string        // "" = нет; "DIR" = нечитаемый
+		winMT    time.Duration // возраст mtime window-файла (0 = как записан)
+		winMTSet bool          // форсировать mtime даже для ""/DIR-слотов не пишется
 	}{
-		{"пусто", "", ""},
-		{"живой epoch", eLive, ""},
-		{"протухший epoch", eStale, ""},
-		{"мусорный epoch", "не-число", ""},
-		{"нечитаемый epoch", "DIR", ""},
-		{"живой strict window", "", wLive},
-		{"LEGACY живой window", "", wLegacyLive},
-		{"протухший strict window", "", wStale},
-		{"LEGACY протухший window", "", wLegacyStale},
-		{"битый window", "", "total junk {{{"},
-		{"чужой op window", "", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now)},
-		{"нечитаемый window", "", "DIR"},
-		{"оба живые (epoch старший)", eLive, wLive},
-		{"протухший epoch + живой window", eStale, wLive},
-		{"живой epoch + битый window", eLive, "total junk {{{"},
-		{"мусор epoch + живой LEGACY window", "junk", wLegacyLive},
+		{"пусто", "", "", 0, false},
+		{"живой epoch", eLive, "", 0, false},
+		{"протухший epoch", eStale, "", 0, false},
+		{"мусорный epoch", "не-число", "", 0, false},
+		{"нечитаемый epoch", "DIR", "", 0, false},
+		{"живой strict window", "", wLive, 0, false},
+		{"LEGACY живой window", "", wLegacyLive, 0, false},
+		{"протухший strict window", "", wStale, 0, false},
+		{"LEGACY протухший window", "", wLegacyStale, 0, false},
+		{"битый window", "", "total junk {{{", 0, false},
+		{"чужой op window", "", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now), 0, false},
+		{"нечитаемый window", "", "DIR", 0, false},
+		{"оба живые (epoch старший)", eLive, wLive, 0, false},
+		{"протухший epoch + живой window", eStale, wLive, 0, false},
+		{"живой epoch + битый window", eLive, "total junk {{{", 0, false},
+		{"мусор epoch + живой LEGACY window", "junk", wLegacyLive, 0, false},
+		// C4 (общий примитив, quality W2-2 + design F-2 + TL-хвост F6):
+		// прежние ряды все писались СВЕЖИМ mtime → таблица была слепа к
+		// mtime-рядам: dnshealth-близнец без mtime-границы вечно врал
+		// owns=true и паритет проходил. Теперь — протухший mtime.
+		{"битый window + mtime>TTL", "", "total junk {{{", reinstallSurvivorTTL + 2*time.Minute, true},
+		{"битый window + mtime свежий=живое", "", "total junk {{{", time.Minute, true},
+		{"LEGACY часы вперёд + mtime>TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\n", now+3600), reinstallSurvivorTTL + 2*time.Minute, true},
+		{"LEGACY часы вперёд + mtime свежий", "", fmt.Sprintf("opened=%d\nop=reinstall\n", now+3600), time.Minute, true},
+		{"strict часы вперёд + mtime>TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now+3600), reinstallSurvivorTTL + 2*time.Minute, true},
+		{"нечитаемый window DIR + mtime>TTL", "", "DIR", reinstallSurvivorTTL + 3*time.Minute, true},
+		{"протухший strict + mtime>TTL (паритет по телу)", "", wStale, reinstallSurvivorTTL + 2*time.Minute, true},
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,6 +201,17 @@ func TestWindowProbeParityWithOperationWindowOwns(t *testing.T) {
 				}
 			} else if tc.win != "" {
 				if err := os.WriteFile(filepath.Join(dir, "reinstall.window"), []byte(tc.win), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// C4: управление mtime (граница доверия при НЕдоверенном теле
+			// и future-opened ставится ядром при записи — в тесте её задаёт
+			// Chtimes; слепые прежде «свежие» фикстуры не различали вечное
+			// окно от живого).
+			if tc.winMTSet && tc.win != "" {
+				wp := filepath.Join(dir, "reinstall.window")
+				ts := time.Now().Add(-tc.winMT)
+				if err := os.Chtimes(wp, ts, ts); err != nil {
 					t.Fatal(err)
 				}
 			}

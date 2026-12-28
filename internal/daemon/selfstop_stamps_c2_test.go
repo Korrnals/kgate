@@ -204,9 +204,14 @@ func TestReinstallWindow_CorruptAndFuture_MtimeBounded(t *testing.T) {
 	// (а) битое содержимое, mtime свежий — окно живо (fail-closed как прежде;
 	// формулировка владельца = base без суффикса, паритет с dns-health зондой);
 	write("не-штамп $(мусор)", time.Minute)
-	who, live := d.reinstallWindowMtimeBound("штамп reinstall.window чужой/битой формы — x")
-	if !live || who != "штамп reinstall.window чужой/битой формы — x" {
-		t.Fatalf("corrupt+fresh mtime must stay fail-CLOSED alive with base-only wording: %q live=%v", who, live)
+	who, live := d.reinstallWindowLive()
+	if !live {
+		t.Fatalf("corrupt+fresh mtime must stay fail-CLOSED alive: %q live=%v", who, live)
+	}
+	// base-формулировка без mtime-суффикса (паритет с зондой): «… — x», не
+	// «…mtime штампа меньше…»
+	if !strings.Contains(who, "чужой/битой формы") || strings.Contains(who, "mtime") {
+		t.Fatalf("живый недоверенный штамп обязан формулировать владельца base-строкой без mtime-суффикса (паритет dns-health): %q", who)
 	}
 	// (б) то же содержимое, mtime старше TTL — окно ГРОМКО снято (было вечным).
 	write("не-штамп $(мусор)", reinstallSurvivorTTL+2*time.Minute)

@@ -103,6 +103,11 @@ type Daemon struct {
 	// тикера/autoup (boot-capture), читатели — bootAutoup (remedy-строка
 	// вместо тихого пропуска intent=down). Обычный false.
 	selfStopAtBoot bool
+	// quietRecheck — C4 (design F-1): одноразовый таймер отложенной сверки,
+	// вооружаемый на тихий пропуск bootAutoup при ЖИВОМ операционном окне
+	// (armQuietSkipRecheck). nil = сверка не вооружена. Писатель — горoutine
+	// bootAutoup (в проде один вызов на жизнь процесса).
+	quietRecheck *time.Timer
 	// selfStopWarned — log-once строки подавления adoption в живом окне
 	// (сброс на тике без живого штампа). Единственный писатель — supervisor-
 	// горoutine тика (тот же контракт, что autoupNeverUpWarned).
@@ -268,10 +273,13 @@ type Daemon struct {
 	// процесса (холодный первый тик НЕ объявляется «сносом»; per-family —
 	// C1 F-1: KN-хост с IPv6-off не должен глушить loud-строку сноса v4);
 	// tunKsSegs/tunKsSegsAt — снимок сегментов последнего успешного резолва
-	// (обслуживание цепочек при флапe host-таблицы); ksBadSince — момент
-	// перехода в ЧИТАЕМЫЙ bad (возраст сноса; нечитаемая проба его не
-	// двигает — C1 F-3); ksFactAt — момент последней полностью читаемой
-	// свёрки (возраст последнего факта для unknown-формы статуса).
+	// (обслуживание цепочек при флапe host-таблицы); ksBadSince4/6 — момент
+	// перехода КАЖДОЙ СЕМЬИ в ЧИТАЕМЫЙ bad (возраст сноса; нечитаемый тик
+	// своей семьи его не двигает — C1 F-3; per-family ведение — C4 W2-5,
+	// прежний scopeGood терял эпизод v4 на partially-unknown тике); ksFactAt
+	// — момент последней свёрки, давшей ХОТЬ ОДНУ читаемую семью (ok4||ok6 —
+	// C4 W2-4 привёл тексты к коду; возраст последнего факта для
+	// unknown-формы статуса).
 	// Пишет ТОЛЬКО тиковая горутина под tickMu (паттерн reconfigRecycle);
 	// ksObs — атомарный снапшот для status() без tickMu (паттерн routeGuard).
 	ksFp        string
@@ -279,7 +287,8 @@ type Daemon struct {
 	ksEverGood6 bool
 	tunKsSegs   []tunSegmentInput
 	tunKsSegsAt time.Time
-	ksBadSince  time.Time
+	ksBadSince4 time.Time
+	ksBadSince6 time.Time
 	ksFactAt    time.Time
 	ksObs       atomic.Value // ksObsSnap
 	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
@@ -1988,6 +1997,215 @@ func (d *Daemon) dnsHealthWindowProbe() func() (string, bool) {
 	return fileOperationWindowProbe(d.windowStateDir())
 }
 
+// ---- общий примитив живого окна по штампу (C4; quality W2-2 + design F-2
+// + security N4/TL-хвост C2) ----
+//
+// Читателей операционных штампов четыре, и прежде логика доверия жила в
+// каждой копии СВОЕЙ: reinstallWindowLive/selfStopStampLive получили
+// mtime-границу (C2, TL-хвост), а dnshealth-близнец fileOperationWindowProbe
+// — НЕТ (битый/будущий штамп = owns навсегда), и routes-rollback тоже нет
+// (битый штамп = вечный отказ rollback). Разъезд именно «близнецового»
+// класса. readWindowStamp — ЕДИНАЯ механика решения:
+//
+//	файла нет                          → окно закрыто (тихо);
+//	доверенное тело                    → живость по возрасту тела;
+//	НЕдоверенное тело (файл не читается/битая форма/часы писателя впереди)
+//	                                   → граница по mtime ядра: mtime свежий
+//	                                   (< ttl, в обе стороны часов) — окно
+//	                                   живое (fail-closed), протухший — окно
+//	                                   ГРОМКО снято (вечное владение
+//	                                   запрещено).
+//
+// Формулировки (windowTexts) остаются у вызывающих: pin-строки статуса не
+// разъезжаются, а Паритетная таблица (TestWindowProbeParity…) проверяет,
+// что близнецы решают ОДНАКОВО на mtime-рядах, а не только на свежих.
+
+type windowState int
+
+const (
+	winAbsent        windowState = iota // файла нет
+	winBodyLive                         // тело доверенное, возраст < ttl
+	winBodyStale                        // тело доверенное, возраст ≥ ttl
+	winUntrustedLive                    // тело недоверенно, mtime живой (fail-closed)
+	winUntrustedDead                    // тело недоверенно, mtime протух/stat-ошибка
+)
+
+type windowStampRead struct {
+	State windowState
+	// доверенное тело:
+	Opened int64
+	Legacy bool          // LEGACY-форма тела (влияет на формулировку)
+	Age    time.Duration // возраст тела
+	// недоверенное тело:
+	Why    string        // класс недоверия (base, без mtime-хвоста)
+	MTAge  time.Duration // возраст mtime (отрицательный — часы ушли назад)
+	MTStat error         // stat не читается (mtime недоступен)
+}
+
+// windowBody — разбор тела; why != "" — тело НЕдоверенно (битая/чужая
+// форма), opened/legacy не значимы.
+type windowBody func(raw []byte) (opened int64, legacy bool, why string)
+
+// windowTexts — формулировки читателя (все обязательны).
+type windowTexts struct {
+	// Live — вердикт по доверенному телу.
+	Live func(age time.Duration, legacy bool) string
+	// UntrustedLive — окно живо по mtime (clockBack>0 — часы ушли назад
+	// сразу после записи, mtime впереди).
+	UntrustedLive func(why string, clockBack time.Duration) string
+	// UntrustedDead — окно снято по mtime-границе; statErr != nil — mtime
+	// не читается вовсе.
+	UntrustedDead func(why string, mtAge time.Duration, statErr error) string
+}
+
+// readWindowStamp читает штамп path и решает живость окна (см. шапку
+// блока). unread/future — формулировки классов недоверия (read-error и
+// часы-вперёд), body — разбор тела.
+func readWindowStamp(path string, ttl time.Duration, body windowBody,
+	unread func(error) string, future func(legacy bool) string) windowStampRead {
+	raw, err := os.ReadFile(path)
+	var why string
+	switch {
+	case err != nil && os.IsNotExist(err):
+		return windowStampRead{State: winAbsent}
+	case err != nil:
+		why = unread(err)
+	default:
+		opened, legacy, bwhy := body(raw)
+		switch {
+		case bwhy != "":
+			why = bwhy
+		default:
+			age := time.Since(time.Unix(opened, 0))
+			if age < 0 {
+				// Часы писателя впереди: содержимому не доверяем (та же
+				// категория, что битой форме — S2/F6), граница — mtime.
+				why = future(legacy)
+			} else if age < ttl {
+				return windowStampRead{State: winBodyLive, Opened: opened, Legacy: legacy, Age: age}
+			} else {
+				return windowStampRead{State: winBodyStale, Opened: opened, Legacy: legacy, Age: age}
+			}
+		}
+	}
+	v := windowStampRead{State: winUntrustedDead, Why: why}
+	st, serr := os.Stat(path)
+	if serr != nil {
+		v.MTStat = serr
+		return v
+	}
+	v.MTAge = time.Since(st.ModTime())
+	if (v.MTAge >= 0 && v.MTAge < ttl) || (v.MTAge < 0 && -v.MTAge < ttl) {
+		v.State = winUntrustedLive
+	}
+	return v
+}
+
+// owns формулирует вердикт (who, live) texts-читателя.
+func (v windowStampRead) owns(ttl time.Duration, tx windowTexts) (string, bool) {
+	switch v.State {
+	case winBodyLive:
+		return tx.Live(v.Age, v.Legacy), true
+	case winUntrustedLive:
+		cb := time.Duration(0)
+		if v.MTAge < 0 {
+			cb = -v.MTAge
+		}
+		return tx.UntrustedLive(v.Why, cb), true
+	case winUntrustedDead:
+		return tx.UntrustedDead(v.Why, v.MTAge, v.MTStat), false
+	}
+	return "", false
+}
+
+// windowBodyReinstall — тело reinstall.window: strict → trusted; LEGACY
+// (opened+op без blue — своя форма survivor-семьи) → trusted с флагом;
+// прочее → «чужой/битой формы» с первой строкой ошибки парсера.
+func windowBodyReinstall(raw []byte) (int64, bool, string) {
+	st, err := parseReinstallWindowStamp(raw)
+	if err == nil {
+		return st.opened, false, ""
+	}
+	if opened, legacy := legacyReinstallWindowStampBody(raw); legacy {
+		return opened, true, ""
+	}
+	return 0, false, "штамп reinstall.window чужой/битой формы — " + firstLine(err.Error())
+}
+
+// windowTextsReinstall — канон формулировок reinstall.window (TL-хвост C2):
+// живой по mtime — ТОЛЬКО base без суффикса (паритет с dns-health зондой:
+// TestWindowProbeParityWithOperationWindowOwns сравнивает и тексты), снятие
+// — громкое (вечная блокировка запрещена).
+func windowTextsReinstall(ttl time.Duration) windowTexts {
+	return windowTexts{
+		Live: func(age time.Duration, legacy bool) string {
+			if legacy {
+				return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), ttl)
+			}
+			return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), ttl)
+		},
+		UntrustedLive: func(why string, clockBack time.Duration) string { return why },
+		UntrustedDead: func(why string, mtAge time.Duration, statErr error) string {
+			if statErr != nil {
+				return why + ", mtime не читается (" + statErr.Error() + ") — окно снято"
+			}
+			return why + ", mtime старше TTL " + ttl.String() + " — ГРОМКО снимаю невалидный штамп reinstall (вечная блокировка запрещена)"
+		},
+	}
+}
+
+// readReinstallWindow — reinstall.window демона примитивом (один шов для
+// reinstallWindowLive/survivor/routes).
+func readReinstallWindow(path string) windowStampRead {
+	return readWindowStamp(path, reinstallSurvivorTTL, windowBodyReinstall,
+		func(err error) string {
+			return "штамп reinstall.window не читается (" + err.Error() + ")"
+		},
+		func(legacy bool) string {
+			if legacy {
+				return "LEGACY-штамп reinstall записан часами вперёд"
+			}
+			return "штамп reinstall.window записан часами вперёд"
+		})
+}
+
+// windowBodySelfStop — тело self-stop: чистый unix-epoch.
+func windowBodySelfStop(raw []byte) (int64, bool, string) {
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, false, "штамп self-stop чужой/битой формы"
+	}
+	return ts, false, ""
+}
+
+// readSelfStopWindow — self-stop штамп примитивом. Формулировки — прежние
+// C2 (S2/F6): живой mtime именуется, снятие громкое.
+func readSelfStopWindow(path string) windowStampRead {
+	return readWindowStamp(path, selfStopWindow, windowBodySelfStop,
+		func(error) string { return "штамп self-stop не читается" },
+		func(bool) string { return "штамп self-stop записан часами вперёд" })
+}
+
+func windowTextsSelfStop() windowTexts {
+	return windowTexts{
+		Live: func(age time.Duration, legacy bool) string {
+			return "штамп self-stop записан меньше " + selfStopWindow.String() + " назад"
+		},
+		UntrustedLive: func(why string, clockBack time.Duration) string {
+			if clockBack > 0 {
+				return why + ", часы ушли назад сразу после записи штампа (mtime впереди на " + clockBack.Round(time.Second).String() + ")"
+			}
+			return why + ", mtime штампа меньше " + selfStopWindow.String() + " назад"
+		},
+		UntrustedDead: func(why string, mtAge time.Duration, statErr error) string {
+			if statErr != nil {
+				return why + ", mtime не читается (" + statErr.Error() + ") — окно снято"
+			}
+			return why + ", mtime старше окна " + selfStopWindow.String() + " — ГРОМКО снимаю окно само-стопа (штамп неликвиден, вечная блокировка запрещена)"
+		},
+	}
+}
+
 // deployEpochPath — путь штампа deploy.epoch (рядом с intent-файлом; тот же
 // файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
 func (d *Daemon) deployEpochPath() string {
@@ -2038,42 +2256,7 @@ func (d *Daemon) selfStopStampPath() string {
 // Свежий mtime (< selfStopWindow) — окно живое; протухший — ГРОМКО снять
 // (caller печатает returned why на boot-capture).
 func (d *Daemon) selfStopStampLive() (why string, live bool) {
-	raw, err := os.ReadFile(d.selfStopStampPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", false
-		}
-		return d.selfStopMtimeBound("штамп self-stop не читается")
-	}
-	ts, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-	if perr != nil {
-		return d.selfStopMtimeBound("штамп self-stop чужой/битой формы")
-	}
-	if age := time.Since(time.Unix(ts, 0)); age < 0 {
-		return d.selfStopMtimeBound("штамп self-stop записан часами вперёд")
-	} else if age < selfStopWindow {
-		return "штамп self-stop записан меньше " + selfStopWindow.String() + " назад", true
-	}
-	return "", false
-}
-
-// selfStopMtimeBound — граница окна для штампа с НЕдоверенным содержимым
-// (S2/F6): mtime ставит ядро при записи, он не подделается без root-записи
-// в каталог. mtime свежий (< selfStopWindow) — fail-closed, окно живое;
-// mtime старше окна (или часы гуляли назад дальше окна) — окно снято,
-// why называет причину ГРОМКО (caller печатает на boot-capture). Файл не
-// статится — окно не живо (файл всё равно на исходе).
-func (d *Daemon) selfStopMtimeBound(why string) (string, bool) {
-	st, err := os.Stat(d.selfStopStampPath())
-	if err != nil {
-		return why + ", mtime не читается (" + err.Error() + ") — окно снято", false
-	}
-	if age := time.Since(st.ModTime()); age >= 0 && age < selfStopWindow {
-		return why + ", mtime штампа меньше " + selfStopWindow.String() + " назад", true
-	} else if age < 0 && -age < selfStopWindow {
-		return why + ", часы ушли назад сразу после записи штампа (mtime впереди на " + (-age).Round(time.Second).String() + ")", true
-	}
-	return why + ", mtime старше окна " + selfStopWindow.String() + " — ГРОМКО снимаю окно само-стопа (штамп неликвиден, вечная блокировка запрещена)", false
+	return readSelfStopWindow(d.selfStopStampPath()).owns(selfStopWindow, windowTextsSelfStop())
 }
 
 // consumeSelfStopAtBoot — boot-capture в Run: запоминает свежесть окна для
@@ -2094,6 +2277,77 @@ func (d *Daemon) consumeSelfStopAtBoot(logger func(string)) {
 	}
 }
 
+// selfStopE6RemedyLine — E6-F1 (KN-1810) ГРОМКАЯ строка recoverability:
+// единственный текст remedy для «down при живом self-stop штампе» (bootAutoup
+// и отложенная сверка C4 печатают ОДНУ строку — не две рядом-версии).
+func selfStopE6RemedyLine() string {
+	return "autoup: ГРОМКО: intent=down, но при старте штамп self-stop был свеж (< " + selfStopWindow.String() + ") — возможно это не владелец выключил, а прежний супервизор принял опускание Proxy0 при S99kgate stop/restart за веб-тумблер (KN-1810). Если выключали не вы: поднимите kgate toggle on; если выключали — ничего не требуется, intent=down уважаю, вербов нет"
+}
+
+// windowRemaining — остаток живого операционного окна (секундомер для
+// отложенной сверки quiet-skip). Максимум по владельцам (окно может быть
+// короче и дольше — сверка обязана произойти ПОСЛЕ закрытия всех): протухший
+// deploy.epoch даёт ноль (fail-open как у readers), живой reinstall — TTL−age.
+func (d *Daemon) windowRemaining() time.Duration {
+	rem := time.Duration(0)
+	if b, err := os.ReadFile(d.deployEpochPath()); err == nil {
+		if epoch, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil {
+			if r := deployInFlightWindow - time.Since(time.Unix(epoch, 0)); r > rem {
+				rem = r
+			}
+		}
+	}
+	v := readReinstallWindow(d.reinstallWindowStampPath())
+	switch v.State {
+	case winBodyLive:
+		if r := reinstallSurvivorTTL - v.Age; r > rem {
+			rem = r
+		}
+	case winUntrustedLive:
+		r := reinstallSurvivorTTL
+		if v.MTAge > 0 {
+			r = reinstallSurvivorTTL - v.MTAge
+		}
+		if r > rem {
+			rem = r
+		}
+	}
+	return rem
+}
+
+// armQuietSkipRecheck — C4 (design F-1): ГРАНИЦА тихого пропуска. При
+// живом окне bootAutoup ТИХО уважает рестарт операции (шум на каждом
+// деплое запрещён — KN-1810 фикс C2). Но одноразовость пропуска на буте
+// означала: операция, умершая посреди окна (деплой/reinstall упал после
+// epoch/stamp, до re-raise intent=up), оставляет туннель внизу при
+// intent=down НАВСЕГДА — неотличимо от операторского off (сломан
+// дискриминатор AL M6.2; до C2 хотя бы ГРОМКАЯ строка была). Вооружаем ОДНУ
+// отложенную сверку на истечение TTL владея: на срабатывании — если окно не
+// подтверждено живыми признаками (перезаряженное = операция жива → тишина),
+// intent всё ещё down и Proxy0 внизу — та же E6-F1 remedy-строка. Вербов
+// нет; живой деплой не шумит (обратный пин TestC4_QuietSkip_WindowReArmed).
+func (d *Daemon) armQuietSkipRecheck(logger func(string)) {
+	rem := d.windowRemaining()
+	if rem < time.Second {
+		rem = time.Second // floor: сверка не в той же миллисекунде, где stamp мог перезаармиться
+	}
+	if d.quietRecheck != nil {
+		d.quietRecheck.Stop()
+	}
+	d.quietRecheck = time.AfterFunc(rem, func() {
+		if _, owns := d.operationWindowOwns(); owns {
+			return // окно живо/перезаряжено — операция поднимает своим порядком
+		}
+		if !d.intentDown() {
+			return // владелец включил туннель — дыры нет
+		}
+		if !strings.Contains(d.proxyState(), "state: down") {
+			return // туннель не внизу (операция/подъём доехали) — сверка не подтвердила дыру
+		}
+		logger(selfStopE6RemedyLine())
+	})
+}
+
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,
 // каскад-ревью 1.19.6; потребитель расширен фикс-волной 3A, design P2):
 // штамп deploy.epoch в TTL (деплой/круг мутации) или окно reinstall.window.
@@ -2110,67 +2364,18 @@ func (d *Daemon) operationWindowOwns() (who string, owns bool) {
 }
 
 // reinstallWindowLive — живое окно reinstall по штампу reinstall.window
-// (тот же файл/парсер, что у survivor-гарда; TTL — константа гарда).
-// FAIL-CLOSED для мутационного пути: нечитаемый (не-ENOENT), чужой/битой
-// формы или свежий штамп = окно считается живым — down не шлю (цена лишнего
+// (тот же файл/парсер, что у survivor-гарда; TTL — константа гарда) —
+// ОБЩИЙ readWindowStamp-примитив (C4). FAIL-CLOSED для мутационного пути:
+// нечитаемый (не-ENOENT)/чужой-битой формы штамп или часы писателя впереди =
+// окно живое, ПОКА mtime ядра свежий (<TTL) — down не шлю (цена лишнего
 // пропуска переподъёма на следующем тике/буте ниже цены сноса Proxy0 внутри
-// чужой операции). Отрицательный возраст (часы писателя впереди) — тоже
-// живое. Протухший (≥TTL) = закрытое: survivor выстрелил/окно потеряно,
-// машина свободна, переподъём легитимен.
+// чужой операции). Протухшее доверенное тело (≥TTL) или недоверенное с
+// древним mtime — закрытое (ГРОМКО снято: вечная блокировка запрещена):
+// survivor выстрелил/штамп неликвиден, машина свободна, переподъём
+// легитимен. Формулировка живого владельца — base БЕЗ mtime-суффикса
+// (паритет с dns-health зондой, TestWindowProbeParity…).
 func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
-	raw, err := os.ReadFile(d.reinstallWindowStampPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", false
-		}
-		return d.reinstallWindowMtimeBound("штамп reinstall.window не читается (" + err.Error() + ")")
-	}
-	st, perr := parseReinstallWindowStamp(raw)
-	if perr != nil {
-		// Не strict-форма: survivor-семья различает legacy (свой промежуточный
-		// формат) и «чужая/битая» — обе живые формы глушат наш down; протухший
-		// legacy закрыт.
-		opened, legacy := legacyReinstallWindowStampBody(raw)
-		if !legacy {
-			return d.reinstallWindowMtimeBound("штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()))
-		}
-		if age := time.Since(time.Unix(opened, 0)); age < 0 {
-			// Часы писателя впереди: доверие к содержимому legacy-формы та же
-			// категория, что у битой — граница по mtime ядра (TL-хвост C2,
-			// класс S2/F6; без неё будущий штамп = вечное окно).
-			return d.reinstallWindowMtimeBound("LEGACY-штамп reinstall записан часами вперёд")
-		} else if age < reinstallSurvivorTTL {
-			return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
-		}
-		return "", false
-	}
-	if age := time.Since(time.Unix(st.opened, 0)); age < 0 {
-		return d.reinstallWindowMtimeBound("штамп reinstall.window записан часами вперёд")
-	} else if age < reinstallSurvivorTTL {
-		return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
-	}
-	return "", false
-}
-
-// reinstallWindowMtimeBound — та же граница доверия, что C2 построил для
-// self-stop (S2/F6), перенесённая на reinstall.window (TL-хвост каскада-Е,
-// аудит C2 / quality F-4 частично): невалидный/нечитаемый штамп или часы
-// вперёд не дают ВЕЧНОЙ блокировки deploy/reinstall/purge. mtime ставит
-// ядро при записи; живой mtime (<reinstallSurvivorTTL) — fail-closed окно,
-// протухший — ГРОМКО снято (файл переживёт снятие вердиктом, следующий
-// штамп перезапишет его атомарно).
-func (d *Daemon) reinstallWindowMtimeBound(why string) (string, bool) {
-	st, err := os.Stat(d.reinstallWindowStampPath())
-	if err != nil {
-		return why + ", mtime не читается (" + err.Error() + ") — окно снято", false
-	}
-	// Живое окно: владельца-формулируем ТОЛЬКО base — паритет с dns-health
-	// зондой (TestWindowProbeParityWithOperationWindowOwns), суффикс только
-	// на новом снятии-вердикте.
-	if age := time.Since(st.ModTime()); (age >= 0 && age < reinstallSurvivorTTL) || (age < 0 && -age < reinstallSurvivorTTL) {
-		return why, true
-	}
-	return why + ", mtime старше TTL " + reinstallSurvivorTTL.String() + " — ГРОМКО снимаю невалидный штамп reinstall (вечная блокировка запрещена)", false
+	return readReinstallWindow(d.reinstallWindowStampPath()).owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))
 }
 
 // reraiseWindowChoke — перепроверка живого окна перед КАЖДЫМ вербом
@@ -2920,6 +3125,12 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 			// 28.12); тихий skip с названным владельцем окна.
 			if who, owns := d.operationWindowOwns(); owns {
 				logger("autoup: пропущен — intent=down, при старте живо " + who + ": рестарт принадлежит операции (деплой/переустановка), подъём/спуск — её порядок, вербов нет")
+				// C4 (design F-1): у тихого skip появилась ГРАНИЦА — если
+				// операция умрёт посреди окна (упала после epoch/stamp, до
+				// re-raise intent=up), туннель низ при intent=down навсегда
+				// неотличим от операторского off (дискриминатор AL M6.2).
+				// Одноразовая сверка на истечение TTL владея.
+				d.armQuietSkipRecheck(logger)
 				return
 			}
 			// E6-F1 recoverability (KN-1810): down стоящий сразу после
@@ -2928,8 +3139,9 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 			// гонка тика до записи штампа, сбой записи — скрипт тогда печатает
 			// WARN). Тихий skip = та самая чёрная дыра; кричать вербами тоже
 			// нельзя — off-клик владельца легок. Итог: ГРОМКО + remedy, intent
-			// уважается (мутаций нет).
-			logger("autoup: ГРОМКО: intent=down, но при старте штамп self-stop был свеж (< " + selfStopWindow.String() + ") — возможно это не владелец выключил, а прежний супервизор принял опускание Proxy0 при S99kgate stop/restart за веб-тумблер (KN-1810). Если выключали не вы: поднимите kgate toggle on; если выключали — ничего не требуется, intent=down уважаю, вербов нет")
+			// уважается (мутаций нет). Та же строка возвращается при
+			// отложенной сверке умершего окна (armQuietSkipRecheck, C4).
+			logger(selfStopE6RemedyLine())
 			return
 		}
 		logger("autoup: пропущен — intent=down (туннель явно выключен владельцем)")
@@ -3249,8 +3461,12 @@ type ksObsSnap struct {
 	allGood  bool      // обе семьи читаемы и зелёны на той свёрке
 	anyBad   bool      // хотя бы одна ЧИТАЕМАЯ семья bad (снос/дрейф доказан); !allGood ∧ !anyBad = unknown (C1 F-1/F-3)
 	at       time.Time // момент свёрки (возраст факта)
-	factAt   time.Time // последняя полностью читаемая свёрка (возраст «последнего факта»)
-	badSince time.Time // переход в текущий читаемый bad-эпизод (возраст сноса); zero = good
+	factAt   time.Time // последняя свёрка с хоть одной читаемой семьёй (ok4||ok6) — возраст «последнего факта» (C4/W2-4: текст=код)
+	badSince time.Time // старейший из живых ЧИТАЕМЫХ bad-эпизодов СЕМЕЙ (возраст сноса; per-family with ksBadSince4/6, C4/W2-5); zero = good
+	// scopeV4Only (C4/design F-7): v4 зелёная, v6 нечитаема и семья НЕ
+	// применима по декларации (policies.ipv6.mode ≠ tunnel) — KN-норма,
+	// статус подаёт аддитивную present-форму со scope вместо unknown.
+	scopeV4Only bool
 }
 
 // killSwitchObservedField — значение status kill_switch_observed (факт, не
@@ -3263,10 +3479,16 @@ type ksObsSnap struct {
 //     (drift(bits)/missing[...] — цепочка цела, джуп/INPUT/kill-REJECT/контент
 //     съехали; возраст — от момента ЧИТАЕМОГО перехода в bad)
 //   - «KILLSWITCH4=present KILLSWITCH6=unreadable — unknown (проба не
-//     читается, последний факт Ms назад)» — нечитаемая семья (KN без
-//     ip6tables / транзиент): это НЕ снос и НЕ дрейф, badSince не двигается;
-//     «последний факт» — возраст последней полностью читаемой свёрки
+//     читается, последний факт Ms назад)» — нечитаемая семья, входящая в
+//     обязанности (KN без ip6tables при декларированном v6 tunnel /
+//     транзиент): это НЕ снос и НЕ дрейф, badSince не двигается; «последний
+//     факт» — возраст последней свёрки, давшей хоть одну читаемую семью
 //     («не читалась ни разу», если её не было).
+//   - «present (v4; v6 off/undeclared, сверка Ns назад)» — C4/design F-7,
+//     аддитивная scope-форма: v6 нечитаема, но НЕ применима (ipv6.mode
+//     block/undeclared + отсутствующие ip6tables) — семья вне объязанности,
+//     «unknown» врал бы дырой там, где гард зелёный в применимой области.
+//     Словарь в docs/api (docs-синхрон — подсрез C4c).
 func (d *Daemon) killSwitchObservedField(now time.Time) string {
 	if len(d.cfg.Tun.Segments) == 0 {
 		return ""
@@ -3287,6 +3509,13 @@ func (d *Daemon) killSwitchObservedField(now time.Time) string {
 		return "present (сверка " + strconv.Itoa(checked) + "s назад)"
 	}
 	if !s.anyBad {
+		if s.scopeV4Only {
+			// KN-норма (design F-7): нечитаема только v6, и она вне
+			// применимости по декларации — present со scope вместо
+			// вечного unknown (не читаемая семья ≠ снос; не применимая
+			// семья ≠ unknown).
+			return "present (v4; v6 off/undeclared, сверка " + strconv.Itoa(checked) + "s назад)"
+		}
 		// F-3: неизвестная проба больше не подаётся как «снос/дрейф Ns» —
 		// разрушающих решений по неизвестному не бывает, и возраст врать
 		// не должен

@@ -63,7 +63,7 @@ func TestKillswitchScript4_Content(t *testing.T) {
 		`-I FORWARD 1 -j KILLSWITCH4 || echo "KGATE_FAIL:`,
 		// лимиты ADR-0002 п.8: hashlimit per-srcip (new conns), connlimit mask 32, icmp limit
 		"--icmp-type echo-request -m hashlimit --hashlimit-above 30/second",
-		"--hashlimit-srcip-mask 32",
+		"--hashlimit-srcmask 32",
 		"--connlimit-above 256 --connlimit-mask 32",
 		// clamp-mss-to-pmtu на tun-интерфейсе, оба направления
 		"-o utkg -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
