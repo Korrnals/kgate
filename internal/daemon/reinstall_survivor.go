@@ -315,23 +315,27 @@ func parseReinstallWindowStamp(raw []byte) (reinstallWindowStamp, error) {
 
 // reinstallSurvivorLegacyLogged — щеколда одноразового лога legacy-штампа
 // (каскад A1 #9, класс engineguard B3: битый/промежуточный стейт не логируют
-// каждые 15 с бессрочно). Ключ = отпечаток тела штампа; per-process (рестарт
-// демона даст один повторный лог — приемлемо, состояние не теряется).
-// Фикс-волна 5A quality P3-3: латчи убираются при потреблении штампа и при
-// исчезновении окна (survivorLatchesReset / delete в ветках ниже); до фикса
-// legacy-записи не чистились никогда. ПОЛНАЯ унификация once-щеколд (шесть
-// вариантов в демоне) — кандидат отдельной волны, не здесь.
+// каждые 15 с бессрочно). Ключ = отпечаток тела штампа, значение = «сейчас»
+// первого обнаружения; per-process (рестарт демона даст один повторный лог —
+// приемлемо, состояние не теряется). Фикс-волна 5A quality P3-3: латчи
+// убираются при потреблении штампа и при исчезновении окна
+// (survivorLatchesReset / delete в ветках ниже). Фикс-волна 5C design P3-1:
+// карта с временами + единый cap (survivorLatchCap), как у foreign — без
+// этого root-writer со свежими legacy-телами вечнил ожидание (каждое тело
+// моложе TTL) и латч тек неограниченно. ПОЛНАЯ унификация once-щеколд
+// (шесть вариантов в демоне) — кандидат отдельной волны, не здесь.
 var reinstallSurvivorLegacyLogged = struct {
 	sync.Mutex
-	seen map[string]bool
-}{seen: map[string]bool{}}
+	seen map[string]time.Time
+}{seen: map[string]time.Time{}}
 
-// survivorForeignLatchCap — потолок карты foreign first-seen (фикс-волна 5A
-// quality P3-3): файл штампа один, но ключ — sha256 тела; замещённые тела
-// копились до рестарта демона. Сверх cap выпаривается самое старое
-// first-seen: при чередующихся телах это честный повторный лог (два разных
-// писателя — две находки), карта ограничена.
-const survivorForeignLatchCap = 16
+// survivorLatchCap — потолок обеих first-seen карт гарда — foreign и legacy
+// (фикс-волна 5A quality P3-3, единый механизм с 5C design P3-1): файл
+// штампа один, но ключ — sha256 тела; замещённые тела копились до рестарта
+// демона. Сверх cap выпаривается самое старое first-seen: при чередующихся
+// телах это честный повторный лог (два разных писателя — две находки),
+// карта ограничена.
+const survivorLatchCap = 16
 
 // survivorLatchesReset — окно исчезло (clear-on-done, исполнитель, rm
 // оператора): все first-seen записи относились к пропавшему файлу, новая
@@ -351,7 +355,9 @@ func survivorLatchesReset() {
 }
 
 // bootSurvivorForeignGrace — grace от первого обнаружения до потребления
-// ЧУЖОЙ/БИТОЙ формы штампа (фикс-волна 4A, design P3-2; арифметика
+// ЧУЖОЙ/БИТОЙ формы штампа; с фикс-волны 5C design P3-1 тот же порог
+// второй линии у LEGACY-ветки (frozen legacy body не держит гард вечно).
+// (фикс-волна 4A, design P3-2; арифметика
 // поправлена фикс-волной 5A nit: TTL 720 с и конверт ≤900 с НЕ складываются
 // — «720+900≤20м» было неверно, верх собственного окна живёт ≤900 с = 15 мин
 // от взвода, конверт уже включает нижнюю границу TTL). 20 мин — с запасом
@@ -512,18 +518,50 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 // построению (пути асайда в теле нет), ждать бессрочно нечего: после TTL
 // окно заведомо закрыто, штамп — мёртвый артефакт; «битый стейт не удаляют
 // молча» соблюдено ПЕЧАТЬЮ (потребление громко).
+// Фикс-волна 5C design P3-1 (паритет с foreign после 5A): латч — карта с
+// временами first-seen и единым cap (survivorLatchCap, выпаривание самого
+// старого), потребление — по порогу max-по-факту: TTL от opened ИЛИ grace
+// от первого обнаружения памятью. Без этого root-writer со свежим
+// legacy-телом (открытый для записи /opt/etc/kgate = атакующий с root)
+// вечнил ожидание и бесконечно наращивал латч.
 func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened int64, logger func(string)) {
 	sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+	now := reinstallSurvivorNowFn()
 	reinstallSurvivorLegacyLogged.Lock()
-	first := !reinstallSurvivorLegacyLogged.seen[sum]
-	reinstallSurvivorLegacyLogged.seen[sum] = true
+	firstAt, first := now, true
+	if at, seen := reinstallSurvivorLegacyLogged.seen[sum]; seen {
+		firstAt, first = at, false
+	} else {
+		reinstallSurvivorLegacyLogged.seen[sum] = now
+		// 5C design P3-1: единый cap с foreign — выпаривание самого
+		// старого first-seen (замещённые тела не текут).
+		if len(reinstallSurvivorLegacyLogged.seen) > survivorLatchCap {
+			victim, victimAt := "", now
+			for k, v := range reinstallSurvivorLegacyLogged.seen {
+				if k == sum {
+					continue
+				}
+				if victim == "" || v.Before(victimAt) {
+					victim, victimAt = k, v
+				}
+			}
+			if victim != "" {
+				delete(reinstallSurvivorLegacyLogged.seen, victim)
+			}
+		}
+	}
 	reinstallSurvivorLegacyLogged.Unlock()
 	if first {
 		logger(fmt.Sprintf("survivor: штамп окна %s в LEGACY-формате (P2-коммит без blue=): opened=%d, op=reinstall — откат по нему невозможен (пути асайда в теле нет); гар ждёт TTL %s, затем потребит штамп с печатью", path, opened, reinstallSurvivorTTL))
 	}
-	age := reinstallSurvivorNowFn().Sub(time.Unix(opened, 0))
-	if age < reinstallSurvivorTTL {
-		return // окно заведомо может быть живым (для писателя без blue путь неизвестен) — ждём TTL
+	// Фикс-волна 5C design P3-1: ожидание ограничено НЕ только TTL от opened
+	// (часы тела, которыми играет root-writer). То же тело, пролежавшее
+	// дольше grace от ПЕРВОГО обнаружения памятью демона, потребляется как
+	// foreign. Честному писателю не мешает: его fresh-окно раньше пересекает
+	// TTL, а просроченный штамп готов к потреблению на первом же тике.
+	age := now.Sub(time.Unix(opened, 0))
+	if age < reinstallSurvivorTTL && now.Sub(firstAt) < bootSurvivorForeignGrace {
+		return // окно заведомо может быть живым (для писателя без blue путь неизвестен) — ждём TTL/grace
 	}
 	if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
 		// фикс-волна 5A quality P3-3: тело потреблено — щеколда про него
@@ -532,7 +570,7 @@ func (d *Daemon) reinstallSurvivorLegacyStamp(path string, raw []byte, opened in
 		reinstallSurvivorLegacyLogged.Lock()
 		delete(reinstallSurvivorLegacyLogged.seen, sum)
 		reinstallSurvivorLegacyLogged.Unlock()
-		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL (возраст %s; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
+		logger(fmt.Sprintf("survivor: LEGACY-штамп окна потреблён после TTL/grace (возраст %s; порог — TTL от opened или grace от first-seen, что раньше; снят с печатью — precedent «битый стейт не удаляют молча» сохранён логом выше; если окно было живым, оно уже закрылось или потеряно — проверь kgate status/kgate verify)", age.Round(time.Second)))
 	}
 }
 
@@ -561,7 +599,7 @@ func (d *Daemon) reinstallSurvivorForeignStamp(path string, raw []byte, perr err
 		reinstallSurvivorForeignSeen.first[sum] = now
 		// фикс-волна 5A quality P3-3: замещённые тела не должны течь —
 		// сверх cap выпаривается самое старое first-seen (не текущее).
-		if len(reinstallSurvivorForeignSeen.first) > survivorForeignLatchCap {
+		if len(reinstallSurvivorForeignSeen.first) > survivorLatchCap {
 			victim, victimAt := "", time.Time{}
 			for k, v := range reinstallSurvivorForeignSeen.first {
 				if k == sum {
