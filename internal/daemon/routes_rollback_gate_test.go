@@ -147,6 +147,39 @@ func TestRoutesRollbackGate_StaleWithUnreadableAside(t *testing.T) {
 	}
 }
 
+// Колесо 7 QA nit-1: unconditional-грань «неразрешимого асайда», не зависящая
+// от uid (root-CI не слепнет, где chmod-000 ветка выше skip'ается): blue
+// указывает на путь, РОДИТЕЛЬСКИЙ компонент которого — обычный файл →
+// stat членов даёт ENOTDIR при любом пользователе → fail-closed отказ.
+func TestRoutesRollbackGate_StaleWithUnresolvableAside(t *testing.T) {
+	dir := t.TempDir()
+	d := &Daemon{intentPath: filepath.Join(dir, "intent")}
+	// отдельный MkdirTemp (урок 5C) + файл-родитель: blue=/.../blocker/aside
+	bd, err := os.MkdirTemp("", "kgate-rb-notdir-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bd) })
+	blocker := filepath.Join(bd, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("opened=%d\nop=reinstall\nblue=%s/aside\n", time.Now().Add(-2*reinstallSurvivorTTL).Unix(), blocker)
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	if err := d.RoutesRollbackCoordinationRefusal(func(s string) { logs = append(logs, s) }); err == nil ||
+		!strings.Contains(err.Error(), "НЕ читается") {
+		t.Fatalf("ENOTDIR-асайд обязан давать fail-closed отказ при любом uid, got err=%v logs=%v", err, logs)
+	}
+	for _, l := range logs {
+		if strings.Contains(l, "продолжаю") {
+			t.Fatalf("WARN-pass просочился вместе с отказом: %v", logs)
+		}
+	}
+}
+
 func TestRoutesRollbackRefusalTextNamesMutatingSurface(t *testing.T) {
 	// честность текста: отказ обязан называть команду и «ДО первой мутации»
 	dir := t.TempDir()
