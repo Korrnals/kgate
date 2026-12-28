@@ -112,7 +112,13 @@ kgate.yaml. Флаги \fB\-\-keep\-user\fR / \fB\-\-enforce\-declaration\fR /
 вопрос по каждой строке, вне терминала (скрипт/cron) — автоматически
 keep\-user, кроме класса U4 (снос привязки, которую писал kgate по
 известному baseline: с v1.19.2 по умолчанию реставрируется со строкой
-«восстановлено: снесено не владельцем»; \fB\-\-keep\-user\fR перекрывает).
+«восстановлено: снесено не владельцем»; \fB\-\-keep\-user\fR перекрывает)
+и кроме свежего post\-purge маркера (v1.19.6, E3\-A): финальный свип
+\fBpurge\fR пишет \fI/opt/etc/kgate\-backup/purge\-marker\fR (0600), и
+пока он свеж (TTL 1 час, читается один раз) авто\-дефолт вне терминала —
+не keep, а \fBenforce декларации\fR с громкой строкой (пустое живое после
+purge разрушено purge, а не руками), в tty Enter=revert; заданный
+bulk\-флаг старше маркера, без маркера правила не меняются.
 \fB\-\-yes\fR глушит вопросы дрейфа; заданный bulk\-флаг
 старше \fB\-\-yes\fR. Ручные правки в веб\-морде — это НЕ неисправность
 (класс keep); \fBkgate policy set\fR фиксирует результат в baseline и
@@ -155,8 +161,12 @@ Range\-resume в тот же временный файл, stall\-watchdog 20с; 
 статус стека через mTLS API / батарея проверок (демон + socks\-тест
 выходного IP через туннель). JSON статуса несёт все поля демона, включая
 новые \fBaaaa\fR / \fBtun\fR / \fBkill_switch\fR (ADR\-0002, спят до
-активации) и \fBdns\fR (kgate\-015: healthy / degraded / dead / unmanaged /
-starting): словарь значений — docs/api/endpoints\-status\-verify.md.
+активации), \fBdns\fR (kgate\-015: healthy / degraded / dead / unmanaged /
+starting) и \fBkill_switch_observed\fR (≥1.19.6, волна\-Е E1 — структурный
+хвост: наблюдаемый ФАКТ гарда из тиковой свёрки filter\-таблиц — present /
+per\-family absent+дрейф / unknown, возраст сноса и сверки; парное к
+намерению \fBkill_switch\fR): словарь значений —
+docs/api/endpoints\-status\-verify.md.
 .br
 \fBstatus dns\fR — dedicated dns chain\-view (волна C): вся цепь DNS одним
 блоком — первичная строка \fIdns_state\fR, dns\-in :5354 (отвечает +
@@ -442,6 +452,11 @@ host\-ключи роутеров (TOFU: пишутся при первом по
 на роутере: /opt/etc/kgate\-backup/{kgate\-backup\-<ts>.tar.gz,backup.state}
 персистентный бэкап\-тар purge/reinstall (0700/0600, digest\-пин; переживает
 purge и ребут)
+.TP
+на роутере: /opt/etc/kgate\-backup/purge\-marker
+маркер свежего purge (0600, TTL 1 час, однократное чтение): пока свеж —
+авто\-дефолт дрейфа policy вне tty не keep\-user, а enforce декларации
+(v1.19.6, E3\-A)
 .SH EXAMPLES
 .TP
 установка «с нуля» одним глаголом (ADR\-0004):
