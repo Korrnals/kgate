@@ -101,8 +101,8 @@ var changelogCitePin = map[string]map[int]string{
 	// обратная нога иначе красит merger'у) ----
 	"deploy.go": {
 		588:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1]
-		724:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4]
-		1609: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2]
+		726:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4]
+		1611: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2]
 	},
 	"engine_pin.go": {
 		266: "func (r *Runner) enginePinStep() {", // стадия пина: sha из payload + проба + решение [wave-e E4-F1]
@@ -110,7 +110,7 @@ var changelogCitePin = map[string]map[int]string{
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
 		1387: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2]
-		1540: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3]
+		1545: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3]
 	},
 	"client.go": {
 		523: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5]
@@ -137,6 +137,7 @@ var changelogHistoricalCites = map[string]string{
 	"pty_test.go:209":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; TestPtyRunFdMonotonic)",
 	"converge.go:172":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; pre-decode %3A userinfo)",
 	"relay.go:203":     "цитата цикла v1.19.x-train (frozen в [1.19.1]; udpCloseReason-классификатор)",
+	"tun_apply.go:182": "цитата [1.19.1] (нога E1 сдвинула номер 170→182, +12 — шапка tun_apply.go); после перехода скана на [Unreleased] (нога E4) цитата остаётся замороженной в релизной секции — из активной таблицы выведена, на диске не резолвится (прецедент de17032/quad)",
 	// ---- переход цикла v1.19.x-train -> волна B (нога B1 wave-b-quiet 26.12,
 	// rebirth-гвард + тихое логирование relay): буллеты B1 в [Unreleased]
 	// БЕЗ цитат .go:N (по прецеденту К6 — без новых активных пинов), скан

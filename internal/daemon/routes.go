@@ -222,6 +222,11 @@ type routeEngine struct {
 	// iptables-restore, и ни один apply не уложит правила ПОСЛЕ restore.
 	stopping atomic.Bool
 	mu       sync.Mutex
+	// ghostStreak — подряд подтверждённые тики с kill-призраками в
+	// downgrade-пути (волна-Е E1: разрушающий снос только после
+	// ksGhostConfirmTicks; нечитаемость пробы обнуляет). Пишет только
+	// тиковая горутина движка (rebuild под e.mu).
+	ghostStreak int
 }
 
 // execFailed — поверхность отказа sh-раннера (префикс "ERR(...)" из sh());
@@ -443,42 +448,93 @@ func (e *routeEngine) killSwitch() string {
 	return model.KillSwitchStrict
 }
 
+// ksGhostConfirmTicks — число ПОДРЯД подтверждённых тиков перед сносом
+// kill-призраков (волна-Е E1, поле 28.12 «применяется, потом тихо сносится»):
+// разрушающие вербы (-D/-F/-X) — только при уверенном отрицательном. Один
+// показавшийся тик ≠ факт: iptables/ndm под штормом флапает, а живой
+// tun-контур (applies тиком) с призраком путать нельзя. Транзиентная
+// нечитаемость пробы сбрасывает подтверждение (latч-канон 48c03179 —
+// неизвестное состояние никогда не легитимизирует разрушение).
+const ksGhostConfirmTicks = 3
+
 // downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXITNAT в
-// downgrade-режиме (волна 2 P2 + поле 16.12): kill -9 в tun-режиме оставляет
-// supervisor-цепочки, INPUT-accept tun data-path и no-masquerade исключение
-// (exit_nat.go, v1.18.10) в iptables (все переживают смерть демона по
-// построению, kgate-009), владелец перевёл конфиг в легаси, S99kgate start —
-// демон в downgrade-пути обязан их снять. Контракт: после sweep'а правил
-// листинги `iptables -S KILLSWITCH4` / `ip6tables -S KILLSWITCH6` непусты,
-// ИЛИ листинг INPUT содержит accept для tun-интерфейса (цепочки могли быть
-// сняты, а INPUT-правило осталось жить), ИЛИ жива nat-цепочка KGEXITNAT →
-// ОДИН прогон killswitchRemoveScript (идемпотентное снятие: -D/-F/-X с
-// 2>/dev/null) + log-once «сняты … tun-эпохи». Все листинги пусты (артефактов
-// нет / iptables не на хосте) — молча, zero-op. Отказ прогона — громкий
-// warnOnce, повтор на следующем тике.
+// downgrade-режиме (волна 2 P2 + поле 16.12 + волна-Е E1): kill -9 в
+// tun-режиме оставляет supervisor-цепочки, INPUT-accept tun data-path и
+// no-masquerade исключение (exit_nat.go) в iptables (все переживают смерть
+// демона по построению, kgate-009), владелец перевёл конфиг в легаси —
+// демон в downgrade-пути обязан их снять. Контракт E1 (переопределяет
+// wave-2 «один прогон + log-once»):
+//   - детект — комбинированной read-only пробой filter-таблиц
+//     (killProbeScript) + nat-пробой: классы призраков по фактическим
+//     листингам, НЕ по rc remove-скрипта;
+//   - снос — только после ksGhostConfirmTicks подряд подтверждённых тиков;
+//     нечитаемость пробы = unknown (не «пусто») и сбрасывает streak;
+//   - КЖДЫЙ прогон сноса даёт строку лога (no silent teardown — класс
+//     латч-гейта; прежнее warnOnce «ksghost-done» никогда не снимался и
+//     глушил повторные сносы: корень «тихо сносится» в легаси-ветке);
+//   - вердикт «снято» — только по пост-проверке листингами: rc0 чистого
+//     echo в конце remove-скрипта отказ не доказывает (поле 46: «Directory
+//     not empty» при живом чужом джупе — прежний код рапортовал успех);
+//   - отказ/неполный снос — громкая строка КАЖДЫЙ тик до подтверждения и
+//     повтор removal (без лестницы ретраев: один цикл на тик).
+//     Все листинги чисты (легаси-хост / iptables не на хосте) — zero-op,
+//     тишина.
 func (e *routeEngine) downgradeKillChains(logger func(string)) {
-	s4 := strings.TrimSpace(e.run("/opt/sbin/iptables -t filter -S " + ksChain4 + " 2>/dev/null"))
-	s6 := strings.TrimSpace(e.run("/opt/sbin/ip6tables -t filter -S " + ksChain6 + " 2>/dev/null"))
-	// призрак INPUT-accept (поле 16.12) детектируется по телу правила в
-	// листинге INPUT: spec уникален (-i utkg -j ACCEPT ничем другим не
-	// рождается), порт в spec не нужен — слушатель system-стека эфемерный
-	i4 := strings.Contains(e.run("/opt/sbin/iptables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
-	i6 := strings.Contains(e.run("/opt/sbin/ip6tables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
+	f4, f6, ok := killProbeFamilies(e.run(killProbeScript()))
 	// призрак no-masquerade исключения (exit_nat.go): nat-цепочка переживает
 	// kill -9 так же, как filter-цепочки — положительное свидетельство жизни
 	// (имя в листинге), не «не ERR» (чужой вывод раннера не призрак)
 	natGhost := exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe)))
-	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") && !i4 && !i6 && !natGhost {
-		e.clearWarn("ksghost")
-		return // призраков нет: легаси-хост или артефакты уже сняты — молча
-	}
-	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
-	if execFailed(out) {
-		e.warnOnce(logger, "ksghost", "routes: downgrade: снятие kill-цепочек/INPUT-accept tun-эпохи не удалось ("+firstLine(out)+") — повтор на следующем тике")
+	if !ok || execFailed(f4) || execFailed(f6) {
+		// unknown: проба не читается — ни сноса, ни подтверждения (transient
+		// не двигает разрушающий счётчик вперёд)
+		e.ghostStreak = 0
+		e.clearWarn("ksghost-see")
 		return
 	}
-	e.clearWarn("ksghost")
-	e.warnOnce(logger, "ksghost-done", "routes: downgrade: сняты kill-цепочки и INPUT-accept tun-эпохи (KILLSWITCH4/6 и INPUT -i utkg пережили kill -9 tun-режима)")
+	ghosts := killGhostClasses(f4, f6)
+	if natGhost {
+		ghosts = append(ghosts, exitNatChain)
+	}
+	if len(ghosts) == 0 {
+		e.ghostStreak = 0
+		e.clearWarn("ksghost-see")
+		return // призраков нет: легаси-хост или артефакты уже сняты — молча
+	}
+	ghostsStr := strings.Join(ghosts, ", ")
+	e.ghostStreak++
+	if e.ghostStreak < ksGhostConfirmTicks {
+		e.warnOnce(logger, "ksghost-see",
+			"routes: downgrade: видны kill-призраки tun-эпохи ("+ghostsStr+") — подтверждаю перед сносом "+
+				strconv.Itoa(e.ghostStreak)+"/"+strconv.Itoa(ksGhostConfirmTicks)+" тик(ов); разрушающих вербов на транзиенте не будет")
+		return
+	}
+	// подтверждено N подряд — снос. Строка лога обязательна на КАЖДЫЙ прогон.
+	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
+	if execFailed(out) {
+		logger("routes: downgrade: снос kill-призраков (" + ghostsStr + ") не исполнен: " + firstLine(out) + " — повтор на следующем тике")
+		return // streak жив: повтор без нового подтверждения (оно уже дано)
+	}
+	// пост-проверка фактом: rc0 remove-скрипта ничего не утверждает
+	r4, r6, rok := killProbeFamilies(e.run(killProbeScript()))
+	left := []string{}
+	if !rok {
+		left = append(left, "probe unreadable")
+	} else {
+		left = killGhostClasses(r4, r6)
+	}
+	if exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe))) {
+		left = append(left, exitNatChain)
+	}
+	if len(left) > 0 {
+		logger("routes: downgrade: призраки НЕ сняты (остались: " + strings.Join(left, ", ") + "; iptables: " + firstLine(out) +
+			") — вердикт «снято» не выдаю, повтор на следующем тике")
+		return
+	}
+	e.ghostStreak = 0
+	e.clearWarn("ksghost-see")
+	logger("routes: downgrade: сняты подтверждённые kill-призраки tun-эпохи (" + ghostsStr +
+		"): KILLSWITCH4/6, INPUT -i utkg и KGEXITNAT пережили kill -9 tun-режима; снос озвучен, пост-проверка зелёная")
 }
 
 func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }
