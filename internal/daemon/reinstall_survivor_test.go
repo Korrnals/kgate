@@ -1437,3 +1437,28 @@ func TestReinstallSurvivor_ForeignFirstSeenReprintedAfterENoEntReset(t *testing.
 		t.Fatalf("foreign-латч не сброшен на ENOENT-тике — возврат тела промолчал (печатай=%d, хочу 2): %v", got, h.logs)
 	}
 }
+
+// TestDaemonDocPointer_OstatokD6 — фикс-волна 5C quality P9: комментарий
+// daemon.go (ride-through/uptime-шапка) шлёт оператора в operations.md, блок
+// «Остаток честности (D6)» раздела «Диагностика по boot-логу». Прежний
+// указатель называл раздел «Лестница дожития движка (autoup)» — блока там
+// нет, grep-префикс оператора уходил в пустыню. Contains-пин связки
+// (комментарий ↔ фактические заголовки docs) — форма micro_w13_test.go.
+func TestDaemonDocPointer_OstatokD6(t *testing.T) {
+	docs, err := os.ReadFile("../../docs/admin/operations.md")
+	if err != nil {
+		t.Skipf("docs недоступны в этом дереве: %v", err)
+	}
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(docs), "## 🩻 Диагностика по boot-логу") ||
+		!strings.Contains(string(docs), "Остаток честности (D6)") {
+		t.Fatal("operations.md: заголовок раздела или блок D6 переименованы — обновляй УКАЗАТЕЛЬ в daemon.go вместе с пином")
+	}
+	c := string(src)
+	if !strings.Contains(c, "«Остаток честности (D6)» раздела") || !strings.Contains(c, "Диагностика по boot-логу") {
+		t.Error("daemon.go: указатель на раздел D6 потерял связку с реальным заголовком operations.md")
+	}
+}
