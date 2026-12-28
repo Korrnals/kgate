@@ -145,7 +145,11 @@
   (нарушение ADR-0005 §3 самим исходом destroy; design P2-2), — и тем же
   набором durable-штампов гейтится локальный `kgate routes rollback` на
   роутере (мутирующая поверхность та же: netlink, iptables-цепочки, sing-box
-  конфиг, ndm; read-only `--print` не гейтится; quality P10).
+  конфиг, ndm; read-only `--print` не гейтится — в stdout остаётся чистый
+  sh-хвост, а предупреждение об исполнении по пайпу (`| ssh router
+  'sh -s -'`) идёт в stderr, чтобы warning не уехал в ssh командой;
+  исполнение в обход гейта — только вручную, зная окно reinstall/deploy
+  (W7-полиш, колесо 6 security P3-2); quality P10).
   Взвод штампов честный: провал записи (cat/mv, ENOSPC/EACCES/EROFS) в
   arm-скрипте окна — `FAILED`/rc=1 с уборкой tmp, а не прежний `armed` при
   неверном rc; caller читает тело обратно и при `armed` rc=0 без видимого
