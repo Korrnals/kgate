@@ -39,15 +39,18 @@ func newSurvHarness(t *testing.T) *survHarness {
 	h.d, _ = testDaemon(t, "203.0.113.10")
 	h.dir = t.TempDir()
 	h.d.intentPath = filepath.Join(h.dir, "intent")
-	// first-seen латчи (legacy/чужая-битая форма) — package-level память
-	// гарда; харнес изолирует тесты, сбрасывая их при создании (в проде
-	// аналог — рестарт демона, тоже честный сброс).
+	// first-seen латчи (legacy/чужая-битая форма/нечитаемый асайд) —
+	// package-level память гарда; харнес изолирует тесты, сбрасывая их при
+	// создании (в проде аналог — рестарт демона, тоже честный сброс).
 	reinstallSurvivorLegacyLogged.Lock()
 	reinstallSurvivorLegacyLogged.seen = map[string]time.Time{}
 	reinstallSurvivorLegacyLogged.Unlock()
 	reinstallSurvivorForeignSeen.Lock()
 	reinstallSurvivorForeignSeen.first = map[string]time.Time{}
 	reinstallSurvivorForeignSeen.Unlock()
+	reinstallSurvivorAsideUnreadSeen.Lock()
+	reinstallSurvivorAsideUnreadSeen.first = map[string]time.Time{}
+	reinstallSurvivorAsideUnreadSeen.Unlock()
 
 	savedNow := reinstallSurvivorNowFn
 	savedLaunch := reinstallSurvivorLaunch
@@ -1041,6 +1044,106 @@ func TestReinstallSurvivor_UptimeUnreadable_GenericLoudLog(t *testing.T) {
 	joined := strings.Join(h.logs, "\n")
 	if !strings.Contains(joined, "откат невозможен и не требуется") || strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
 		t.Fatalf("нечитаемый аптайм = консервативный общий текст: %v", h.logs)
+	}
+}
+
+// ---- 7d. Нечитаемый материал (stat ≠ ENOENT): TTL НЕ потребляется, штамп
+// остаётся, одноразовая печать (колесо 7 design P3-2, круг колеса 8) ----
+
+// TestReinstallSurvivor_UnreadableAside_NotConsumedOnceLatched — грань из
+// паттерна nit-1 колеса 7 QA: blue указывает на путь с файловым родителем →
+// stat членов даёт ENOTDIR при ЛЮБОМ uid (unconditional, root-CI не слепнет;
+// EACCES-грань через chmod 000 под root невыносима — прецедент
+// TestRoutesRollbackGate_StaleWithUnresolvableAside, faf5684). Прежняя форма
+// глушила stat-ошибку в «членов нет» и съедала TTL без отката против
+// ADR-0005 §3; теперь — не потреблено, штамп на месте, печать однократная
+// на тело (латч по sha), без спима каждые 15 с.
+func TestReinstallSurvivor_UnreadableAside_NotConsumedOnceLatched(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	// отдельный MkdirTemp + файл-родитель: blue=/.../blocker/aside → ENOTDIR
+	bd, err := os.MkdirTemp("", "kgate-surv-notdir-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bd) })
+	blocker := filepath.Join(bd, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blue := filepath.Join(blocker, "aside")
+	path := h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+
+	h.tick()
+
+	if len(h.launch) != 0 {
+		t.Fatalf("вслепую без доказанного состава материала откат не запускается: %v", h.launch)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("штамп обязан ОСТАВАТЬСЯ при нечитаемом материале (TTL не потреблён): %v", err)
+	}
+	joined := strings.Join(h.logs, "\n")
+	if !strings.Contains(joined, "материал не прочитан — штамп остаётся до ручного разбора") {
+		t.Fatalf("одноразовая печать обязательна: %v", h.logs)
+	}
+	if strings.Contains(joined, "откат невозможен и не требуется") || strings.Contains(joined, "РЕБУТ ПОСРЕДИ ОКНА") {
+		t.Fatalf("нечитаемый материал не должен классифицироваться ветками «материала нет»: %v", h.logs)
+	}
+
+	// щеколда: второй/третий тик на том же теле — тишина (тик гарда = 15 с)
+	before := len(h.logs)
+	h.tick()
+	h.tick()
+	if len(h.logs) != before {
+		t.Fatalf("латч по sha тела нарушен — спам печатью: %v", h.logs[before:])
+	}
+
+	// окно исчезло (rm оператора) → survivorLatchesReset; та же форма позже =
+	// новый цикл с честной одноразовой печатью (прецедент foreign-латча)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if len(h.logs) != before {
+		t.Fatalf("ENOENT-тик обязан молчать и сбрасывать латч без печати: %v", h.logs[before:])
+	}
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+	h.tick()
+	if !strings.Contains(strings.Join(h.logs[before:], "\n"), "материал не прочитан — штамп остаётся до ручного разбора") {
+		t.Fatalf("после сброса латча печать обязана вернуться (однократно): %v", h.logs[before:])
+	}
+	n := len(h.logs)
+	h.tick()
+	if len(h.logs) != n {
+		t.Fatalf("после сброса латча спам всё равно запрещён: %v", h.logs[n:])
+	}
+}
+
+// TestReinstallSurvivor_ReadableEmptyAside_Consumed — зеркальная грань той же
+// развилки: асайд-каталог СУЩЕСТВУЕТ И ЧИТАЕМ, но пуст (все члены ENOENT —
+// отсутствие ДОКАЗАНО) → штатное потребление TTL веткой «материала нет»
+// (существующие пины MissingAside/Reboot не ослаблены, этот пин добавляет
+// именно «читаемый пустой» класс).
+func TestReinstallSurvivor_ReadableEmptyAside_Consumed(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	blue := filepath.Join(h.dir, "aside-blue-134")
+	h.seedAside(t, blue) // каталог есть, членов нет
+	saved := reinstallSurvivorUptimeFn
+	reinstallSurvivorUptimeFn = func() (time.Duration, bool) { return 48 * time.Hour, true }
+	t.Cleanup(func() { reinstallSurvivorUptimeFn = saved })
+
+	h.writeStamp(t, now.Add(-reinstallSurvivorTTL-time.Minute).Unix(), blue)
+	h.tick()
+
+	if len(h.launch) != 0 {
+		t.Fatalf("пустой читаемый асайд — откат не запускается: %v", h.launch)
+	}
+	if _, err := os.Stat(h.stampPath()); !os.IsNotExist(err) {
+		t.Errorf("доказанно пустой читаемый материал обязан потреблять TTL (штамп снят): %v", err)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "материал отката отсутствует") {
+		t.Fatalf("читаемый пустой асайд = штатная ветка «материала нет»: %v", h.logs)
 	}
 }
 
