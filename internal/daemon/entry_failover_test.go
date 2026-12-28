@@ -737,18 +737,25 @@ func TestEntryFailover_TagRenamed_ZeroCandidates_Blocked(t *testing.T) {
 	}
 }
 
+// Волна-Е E5: пул «несколько кандидатов с server» больше НЕ является
+// автоматическим blocked — если путь туннеля (route.final/селектор) или тип
+// входа различает кандидатов, ремап детеминированный (см.
+// entry_failover_v1196_test). Blocked со списком остаётся за ИСТИННО
+// неоднозначным ландшафтом: два hy2-участника селектора — их не различает
+// ни структура, ни тип.
 func TestEntryFailover_TagRenamed_MultipleCandidates_BlockedWithList(t *testing.T) {
 	skel := `{"outbounds":[
 		{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443},
-		{"type":"vless","tag":"sub-b","server":"198.51.100.10","server_port":443}
-	],"route":{"final":"sub-a"}}`
+		{"type":"hysteria2","tag":"sub-c","server":"198.51.100.10","server_port":443},
+		{"type":"selector","tag":"sub-proxy","outbounds":["sub-a","sub-c"]}
+	],"route":{"final":"sub-proxy"}}`
 	d, h := entryFODriverConfig(t, skel, "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })
 	h.step(d)
 	if *h.probeN != 0 {
 		t.Fatal("несколько кандидатов — однозначного ремапа нет, пробовать нечего")
 	}
-	if !h.logs.has("ЗАБЛОКИРОВАН") || !h.logs.has("sub-a") || !h.logs.has("sub-b") {
+	if !h.logs.has("ЗАБЛОКИРОВАН") || !h.logs.has("sub-a") || !h.logs.has("sub-c") {
 		t.Fatalf("блокировка обязана называть ВСЕХ кандидатов списком: %v", h.logs.lines)
 	}
 	if st := d.failoverStatusField(); !strings.HasPrefix(st, "blocked:") {
@@ -843,10 +850,13 @@ func TestEntryProbe_TagPathEscaped(t *testing.T) {
 // (каскад DevWave-20.12, QA-дыра 9b — RemapClears покрывал только
 // remap→canonical).
 func TestEntryFailover_BlockedClears_WhenCanonicalReturns(t *testing.T) {
+	// E5: неоднозначный пул = два hy2-участника селектора (ни путь, ни тип не
+	// различают) — семантика blocked-эпизода прежняя, фикстура адаптирована.
 	multi := `{"outbounds":[
 		{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443},
-		{"type":"vless","tag":"sub-b","server":"198.51.100.10","server_port":443}
-	],"route":{"final":"sub-a"}}`
+		{"type":"hysteria2","tag":"sub-c","server":"198.51.100.10","server_port":443},
+		{"type":"selector","tag":"sub-proxy","outbounds":["sub-a","sub-c"]}
+	],"route":{"final":"sub-proxy"}}`
 	d, h := entryFODriverConfig(t, multi, "203.0.113.20", "198.51.100.10")
 	probes := 0
 	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {

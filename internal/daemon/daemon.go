@@ -55,7 +55,17 @@ type Daemon struct {
 	// рестарт стека). Adoption «внешнего выключения» игнорирует warm-up
 	// (движок свежий + Proxy0 вниз = прогрев, не оператор; поле 2026-11-11:
 	// рестарт стека дважды принимался за тумблер OFF — туннель зависал вниз).
+	// Волна-Е E5: это же окно кормит серую зону прогрева failover-мониторов
+	// (dnsFO/ruFO грейсят красные пробы до конца прогрева — KN-1810), а их
+	// горутины читают флаг конкурирюще с тиковыми записями → все прод-записи
+	// идут через markEngineStart, чтения — через engineWarmAt (мутекс).
+	// Тесты по-прежнему присваивают поле напрямую (однопоточны, гонок нет).
 	singboxStartedAt time.Time
+	singboxStartedMu sync.Mutex
+	// engineWarmFn — тестовый шов окна прогрева (nil = прод: сравнение
+	// singboxStartedAt с engineWarmupGrace; один признак для entry-тейла и
+	// обоих мониторов, чтобы окно bounce не расъезжалось по местам).
+	engineWarmFn func() bool
 	// proxyUpSeen (v1.19.0-батч п.6, протокол acf5144d / дизайн PA b587fe0d):
 	// Proxy0 наблюдался UP хотя бы раз с момента этого бута. Adoption-ветка
 	// flapSelfHeal принимает внешний down ТОЛЬКО с этим флагом: down при
@@ -458,12 +468,13 @@ func New(cfg *model.Config) *Daemon {
 	daemonTZ = cfg.Daemon.LogTZ
 	d := &Daemon{cfg: cfg, mgr: newProcManager(cfg), pinWarned: map[string]bool{}}
 	d.ndmBr = ndmBreaker{armed: true, left: ndmBudgetPerTick, nowFn: time.Now}
-	d.ndmcFn = d.ndmc                      // тесты подменяют ndmcFn/resolveFn фейками
-	d.resolveFn = tcpLookupIP              // endpoint-пины: DNS-over-TCP (анти- poisoning)
-	d.singboxAliveFn = procScanSingbox     // web-switch adoption: жив ли движок (тесты подменяют)
-	d.egressProbeFn = d.egressProbe        // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
-	d.singboxStartedAt = time.Now()        // движок стартует вместе с демоном
-	d.daemonStartedAt = d.singboxStartedAt // граница «подъём этого бута» для early-up детекции (P1-2)
+	d.ndmcFn = d.ndmc                  // тесты подменяют ndmcFn/resolveFn фейками
+	d.resolveFn = tcpLookupIP          // endpoint-пины: DNS-over-TCP (анти- poisoning)
+	d.singboxAliveFn = procScanSingbox // web-switch adoption: жив ли движок (тесты подменяют)
+	d.egressProbeFn = d.egressProbe    // already-up egress-гейт bootAutoup: проба через relay (тесты подменяют)
+	bootAt := time.Now()
+	d.markEngineStart(bootAt)  // движок стартует вместе с демоном (E5: под мьютексом — мониторы читают окно прогрева)
+	d.daemonStartedAt = bootAt // граница «подъём этого бута» для early-up детекции (P1-2)
 	d.shFn = sh
 	d.clashModeFn = d.clashMode
 	d.ifaceFn = interfaceState
@@ -1610,7 +1621,7 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 		// движок жив ДОЛГОЕ ВРЕМЯ + Proxy0 вниз = оператор (веб-тумблер).
 		// Свежий движок + Proxy0 вниз = рестарт/warm-up — НЕ оператор:
 		// adoption рвал сессии на каждом рестарте стека (поле 2026-11-11 ×2).
-		if d.singboxAlive() && time.Since(d.singboxStartedAt) > 90*time.Second {
+		if d.singboxAlive() && !d.engineWarmAt(time.Now()) { // > engineWarmupGrace (E5: то же окно греет failover-мониторы)
 			if !d.proxyUpSeen.Load() {
 				// П.6 adoption-блок (дизайн PA, принята acf5144d целиком):
 				// Proxy0 с момента бута не поднимался НИ РАЗУ — это не
@@ -1666,6 +1677,43 @@ func (d *Daemon) markSelfToggle() {
 	defer d.lastSelfToggleMu.Unlock()
 	d.lastSelfToggle = time.Now()
 }
+
+// engineWarmupGrace — окно прогрева движка после его старта (boot/bounce).
+// flapSelfHeal живёт на нём с поля 2026-11-11 (прежний литерал 90s; E5 дала
+// имя без смены значения); волна-Е E5 тем же окном греет failover-мониторы:
+// KN-1810 (mipsel softfloat) первые dial'ы после бута/свопа живут контекстами
+// ~1м21с (singbox.log outbound/vless[sub-auto-tls]; урок F2/D6-семьи
+// 7219a991 — вердикт «3 красных» на медленной ноге опережает озеленение), так
+// что красные пробы в окне — серая зона, а не отказ. Пороги за окном —
+// байт-в-байт прежние (steady-детекция не ослаблена).
+const engineWarmupGrace = 90 * time.Second
+
+// markEngineStart — запись момента старта движка (единственный прод-писатель
+// поля; горутины мониторов читают окно через engineWarmAt под тем же мьютексом).
+func (d *Daemon) markEngineStart(t time.Time) {
+	d.singboxStartedMu.Lock()
+	d.singboxStartedAt = t
+	d.singboxStartedMu.Unlock()
+}
+
+// engineWarmAt — движок в окне прогрева относительно now? Нулевой
+// singboxStartedAt (прямые сборки в тестах) = НЕ прогрет (совпадает с прежним
+// поведением: время с нуля — «давно»). Шов engineWarmFn — детерминизм тестов.
+func (d *Daemon) engineWarmAt(now time.Time) bool {
+	if d.engineWarmFn != nil {
+		return d.engineWarmFn()
+	}
+	d.singboxStartedMu.Lock()
+	st := d.singboxStartedAt
+	d.singboxStartedMu.Unlock()
+	if st.IsZero() {
+		return false
+	}
+	return now.Sub(st) < engineWarmupGrace
+}
+
+// engineWarm — прод-часы (пробные горутины dnsFO/ruFO без своего шва времени).
+func (d *Daemon) engineWarm() bool { return d.engineWarmAt(time.Now()) }
 
 // deployInFlightWindow — окно молчания супервизора/автообновления при
 // деплое (v1.19.0 leg-1, архком 23.12 п.3a). Прежние 180с переживались
@@ -3156,16 +3204,21 @@ type Status struct {
 	// структуры: панель/mTLS-клиенты читают JSON как есть (совместимость).
 	DNS string `json:"dns"`
 	// Failover — тикет 4697e8f6 (ночной инцидент 20.12): состояние фейловера
-	// hy2-входа видно в статусе, не только в логе. Словарь (5 значений,
-	// entry_failover.go failoverStatusField / docs/api/
-	// endpoints-status-verify.md): off (tun.entry_failover пуст) | off:
-	// single (один вход — инертно: свитч сам в себя вырожден) | hy2-out
-	// (канонический тег, проблем нет) | remap: <тег> (канонический outbound
-	// переименован merge-ом, фейловер работает по фактическому) | blocked:
-	// <причина> (фейловер остановлен громко — ноль/несколько кандидатов,
-	// конфиг нечитаем). Префиксная совместимость: «off: single» читается
-	// клиентом словаря как off-класс. ТОЛЬКО в конце структуры
-	// (совместимость, как DNS выше).
+	// hy2-входа видно в статусе, не только в логе. Словарь (волна-Е E5 —
+	// ОДИН источник: заметка резолвера, entry_failover.go failoverStatusField
+	// / docs/api/endpoints-status-verify.md): off (tun.entry_failover пуст) |
+	// off: single (один вход — инертно: свитч сам в себя вырожден) | pending:
+	// … (резолвер ещё не выполнялся — рестарт/первый тик; раньше здесь лгался
+	// хардкод «hy2-out», отсюда мигание blocked↔hy2-out поля 28.12) | hy2-out
+	// (канонический тег ДОКАЗАН резолвером) | remap: <тег> (канонический
+	// outbound переименован merge-ом; с E5 выбор детеминирован: путь
+	// route.final/селектора, owned-фильтр reality-out/ru-exit, tie-break
+	// типом hysteria2 — фейловер работает по фактическому) | blocked:
+	// <причина> (фейловер остановлен громко — ноль/неразличимые кандидаты/
+	// только служебные/конфиг нечитаем; в причине — список кандидатов и
+	// remedy-команда kgate subscribe update). Префиксная совместимость:
+	// «off: single» читается клиентом словаря как off-класс. ТОЛЬКО в конце
+	// структуры (совместимость, как DNS выше).
 	Failover string `json:"failover"`
 	// RUMode — bookkeeping RU-оси (ru_failover.go, словарь ruModeStatusField):
 	// direct | ru-node | failover-tunnel | «—» — отражает РЕАЛЬНУЮ

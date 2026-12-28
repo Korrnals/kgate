@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:309-484 — карта волны-5 ошибочно звала entry_fallback.go; +2 строки карты волна-Е E1 сдвинули сайт)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:376-517 — карта волны-5 ошибочно звала entry_fallback.go; пересчёт по пин-дереву волна-Е E5: +2 строки карты E1 и +константы/owned-блок E5 над тиком сдвинули сайт)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
@@ -77,12 +77,13 @@ package daemon
 //	ru-direct:none            killswitch lifetime          не гасится (нет живого не-VPN интерфейса)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 309-484): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:309-484 — правка
-// микро-раунда-7 остановилась за 9 строк: fb-infra:474, fbdead:478;
-// пересчёт по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали
-// по дереву ДО вставки +13 строк шапки раунда-8; якорь бракетится
-// механически — уехавший красит тест), не в
+// файл+семейство без границ ЛИБО точный диапазон 376-517): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:376-517 — правка
+// микро-раунда-7 остановилась за 9 строк: прежние сайты 474/478; пересчёт
+// по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали по дереву
+// ДО вставки +13 строк шапки раунда-8; волна-Е E5 — ещё сдвиг (константы
+// инференции и owned-блок над тиком; fb-infra:513, fbdead:517); якорь
+// бракетится механически — уехавший красит тест), не в
 // entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
 // (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce
 // на «remap» нет ни в одном файле; remap-адвизори — это setFoNote-строка
@@ -120,11 +121,15 @@ package daemon
 // нога методов (1). Тип с warn-методом или warn-состоянием вне этого
 // списка краснит guard.
 //
-// Отдельно от warn-ключей: заметка blocked в Status.Failover (setFoNote,
-// «blocked: <причина>») — статус-поверхность, на success-выходах
-// перезаписывается фактом: canonical-ветка — "", single-cands — remap-строка
-// (волна-5 P3: в т.ч. при same-tag-восстановлении, прежде оставался
-// blocked-остаток).
+// Отдельно от warn-ключей: заметка в Status.Failover (setFoNote) —
+// статус-поверхность, ОДИН источник (волна-Е E5): каждый выход резолвера
+// перезаписывает её фактом — canonical «hy2-out» (прежде писало «», а поле на
+// пустой заметке печатало хардкод-канон: после рестарта демона статус ~до
+// первого резолва лгал «hy2-out» — мигание blocked↔hy2-out поля 28.12);
+// детеминированный ремап — remap-строка (волна-5 P3: в т.ч. при
+// same-tag-восстановлении, прежде оставался blocked-остаток); blocked —
+// причина + кандидаты + remedy-команда; пустая заметка теперь означает ровно
+// «резолвер ещё не выполнялся» → поле печатает pending.
 
 import (
 	"encoding/json"
@@ -141,6 +146,7 @@ import (
 
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/subscribe"
 )
 
 // Ратифицированные параметры фейловера (согласованы с владельцем, поле
@@ -167,7 +173,34 @@ const (
 	// entrySwitchCooldown — минимальная пауза между свитчами: гейт от дребезга
 	// (деградация обоих входов не должна молотить рестартами каждую минуту).
 	entrySwitchCooldown = 60 * time.Second
+	// entryExpectedTunnelType — ожидаемый тип туннельного ВХОДА (волна-Е E5):
+	// статичный контракт фичи, а не догадка — скелет
+	// examples/etc/sing-box/config.json объявляет hy2-out type hysteria2,
+	// декларация tun.entry_failover — «список hy2-входов» (model/config.go),
+	// проба/правка заточены под hy2-вход. Используется ТОЛЬКО как tie-break
+	// при неоднозначности (несколько туннельных кандидатов с server): если
+	// совпадений по типу ноль или больше одного — угадывание запрещено,
+	// вердикт blocked. На mipsel-боксах с vless-only фидом путь туннеля
+	// (route.final/селектор) различает кандидатов и без типа.
+	entryExpectedTunnelType = "hysteria2"
 )
+
+// entryNonTunnelTag — true для служебных owned-тегов outbounds, которые НЕ могут быть
+// кандидатом туннельного входа (волна-Е E5, улика поля 28.12: hy2-вход
+// sub-cdn.srwx.app, транспортный фолбэк reality-out и выход ru-exit живут
+// на ОДНОМ IP и различаются структурой владения, а не server'ом):
+//   - subscribe.RuntimeTagFallback («reality-out») — операторский reality-
+//     транспорт (entry_fallback.go перепинтит ПРАВИЛА, не является туннелем);
+//   - subscribe.RuntimeTagRUExit   («ru-exit»)     — kgate-рендер из
+//     subscription.ru_exit (ru_failover.go augmentRUExitOutbound).
+//
+// Правка server кольцом и так идёт по ВСЕМ outbound'ам с тем же токеном
+// (entryRewriteServer), а проба/владение тегом — нет: ремап на служебный
+// outbound бил бы по чужой фиче. Единственный источник строк — константы
+// subscribe (расхождение = красная сюита, прецедент ruExitTag-пина).
+func entryNonTunnelTag(tag string) bool {
+	return tag == subscribe.RuntimeTagFallback || tag == subscribe.RuntimeTagRUExit
+}
 
 // entryFOState — состояние фейловера (одна на жизнь процесса; обращения —
 // только из tunTick, т.е. сериализованы tickMu / стартовой фазой Run).
@@ -335,7 +368,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 					fo.hy2Green = 0                          // повтор на следующих зелёных
 					fo.fallbackMode = d.fallbackDetectMode() // десинхрон-гвард
 				} else {
-					d.singboxStartedAt = d.entryNow()
+					d.markEngineStart(d.entryNow())
 					d.markSelfToggle()
 					fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
 					fo.hy2Green = 0
@@ -393,7 +426,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 			fo.warnOnce(logger, "fb-off-desync", "entry-failover: правила указывают на reality-out, но reality-out в живом конфиге не найден (десинхрон) — возврат на hy2-кольцо")
 			serr := d.fallbackTransportSwitch(logger, fallbackModeHy2)
 			if serr == nil {
-				d.singboxStartedAt = d.entryNow()
+				d.markEngineStart(d.entryNow())
 				d.markSelfToggle()
 				fo.lastSwitch = d.entryNow()
 				fo.fallbackMode = fallbackModeHy2
@@ -428,7 +461,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				logger("entry-failover: reality-fallback умер (" + fwhy + ", " + fmt.Sprint(fo.realityRed) + " подряд) → возврат на hy2-кольцо (входы перепробуются заново)")
 				fo.realityRed = 0
 				if err := d.fallbackTransportSwitch(logger, fallbackModeHy2); err == nil {
-					d.singboxStartedAt = d.entryNow()
+					d.markEngineStart(d.entryNow())
 					d.markSelfToggle()
 					fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
 					fo.fallbackMode = fallbackModeHy2
@@ -452,7 +485,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 				// Контракт кольца (поле-приёмка 11.11): свежий startedAt +
 				// 30s markSelfToggle — иначе flapSelfHeal в окне прогрева
 				// примет Proxy0-вниз за «веб-тумблер» и заглушит туннель.
-				d.singboxStartedAt = d.entryNow()
+				d.markEngineStart(d.entryNow())
 				d.markSelfToggle()
 				fo.lastSwitch = d.entryNow() // транспортный переход тоже под cooldown (P3 17.12)
 				fo.clearWarn("fb-infra")     // P3 quality-ревью: инфра-канал восстановился — WARN пере-вооружается
@@ -504,7 +537,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	// flap-ветка flapSelfHeal (ПОДНЯТЬ), а не adoption «веб-тумблера»
 	// (поле-приёмка 2026-11-11: старый startedAt прижал бы туннель вниз после
 	// нашего свитча); markSelfToggle — 30s grace от adoption на время рестарта
-	d.singboxStartedAt = d.entryNow()
+	d.markEngineStart(d.entryNow())
 	d.markSelfToggle()
 	fo.lastSwitch = d.entryNow()
 	fo.fails = 0
@@ -861,44 +894,162 @@ func truncateForLog(s string) string {
 }
 
 // entryLiveOutbound — один outbound живого конфига (для резолвера тега).
+// E5: тип и члены селектора добавлены для детеминированной инференции —
+// «кандидаты с server» различаются путём туннеля (route.final/участие в
+// селекторе) и владением тегом (owned-служебные), а не только тегом/server.
 type entryLiveOutbound struct {
-	Tag    string
-	Server string
+	Tag     string
+	Server  string
+	Type    string
+	Members []string // type selector: теги-участники (пусто у не-селекторов)
 }
 
-// entryLiveOutbounds — все outbound'ы живого конфига (тег + server).
-// Нечитаемый/нераспознаваемый конфиг = ошибка (фейловер на нём блокируется
-// громко, не молча: молчаливая деградация — корень тикета 4697e8f6).
-func (d *Daemon) entryLiveOutbounds() ([]entryLiveOutbound, error) {
+// entryLiveConfig — все outbound'ы живого конфига (тег + server + тип +
+// члены селектора) и route.final. Нечитаемый/нераспознаваемый конфиг =
+// ошибка (фейловер на нём блокируется громко, не молча: молчаливая
+// деградация — корень тикета 4697e8f6).
+func (d *Daemon) entryLiveConfig() ([]entryLiveOutbound, string, error) {
 	b, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var sb struct {
 		Outbounds []struct {
-			Tag    string `json:"tag"`
-			Server string `json:"server"`
+			Tag       string   `json:"tag"`
+			Type      string   `json:"type"`
+			Server    string   `json:"server"`
+			Outbounds []string `json:"outbounds"`
 		} `json:"outbounds"`
+		Route struct {
+			Final string `json:"final"`
+		} `json:"route"`
 	}
 	if json.Unmarshal(b, &sb) != nil {
-		return nil, fmt.Errorf("живой конфиг %s не распознан как JSON с outbounds", d.cfg.Daemon.SingBoxConfig)
+		return nil, "", fmt.Errorf("живой конфиг %s не распознан как JSON с outbounds", d.cfg.Daemon.SingBoxConfig)
 	}
 	out := make([]entryLiveOutbound, 0, len(sb.Outbounds))
 	for _, ob := range sb.Outbounds {
-		out = append(out, entryLiveOutbound{Tag: ob.Tag, Server: ob.Server})
+		out = append(out, entryLiveOutbound{Tag: ob.Tag, Server: ob.Server, Type: ob.Type, Members: ob.Outbounds})
 	}
-	return out, nil
+	return out, sb.Route.Final, nil
+}
+
+// entryTunnelRemap — детеминированная инференция туннельного outbound при
+// отсутствующем каноне (волна-Е E5; порядок — от сильнейшего структурного
+// признака к слабейшему, угадывание запрещено):
+//
+//  1. owned-фильтр пула: reality-out/ru-exit — служебные outbounds других
+//     фич, туннельным входом быть не могут (улика 28.12: все три
+//     «кандидата» живут на одном IP — server ничего не различает);
+//  2. путь туннеля route.final (тот же источник, что у configgen:245-251 и
+//     prodDNSFailoverProbe): final сам указывает на outbound с server — он
+//     туннель; final — селектор, единственный кандидат-участник — он туннель;
+//  3. единственный не-служебный кандидат с server — он туннель;
+//  4. tie-break ожидаемым типом входа (hysteria2 — контракт фичи, см.
+//     entryExpectedTunnelType): ровно одно совпадение — выбор; ноль или
+//     больше одного — НЕ угадываем;
+//  5. иначе — nil + список_pool для стабильного blocked-вердикта.
+//
+// Возвращает (pick, основание, pool): pick != nil ⇔ детеминированный выбор;
+// pool — список кандидатов для blocked-сообщения (пуст = только служебные).
+func entryTunnelRemap(obs []entryLiveOutbound, final string, cands []entryLiveOutbound) (*entryLiveOutbound, string, []entryLiveOutbound) {
+	if len(cands) == 0 {
+		return nil, "", nil
+	}
+	byTag := make(map[string]*entryLiveOutbound, len(obs))
+	for i := range obs {
+		if obs[i].Tag != "" {
+			byTag[obs[i].Tag] = &obs[i]
+		}
+	}
+	var tun []entryLiveOutbound
+	var svc []string
+	for i := range cands {
+		ob := &cands[i]
+		if entryNonTunnelTag(ob.Tag) {
+			svc = append(svc, ob.Tag)
+			continue
+		}
+		tun = append(tun, *ob)
+	}
+	if len(tun) == 0 {
+		// кандидаты с server есть, но ВСЕ служебные — туннельного входа нет
+		// (подписка не применена/слетела). Ремап на них — проба/правка чужой
+		// фичи, поэтому честный blocked (прежний код на одиночном ru-exit
+		// молча ремапился бы).
+		return nil, "", nil
+	}
+	// 2) путь туннеля: route.final. Носители-кандидаты — только из tun
+	// (owned-фильтр сильнее членства: битый merge не протащит ru-exit как
+	// «туннель» через member-список).
+	if f := byTag[final]; f != nil && !entryNonTunnelTag(f.Tag) {
+		if f.Server != "" && f.Type != "selector" {
+			// final — сам туннельный outbound с server (скелетная форма и
+			// подписочная с прямым тегом): путь доказан.
+			return f, "route.final указывает на него (путь туннеля)", tun
+		}
+		if f.Type == "selector" {
+			var members []entryLiveOutbound
+			for _, mb := range f.Members {
+				if cand := byTag[mb]; cand != nil && cand.Server != "" && !entryNonTunnelTag(cand.Tag) {
+					members = append(members, *cand)
+				}
+			}
+			if len(members) == 1 {
+				return &members[0], "единственный участник селектора route.final (путь туннеля)", tun
+			}
+			if len(members) > 1 {
+				if hy := entryTypeTiebreak(members); len(hy) == 1 {
+					return &hy[0], "совпадение с ожидаемым типом входа " + entryExpectedTunnelType + " (контракт фичи)", tun
+				}
+				return nil, "", members // неоднозначно среди участников — список в blocked
+			}
+			// участники селектора без server (пустой/битый) — путь не доказан,
+			// дальше общий owned-набор
+		}
+	}
+	// 3) единственный не-служебный кандидат с server
+	if len(tun) == 1 {
+		basis := "единственный кандидат с server"
+		if len(svc) > 0 {
+			basis = "единственный не-служебный кандидат (служебные " + strings.Join(svc, ", ") + " отсеяны структурно)"
+		}
+		return &tun[0], basis, tun
+	}
+	// 4) tie-break типом
+	if hy := entryTypeTiebreak(tun); len(hy) == 1 {
+		return &hy[0], "совпадение с ожидаемым типом входа " + entryExpectedTunnelType + " (контракт фичи)", tun
+	}
+	// 5) честно: несколько неразличимых — не угадываем
+	return nil, "", tun
+}
+
+// entryTypeTiebreak — подмножество кандидатов ожидаемого типа входа (i) E5.
+// Возвращает только совпадения: 1 → детеминированный выбор; 0/≥2 → tie-break
+// НЕ решает (тип различает кандидатов не всегда, угадывать запрещено).
+func entryTypeTiebreak(cands []entryLiveOutbound) []entryLiveOutbound {
+	var out []entryLiveOutbound
+	for _, ob := range cands {
+		if ob.Type == entryExpectedTunnelType {
+			out = append(out, ob)
+		}
+	}
+	return out
 }
 
 // entryResolveOutbound — тег и server туннельного outbound для фейловера;
 // фактический тег пишется в fo.effTag (проба бьёт по НЕМУ, не по канону).
 // Канон — entryProbeOutbound. Его нет (подписочный merge переименовал тег —
 // ночной инцидент 20.12, тикет 4697e8f6: фейловер молчал вечно) — fail-loud
-// + честный ремап: единственный outbound с server = взять его; ноль или
-// несколько кандидатов = фейловер ЗАБЛОКИРОВАН громко (со списком), молча
-// деградировать запрещено правилом продукта.
+// + честный ремап. Волна-Е E5: несколько «кандидатов с server» — НЕ автоматический
+// blocked: выбор детеминирован по структуре (entryTunnelRemap: owned-фильтр →
+// путь route.final/селектора → tie-break типом входа). Ноль кандидатов, только
+// служебные теги или неразличимый пул = фейловер ЗАБЛОКИРОВАН громко — со
+// СПИСКОМ кандидатов и remedy-командой в логе и в Status.Failover (один
+// источник), молча деградировать запрещено правилом продукта. Вердикт стабилен
+// между ре-деривами (log-once на эпизод; заметка держится до успеха резолва).
 func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (string, bool) {
-	obs, err := d.entryLiveOutbounds()
+	obs, final, err := d.entryLiveConfig()
 	if err != nil {
 		fo.warnOnce(logger, "cfg-read", "entry-failover: ЗАБЛОКИРОВАН — живой конфиг нечитаем ("+err.Error()+")")
 		d.setFoNote("blocked: живой конфиг нечитаем")
@@ -931,53 +1082,73 @@ func (d *Daemon) entryResolveOutbound(fo *entryFOState, logger func(string)) (st
 			// возврата канона уходил без advisory; семантика выровнена с
 			// blocked/remap: log-once per эпизод)
 			fo.clearWarn("remap-ring")
-			d.setFoNote("")
+			// E5: канон тоже ПИШЕТ заметку — Status.Failover имеет один
+			// источник (заметка резолвера); пустая заметка = «резолвер ещё не
+			// выполнялся», а не ложный канон (корень мигания blocked↔hy2-out
+			// после рестарта демона, поле 28.12).
+			d.setFoNote(entryProbeOutbound)
 			return ob.Server, true
 		}
 	}
 	// 2) кандидаты: outbound'ы с непустым server (direct не несёт server и
 	// не попадает; туннельных узлов в подписочном доме может быть сколько
-	// угодно — однозначность решает, а не догадка)
+	// угодно — путь туннеля и владение тегом решают, а не догадка).
 	var cands []entryLiveOutbound
 	for _, ob := range obs {
 		if ob.Server != "" && ob.Tag != "" {
 			cands = append(cands, ob)
 		}
 	}
-	switch {
-	case len(cands) == 0:
+	if len(cands) == 0 {
 		fo.warnOnce(logger, "blocked:no-cands", "entry-failover: ЗАБЛОКИРОВАН — в живом конфиге нет ни outbound "+entryProbeOutbound+", ни одного outbound с server (тег переименован или туннельный outbound исчез) — конфиг/подписку проверить; молча деградировать фейловер не будет")
-		d.setFoNote("blocked: нет outbound с server (канон " + entryProbeOutbound + " отсутствует)")
+		d.setFoNote("blocked: нет outbound с server (канон " + entryProbeOutbound + " отсутствует) — remedy: kgate subscribe update")
 		return "", false
-	case len(cands) == 1:
-		ob := cands[0]
-		if fo.effTag != ob.Tag {
-			logger("entry-failover: outbound " + entryProbeOutbound + " в живом конфиге НЕТ (подписочный merge переименовал тег?) — РЕМАП на единственный туннельный outbound: тег " + ob.Tag + " (server " + ob.Server + "); проба и правка server продолжают работать")
-			fo.warnOnce(logger, "remap-ring", "entry-failover: при ремапе проверь tun.entry_failover — если текущий server "+ob.Server+" вне списка, кольцо инертно (WARN «вне tun.entry_failover») и работает fast-path автообновления подписки")
+	}
+	pick, basis, pool := entryTunnelRemap(obs, final, cands)
+	if pick != nil {
+		if fo.effTag != pick.Tag {
+			logger("entry-failover: outbound " + entryProbeOutbound + " в живом конфиге НЕТ (подписочный merge переименовал тег?) — РЕМАП на единственный туннельный outbound: тег " + pick.Tag + " (server " + pick.Server + "); основание: " + basis + "; проба и правка server продолжают работать")
+			fo.warnOnce(logger, "remap-ring", "entry-failover: при ремапе проверь tun.entry_failover — если текущий server "+pick.Server+" вне списка, кольцо инертно (WARN «вне tun.entry_failover») и работает fast-path автообновления подписки")
 		}
-		fo.effTag = ob.Tag
+		fo.effTag = pick.Tag
 		// заметка remap ставится БЕЗУСЛОВНО (волна-5 P3): same-tag-возврат
-		// (effTag == ob.Tag) прежде оставлял blocked-заметку, а гашение в
+		// (effTag == pick.Tag) прежде оставлял blocked-заметку, а гашение в
 		// пустоту лгало бы каноном «hy2-out» при отсутствующем каноне
-		d.setFoNote("remap: " + ob.Tag + " (" + entryProbeOutbound + " отсутствует)")
+		d.setFoNote("remap: " + pick.Tag + " (" + entryProbeOutbound + " отсутствует)")
 		// blocked гасится на БЕЗУСЛОВНОМ success-выходе (волна-5 P3):
 		// гашение внутри if-ремапа пропускало восстановление С ТЕМ ЖЕ тегом
-		// (effTag == ob.Tag): zero-cands WARN → X вернулся (single, тег
+		// (effTag == pick.Tag): zero-cands WARN → X вернулся (single, тег
 		// совпал) → clear пропущен → X снова исчез → второй эпизод молчал.
 		// НЕ паттерн cfg-read «до ветвления»: там re-arm на каждом успешном
 		// чтении, здесь префикс-гашение только на успехе резолва — иначе
 		// персистентный blocked спамил бы WARN на каждом тике
 		fo.clearWarnPrefix("blocked")
-		return ob.Server, true
-	default:
-		names := make([]string, 0, len(cands))
+		return pick.Server, true
+	}
+	if len(pool) == 0 {
+		// кандидаты с server есть, но все — служебные owned-теги (reality-out/
+		// ru-exit): туннельного входа в живом конфиге нет. Прежний код на
+		// ОДИНОКОМ служебном кандидате молча ремапился бы на чужую фичу.
+		var svc []string
 		for _, ob := range cands {
-			names = append(names, ob.Tag+" ("+ob.Server+")")
+			svc = append(svc, ob.Tag)
 		}
-		fo.warnOnce(logger, "blocked:multi-cands", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а кандидатов с server несколько: "+strings.Join(names, ", ")+" — однозначного ремапа нет, приведи тег туннеля в конфиге/подписке")
-		d.setFoNote(fmt.Sprintf("blocked: %d кандидатов с server, однозначного нет", len(cands)))
+		fo.warnOnce(logger, "blocked:tunnel-missing", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а единственный вид outbound'ов с server служит ДРУГИМ фичам: "+strings.Join(svc, ", ")+" (транспортный фолбэк / ru-выход) — туннельного входа нет (подписка не применена или слетела); remedy: kgate subscribe update (вернёт туннельный узел) либо поправь outbounds в /opt/etc/sing-box/config.json")
+		d.setFoNote("blocked: только служебные кандидаты (" + strings.Join(svc, ", ") + ") — туннельного входа нет; remedy: kgate subscribe update")
 		return "", false
 	}
+	names := make([]string, 0, len(pool))
+	tags := make([]string, 0, len(pool))
+	for _, ob := range pool {
+		names = append(names, ob.Tag+" ("+ob.Server+", "+ob.Type+")")
+		tags = append(tags, ob.Tag)
+	}
+	if len(tags) > 5 {
+		tags = append(tags[:5], "…")
+	}
+	fo.warnOnce(logger, "blocked:multi-cands", "entry-failover: ЗАБЛОКИРОВАН — outbound "+entryProbeOutbound+" отсутствует, а кандидатов с server несколько: "+strings.Join(names, ", ")+" — путь туннеля (route.final/селектор), владение тегом и тип входа их не различают; однозначного ремапа нет, молча выбирать нельзя; remedy: kgate subscribe update с единым туннельным узлом либо поправь route.final/участников селектора в /opt/etc/sing-box/config.json")
+	d.setFoNote("blocked: " + fmt.Sprint(len(pool)) + " неразличимых кандидатов (" + strings.Join(tags, ", ") + ") — remedy: kgate subscribe update")
+	return "", false
 }
 
 // ---- статусная поверхность (Status.Failover, тикет 4697e8f6: деградация
@@ -997,12 +1168,18 @@ func (d *Daemon) foNoteSnapshot() string {
 	return d.foNote
 }
 
-// failoverStatusField — словарь Status.Failover: off (фича выключена
-// декларацией) | off: single (один вход — фича инертна: свитч сам в себя
-// вырожден, тик выходит на WARN «single» до резолва; канон «hy2-out» лгал бы
-// о здоровье) | hy2-out (канон, проблем нет) | remap: <тег> | blocked:
-// <причина>. Префиксная совместимость словаря: «off: single» читается
-// клиентом словаря как off-класс.
+// failoverStatusField — словарь Status.Failover (с волной-Е E5 — ОДИН
+// источник: заметка резолвера, никаких канон-дефолтов «на глаз»):
+// off (фича выключена декларацией) | off: single (один вход — фича инертна:
+// свитч сам в себя вырожден, тик выходит на WARN «single» до резолва; канон
+// «hy2-out» лгал бы о здоровье) | pending: … (резолвер ещё не выполнялся —
+// рестарт демона/первый тик: прежде поле здесь лгало «hy2-out» ~до первого
+// резолва, отсюда мигание blocked↔hy2-out после purge→deploy→subscribe
+// update на поле 28.12) | hy2-out (канон ДОКАЗАН резолвером — canonical-
+// ветка теперь тоже пишет заметку) | remap: <тег> (детеминированный ремап
+// E5) | blocked: <причина> (стабильный; в причине — кандидаты и remedy).
+// Префиксная совместимость словаря: «off: single» читается клиентом
+// словаря как off-класс; «blocked:»/«remap:» без изменений.
 func (d *Daemon) failoverStatusField() string {
 	if d.cfg == nil || len(d.cfg.Tun.EntryFailover) == 0 {
 		return "off"
@@ -1013,7 +1190,7 @@ func (d *Daemon) failoverStatusField() string {
 	if note := d.foNoteSnapshot(); note != "" {
 		return note
 	}
-	return entryProbeOutbound
+	return "pending: резолвер туннельного outbound ещё не выполнялся (первый пробный тик ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s)"
 }
 
 // entryRewriteServer — точечная правка живого конфига: token "server": "<old>"

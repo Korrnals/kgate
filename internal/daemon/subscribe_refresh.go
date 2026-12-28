@@ -676,7 +676,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	// flap-контракт (прецедент entry-failover): свежий startedAt + 30s
 	// markSelfToggle — иначе flapSelfHeal в окне прогрева примет Proxy0-вниз
 	// за «веб-тумблер» и заглушит туннель
-	d.singboxStartedAt = d.entryNow()
+	d.markEngineStart(d.entryNow())
 	d.markSelfToggle()
 
 	sr.pending = &subSwapPending{

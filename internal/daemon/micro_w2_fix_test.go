@@ -214,12 +214,15 @@ func TestEntryFailover_Reremap_NewUniqueCandidate(t *testing.T) {
 // TestEntryFailover_BlockedToRemap_DirectTransition — несколько кандидатов
 // (blocked) → подписка схлопнулась в ОДИН не-канонический outbound: фейловер
 // переходит к работе громко, БЕЗ промежуточного канона (RemapClears/
-// BlockedClears покрывали только переходы через канон).
+// BlockedClears покрывали только переходы через канон). Волна-Е E5: «несколько
+// с server» более не blocked автоматически — фикстура переведена на ИСТИННО
+// неоднозначный пул (два hy2-участника селектора: ни путь, ни тип не различают).
 func TestEntryFailover_BlockedToRemap_DirectTransition(t *testing.T) {
 	multi := `{"outbounds":[
 		{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20","server_port":443},
-		{"type":"vless","tag":"sub-b","server":"198.51.100.10","server_port":443}
-	],"route":{"final":"sub-a"}}`
+		{"type":"hysteria2","tag":"sub-b","server":"198.51.100.10","server_port":443},
+		{"type":"selector","tag":"sub-proxy","outbounds":["sub-a","sub-b"]}
+	],"route":{"final":"sub-proxy"}}`
 	d, h := entryFODriverConfig(t, multi, "203.0.113.20", "198.51.100.10")
 	d.entryProbeGet = func(u string, timeout time.Duration) (int, []byte, error) {
 		*h.probeN++
