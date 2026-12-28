@@ -397,11 +397,18 @@ func (f *fakeIPTables) run(script string) string {
 		switch {
 		case strings.Contains(line, "-t filter -S 2>/dev/null"):
 			// волна-Е E1 combined-проба: синтетический листинг таблицы из
-			// состояния проигранных вербов (цепочка/джуп/INPUT)
+			// состояния проигранных вербов (цепочка/джуп/INPUT); C1 F-1 —
+			// строка пробы может нести per-family rc-маркер, фейк рапортует rc=0
 			if strings.Contains(line, "ip6tables") {
 				out = append(out, f.synth6()...)
+				if strings.Contains(line, "KGFAM6-RC") {
+					out = append(out, "KGFAM6-RC:0")
+				}
 			} else {
 				out = append(out, f.synth4()...)
+				if strings.Contains(line, "KGFAM4-RC") {
+					out = append(out, "KGFAM4-RC:0")
+				}
 			}
 		case strings.HasPrefix(line, "echo "):
 			out = append(out, strings.Trim(strings.TrimPrefix(line, "echo "), `"`))

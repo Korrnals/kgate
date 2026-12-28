@@ -298,72 +298,307 @@ func killswitchScript6(segs []tunSegmentInput, kill ksKill) string {
 // его не блокирует, свёрка живёт при мёртвом ndm.
 const ksProbeSplitMark = "KGATE-KS-SPLIT"
 
+// Per-family rc-маркеры (фикс-подсрез C1, quality F-1). Прежняя форма давала
+// ОДИН rc sh на две семьи: KN-хост без ip6tables (класс KN, IPv6 off) —
+// sh rc=127 → sh() клеит ERR(...) на весь вывод → обе семьи «нечитаемы»,
+// призраки v4 не сносятся никогда (регресс), a живой v4 гоняет мутационный
+// apply каждый тик; симметрично v4-rc≠0 при живом ip6tables (rc=0, ERR нет)
+// читался как ложный «absent». Теперь каждая семья объявляет СВОЙ rc строкой
+// KGFAMn-RC:<rc>; rc sh остаётся транспорт-гейтом (timeout/kill — общий
+// unknown). busybox ash: `$?` после `; echo` — rc предыдущей команды.
+const (
+	ksFam4RCMark = "KGFAM4-RC:"
+	ksFam6RCMark = "KGFAM6-RC:"
+)
+
 func killProbeScript() string {
-	return "/opt/sbin/iptables -t filter -S 2>/dev/null\n" +
+	return "/opt/sbin/iptables -t filter -S 2>/dev/null; echo \"" + ksFam4RCMark + "$?\"\n" +
 		"echo " + ksProbeSplitMark + "\n" +
-		"/opt/sbin/ip6tables -t filter -S 2>/dev/null"
+		"/opt/sbin/ip6tables -t filter -S 2>/dev/null; echo \"" + ksFam6RCMark + "$?\""
 }
 
-// killProbeFamilies — разбор combined-пробы на семьи; ok=false — проба
-// не читается (транзиент: UNKNOWN, не «пусто» — разрушающие решения по
-// неизвестному не принимаются, латч-канон 48c03179).
-func killProbeFamilies(out string) (f4, f6 string, ok bool) {
+// killProbeFamilies — разбор combined-пробы на семьи: листинги + признак
+// ЧИТАЕМОСТИ каждой семьи (F-1). Транспорт (execFailed/нет разделителя) —
+// обе семьи нечитаемы; иначе семья нечитаема, когда её rc-маркер отсутствует,
+// непарсим или rc≠0 (бинарь/модуль семьи на хосте может не жить — это НЕ
+// «пусто» и НЕ снос). rc=0 + пустой листинг — читаемый «пусто» (absent).
+func killProbeFamilies(out string) (f4, f6 string, ok4, ok6 bool) {
+	if execFailed(out) {
+		return "", "", false, false // транспорт: весь probe нечитаем
+	}
 	i := strings.Index(out, ksProbeSplitMark)
 	if i < 0 {
-		return "", "", false
+		return "", "", false, false
 	}
-	return out[:i], out[i+len(ksProbeSplitMark):], true
+	f4, ok4 = ksTakeFamilyRC(out[:i], ksFam4RCMark)
+	f6, ok6 = ksTakeFamilyRC(out[i+len(ksProbeSplitMark):], ksFam6RCMark)
+	return f4, f6, ok4, ok6
+}
+
+// ksTakeFamilyRC — вынуть rc-маркер семьи из секции; возвращает листинг без
+// маркерной строки и читаемость (rc==0).
+func ksTakeFamilyRC(section, mark string) (listing string, ok bool) {
+	rc := -1
+	keep := make([]string, 0, 8)
+	for _, l := range strings.Split(section, "\n") {
+		t := strings.TrimSpace(l)
+		if strings.HasPrefix(t, mark) {
+			if n, err := strconv.Atoi(strings.TrimPrefix(t, mark)); err == nil {
+				rc = n
+				continue
+			}
+		}
+		keep = append(keep, l)
+	}
+	return strings.TrimSpace(strings.Join(keep, "\n")), rc == 0
+}
+
+// ---- структурный разбор листинга (фикс-подсрез C1, security S3 + quality F-2) ----
+//
+// Прежний парсер жил на Contains-подстроках: чужое правило с
+// `-m comment --comment "-o utkg -j ACCEPT"` подделывало гард/INPUT-accept
+// (observed врал present), а текст «-N KILLSWITCH4» в комментарии чужой
+// цепочки раздувал ghost-детект downgrade'а (снос фантомов). Теперь поля
+// разбираются по strings.Fields: `-o`/`-i`/`-j`/`-s`/`-p`/`-m` — ОТДЕЛЬНЫЕ
+// токены со следующим значением (кавычки comment-маски ломают совпадение
+// токенов — маска перестает читаться правилом). Полнота контента (F-2):
+// desired `-A <chain>`-вербы сверяются множеством по КАНОНИЧЕСКОМУ КЛЮЧУ
+// (цепочка+цель+направления+прото/src+модули+идентифицирующие значения),
+// не полным текстом: iptables -S печатает часть значений нормализованно
+// (--icmp-type echo-request → 8, rate 30/second → 30/sec), текстовое равенство
+// штормило бы drift-ремонтом каждый тик.
+
+type ksRuleLine struct {
+	verb    string // "-N" | "-A"
+	chain   string
+	in      string // значение отдельного токена -i ("" = нет)
+	out     string // значение отдельного токена -o
+	proto   string // -p
+	src     string // -s
+	target  string // явный -j
+	mods    string // значения -m через "+"
+	hlName  string // --hashlimit-name (идентификатор rate-вербов)
+	clAbove string // --connlimit-above
+	clMask  string // --connlimit-mask
+	rejWith string // --reject-with
+	clamp   bool   // --clamp-mss-to-pmtu
+	norm    string // строка после strings.Fields (для логов)
+}
+
+// key — канонический ключ правила для set-сверки (см. шапку блока).
+func (r ksRuleLine) key() string {
+	return strings.Join([]string{
+		r.verb, r.chain, "i=" + r.in, "o=" + r.out, "p=" + r.proto, "s=" + r.src,
+		"j=" + r.target, "m=" + r.mods, "hl=" + r.hlName,
+		"cl=" + r.clAbove + "/" + r.clMask, "rw=" + r.rejWith,
+		"clamp=" + strconv.FormatBool(r.clamp),
+	}, " ")
+}
+
+// ksFields — shell-aware токенизатор строки `iptables -S`: двойные кавычки
+// (единственные, что печатает iptables для --comment) склеивают содержимое в
+// один токен; для каждого токена помнится, был ли он ПОЛНОСТЬЮ quoted.
+// Наивный strings.Fields разбивал `--comment "kill -o eth3 "` в `-o`/`eth3`
+// отдельными полями и маска снова подделывала верб (S3) — с quoted-флагом
+// текстовое содержимое комментария не участвует в разборе ни как опция, ни
+// как значение.
+func ksFields(line string) (fields []string, quoted []bool) {
+	var cur strings.Builder
+	inQ, wasQ := false, false
+	flush := func() {
+		if cur.Len() > 0 {
+			fields = append(fields, cur.String())
+			quoted = append(quoted, wasQ && cur.Len() > 0)
+			cur.Reset()
+		}
+		wasQ = false
+	}
+	for _, r := range line {
+		switch {
+		case r == '"':
+			if cur.Len() == 0 && !inQ {
+				wasQ = true // токен начался с кавычки — весь кавычный
+			}
+			inQ = !inQ
+		case r == ' ' || r == '\t':
+			if inQ {
+				cur.WriteRune(r)
+			} else {
+				flush()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return fields, quoted
+}
+
+// ksParseRules — разбор `-S`-листинга в структурированные строки правил.
+// Строки вне формата (-P, мусор, comment-тексты) не матчатся ни одному
+// ключевому шаблону — их подделка невозможна по построению разбора;
+// quoted-токены (тексты --comment) опциями/значениями не считаются.
+func ksParseRules(listing string) []ksRuleLine {
+	var out []ksRuleLine
+	for _, raw := range strings.Split(listing, "\n") {
+		f, q := ksFields(strings.TrimSpace(raw))
+		if len(f) < 2 || q[0] || (f[0] != "-N" && f[0] != "-A") {
+			continue
+		}
+		r := ksRuleLine{verb: f[0], chain: f[1], norm: strings.Join(f, " ")}
+		val := func(i int) (string, bool) {
+			if i+1 >= len(f) || q[i+1] {
+				return "", false // значение — кавычный текст: не поле верба
+			}
+			return f[i+1], true
+		}
+		for i := 2; i < len(f); i++ {
+			if q[i] {
+				continue
+			}
+			switch f[i] {
+			case "-i":
+				if v, ok := val(i); ok {
+					r.in = v
+				}
+			case "-o":
+				if v, ok := val(i); ok {
+					r.out = v
+				}
+			case "-p":
+				if v, ok := val(i); ok {
+					r.proto = v
+				}
+			case "-s":
+				if v, ok := val(i); ok {
+					r.src = v
+				}
+			case "-j":
+				if v, ok := val(i); ok {
+					r.target = v
+				}
+			case "-m":
+				if v, ok := val(i); ok {
+					if r.mods == "" {
+						r.mods = v
+					} else {
+						r.mods += "+" + v
+					}
+				}
+			case "--hashlimit-name":
+				if v, ok := val(i); ok {
+					r.hlName = v
+				}
+			case "--connlimit-above":
+				if v, ok := val(i); ok {
+					r.clAbove = v
+				}
+			case "--connlimit-mask":
+				if v, ok := val(i); ok {
+					r.clMask = v
+				}
+			case "--reject-with":
+				if v, ok := val(i); ok {
+					r.rejWith = v
+				}
+			case "--clamp-mss-to-pmtu":
+				r.clamp = true
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// ksDesiredRules — множество желаемых `-A <chain>` вербов desired-скрипта
+// (литералы scriptEmitter.mut: без префикса бинаря, без хвостов
+// `|| echo KGATE_FAIL`/`2>/dev/null`) в разобранном виде (F-2).
+func ksDesiredRules(script, chain string) []ksRuleLine {
+	var l []string
+	for _, raw := range strings.Split(script, "\n") {
+		i := strings.Index(raw, "-A "+chain+" ")
+		if i < 0 {
+			continue
+		}
+		line := raw[i:]
+		if j := strings.Index(line, ` || echo "KGATE_FAIL:`); j >= 0 {
+			line = line[:j]
+		}
+		l = append(l, strings.TrimSpace(line))
+	}
+	return ksParseRules(strings.Join(l, "\n"))
 }
 
 // ksFamilyBits — наблюдаемые биты одной kill-цепочки из листинга таблицы.
 type ksFamilyBits struct {
-	chainPresent bool // "-N KILLSWITCHn"
-	guardOK      bool // правило цепочки содержит "-o utkg"
-	killOK       bool // строгий слой (b): REJECT "-o <WAN>" в цепочке
+	chainPresent bool // отдельная строка "-N KILLSWITCHn"
+	guardOK      bool // правило цепочки с ОТДЕЛЬНЫМ токеном -o utkg
+	killOK       bool // строгий слой (b): REJECT с отдельным -o <WAN>
 	jumpPos1     bool // ПЕРВОЕ правило FORWARD — "-A FORWARD -j KILLSWITCHn"
-	inputOK      bool // "-A INPUT -i utkg -j ACCEPT"
+	inputOK      bool // "-A INPUT -i utkg -j ACCEPT" (поля, не подстрока)
 	fwdSeen      bool
-	wantKill     bool // desired этой семьи эмитит kill-REJECT (reqKill)
+	wantKill     bool     // desired этой семьи эмитит kill-REJECT (reqKill)
+	missing      []string // desired `-A <chain>`-вербы, отсутствующие в листинге (F-2)
 }
 
-// good — обязанность гарда на этом тике: структура цела; kill-REJECT
-// требуется только когда desired-скрипт семьи его вообще эмитит
+// good — обязанность гарда на этом тике: структура цела И контент полон;
+// kill-REJECT требуется только когда desired-скрипт семьи его вообще эмитит
 // (reqKill=strict+WAN-опознан+есть сегментная нога в этой семье — та же
 // асимметрия предиката, что в kgate-014: backup — осознанный ISP-fallback;
 // block/non-tunnel сегменты REJECT-ветки не несут, v6-нога без tunnel-CIDR
-// не обязана показывать то, чего в desired нет).
+// не обязана показывать то, чего в desired нет). F-2: без set-сверки
+// desired-вербов частичный снос (TCPMSS-клампы, DoS-лимиты) читался
+// зелёным — тихая MTU-дыра/DoS-дыра до конца эпохи.
 func (b ksFamilyBits) good(kill ksKill) bool {
 	return b.chainPresent && b.guardOK && b.jumpPos1 && b.inputOK &&
-		(!b.wantKill || b.killOK)
+		len(b.missing) == 0 && (!b.wantKill || b.killOK)
 }
 
-// killParseFamily — разбор полного `-S` листинга одной таблицы. iptables -S
-// перечисляет правила в ядреном порядке: первое "-A FORWARD" = позиция 1.
+// killParseFamily — разбор полного `-S` листинга одной таблицы (S3 — полями,
+// F-2 — множеством desired-вербов). iptables -S перечисляет правила в
+// ядреном порядке: первое "-A FORWARD" = позиция 1.
 // reqKill — обязанность kill-REJECT в этой семье (caller вычисляет по
 // desired-скрипту: strings.Contains(want, "-o "+kill.Wan+" ")).
-func killParseFamily(listing, chain string, kill ksKill, reqKill bool) ksFamilyBits {
+// wantScript — текст desired-скрипта семьи (пустой = контентная сверка не
+// требуется: путь без снимка сегментов).
+func killParseFamily(listing, chain string, kill ksKill, reqKill bool, wantScript string) ksFamilyBits {
 	var b ksFamilyBits
 	b.wantKill = reqKill
-	for _, line := range strings.Split(listing, "\n") {
-		line = strings.TrimSpace(line)
+	rules := ksParseRules(listing)
+	for _, r := range rules {
 		switch {
-		case line == "-N "+chain:
+		case r.verb == "-N" && r.chain == chain:
 			b.chainPresent = true
-		case strings.HasPrefix(line, "-A "+chain+" "):
-			if strings.Contains(line, "-o "+tunIfaceName) {
+		case r.verb == "-A" && r.chain == chain:
+			if r.out == tunIfaceName {
 				b.guardOK = true
 			}
-			if reqKill && strings.Contains(line, "-o "+kill.Wan+" ") &&
-				strings.Contains(line, "-j REJECT") {
+			if reqKill && r.out == kill.Wan && r.target == "REJECT" {
 				b.killOK = true
 			}
-		case strings.HasPrefix(line, "-A FORWARD"):
+		case r.verb == "-A" && r.chain == "FORWARD":
 			if !b.fwdSeen {
 				b.fwdSeen = true
-				b.jumpPos1 = line == "-A FORWARD -j "+chain
+				b.jumpPos1 = r.norm == "-A FORWARD -j "+chain
 			}
-		case strings.HasPrefix(line, "-A INPUT ") && strings.Contains(line, ksInputAccept):
-			b.inputOK = true
+		case r.verb == "-A" && r.chain == "INPUT":
+			if r.in == tunIfaceName && r.target == "ACCEPT" {
+				b.inputOK = true
+			}
+		}
+	}
+	// F-2: set-сверка desired -A вербов vs листинг цепочки. Ключ —
+	// канонический (см. шапку блока), printing-нормализация iptables -S
+	// (--icmp-type echo-request → 8, rate → 30/sec) не штормит ремонтом.
+	have := make(map[string]bool)
+	for _, r := range rules {
+		if r.verb == "-A" && r.chain == chain {
+			have[r.key()] = true
+		}
+	}
+	for _, w := range ksDesiredRules(wantScript, chain) {
+		if !have[w.key()] {
+			b.missing = append(b.missing, w.norm)
 		}
 	}
 	return b
@@ -388,6 +623,9 @@ func (b ksFamilyBits) verdict(chain string, kill ksKill) string {
 	if b.wantKill && !b.killOK {
 		bad = append(bad, "kill-REJECT "+kill.Wan)
 	}
+	if len(b.missing) > 0 {
+		bad = append(bad, "missing["+strings.Join(b.missing, " | ")+"]")
+	}
 	if len(bad) == 0 {
 		return chain + "=present"
 	}
@@ -395,20 +633,30 @@ func (b ksFamilyBits) verdict(chain string, kill ksKill) string {
 }
 
 // killGhostClasses — классы kill-призраков по листингам таблиц (downgrade/
-// SIGTERM-пост-проверка): цепочка или INPUT-accept tun-эпохи живы.
-func killGhostClasses(f4, f6 string) []string {
+// SIGTERM-пост-проверка): цепочка или INPUT-accept tun-эпохи живы. Поля, не
+// подстроки (S3): текст класса в чужом -m comment призраком не считается.
+// Нечитаемая семья (ok=false) в детект НЕ входит: unknown ≠ призрак и
+// unknown ≠ чисто — рапортует caller отдельно (F-1).
+func killGhostClasses(f4, f6 string, ok4, ok6 bool) []string {
 	var g []string
-	if strings.Contains(f4, "-N "+ksChain4) {
-		g = append(g, ksChain4)
+	if ok4 {
+		g = append(g, ksGhostClassesOf(f4, ksChain4, "INPUT-accept v4")...)
 	}
-	if strings.Contains(f6, "-N "+ksChain6) {
-		g = append(g, ksChain6)
+	if ok6 {
+		g = append(g, ksGhostClassesOf(f6, ksChain6, "INPUT-accept v6")...)
 	}
-	if strings.Contains(f4, "-A INPUT "+ksInputAccept) {
-		g = append(g, "INPUT-accept v4")
-	}
-	if strings.Contains(f6, "-A INPUT "+ksInputAccept) {
-		g = append(g, "INPUT-accept v6")
+	return g
+}
+
+func ksGhostClassesOf(listing, chain, inputClass string) []string {
+	var g []string
+	for _, r := range ksParseRules(listing) {
+		if r.verb == "-N" && r.chain == chain {
+			g = append(g, chain)
+		} else if r.verb == "-A" && r.chain == "INPUT" &&
+			r.in == tunIfaceName && r.target == "ACCEPT" {
+			g = append(g, inputClass)
+		}
 	}
 	return g
 }

@@ -35,6 +35,12 @@ func TestParsePurgeMarkerTable(t *testing.T) {
 		{"пробелы = файла нет", "  \n", false, false, ""},
 		{"свежий (5 мин)", fmt.Sprintf("purged-at: %s\n", now.Add(-5*time.Minute).Format(time.RFC3339)), true, true, ""},
 		{"на границе TTL", fmt.Sprintf("purged-at: %s\n", now.Add(-purgeMarkerTTL+time.Minute).Format(time.RFC3339)), true, true, ""},
+		// C1 QA-Q8: ТОЧНАЯ граница (прежний вектор — TTL−1мин, сам факт
+		// включительности окна [0, TTL] не пинан). age==TTL — свежий
+		// (сност: age > TTL), TTL+1с — протух. now без подсекунд, RFC3339
+		// точен до секунды — векторы детерминированы.
+		{"ровно TTL (age==purgeMarkerTTL)", fmt.Sprintf("purged-at: %s\n", now.Add(-purgeMarkerTTL).Format(time.RFC3339)), true, true, ""},
+		{"TTL+1с", fmt.Sprintf("purged-at: %s\n", now.Add(-purgeMarkerTTL-time.Second).Format(time.RFC3339)), true, false, "протух"},
 		{"протух", fmt.Sprintf("purged-at: %s\n", now.Add(-2*time.Hour).Format(time.RFC3339)), true, false, "протух"},
 		{"будущее (skew часов)", fmt.Sprintf("purged-at: %s\n", now.Add(10*time.Minute).Format(time.RFC3339)), true, false, "будущего"},
 		{"битый штамп", "purged-at: 28.12.2026", true, false, "RFC3339"},

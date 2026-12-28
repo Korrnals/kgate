@@ -465,10 +465,14 @@ const ksGhostConfirmTicks = 3
 // демон в downgrade-пути обязан их снять. Контракт E1 (переопределяет
 // wave-2 «один прогон + log-once»):
 //   - детект — комбинированной read-only пробой filter-таблиц
-//     (killProbeScript) + nat-пробой: классы призраков по фактическим
-//     листингам, НЕ по rc remove-скрипта;
+//     (killProbeScript, per-family rc — C1 F-1) + nat-пробой: классы
+//     призраков по фактическим листингам читаемых семей, НЕ по rc
+//     remove-скрипта;
 //   - снос — только после ksGhostConfirmTicks подряд подтверждённых тиков;
-//     нечитаемость пробы = unknown (не «пусто») и сбрасывает streak;
+//     ПОЛНОСТЬЮ нечитаемая проба = unknown (не «пусто») и сбрасывает
+//     streak (латч); нечитаемость ОДНОЙ семьи streak живой семьи НЕ сбрасывает
+//     (KN без ip6tables — норма, не транзиент: регресс «призраки вечно»
+//     закрыт фиксом C1), вердикт пост-проверки — в границах читаемого;
 //   - КЖДЫЙ прогон сноса даёт строку лога (no silent teardown — класс
 //     латч-гейта; прежнее warnOnce «ksghost-done» никогда не снимался и
 //     глушил повторные сносы: корень «тихо сносится» в легаси-ветке);
@@ -480,19 +484,24 @@ const ksGhostConfirmTicks = 3
 //     Все листинги чисты (легаси-хост / iptables не на хосте) — zero-op,
 //     тишина.
 func (e *routeEngine) downgradeKillChains(logger func(string)) {
-	f4, f6, ok := killProbeFamilies(e.run(killProbeScript()))
+	f4, f6, ok4, ok6 := killProbeFamilies(e.run(killProbeScript()))
 	// призрак no-masquerade исключения (exit_nat.go): nat-цепочка переживает
 	// kill -9 так же, как filter-цепочки — положительное свидетельство жизни
 	// (имя в листинге), не «не ERR» (чужой вывод раннера не призрак)
 	natGhost := exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe)))
-	if !ok || execFailed(f4) || execFailed(f6) {
-		// unknown: проба не читается — ни сноса, ни подтверждения (transient
-		// не двигает разрушающий счётчик вперёд)
+	if !ok4 && !ok6 {
+		// unknown ЦЕЛИКОМ (транспорт/обе семьи): ни сноса, ни подтверждения
+		// (transient не двигает разрушающий счётчик вперёд — латч-канон
+		// 48c03179: неизвестное не легитимизирует разрушение)
 		e.ghostStreak = 0
 		e.clearWarn("ksghost-see")
 		return
 	}
-	ghosts := killGhostClasses(f4, f6)
+	// C1 F-1: нечитаемость ОДНОЙ семьи больше не обнуляет streak каждой
+	// прочитанной — KN-хост без ip6tables вечно держал в4-призраков
+	// (РЕГРЕСС против поведения до волны-Е). Нечитаемая семья в детект/
+	// вердикт не входит и озвучена отдельно.
+	ghosts := killGhostClasses(f4, f6, ok4, ok6)
 	if natGhost {
 		ghosts = append(ghosts, exitNatChain)
 	}
@@ -515,13 +524,17 @@ func (e *routeEngine) downgradeKillChains(logger func(string)) {
 		logger("routes: downgrade: снос kill-призраков (" + ghostsStr + ") не исполнен: " + firstLine(out) + " — повтор на следующем тике")
 		return // streak жив: повтор без нового подтверждения (оно уже дано)
 	}
-	// пост-проверка фактом: rc0 remove-скрипта ничего не утверждает
-	r4, r6, rok := killProbeFamilies(e.run(killProbeScript()))
-	left := []string{}
-	if !rok {
-		left = append(left, "probe unreadable")
-	} else {
-		left = killGhostClasses(r4, r6)
+	// пост-проверка фактом: rc0 remove-скрипта ничего не утверждает.
+	// C1 F-1: вердикт в границах читаемого — семья, нечитаемая ДО сноса, не
+	// блокирует его вечно (KN без ip6tables); семья, ставшая нечитаемой
+	// МЕЖДУ детектом и пост-проверкой, блокирует вердикт (факт не доказан).
+	r4, r6, rok4, rok6 := killProbeFamilies(e.run(killProbeScript()))
+	left := killGhostClasses(r4, r6, rok4, rok6)
+	if !rok4 && ok4 {
+		left = append(left, "v4-пост-проба не читается")
+	}
+	if !rok6 && ok6 {
+		left = append(left, "v6-пост-проба не читается")
 	}
 	if exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe))) {
 		left = append(left, exitNatChain)
@@ -533,8 +546,14 @@ func (e *routeEngine) downgradeKillChains(logger func(string)) {
 	}
 	e.ghostStreak = 0
 	e.clearWarn("ksghost-see")
+	unchecked := ""
+	if !ok4 && ok6 {
+		unchecked = "; KILLSWITCH4-семья нечитаема на пробе (iptables отсутствует?) — её призраки не проверяемы"
+	} else if !ok6 && ok4 {
+		unchecked = "; KILLSWITCH6-семья нечитаема на пробе (ip6tables отсутствует?) — её призраки не проверяемы"
+	}
 	logger("routes: downgrade: сняты подтверждённые kill-призраки tun-эпохи (" + ghostsStr +
-		"): KILLSWITCH4/6, INPUT -i utkg и KGEXITNAT пережили kill -9 tun-режима; снос озвучен, пост-проверка зелёная")
+		"): KILLSWITCH4/6, INPUT -i utkg и KGEXITNAT пережили kill -9 tun-режима; снос озвучен, пост-проверка зелёная" + unchecked)
 }
 
 func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }

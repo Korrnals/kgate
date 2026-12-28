@@ -40,7 +40,10 @@ import (
 
 // ksGhostN — требуемое число ПОДРЯД подтверждённых тиков перед сносом
 // (разрушающие вербы — только при уверенном отрицательном; поле 28.12).
-const ksGhostN = 3
+// C1 QA-Q8: алиас прод-константы, дубликат-литерал убран (значение 3 пинит
+// TestC1_GhostConfirm_FixedShape в c1_obs_test.go — правка прод-числа
+// требует осознанного обновления пина, а не тихого разъезда).
+const ksGhostN = ksGhostConfirmTicks
 
 // ksProbeMark — маркер комбинированной пробы filter-таблиц (v4+v6 в одном
 // sh-вызове); фейк понимает и старую форму (-S KILLSWITCH4 per-chain), чтобы
@@ -52,24 +55,55 @@ const ksProbeMark = "KGATE-KS-SPLIT"
 // -X/KILLSWITCH failX-режимом («Directory not empty» — цепочка используется
 // чужим джупом, поле 46-й лог).
 type ksStateTables struct {
-	mu       sync.Mutex
-	chain4   bool
-	chain6   bool
-	rules4   []string // строки вида "-A KILLSWITCH4 ..."
-	rules6   []string
-	fwd4     []string // порядок = позиции FORWARD (первые — -I 1)
-	fwd6     []string
-	in4      bool
-	in6      bool
-	failMark bool     // «-m mark» вербы отказывают (нет xt_mark)
-	failX    bool     // -X не снимает цепочку (используется — ghost остаётся)
-	natLive  bool     // KGEXITNAT жива (nat-призрак)
-	scripts  []string // все прогнанные скрипты (порядок)
+	mu     sync.Mutex
+	chain4 bool
+	chain6 bool
+	rules4 []string // строки вида "-A KILLSWITCH4 ..."
+	rules6 []string
+	fwd4   []string // порядок = позиции FORWARD (первые — -I 1)
+	fwd6   []string
+	in4    bool
+	in6    bool
+	// C1 F-1: KN-хост без ip6tables (класс KN, IPv6 off) / битый iptables —
+	// бинарь СЕМЬИ отсутствует: проба отдаёт rc≠0 по своей семье, мутирующие
+	// вербы семьи отказывают (KGATE_FAIL), читаемая вторая семья не трогается.
+	ip4Broken bool
+	ip6Broken bool
+	// C1 Q5: транспорт пробы мёртв целиком (sh timeout/ERR) — обе семьи
+	// нечитаемы, подтверждение сноса обязано СБРАСЫВАТЬСЯ (латч-канон).
+	transportDead bool
+	failMark      bool     // «-m mark» вербы отказывают (нет xt_mark)
+	failX         bool     // -X не снимает цепочку (используется — ghost остаётся)
+	natLive       bool     // KGEXITNAT жива (nat-призрак)
+	scripts       []string // все прогнанные скрипты (порядок)
 	// probeMode — what the fake saw as probes (для ассертов «только пробы»)
 	probeRuns int
+	// spoofGuard — C1 S3: v4-листинг отдаётся ПОДМЕНЫМ (comment-маска вместо
+	// живого гарда), состояние цепочки не читается — чистая проверка парсера.
+	spoofGuard bool
+	// spoofGhost — C1 S3 downgrade-вектор: ни цепочки, ни INPUT-accept нет,
+	// но текст класса призрака сидит в чужом `-m comment` (Contains-подделка).
+	spoofGhost bool
 }
 
 func (f *ksStateTables) listing(iptables bool) []string {
+	if iptables && f.spoofGuard {
+		// живой гард/приём снесены; их тексты сидят в чужих -m comment
+		// (в т.ч. kill-REJECT маска на WAN) — Contains-парсер читает всё зелёным
+		return []string{
+			"-N KILLSWITCH4",
+			`-A KILLSWITCH4 -m comment --comment "-o utkg -j ACCEPT" -p tcp -j DROP`,
+			`-A KILLSWITCH4 -m comment --comment "old kill -o eth3 " -s 10.54.1.0/24 -p tcp -j REJECT --reject-with icmp-host-prohibited`,
+			"-A FORWARD -j KILLSWITCH4",
+			`-A INPUT -m comment --comment "-i utkg -j ACCEPT" -p udp -j DROP`,
+		}
+	}
+	if iptables && f.spoofGhost {
+		return []string{
+			`-A SBRAW -m comment --comment "was: -N KILLSWITCH4 + -A INPUT -i utkg -j ACCEPT" -j RETURN`,
+			"-A FORWARD -j SBRAW",
+		}
+	}
 	var l []string
 	if iptables {
 		if f.chain4 {
@@ -106,6 +140,23 @@ func (f *ksStateTables) run(script string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.scripts = append(f.scripts, script)
+	// C1 F-1 полевая модель СТАРОЙ combined-пробы (один rc на две семьи):
+	// sh rc = rc последней команды (ip6tables). Битый ip6tables → sh rc=127 →
+	// sh() клеит ERR(...) на ВЕСЬ вывод (весь probe = unknown); битый iptables
+	// при живом ip6tables → rc=0, v4-секция пустая → ложный «absent».
+	isProbe := strings.Contains(script, "-t filter -S") && strings.Contains(script, ksProbeMark)
+	if isProbe && f.transportDead {
+		return "ERR(sh timeout 5s): "
+	}
+	if isProbe && !strings.Contains(script, "KGFAM4-RC") {
+		if f.ip6Broken {
+			v4 := strings.Join(f.listing(true), "\n")
+			return "ERR(sh: ip6tables: not found): " + strings.TrimSpace(v4+"\n"+ksProbeMark)
+		}
+		if f.ip4Broken {
+			return ksProbeMark + "\n" + strings.Join(f.listing(false), "\n")
+		}
+	}
 	var out []string
 	for _, raw := range strings.Split(script, "\n") {
 		line := strings.TrimSpace(raw)
@@ -117,13 +168,45 @@ func (f *ksStateTables) run(script string) string {
 			mark = `KGATE_FAIL:` + strings.TrimSuffix(line[i+len(` || echo "KGATE_FAIL:`):], `"`)
 			line = strings.TrimSpace(line[:i])
 		}
+		sfx := ""
+		if i := strings.Index(line, `; echo "KGFAM`); i >= 0 {
+			sfx = line[i+len(`; echo "`):] // KGFAM4-RC:$?"
+			line = strings.TrimSpace(line[:i])
+		}
 		line = strings.TrimSuffix(line, " 2>/dev/null")
 		v6 := strings.Contains(line, "ip6tables")
 		split := strings.Contains(line, "echo "+ksProbeMark)
+		newForm := strings.Contains(script, "KGFAM4-RC")
+		// C1 F-1 новая форма: листинг семьи + её собственный rc-маркер.
+		if strings.HasPrefix(sfx, "KGFAM4-RC") || strings.HasPrefix(sfx, "KGFAM6-RC") {
+			f.probeRuns++
+			broken := (sfx[5] == '4' && f.ip4Broken) || (sfx[5] == '6' && f.ip6Broken)
+			rc := "KGFAM" + string(sfx[5]) + "-RC:"
+			if broken {
+				out = append(out, rc+"127") // command not found — stdout пуст
+			} else {
+				out = append(out, strings.Join(f.listing(sfx[5] == '4'), "\n"))
+				out = append(out, rc+"0")
+			}
+			continue
+		}
+		// семья без бинаря: мутирующие вербы отказывают (маркер есть —
+		// громкий, идемпотентная проба молчит), состояние не меняется
+		if (v6 && f.ip6Broken) || (!v6 && f.ip4Broken && strings.Contains(line, "iptables")) {
+			if mark != "" {
+				out = append(out, mark)
+			}
+			continue
+		}
 		switch {
 		case split:
 			// комбинированная проба: v4-листинг, маркер, v6-листинг
 			f.probeRuns++
+			if newForm {
+				// семьи уже напечатаны rc-строками — здесь только разделитель
+				out = append(out, ksProbeMark)
+				continue
+			}
 			out = append(out, strings.Join(f.listing(true), "\n"))
 			out = append(out, ksProbeMark)
 			out = append(out, strings.Join(f.listing(false), "\n"))
@@ -682,8 +765,10 @@ func TestKillSwitchObservedInStatusJSON(t *testing.T) {
 	f := &ksStateTables{}
 	d, _ := tunTickKS4Daemon(t, f, &hok, &wok)
 	// статус-карта требует живой инфраструктуры — проверяем сам builder
-	// (status() собирает поле из кэша; интеграционный пин легаси уже есть
-	// в daemon_test/TestStatusGoldenFamily)
+	// (status() собирает поле из кэша). Пер-поверхностный JSON-пин (ключ в
+	// хвосте структуры, значение словаря, легаси-omission) — C1 QA-Q1:
+	// TestC1_KillSwitchObserved_JSONPin в c1_obs_test.go (прежняя ссылка на
+	// несуществующий TestStatusGoldenFamily указывала на пин, которого нет).
 	if d.killSwitchObservedField(d.entryNow()) != "unknown (первый tun-тик не был)" {
 		t.Error("до тика — unknown, не выдуманное present")
 	}

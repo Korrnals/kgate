@@ -70,6 +70,13 @@ func (g *ksGhostTables) run(script string) string {
 					out = append(out, "-A INPUT -i utkg -j ACCEPT")
 				}
 			}
+			// C1 F-1: строка пробы может нести per-family rc-маркер —
+			// фейк рапортует им rc=0 (листинг читается штатно)
+			if strings.Contains(line, "KGFAM4-RC") {
+				out = append(out, "KGFAM4-RC:0")
+			} else if strings.Contains(line, "KGFAM6-RC") {
+				out = append(out, "KGFAM6-RC:0")
+			}
 		case strings.HasPrefix(line, "echo "):
 			out = append(out, strings.Trim(strings.TrimPrefix(line, "echo "), `"`))
 		case strings.Contains(line, " -S KILLSWITCH4"):

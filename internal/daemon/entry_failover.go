@@ -58,9 +58,10 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:376-517 — карта волны-5 ошибочно звала entry_fallback.go; пересчёт по пин-дереву волна-Е E5: +2 строки карты E1 и +константы/owned-блок E5 над тиком сдвинули сайт)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:376-518 — карта волны-5 ошибочно звала entry_fallback.go; пересчёт по пин-дереву волна-Е E5: +2 строки карты E1 и +константы/owned-блок E5 над тиком сдвинули сайт; фикс-подсрез C1: +1 строка sig-unknown над семействами сдвинул конец 517→518)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
+//	sig-unknown               killswitch эпизод            обе семьи читаемы (per-family rc-проба, C1 F-1: KN без ip6tables — unknown, не снос; steady read-only жив) (tun_apply.go)
 //	genfail:<причина>         killswitch эпизод/value-key  ksClearWarnPrefix("genfail") при успешной генерации
 //	bridge-host:<причина>     killswitch эпизод/value-key  ksClearWarnPrefix("bridge-host") при успешном резолве моста
 //	dns-defer                 killswitch эпизод            дефер разрешён (полная перегенерация / конфиг сошёлся)
@@ -77,12 +78,12 @@ package daemon
 //	ru-direct:none            killswitch lifetime          не гасится (нет живого не-VPN интерфейса)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 376-517): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:376-517 — правка
+// файл+семейство без границ ЛИБО точный диапазон 376-518): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:376-518 — правка
 // микро-раунда-7 остановилась за 9 строк: прежние сайты 474/478; пересчёт
 // по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали по дереву
 // ДО вставки +13 строк шапки раунда-8; волна-Е E5 — ещё сдвиг (константы
-// инференции и owned-блок над тиком; fb-infra:513, fbdead:517); якорь
+// инференции и owned-блок над тиком; C1 sig-unknown +1 строка карты — fb-infra:514, fbdead:518); якорь
 // бракетится механически — уехавший красит тест), не в
 // entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
 // (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce
@@ -545,7 +546,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	fo.clearWarn("degraded")
 	fo.clearWarn("cooldown")
 	d.entryPinCoverage(logger, next) // WARN если пина на новый вход нет (syncServerPin запинит на ближайшем тике)
-	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s")
+	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeETASeconds()) + "s")
 	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
@@ -1190,7 +1191,15 @@ func (d *Daemon) failoverStatusField() string {
 	if note := d.foNoteSnapshot(); note != "" {
 		return note
 	}
-	return "pending: резолвер туннельного outbound ещё не выполнялся (первый пробный тик ~" + fmt.Sprint(entryProbeEveryTicks*15) + "s)"
+	return "pending: резолвер туннельного outbound ещё не выполнялся (первый пробный тик ~" + fmt.Sprint(entryProbeETASeconds()) + "s)"
+}
+
+// entryProbeETASeconds — секунд до первой пробы entry-кольца: каждые
+// entryProbeEveryTicks супервизорных тиков по supervisorTickDefault (C1 F-3:
+// тик-база берётся из константы, литерал ×15 в тексте не дублируется —
+// правка периода не оставляет строку врать).
+func entryProbeETASeconds() int {
+	return entryProbeEveryTicks * int(supervisorTickDefault/time.Second)
 }
 
 // entryRewriteServer — точечная правка живого конфига: token "server": "<old>"

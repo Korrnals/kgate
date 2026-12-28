@@ -264,17 +264,23 @@ type Daemon struct {
 	// ---- наблюдаемый факт kill-гарда (волна-Е E1, поле 28.12: статус рапортовал
 	// kill_switch: strict — намерение, а не факт; цепочки сносились молча ----
 	// ksFp — fingerprint последнего применённого desired (steady = ноль
-	// мутаций); ksEverGood — хоть раз observed green в этой жизни процесса
-	// (холодный первый тик НЕ объявляется «сносом»); tunKsSegs/tunKsSegsAt —
-	// снимок сегментов последнего успешного резолва (обслуживание цепочек при
-	// флапe host-таблицы); ksBadSince — момент перехода в bad (age сноса).
+	// мутаций); ksEverGood4/6 — семья хоть раз observed green в этой жизни
+	// процесса (холодный первый тик НЕ объявляется «сносом»; per-family —
+	// C1 F-1: KN-хост с IPv6-off не должен глушить loud-строку сноса v4);
+	// tunKsSegs/tunKsSegsAt — снимок сегментов последнего успешного резолва
+	// (обслуживание цепочек при флапe host-таблицы); ksBadSince — момент
+	// перехода в ЧИТАЕМЫЙ bad (возраст сноса; нечитаемая проба его не
+	// двигает — C1 F-3); ksFactAt — момент последней полностью читаемой
+	// свёрки (возраст последнего факта для unknown-формы статуса).
 	// Пишет ТОЛЬКО тиковая горутина под tickMu (паттерн reconfigRecycle);
 	// ksObs — атомарный снапшот для status() без tickMu (паттерн routeGuard).
 	ksFp        string
-	ksEverGood  bool
+	ksEverGood4 bool
+	ksEverGood6 bool
 	tunKsSegs   []tunSegmentInput
 	tunKsSegsAt time.Time
 	ksBadSince  time.Time
+	ksFactAt    time.Time
 	ksObs       atomic.Value // ksObsSnap
 	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
 	// gracefulRestore зовёт Stop() (stopping-гейт + mu-wait) ДО
@@ -475,6 +481,10 @@ func New(cfg *model.Config) *Daemon {
 	bootAt := time.Now()
 	d.markEngineStart(bootAt)  // движок стартует вместе с демоном (E5: под мьютексом — мониторы читают окно прогрева)
 	d.daemonStartedAt = bootAt // граница «подъём этого бута» для early-up детекции (P1-2)
+	// C1 design F-2: любой успешный спавн движка (ensure crash-путь, recycle
+	// restart) взводит окно прогрева тем же примитивом. Тестовые сборки
+	// Daemon{} без New() вешают attachEngineSpawnStamp сами, где это — предмет теста.
+	d.attachEngineSpawnStamp()
 	d.shFn = sh
 	d.clashModeFn = d.clashMode
 	d.ifaceFn = interfaceState
@@ -786,6 +796,13 @@ type procManager struct {
 	// (scanLiveEnginePID). Вызывается только когда adopt-гейт пройден
 	// (proc — сконфигурированный движок, relay_upstream задан).
 	liveEnginePIDFn func() int
+	// onEngineSpawn — хук успешного спавна (фикс-подсрез C1, design F-2):
+	// вызывается в конце start() ПОСЛЕ записи pidfile — ensure (crash-spawn)
+	// и restart (recycle) идут через него. nil = тестовые сборки без
+	// демона. New() вешает markEngineStart: любой САМОДЕЛАНЫЙ рестарт
+	// взводит окно прогрева, иначе dnsFO/ruFO/flapSelfHeal/adoption видят
+	// свежеподнятый движок «не прогретым» (тот же stale кормит гейты).
+	onEngineSpawn func()
 }
 
 // aliveCheck — ЧИСТАЯ проверка живости (pidfile → pid → /proc): proc-поля не
@@ -901,6 +918,9 @@ func (m *procManager) start(p *proc) error {
 			}
 		}
 		return fmt.Errorf("pidfile %s: %w (процесс снят)", p.pidfile, err)
+	}
+	if m.onEngineSpawn != nil {
+		m.onEngineSpawn() // C1 design F-2: успешный спавн — окно прогрева взводится (см. поле)
 	}
 	return nil
 }
@@ -1678,6 +1698,12 @@ func (d *Daemon) markSelfToggle() {
 	d.lastSelfToggle = time.Now()
 }
 
+// supervisorTickDefault — дефолт периода супервизорного тика (Run ticker;
+// конфиг daemon.interval перебивает). Именован по C1 QA: строки «первый
+// пробный тик ~Ns» в entry-failover выводятся из этой базы × entryProbeEveryTicks,
+// литерал ×15 в тексте больше не дублируется (drift-устойчивость).
+const supervisorTickDefault = 15 * time.Second
+
 // engineWarmupGrace — окно прогрева движка после его старта (boot/bounce).
 // flapSelfHeal живёт на нём с поля 2026-11-11 (прежний литерал 90s; E5 дала
 // имя без смены значения); волна-Е E5 тем же окном греет failover-мониторы:
@@ -1687,6 +1713,13 @@ func (d *Daemon) markSelfToggle() {
 // что красные пробы в окне — серая зона, а не отказ. Пороги за окном —
 // байт-в-байт прежние (steady-детекция не ослаблена).
 const engineWarmupGrace = 90 * time.Second
+
+// attachEngineSpawnStamp — wiring C1 design F-2: хук procManager.start() →
+// markEngineStart. Идемпотентна (перезапись поля-функции), вызывается из
+// New() и из тестов, конструирующих Daemon напрямую.
+func (d *Daemon) attachEngineSpawnStamp() {
+	d.mgr.onEngineSpawn = func() { d.markEngineStart(time.Now()) }
+}
 
 // markEngineStart — запись момента старта движка (единственный прод-писатель
 // поля; горутины мониторов читают окно через engineWarmAt под тем же мьютексом).
@@ -3138,16 +3171,27 @@ type ksObsSnap struct {
 	seen     bool      // тиковая свёрка состоялась хотя бы раз
 	v4       string    // вердикт KILLSWITCH4: present | absent | drift(bits) | unreadable
 	v6       string    // вердикт KILLSWITCH6
-	allGood  bool      // обе семьи зелёные на той свёрке
+	allGood  bool      // обе семьи читаемы и зелёны на той свёрке
+	anyBad   bool      // хотя бы одна ЧИТАЕМАЯ семья bad (снос/дрейф доказан); !allGood ∧ !anyBad = unknown (C1 F-1/F-3)
 	at       time.Time // момент свёрки (возраст факта)
-	badSince time.Time // переход в текущий bad-эпизод (возраст сноса); zero = good
+	factAt   time.Time // последняя полностью читаемая свёрка (возраст «последнего факта»)
+	badSince time.Time // переход в текущий читаемый bad-эпизод (возраст сноса); zero = good
 }
 
 // killSwitchObservedField — значение status kill_switch_observed (факт, не
 // намерение; парное к kill_switch=strict|backup).легаси (tun.segments пуст)
 // — "" (ключ omit: гарда нет по декларации, выдумывать факт нечего).
-// Формы: «unknown (первый tun-тик не был)» | «present (сверка Ns назад)» |
-// «KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms назад».
+// Формы (словарь, C1 F-3 — unknown ВЫДЕЛЕН из drift):
+//   - «unknown (первый tun-тик не был)»
+//   - «present (сверка Ns назад)»
+//   - «KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms назад»
+//     (drift(bits)/missing[...] — цепочка цела, джуп/INPUT/kill-REJECT/контент
+//     съехали; возраст — от момента ЧИТАЕМОГО перехода в bad)
+//   - «KILLSWITCH4=present KILLSWITCH6=unreadable — unknown (проба не
+//     читается, последний факт Ms назад)» — нечитаемая семья (KN без
+//     ip6tables / транзиент): это НЕ снос и НЕ дрейф, badSince не двигается;
+//     «последний факт» — возраст последней полностью читаемой свёрки
+//     («не читалась ни разу», если её не было).
 func (d *Daemon) killSwitchObservedField(now time.Time) string {
 	if len(d.cfg.Tun.Segments) == 0 {
 		return ""
@@ -3166,6 +3210,20 @@ func (d *Daemon) killSwitchObservedField(now time.Time) string {
 	}
 	if s.allGood {
 		return "present (сверка " + strconv.Itoa(checked) + "s назад)"
+	}
+	if !s.anyBad {
+		// F-3: неизвестная проба больше не подаётся как «снос/дрейф Ns» —
+		// разрушающих решений по неизвестному не бывает, и возраст врать
+		// не должен
+		fact := "не читалась ни разу"
+		if !s.factAt.IsZero() {
+			a := int(now.Sub(s.factAt).Seconds())
+			if a < 0 {
+				a = 0
+			}
+			fact = strconv.Itoa(a) + "s назад"
+		}
+		return s.v4 + " " + s.v6 + " — unknown (проба не читается, последний факт " + fact + ")"
 	}
 	drift := "—"
 	if !s.badSince.IsZero() {
@@ -3341,7 +3399,9 @@ type Status struct {
 	// KILLSWITCH4 сносился ndm-штормом молча). Словарь: «unknown (первый
 	// tun-тик не был)» | «present (сверка Ns назад)» |
 	// «KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms
-	// назад» (drift(bits) — цепочка цела, джуп/INPUT/kill-REJECT съехали).
+	// назад» (drift(bits)/missing[...] — цепочка цела, джуп/INPUT/kill-REJECT/
+	// контент съехали) | «…— unknown (проба не читается, последний факт Ms
+	// назад)» (C1: нечитаемая семья — KN без ip6tables, не снос).
 	// Источник — кэш тиковой свёрки (killProbeScript), ноль iptables-проб в
 	// status() (дисциплина b83f0d40/TestStatus_DNSChain_NoLiveProbes).
 	// Легаси (tun.segments пуст) — "" (ключ omit): гарда нет по декларации.
@@ -4004,7 +4064,7 @@ func (d *Daemon) Run() error {
 	// dnsHealthStart и движка; детур-DNS не заведён = не стартует.
 	d.dnsFailoverStart(logger)
 
-	interval := model.Dur(d.cfg.Daemon.Interval, 15*time.Second)
+	interval := model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
 	tick := time.NewTicker(interval)
 	go func() {
 		d.syncServerPin(logger) // pin мог устареть за время простоя
@@ -4301,8 +4361,11 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 		if out := d.shRun(killswitchRemoveScript()); iptablesApplyFailed(out) {
 			logger("tun: снятие KILLSWITCH-цепочек не удалось: " + firstLine(out))
 		}
-		if r4, r6, ok := killProbeFamilies(d.shRun(killProbeScript())); ok {
-			if left := killGhostClasses(r4, r6); len(left) > 0 {
+		// C1 F-1: вердикт post-проверки — по ЧИТАЕМЫМ семьям (KN без
+		// ip6tables не даёт ложного «не подтверждено» из-за мёртвой v6-пробы;
+		// полностью нечитаемая проба — молчание, не вердикт)
+		if r4, r6, ok4, ok6 := killProbeFamilies(d.shRun(killProbeScript())); ok4 || ok6 {
+			if left := killGhostClasses(r4, r6, ok4, ok6); len(left) > 0 {
 				logger("tun: снятие KILLSWITCH НЕ подтверждено (остались: " + strings.Join(left, ", ") +
 					") — переживут рестарт; downgrade-путь в легаси снимет их подтверждённо, tun-тик перезаложит")
 			}

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,6 +56,7 @@ func TestToggle_Heartbeat_RunningRound(t *testing.T) {
 
 	release := make(chan struct{})
 	var statusHits int32
+	var releaseOnce sync.Once
 	c := oscTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/toggle":
@@ -68,14 +70,20 @@ func TestToggle_Heartbeat_RunningRound(t *testing.T) {
 				return
 			}
 			fmt.Fprintf(w, `{"osc":"running","osc_taken_at":%q}`, time.Now().Add(-90*time.Second).Format(time.RFC3339))
+			// QA-Q7: release по СЧЁТЧИКУ statusHits (было time.Sleep(150ms)
+			// при beat-таймере 20ms — ratio 7.5:1 под загрузкой CI/mipsel
+			// сжимается, heartbeat не успевал напечататься, тест флапал).
+			// 3-я проба статуса = две heartbeat-строки уже синхронно
+			// напечатаны в тике (вывод идёт после возврата хендлера, а
+			// вердикт — только после select-итерации), порядок heartbeat →
+			// вердикт детерминирован без привязки к wall clock.
+			if n >= 3 {
+				releaseOnce.Do(func() { close(release) })
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		close(release)
-	}()
 	out := captureStdoutClient(t, func() {
 		if rc := Toggle(c, "on"); rc != 0 {
 			t.Errorf("зелёный круг: rc=%d, want 0", rc)
