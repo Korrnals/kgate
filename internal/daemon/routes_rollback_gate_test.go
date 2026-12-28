@@ -27,6 +27,7 @@ func TestRoutesRollbackGate_Table(t *testing.T) {
 		{"живой strict", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-1\n", now.Add(-time.Minute).Unix()), "", false, "ЖИВОЕ окно reinstall", ""},
 		{"живой LEGACY", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix()), "", false, "ЖИВОЕ окно reinstall", ""},
 		{"протухший strict без материала", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-none\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, "", "ПРОТУХШИЙ"},
+		{"протухший LEGACY (parity-строка, колесо 6 QA-nit)", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, "", "LEGACY"},
 		{"протухший strict с материалом", "_material", "", false, "ЖИВОЙ", ""}, // окно строится ниже (нужен путь blue в t.TempDir)
 		{"битая форма", "opened=не-число\n", "", false, "НЕПАРСИРУЕМЫЙ", ""},
 		{"чужой op", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now.Add(-time.Hour).Unix()), "", false, "НЕПАРСИРУЕМЫЙ", ""},
@@ -90,6 +91,59 @@ func TestRoutesRollbackGate_Table(t *testing.T) {
 				t.Fatalf("ожидался отказ (%s), got: %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestRoutesRollbackGate_StaleWithUnreadableAside — колесо 6 design P3-2:
+// протухший strict-штамп с НЕЧИТАЕМЫМ blue-асайдом (stat-ошибка ≠ ENOENT)
+// обязан отказывать, а не проходить WARN'ом «членов нет»: отсутствие
+// материала отката должно быть ДОКАЗАНО (паритет CLI-side windowGate, где
+// неклассифицированная проба асайда = отказ с 5C security P3). Грань —
+// EACCES на chmod-000 каталоге; контроль тем же телом: читаемый пустой
+// асайд остаётся WARN-pass (различение живёт в ошибке stat, не в теле).
+func TestRoutesRollbackGate_StaleWithUnreadableAside(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root обходит chmod 000 — грань EACCES требует непривилегированного пользователя (env-skip)")
+	}
+	dir := t.TempDir()
+	d := &Daemon{intentPath: filepath.Join(dir, "intent")}
+	// blue обязан быть ASCII (safeReinstallWindowPath) — отдельный MkdirTemp
+	// (урок 5C: t.TempDir несёт имя сабтеста).
+	bd, err := os.MkdirTemp("", "kgate-rb-eacces-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(bd, 0o755) // иначе RemoveAll под 000 не проходит
+		_ = os.RemoveAll(bd)
+	})
+	if err := os.Chmod(bd, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("opened=%d\nop=reinstall\nblue=%s\n", time.Now().Add(-2*reinstallSurvivorTTL).Unix(), bd)
+	if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	err = d.RoutesRollbackCoordinationRefusal(func(s string) { logs = append(logs, s) })
+	if err == nil || !strings.Contains(err.Error(), "НЕ читается") {
+		t.Fatalf("нечитаемый асайд обязан давать отказ (fail-closed), got err=%v logs=%v", err, logs)
+	}
+	for _, l := range logs {
+		if strings.Contains(l, "продолжаю") {
+			t.Fatalf("WARN-pass просочился вместе с отказом: %v", logs)
+		}
+	}
+	// контроль: тот же штамп с читаемым ПУСТЫМ асайдом — WARN-pass как пинено
+	if err := os.Chmod(bd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logs = nil
+	if err := d.RoutesRollbackCoordinationRefusal(func(s string) { logs = append(logs, s) }); err != nil {
+		t.Fatalf("читаемый пустой асайд обязан проходить с WARN: %v", err)
+	}
+	if len(logs) == 0 || !strings.Contains(logs[0], "ПРОТУХШИЙ") {
+		t.Fatalf("WARN-лента отсутствия материала не напечатана: %v", logs)
 	}
 }
 
