@@ -414,3 +414,21 @@ func TestDeployEpoch_StampScriptFormAndDryAndFail(t *testing.T) {
 		t.Error("при провале взвода флаг снятия выставлен быть не может")
 	}
 }
+
+// TestWindowGateOps_CommandsAreReal — фикс-волна 5C P3 (quality аддендум):
+// ремеди-хинты гейта называют КОМАНДЫ CLI. «kgate subscribe apply» никогда
+// не существовала (реальные verbs: add/update/remove/status; пин
+// subscribe/subscribe_test.go:735 помнит прецедент UX-хвоста f1e759e8) —
+// byte-пин на trio исключает возврат фантома в тексты отказов.
+func TestWindowGateOps_CommandsAreReal(t *testing.T) {
+	for _, op := range []windowGateOp{deployWindowOp, applyWindowOp, rollbackWindowOp} {
+		switch op.cmd {
+		case "kgate deploy", "kgate subscribe update", "kgate rollback":
+		default:
+			t.Errorf("windowGateOp называет несуществующую команду: %q", op.cmd)
+		}
+	}
+	if applyWindowOp.cmd != "kgate subscribe update" {
+		t.Errorf("apply-хинт должен вести на kgate subscribe update, got %q", applyWindowOp.cmd)
+	}
+}

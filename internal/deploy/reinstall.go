@@ -613,7 +613,7 @@ type windowGateOp struct {
 
 var (
 	deployWindowOp   = windowGateOp{noun: "деплой", cmd: "kgate deploy", pair: "deploy↔reinstall"}
-	applyWindowOp    = windowGateOp{noun: "apply", cmd: "kgate subscribe apply", pair: "apply↔reinstall"}
+	applyWindowOp    = windowGateOp{noun: "apply", cmd: "kgate subscribe update", pair: "apply↔reinstall"}
 	rollbackWindowOp = windowGateOp{noun: "откат", cmd: "kgate rollback", pair: "rollback↔reinstall"}
 )
 

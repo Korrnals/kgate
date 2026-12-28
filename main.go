@@ -361,7 +361,7 @@ func renderRouterState(rst *subscribe.RouterState) string {
 	return b.String()
 }
 
-// printPassthroughReport — отчёт passthrough CLI-пути subscribe apply
+// printPassthroughReport — отчёт passthrough CLI-пути subscribe update (apply-фаза)
 // (deployCmd RunE, alias apply): третий прод-потребитель PassthroughResult
 // наряду с deploy.Files и daemon refresh-циклом («каждый факт сноса/потери
 // громко»), форма микро-раунда-10 — эталоны internal/daemon/subscribe_refresh.go
@@ -1671,7 +1671,7 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 				return nil
 			}
 			if body == nil {
-				fmt.Println("роутерного состояния подписки нет (degraded bootstrap — выполни kgate subscribe apply один раз)")
+				fmt.Println("роутерного состояния подписки нет (degraded bootstrap — выполни kgate subscribe update один раз)")
 				return nil
 			}
 			rst, perr := subscribe.ParseRouterState(body)
