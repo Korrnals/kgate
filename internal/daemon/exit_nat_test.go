@@ -373,7 +373,9 @@ func TestRouteEngineDowngrade_ExitNatGhostOnly(t *testing.T) {
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
 	e := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g.run, warned: map[string]bool{}}
 
-	e.rebuild(logs.add)
+	for i := 0; i < ksGhostConfirmTicks; i++ {
+		e.rebuild(logs.add) // E1: снос только после подтверждения N тиками
+	}
 
 	g.mu.Lock()
 	nat, runs := append([]string(nil), g.natChain...), g.removeRuns
@@ -384,7 +386,7 @@ func TestRouteEngineDowngrade_ExitNatGhostOnly(t *testing.T) {
 	if runs != 1 {
 		t.Errorf("прогонов removal %d, хочу ровно 1", runs)
 	}
-	if !logs.has("сняты kill-цепочки и INPUT-accept tun-эпохи") {
+	if !logs.has("сняты подтверждённые kill-призраки") {
 		t.Errorf("нет честного лога снятия: %v", logs.lines)
 	}
 

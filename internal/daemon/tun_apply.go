@@ -8,12 +8,21 @@ package daemon
 //
 // Fail-closed: любая ошибка резолва/генерации/check — громкий лог, живой
 // конфиг и существующие цепочки не тронуты (частичное применение хуже
-// честного отказа). Исключение — kill-цепочки: они перезакладываются КАЖДЫЙ
-// тик (гейт G2) и при отказе apply (маркеры KGATE_FAIL, каскад P1) не
-// оставляют конфиг «частично применённым» — цепочки независимы от конфига.
+// честного отказа). Исключение — kill-цепочки: они ОБСЛУЖИВАЮТСЯ КАЖДЫЙ
+// тик (гейт G2 в форме волна-Е E1: сверка фактом — killProbeScript — и
+// ремонт при дрейфе; steady-тик read-only) и при отказе apply (маркеры
+// KGATE_FAIL, каскад P1) не оставляют конфиг «частично применённым» —
+// цепочки независимы от конфига. Независимость усилена E1: флап host-
+// таблицы (show ip hotspot под штормом ndm) больше НЕ уводит тик мимо
+// обслуживания цепочек — ремонт идёт по кэшированному снимку сегментов
+// (поле 28.12: окно незащищённости 40–90с = несколько пропущенных тиков
+// вместо ≤1; латч-канон 48c03179: транзиент не выключает
+// само-восстановление).
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,7 +52,8 @@ func (d *Daemon) tunTick(logger func(string)) {
 	}
 	tbl, err := d.hotspotTable()
 	if err != nil {
-		logger("tun: host-таблица недоступна: " + err.Error() + " — конфиг и цепочки не трогаю")
+		logger("tun: host-таблица недоступна: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	segs, warns, err := d.resolveTunSegments(tbl)
@@ -51,12 +61,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger(w)
 	}
 	if err != nil {
-		logger("tun: " + err.Error())
+		logger("tun: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	cur, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
-		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
+		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error() + " — kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	// RU-FAILOVER v1.18.4 (ru_failover.go) + per-device RU-EXIT v1.18.8
@@ -231,30 +243,25 @@ func (d *Daemon) tunTick(logger func(string)) {
 			d.ksClearWarn("dns-defer")
 		}
 	}
-	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
-	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход
-	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
-	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
+	// цепочки обслуживаются каждый тик (гейт G2, форма волна-Е E1): сверка
+	// фактом — полный листинг filter-таблиц (цепочка, гард -o utkg, джуп
+	// FORWARD на позиции 1, INPUT-accept, kill-REJECT при strict+WAN) — и
+	// ремонт только при расхождении/смене контента. Полевой контур 28.12
+	// («KILLSWITCH4 применяется тиком и сносится без единой строки в
+	// логе») закрывается порядком: PREЖДЕ unconditional apply ставил
+	// цепочки ДО сверки, и внешний снос (rewrite v4-таблицы под штормом
+	// ndm) был физически невидим; теперь снос детектируется, озвучивается
+	// и чинится тем же тиком. kill-вход слоя (b) — discovery каждый тик
+	// (netlink, не ndm): ndm-марки per-device привязок и WAN-интерфейс —
+	// живое состояние, меняется в ndm без рестарта демона.
 	kill := d.killInput(logger, d.discFor())
-	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
-	d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
-	// сигнатурная сверка на тик (каскад P1, аналог iptablesOK для DNS-цепочек):
-	// живые цепочки обязаны содержать гарды на tun-интерфейсе и — при strict с
-	// опознанным WAN — kill-REJECT. Расхождение (ndm снёс цепочки, модуль
-	// отсутствует) → громкий лог + пере-apply; если не помогло — повтор на
-	// следующем тике (состояние не доверяется до зелёной сигнатуры).
-	if !d.killChainsOK(kill) {
-		d.ksWarnOnce(logger, "sig", "tun: сигнатура KILLSWITCH-цепочек не совпала (снесены/неполны) — пере-apply")
-		d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
-		d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
-		if !d.killChainsOK(kill) {
-			d.ksWarnOnce(logger, "sig2", "tun: сигнатура KILLSWITCH-цепочек НЕ сошлась после пере-apply — повтор на следующем тике (iptables-модули/цепочки проверит проба M1)")
-		} else {
-			d.ksClearWarn("sig2")
-		}
-	} else {
-		d.ksClearWarn("sig")
-	}
+	d.tunKsSegs = cloneTunSegs(segs)
+	d.tunKsSegsAt = d.entryNow()
+	// fresh-резолв: stale-семейство warns снимается (следующий эпизод
+	// hotspot-down должен зашуметь заново — log-once per состояние)
+	d.ksClearWarn("ks-stale")
+	d.ksClearWarn("ks-nosnap")
+	d.maintainKillChains(logger, segs, kill)
 	// NO-MASQUERADE исключение (v1.18.10 L2, полевое доказательство M1 23.12):
 	// ndm маскарадит LAN-src на utkg в 10.54.1.1 — реальный src exit-устройств
 	// не доживает до /32-гранул ноги C (RU-egress оставался NL). Исключение
@@ -304,26 +311,137 @@ func (d *Daemon) capHashlimit(logger func(string)) bool {
 	return d.ksHLok.Load()
 }
 
-// killChainsOK — сигнатурная сверка kill-цепочек на тик (каскад P1): живой
-// листинг `-S KILLSWITCH4/6` обязан показать гарды на tun-интерфейсе; при
-// strict с опознанным WAN — kill-REJECT на WAN-egress тоже (при backup слой
-// (b) выключен — REJECT-сигнатура не требуется).
-func (d *Daemon) killChainsOK(kill ksKill) bool {
-	return killChainSignatureOK(d.shRun("/opt/sbin/iptables -t filter -S "+ksChain4+" 2>/dev/null"), kill) &&
-		killChainSignatureOK(d.shRun("/opt/sbin/ip6tables -t filter -S "+ksChain6+" 2>/dev/null"), kill)
+// ---- наблюдаемое обслуживание kill-цепочек (волна-Е E1) ----
+
+// killProbe — комбинированная read-only свёрка обеих filter-таблиц (один
+// sh-вызов): биты фактов против desired на этом тике. ok=false — проба не
+// читается: UNKNOWN, не «пусто» (разрушающий верб по неизвестному не
+// принимается; remount-ремонт при unknown идёт, «зелёный» факт не
+// рапортуется).
+func (d *Daemon) killProbe(kill ksKill, want4, want6 string) (b4, b6 ksFamilyBits, ok bool) {
+	out := d.shRun(killProbeScript())
+	f4, f6, parsed := killProbeFamilies(out)
+	if execFailed(out) || !parsed {
+		return ksFamilyBits{}, ksFamilyBits{}, false
+	}
+	// reqKill — обязанность по desired, не по флагу: non-tunnel/v4-пустые
+	// сегменты REJECT-ветки не эмитят, требовать их с листа — вечный sig2
+	req := kill.Strict && kill.wanOK()
+	return killParseFamily(f4, ksChain4, kill, req && strings.Contains(want4, "-o "+kill.Wan+" ")),
+		killParseFamily(f6, ksChain6, kill, req && strings.Contains(want6, "-o "+kill.Wan+" ")),
+		true
 }
 
-// killChainSignatureOK — сигнатура одной цепочки (каскад P1): не-пустой
-// листинг с гардалми на utkg; strict+опознанный WAN добавляет требование
-// kill-REJECT на WAN.
-func killChainSignatureOK(out string, kill ksKill) bool {
-	if execFailed(out) || !strings.Contains(out, "-o "+tunIfaceName) {
-		return false
+// ksFingerprint — контентdesired обеих цепочек (хэш скриптов): смена
+// сегментов/подсетей/kill-входа/xt_hashlimit-капа меняет желаемое состояние
+// даже когда существующие цепочки структурно «зелёны» (гарды на месте) —
+// по fingerprint применяется полный цикл, в steady — ноль мутаций.
+func ksFingerprint(want4, want6 string) string {
+	h := sha256.Sum256([]byte(want4 + "\n" + want6))
+	return hex.EncodeToString(h[:])
+}
+
+// maintainKillChains — один цикл обслуживания: свёрка фактом → (снос/дрейф/
+// смена контента) → apply → пост-свёрка. Порядок иерархичен сверке:
+// внешний teardown теперь НАБЛЮДАЕМ (loud-строка + факт в статусе), а не
+// замазан предварительным apply. Без лестницы ретраев (no-retry-ladder):
+// ровно один мутационный цикл на тик, повтор — следующий тик до зелёной
+// сигнатуры. Пишется под tickMu (тело tunTick/stale-веток).
+func (d *Daemon) maintainKillChains(logger func(string), segs []tunSegmentInput, kill ksKill) {
+	want4 := killswitchScript4(segs, kill, d.capHashlimit(logger))
+	want6 := killswitchScript6(segs, kill)
+	fp := ksFingerprint(want4, want6)
+	b4, b6, probeOK := d.killProbe(kill, want4, want6)
+	green := probeOK && b4.good(kill) && b6.good(kill)
+	d.storeKsObserved(b4, b6, probeOK, kill)
+	if green && fp == d.ksFp {
+		// steady-state: verified fact == desired, read-only тик (идемпотентность
+		// apply к steady — волна-Е E1 п.3)
+		d.ksClearWarn("sig")
+		d.ksClearWarn("sig2")
+		return
 	}
-	if kill.Strict && kill.wanOK() && !strings.Contains(out, "-o "+kill.Wan) {
-		return false
+	if !green && d.ksEverGood {
+		// снос/дрейф НАБЛЮДЕН после зелёного факта — ровно эта строка обязана
+		// быть в логе (поле 28.12 «снос без единой строки»): раньше apply шёл
+		// до сверки и teardown был физически невидим
+		v4, v6 := b4.verdict(ksChain4, kill), b6.verdict(ksChain6, kill)
+		if !probeOK {
+			v4, v6 = "проба filter-таблиц не читается", "—"
+		}
+		d.ksWarnOnce(logger, "sig", "tun: KILLSWITCH обнаружен снос/дрейф: v4["+v4+"] v6["+v6+"] — пере-apply (само-восстановление, цепочки НЕ сношу)")
 	}
-	return true
+	d.applyKillChain(logger, ksChain4, want4)
+	d.applyKillChain(logger, ksChain6, want6)
+	d.ksFp = fp
+	b4b, b6b, ok2 := d.killProbe(kill, want4, want6)
+	d.storeKsObserved(b4b, b6b, ok2, kill)
+	if ok2 && b4b.good(kill) && b6b.good(kill) {
+		d.ksEverGood = true
+		d.ksClearWarn("sig")
+		d.ksClearWarn("sig2")
+		return
+	}
+	d.ksWarnOnce(logger, "sig2", "tun: KILLSWITCH-цепочки НЕ сошлись после apply — повтор на следующем тике (без лестницы: один цикл на тик; iptables-модули/цепочки проверит проба M1)")
+}
+
+// maintainKillChainsStale — тики с недоступной host-таблицей/резолвом/
+// конфигом (флэкающий ndm — ровно момент флапа гарда в поле 28.12):
+// обслуживание НЕ пропускается — сегментный снимок последнего успешного
+// резолва + живой netlink kill-вход. Снимка нет (первые тики жизни при
+// мёртвом ndm): read-only свёрка в факт статуса + одна честная строка —
+// флор-скрипт с пустыми segs -F'ом снёс бы живые сегментные правила
+// прошлой эпохи, это хуже ожидания.
+func (d *Daemon) maintainKillChainsStale(logger func(string)) {
+	kill := d.killInput(logger, d.discFor())
+	if d.tunKsSegs == nil {
+		// desired без снимка сегментов неизвестен — reqKill false (флор-
+		// скрипт без segs не эмитит REJECT), свёрка проверяет только
+		// структурные биты; мутирующих вербов на этом пути нет
+		b4, b6, ok := d.killProbe(kill, "", "")
+		d.storeKsObserved(b4, b6, ok, kill)
+		d.ksWarnOnce(logger, "ks-nosnap", "tun: kill-цепочки не перекладываю: снимка сегментов ещё нет (host-таблица недоступна до первого успешного резолва) — сверка/факт статуса идут, мутирующих вербов ноль")
+		return
+	}
+	d.ksWarnOnce(logger, "ks-stale", "tun: host-таблица недоступна — kill-цепочки обслуживаю по снимку сегментов (возраст снимка "+strconv.Itoa(int(d.entryNow().Sub(d.tunKsSegsAt).Seconds()))+"с); конфиг не трогаю")
+	d.maintainKillChains(logger, d.tunKsSegs, kill)
+}
+
+// storeKsObserved — наблюдаемый факт гарда для статуса (kill_switch_observed):
+// per-family вердикты-биты + возраст. allGood обновляет goodAt; переход в
+// bad запоминает badSince (age сноса для статуса). atomic.Value — читает
+// status() без tickMu из HTTP-горутин (паттерн routeGuard).
+func (d *Daemon) storeKsObserved(b4, b6 ksFamilyBits, probeOK bool, kill ksKill) {
+	now := d.entryNow()
+	st := ksObsSnap{seen: true, at: now}
+	switch {
+	case !probeOK:
+		st.v4, st.v6 = ksChain4+"=unreadable", ksChain6+"=unreadable"
+	default:
+		st.v4 = b4.verdict(ksChain4, kill)
+		st.v6 = b6.verdict(ksChain6, kill)
+	}
+	st.allGood = probeOK && b4.good(kill) && b6.good(kill)
+	if st.allGood {
+		d.ksBadSince = time.Time{}
+	} else if d.ksBadSince.IsZero() {
+		d.ksBadSince = now
+	}
+	st.badSince = d.ksBadSince
+	d.ksObs.Store(st)
+}
+
+// cloneTunSegs — копия снимка сегментов (slice-backed; тик переиспользует
+// backing store на следующем резолве, а кэш обязан остаться стабильным).
+func cloneTunSegs(segs []tunSegmentInput) []tunSegmentInput {
+	out := make([]tunSegmentInput, len(segs))
+	for i, s := range segs {
+		cp := s
+		cp.CIDR4s = append([]string(nil), s.CIDR4s...)
+		cp.CIDR6s = append([]string(nil), s.CIDR6s...)
+		out[i] = cp
+	}
+	return out
 }
 
 // killInput — discovery kill-слоя (b) на тик (kgate-014, ADR-0002 п.6b):
