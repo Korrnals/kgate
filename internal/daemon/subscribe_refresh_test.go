@@ -499,7 +499,7 @@ func TestSubscribeRefresh_NoChangeSkipsApply(t *testing.T) {
 }
 
 // degraded bootstrap (ратифицировано): state нет — фетч/парс идут, apply
-// откладывается с громким «выполните kgate subscribe apply», эвристик нет.
+// откладывается с громким «выполните kgate subscribe update», эвристик нет (5C P7: «subscribe apply» — вымышленная команда).
 func TestSubscribeRefresh_DegradedBootstrapPostpones(t *testing.T) {
 	env := newRefreshEnv(t, nil)
 	env.payloads = []string{refreshFeedA}
@@ -515,7 +515,7 @@ func TestSubscribeRefresh_DegradedBootstrapPostpones(t *testing.T) {
 	}
 	found := false
 	for _, l := range env.logs {
-		if strings.Contains(l, "kgate subscribe apply") && strings.Contains(l, "degraded") {
+		if strings.Contains(l, "kgate subscribe update") && strings.Contains(l, "degraded") {
 			found = true
 		}
 	}

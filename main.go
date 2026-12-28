@@ -361,7 +361,7 @@ func renderRouterState(rst *subscribe.RouterState) string {
 	return b.String()
 }
 
-// printPassthroughReport — отчёт passthrough CLI-пути subscribe apply
+// printPassthroughReport — отчёт passthrough CLI-пути subscribe update (apply-фаза)
 // (deployCmd RunE, alias apply): третий прод-потребитель PassthroughResult
 // наряду с deploy.Files и daemon refresh-циклом («каждый факт сноса/потери
 // громко»), форма микро-раунда-10 — эталоны internal/daemon/subscribe_refresh.go
@@ -724,9 +724,17 @@ var deployLeaseBusyFn = func(r *deploy.Runner) bool { return r.PurgeLeaseBusy() 
 // (фикс-волна 4A design P2-1): живой штамп окна владеет файлами стека/ndm —
 // деплой (и делегирующий ему setup) отказан до первой мутации. Прод —
 // Runner.DeployWindowRefusal (strict+legacy-парсер, fail-closed на
-// битом/нечитаемом, форма purgeWindowRefusal); wiring-тест подменяет
+// битом/нечитаемом/непроклассифицированном blue-материале, форма purgeWindowRefusal); wiring-тест подменяет
 // детерминированным ответом и доказывает порядок «lease → окно → стадии».
 var deployWindowRefusalFn = func(r *deploy.Runner) error { return r.DeployWindowRefusal() }
+
+// deployEpochStampFn — сеам взвода deploy.epoch на входе деплоя
+// (фикс-волна 5C design P2-1): штамп ставится СРАЗУ за window/lease
+// choke'ом, до OscPreSnapshot и первой мутации — стадии files/config/ndm
+// идут минуты, и с пустым штампом reinstall входил параллельно
+// («две пары рук на ndm»). Wiring-тест пиняет порядок
+// lease → window → epoch → стадии; прод — Runner.StampDeployEpoch.
+var deployEpochStampFn = func(r *deploy.Runner) error { return r.StampDeployEpoch() }
 
 // runDeployStages — тело деплой-верба, извлечённое для делегации `kgate setup`
 // (ADR-0004 п.5: setup завершается вызовом СУЩЕСТВУЮЩЕГО deploy — тот же код,
@@ -768,6 +776,11 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// lease-гейта, до OscPreSnapshot и первой мутации; setup делегирует
 	// deploy (DeployFn) и накрывается этим же choke'ом.
 	if err := deployWindowRefusalFn(r); err != nil {
+		return err
+	}
+	// фикс-волна 5C design P2-1: взвод deploy.epoch до первой мутации
+	// (см. сеам выше; провал = отказ деплоя, окно деплоя не заявлено).
+	if err := deployEpochStampFn(r); err != nil {
 		return err
 	}
 	// сеам осей финального PV: health-snapshot демона (HealthSnapshot
@@ -997,6 +1010,16 @@ func newRootCmd() *cobra.Command {
 			// — громкий отказ вместо прострела ошибок по всем вербам.
 			if _, err := os.Stat(routerIptablesPath); err != nil {
 				return fmt.Errorf("это не роутер (%s отсутствует) — исполнение rollback отклонено; с ноутбука: kgate routes rollback --print | ssh router 'sh -s -' (маршрутную часть выполняет kgate на роутере)", routerIptablesPath)
+			}
+			// Фикс-волна 5C quality P10: routes rollback мутирует data-path
+			// (netlink-таблицы, iptables-цепочки, sing-box конфиг, Proxy0,
+			// DNS) локально на роутере — тот же класс опасности «две пары
+			// рук», что deploy/apply/rollback/purge под живым reinstall.window
+			// и живым deploy.epoch. Lease тут не писатель (локальный CLI),
+			// поэтому гейт — durable-штампы (Daemon.RoutesRollbackCoordinationRefusal,
+			// политика windowGate). --print выше не гейтится (read-only).
+			if err := daemon.New(load()).RoutesRollbackCoordinationRefusal(func(s string) { fmt.Println("  WARN " + s) }); err != nil {
+				return err
 			}
 			// 1) маршруты/таблицы — движковая netlink-очистка (kgate-017):
 			// отказ = прерывание ДО sh-хвоста (нет частичного отката, где
@@ -1658,7 +1681,7 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 				return nil
 			}
 			if body == nil {
-				fmt.Println("роутерного состояния подписки нет (degraded bootstrap — выполни kgate subscribe apply один раз)")
+				fmt.Println("роутерного состояния подписки нет (degraded bootstrap — выполни kgate subscribe update один раз)")
 				return nil
 			}
 			rst, perr := subscribe.ParseRouterState(body)

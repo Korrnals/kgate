@@ -182,9 +182,15 @@ func (r *Runner) upload(data []byte, remoteCmd, name string) {
 
 // fatal prints a red abort line and exits — used for pre-flight blockers
 // where continuing would leave the router half-configured.
+// deployExitFn — сеам финального выхода fatal (фикс-волна 5C design P2-2):
+// прод — os.Exit(1); тест подменяет panic-сентинелом и доказывает честное
+// «отказан ДО первой мутации» (0 удалённых скриптов в журнале), не убивая
+// процесс теста.
+var deployExitFn = os.Exit
+
 func (r *Runner) fatal(msg string) {
 	fmt.Printf("  %s %s\n", r.mark(false), msg)
-	os.Exit(1)
+	deployExitFn(1)
 }
 
 // DestroyPlan renders what Destroy will do — printed for confirmation.
@@ -900,6 +906,38 @@ done
 // роутер/снятый TTL — не ошибка.
 const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 
+// deployEpochStampScript — взвод штампа деплоя (фикс-волна 5C design P2-1):
+// honest-форма, как arm-скрипт окна reinstall (5A design F1 / 5C security
+// P2): провал записи/подтверждения — rm + FAILED + rc=1, «успех» печатается
+// только после видимого числа в файле. Прежний вход деплоя штампа НЕ имел
+// (строка `date +%s > …` жила только в Services) — стадии files/config/ndm
+// шли минуты с пустым g1/g2, и reinstall входил параллельно.
+const deployEpochStampScript = `date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+
+// StampDeployEpoch — взвод deploy.epoch на ВХОДЕ деплоя, сразу за
+// window/lease choke'ом и до первой мутации (фикс-волна 5C design P2-1;
+// инвариант ADR-0005 §3 класса «взвод до мутации»): живой штамп отказывает
+// reinstall (g1/g2, DeployEpochRefusal) на всём протяжении стадий, а не
+// только с момента Services. Провал взвода = деплой ОТКАЗАН до первой
+// мутации (незаложированный вход без координации опаснее отказа).
+// Снятие — без изменений: clear-on-done (ClearDeployEpoch по любому
+// вердикту, main.go) + TTL-зеркало демона как crash-fallback. Services
+// перезабивает штамп перед рестартом движка (TTL-refresh: долгий деплой
+// не «протухает» в момент остановки стека).
+func (r *Runner) StampDeployEpoch() error {
+	if r.dry {
+		return nil
+	}
+	if err := r.stepErr("deploy.epoch: взвод окна деплоя (до первой мутации, 5C design P2-1)", deployEpochStampScript); err != nil {
+		return err
+	}
+	// FINALLY-снятие (ClearDeployEpoch) привязано к факту записи, а не к
+	// достижению Services: отказ/крах наfiles-стадии не оставляет висеть
+	// живого штампа без владельца.
+	r.deployEpochStamped = true
+	return nil
+}
+
 // ClearDeployEpoch — FINALLY-снятие deploy-маркера по любому вердикту CLI
 // (v1.19.0 leg-1, архком 23.12 п.3b): «деплой кончился = тик свободен».
 // Вызывается после пост-своп/автогейт-вердикта; внутренняя точка — defer в
@@ -1257,6 +1295,18 @@ func (r *Runner) Destroy() {
 	// PurgeLeaseBusy осознан, см. комментарий там).
 	if r.PurgeLeaseBusy() {
 		r.fatal("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — destroy во время purge запрещён (две пары рук на одни файлы/ndm/passwd); дождись окончания purge")
+	}
+	// фикс-волна 5C design P2-2: durable-штамп окна reinstall — второй гейт
+	// destroy (зеркало входа purge, purgeWindowRefusal). Lease-pid видит
+	// только живую сессию purge; crash-leftover окна (штамп ≤TTL) destroy
+	// не видел вовсе: rm -rf /opt/etc/kgate сносил reinstall.window,
+	// survivor-гард молча разоружался на ENOENT и откат НЕ происходил —
+	// ADR-0005 §3 («тайм-аут ВСЕГДА откат») нарушался самим исходом
+	// destroy. Форма fail-closed: живой/протухший штамп, битая форма и
+	// нечитаемый штамп = отказ до первой мутации (первый мутирующий шаг —
+	// S99kgate stop, ниже).
+	if err := r.purgeWindowRefusal(); err != nil {
+		r.fatal(err.Error())
 	}
 	serverIP := ""
 	if r.c.ServerIP != "" {

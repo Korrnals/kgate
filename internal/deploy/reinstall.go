@@ -176,6 +176,18 @@ var reinstallArmWindowStampFn = func(r *Runner, opened int64, blueDir string) er
 	if !strings.Contains(policyStrip(probeOut), "REINSTALL_WINDOW:PRESENT") {
 		return fmt.Errorf("штамп окна после взвода НЕ виден на роутере (read-back: ABSENT при armed rc=0) — окно НЕ открывается (false-armed, фикс-волна 5A design F1)")
 	}
+	// Фикс-волна 5C security P2: presence («PRESENT») — не класс. Тело уже
+	// в выводе пробы (вторая сессия не открывается): обрезанное/чужое тело
+	// при mv-успехе давало бы «окно взведено» без survivor-гарда (класс
+	// ADR-0005). Read-back проверяет class==strict тем же парсером, что
+	// гейты (CLI↔демон паритет классов — TestReinstallWindowBodyClassParityWithDaemon).
+	body, ok := reinstallWindowStampBodyFromProbe(policyStrip(probeOut))
+	if !ok {
+		return fmt.Errorf("штамп окна после взвода НЕ читается как тело (PRESENT без извлекаемого тела при armed rc=0) — окно НЕ открывается (фикс-волна 5C security P2)")
+	}
+	if _, class := ClassifyReinstallWindowBody(body); class != WindowClassStrict {
+		return fmt.Errorf("штамп окна после взвода имеет класс %q, а не strict (тело: %q) — взвод НЕ подтверждён, окно НЕ открывается (фикс-волна 5C security P2: presence ≠ строгая форма; чужая/битая форма под видом окна — false-armed)", class, strings.TrimSpace(body))
+	}
 	return nil
 }
 
@@ -217,12 +229,17 @@ var reinstallClearWindowStampFn = func(r *Runner) error {
 // security P3-1, конвергентно; класс инцидента ADR-0005): прежний хвост
 // `mv …; echo armed` давал rc=0 и «armed» при EROFS/ENOSPC/EACCES —
 // мутирующее окно открывалось БЕЗ survivor-гарда (слепые гейты
-// deploy/purge). Теперь: mv&&armed, провал — rm tmp, печать FAILED, rc=1;
-// caller дополнительно сверяет PRESENT read-back'ом (см. seam ниже).
+// deploy/purge). Теперь: mv&&armed, провал — rm tmp, печать FAILED, rc=1.
+// Фикс-волна 5C security P2: та же форма применена к ЗАПИСИ тела —
+// `cat > "$T"` при ENOSPC в середине записи оставляет обрезанное тело,
+// mv переносит его успешно, и прежний сценарий печатал «armed» rc=0
+// (окно «взведено» с неполным штампом). Теперь провал cat = rm tmp,
+// печать FAILED, rc=1 — та же дисциплина, что у mv. Caller дополнительно
+// сверяет read-back (см. seam ниже).
 func reinstallWindowStampScript(opened int64, blueDir string) string {
 	return fmt.Sprintf(`umask 077; mkdir -p /opt/etc/kgate
 T=%s.tmp.$$
-cat > "$T" <<'KGREWEOF'
+cat > "$T" <<'KGREWEOF' || { rm -f "$T"; echo "reinstall window stamp arm FAILED"; exit 1; }
 opened=%d
 op=%s
 blue=%s
@@ -596,7 +613,7 @@ type windowGateOp struct {
 
 var (
 	deployWindowOp   = windowGateOp{noun: "деплой", cmd: "kgate deploy", pair: "deploy↔reinstall"}
-	applyWindowOp    = windowGateOp{noun: "apply", cmd: "kgate subscribe apply", pair: "apply↔reinstall"}
+	applyWindowOp    = windowGateOp{noun: "apply", cmd: "kgate subscribe update", pair: "apply↔reinstall"}
 	rollbackWindowOp = windowGateOp{noun: "откат", cmd: "kgate rollback", pair: "rollback↔reinstall"}
 )
 
@@ -643,9 +660,21 @@ func (r *Runner) windowGate(op windowGateOp) error {
 			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, %s отказан (fail-closed, фикс-волна 5A design F2): дождись вердикта сторожа (тик ≤15 с) или разбери осознанно (survivor.log)",
 				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, berr, op.noun)
 		}
-		if strings.Contains(policyStrip(bout), "REINSTALL_BLUE:PRESENT") {
+		stripped := policyStrip(bout)
+		if strings.Contains(stripped, "REINSTALL_BLUE:PRESENT") {
 			r.failures++
 			return fmt.Errorf("на роутере ПРОТУХШИЙ strict-штамп окна reinstall (возраст %s > TTL %s), но blue-асайд ЖИВОЙ (%s) — своп начинался, материал отката на диске: сторож обязан поглотить штамп и откатить к blue (ADR-0005 §3 «тайм-аут ВСЕГДА откат»), %s отказан ДО первой мутации (фикс-волна 5A design F2): дождись вердикта гарда (тик ≤15 с + restore), разбор — survivor.log / kgate status",
+				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, op.noun)
+		}
+		// Фикс-волна 5C security P3: WARN-pass легален ТОЛЬКО при доказанном
+		// ABSENT. Пустой/обрезанный вывод (rc=0 без обоих маркеров) —
+		// «материала нет» НЕ доказано: та же дисциплина, что у основного
+		// зонда (readReinstallWindowGate: PRESENT без тела → fail-closed).
+		// Прежняя ветка красила такой вывод как пустой асайд и пропускала
+		// вход поверх потенциально живого материала отката.
+		if !strings.Contains(stripped, "REINSTALL_BLUE:ABSENT") {
+			r.failures++
+			return fmt.Errorf("штамп окна reinstall протух (возраст %s > TTL %s), а blue-асайд %s НЕ классифицирован (проба вернулась без REINSTALL_BLUE:ABSENT/PRESENT — пустой/обрезанный вывод) — отсутствие материала отката НЕ доказано, %s отказан (fail-closed, фикс-волна 5C security P3): проверь транспорт/диск и дождись вердикта сторожа",
 				f.age.Round(time.Second), ReinstallWindowTTL, f.blue, op.noun)
 		}
 	}
@@ -762,7 +791,9 @@ func ReinstallPlan(c *model.Config) string {
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
 Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
   закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
-  reinstall, и purge, и deploy; живой штамп деплоя (deploy.epoch, TTL 4.5 мин)
+  reinstall, и purge, и deploy (стадии apply/rollback — тем же ядром), и destroy,
+  и локальный kgate routes rollback (5C design P2-2 / quality P10); живой штамп
+  деплоя (deploy.epoch, TTL 4.5 мин)
   отказывает reinstall — две пары рук на одни файлы/ndm запрещены (каскад A1 #2,
   фикс-волна 4A design P2-1).
 

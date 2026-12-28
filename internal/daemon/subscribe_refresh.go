@@ -405,7 +405,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	sr := d.subRF
 	st, err := subscribe.ReadRouterState(d.subStatePath())
 	if err != nil {
-		sr.warnOnce(logger, "state-read", "subscribe: файл состояния нечитаем — цикл отложен ("+err.Error()+"); разберитесь вручную или выполните kgate subscribe apply")
+		sr.warnOnce(logger, "state-read", "subscribe: файл состояния нечитаем — цикл отложен ("+err.Error()+"); разберитесь вручную или выполните kgate subscribe update")
 		return
 	}
 	if st == nil {
@@ -415,7 +415,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 		if _, perr := subscribe.Parse(body); perr != nil {
 			logger("subscribe: фид не парсится (bootstrap): " + perr.Error())
 		}
-		sr.warnOnce(logger, "bootstrap", "subscribe: на роутере нет состояния подписки — выполните ОДИН раз kgate subscribe apply с ноутбука; автообновление в degraded-режиме (фетч/парс идут, apply отложен)")
+		sr.warnOnce(logger, "bootstrap", "subscribe: на роутере нет состояния подписки — выполните ОДИН раз kgate subscribe update с ноутбука; автообновление в degraded-режиме (фетч/парс идут, apply отложен)")
 		return
 	}
 	if st.URL == "" && d.cfg.Subscription.URL == "" {
@@ -559,7 +559,7 @@ func (d *Daemon) subscribeApplyCycle(body []byte, logger func(string), now time.
 	}
 	if len(missingPins) > 0 {
 		sr.warnOnce(logger, "no-pin", "subscribe: hostname без пина и без резолва — остаются hostname в конфиге ("+
-			strings.Join(missingPins, ", ")+"): state.Resolved пуст и bootstrap_dns не задан/не ответил — задай subscription.bootstrap_dns или выполни kgate subscribe apply с ноутбука; health-gate защитит")
+			strings.Join(missingPins, ", ")+"): state.Resolved пуст и bootstrap_dns не задан/не ответил — задай subscription.bootstrap_dns или выполни kgate subscribe update с ноутбука; health-gate защитит")
 	}
 
 	live, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)

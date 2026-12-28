@@ -221,7 +221,7 @@ func (r *Runner) ApplyConfigWithGate(merged, stateBytes []byte, daemonUp, waitUp
 	// автообновление останется в degraded-режиме до следующего apply.
 	if err := r.PushSubscriptionState(stateBytes); err != nil {
 		fmt.Println("WARN: состояние подписки не записано на роутер:", err)
-		fmt.Println("      автообновление на роутере отложено (degraded) — повтори kgate subscribe apply позже")
+		fmt.Println("      автообновление на роутере отложено (degraded) — повтори kgate subscribe update позже")
 	}
 	return nil
 }

@@ -43,7 +43,7 @@ func newSurvHarness(t *testing.T) *survHarness {
 	// гарда; харнес изолирует тесты, сбрасывая их при создании (в проде
 	// аналог — рестарт демона, тоже честный сброс).
 	reinstallSurvivorLegacyLogged.Lock()
-	reinstallSurvivorLegacyLogged.seen = map[string]bool{}
+	reinstallSurvivorLegacyLogged.seen = map[string]time.Time{}
 	reinstallSurvivorLegacyLogged.Unlock()
 	reinstallSurvivorForeignSeen.Lock()
 	reinstallSurvivorForeignSeen.first = map[string]time.Time{}
@@ -723,15 +723,15 @@ func TestReinstallSurvivor_ForeignLatchBounded(t *testing.T) {
 	now := time.Now()
 	h := newSurvHarness(t)
 	h.shiftNow(now)
-	for i := 0; i < survivorForeignLatchCap+5; i++ {
+	for i := 0; i < survivorLatchCap+5; i++ {
 		h.writeRawStamp(t, fmt.Sprintf("junk-%d\n", i))
 		h.tick()
 	}
 	reinstallSurvivorForeignSeen.Lock()
 	n := len(reinstallSurvivorForeignSeen.first)
 	reinstallSurvivorForeignSeen.Unlock()
-	if n > survivorForeignLatchCap {
-		t.Fatalf("foreign-латч разросся до %d > cap %d — замещённые тела текут", n, survivorForeignLatchCap)
+	if n > survivorLatchCap {
+		t.Fatalf("foreign-латч разросся до %d > cap %d — замещённые тела текут", n, survivorLatchCap)
 	}
 }
 
@@ -1302,5 +1302,163 @@ exit "$FAKE_RC"
 	}
 	if leftovers, _ := filepath.Glob(filepath.Join(dir, "reinstall.window.taken.*")); len(leftovers) > 0 {
 		t.Errorf("устаревший claim не снят: %v", leftovers)
+	}
+}
+
+// ---- фикс-волна 5C design P3-1 + QA P3: legacy-латч = единый механизм ----
+
+// TestReinstallSurvivor_LegacyLatchBounded — legacy-щеколда после 5A чистилась
+// при потреблении, но карта была БЕЗ cap (в отличие от foreign): писатель с
+// root на /opt/etc/kgate, ротирующий legacy-тела, наращивал её бесконечно.
+// Единый survivorLatchCap с тем же выпариванием самого старого first-seen.
+// Red на базе: размер = N (cap не применялся к legacy-карте, она вообще была
+// map[string]bool без времен).
+func TestReinstallSurvivor_LegacyLatchBounded(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	for i := 0; i < survivorLatchCap+5; i++ {
+		h.writeRawStamp(t, fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix()-int64(i)))
+		h.tick()
+	}
+	reinstallSurvivorLegacyLogged.Lock()
+	n := len(reinstallSurvivorLegacyLogged.seen)
+	reinstallSurvivorLegacyLogged.Unlock()
+	if n > survivorLatchCap {
+		t.Fatalf("legacy-латч разросся до %d > cap %d — ротация тел бесконечна", n, survivorLatchCap)
+	}
+}
+
+// TestReinstallSurvivor_LegacyFutureOpenedConsumedByGrace — «вечнит ожидание»
+// в чистом виде: root-writer ставит legacy-тело с opened в БУДУЩЕМ (age
+// отрицателен — TTL-порог не наступает никогда). После 5C вторая линия —
+// grace от первого обнаружения памятью демона: до grace тишина (щеколда),
+// после — потребление с печатью (без отката: legacy-пути асайда нет).
+// Red на базе: вечное ожидание (ни при каком сдвиге часов не потребляется).
+func TestReinstallSurvivor_LegacyFutureOpenedConsumedByGrace(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	future := fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(24*time.Hour).Unix())
+	h.shiftNow(now)
+	path := h.writeRawStamp(t, future)
+	h.tick() // first-seen
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 1 {
+		t.Fatalf("первая печать потеряна: %v", h.logs)
+	}
+	h.shiftNow(now.Add(bootSurvivorForeignGrace - time.Minute))
+	h.tick()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("потребление раньше grace (открытый future-stamp ещё на месте): %v", err)
+	}
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + time.Minute))
+	h.tick()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("frozen legacy body не потреблено по grace — ожидание вечно: %v", h.logs)
+	}
+	if !strings.Contains(strings.Join(h.logs, "\n"), "потреблён после TTL") {
+		t.Errorf("потребление обязано печататься: %v", h.logs)
+	}
+}
+
+// TestReinstallSurvivor_LegacyLatchPrunedOnConsumeFuturePath — потребление по
+// grace-линии тоже обязано снимать щеколду (prune), иначе вернувшееся тело
+// молчит. Тот же путь, что TTL-ветка (пин LegacyLatchPrunedOnConsume).
+func TestReinstallSurvivor_LegacyLatchPrunedOnConsumeFuturePath(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	future := fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(24*time.Hour).Unix())
+	h.shiftNow(now)
+	h.writeRawStamp(t, future)
+	h.tick()
+	h.shiftNow(now.Add(bootSurvivorForeignGrace + time.Minute))
+	h.tick() // потребление по grace + prune
+	reinstallSurvivorLegacyLogged.Lock()
+	n := len(reinstallSurvivorLegacyLogged.seen)
+	reinstallSurvivorLegacyLogged.Unlock()
+	if n != 0 {
+		t.Fatalf("grace-потребление не сняло legacy-латч: %d записей", n)
+	}
+}
+
+// ---- фикс-волна 5C QA P3: survivorLatchesReset запинен поведением ----
+
+// TestReinstallSurvivor_LegacyLatchesResetOnENoEntTick — ветка ENOENT-тика
+// (reinstallSurvivorTick при os.IsNotExist) сбрасывает ОБА латча. Сценарий:
+// legacy-тело first-seen (печать), окно исчезает (clear-on-done/rm оператора)
+// — тик без файла; то же тело возвращается (переарм прежней формой) — печать
+// снова one-shot, не тишина (запись про исчезнувшее тело относилась к нему,
+// новая форма = новый цикл). Red до пина: delete-нет — молчание.
+func TestReinstallSurvivor_LegacyLatchesResetOnENoEntTick(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	body := fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix()) // молодо: не потребляется
+	h.shiftNow(now)
+	h.writeRawStamp(t, body)
+	h.tick()
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 1 {
+		t.Fatalf("первый legacy-лог потерян: %v", h.logs)
+	}
+	h.tick() // тот же тело — щеколда держит тишину
+	if strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате") != 1 {
+		t.Fatalf("one-shot нарушен до исчезновения: %v", h.logs)
+	}
+	if err := os.Remove(h.stampPath()); err != nil {
+		t.Fatal(err)
+	}
+	h.tick() // ENOENT-тик: survivorLatchesReset
+	h.shiftNow(now.Add(2 * time.Minute))
+	h.writeRawStamp(t, body) // то же тело вернулось
+	h.tick()
+	if got := strings.Count(strings.Join(h.logs, "\n"), "LEGACY-формате"); got != 2 {
+		t.Fatalf("латч не сброшен на ENOENT-тике — возврат тела промолчал (печатай=%d, хочу 2): %v", got, h.logs)
+	}
+}
+
+// TestReinstallSurvivor_ForeignFirstSeenReprintedAfterENoEntReset — то же для
+// foreign-латча: исчезновение окна обнуляет first-seen, возврат того же
+// чужого тела снова даёт одноразовую печать (а не молчание до grace).
+func TestReinstallSurvivor_ForeignFirstSeenReprintedAfterENoEntReset(t *testing.T) {
+	now := time.Now()
+	h := newSurvHarness(t)
+	h.shiftNow(now)
+	h.writeRawStamp(t, "junk-reset-A\n")
+	h.tick()
+	h.tick()
+	if strings.Count(strings.Join(h.logs, "\n"), "first-seen зафиксирован") != 1 {
+		t.Fatalf("foreign one-shot нарушен: %v", h.logs)
+	}
+	if err := os.Remove(h.stampPath()); err != nil {
+		t.Fatal(err)
+	}
+	h.tick() // ENOENT-тик: survivorLatchesReset
+	h.writeRawStamp(t, "junk-reset-A\n")
+	h.tick()
+	if got := strings.Count(strings.Join(h.logs, "\n"), "first-seen зафиксирован"); got != 2 {
+		t.Fatalf("foreign-латч не сброшен на ENOENT-тике — возврат тела промолчал (печатай=%d, хочу 2): %v", got, h.logs)
+	}
+}
+
+// TestDaemonDocPointer_OstatokD6 — фикс-волна 5C quality P9: комментарий
+// daemon.go (ride-through/uptime-шапка) шлёт оператора в operations.md, блок
+// «Остаток честности (D6)» раздела «Диагностика по boot-логу». Прежний
+// указатель называл раздел «Лестница дожития движка (autoup)» — блока там
+// нет, grep-префикс оператора уходил в пустыню. Contains-пин связки
+// (комментарий ↔ фактические заголовки docs) — форма micro_w13_test.go.
+func TestDaemonDocPointer_OstatokD6(t *testing.T) {
+	docs, err := os.ReadFile("../../docs/admin/operations.md")
+	if err != nil {
+		t.Skipf("docs недоступны в этом дереве: %v", err)
+	}
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(docs), "## 🩻 Диагностика по boot-логу") ||
+		!strings.Contains(string(docs), "Остаток честности (D6)") {
+		t.Fatal("operations.md: заголовок раздела или блок D6 переименованы — обновляй УКАЗАТЕЛЬ в daemon.go вместе с пином")
+	}
+	c := string(src)
+	if !strings.Contains(c, "«Остаток честности (D6)» раздела") || !strings.Contains(c, "Диагностика по boot-логу") {
+		t.Error("daemon.go: указатель на раздел D6 потерял связку с реальным заголовком operations.md")
 	}
 }

@@ -1016,6 +1016,59 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 	return e.rollbackRoutes(logger)
 }
 
+// RoutesRollbackCoordinationRefusal — координационный гейт ВХОДА
+// `kgate routes rollback` (фикс-волна 5C quality P10, needs-verification →
+// gate). Поверхность мутирующая и широкая: netlink-снос правил/таблиц,
+// iptables KILLSWITCH-цепочки, перезапись sing-box конфига (tun→redirect),
+// Proxy0 up через ndmc, re-bind сегментов, DNS-цепочка — те же файлы стека
+// и тот же ndm-скоуп, которыми владеют живое reinstall-окно (ADR-0005) и
+// живой круг деплоя (deploy.epoch). lease неприменим (локальный CLI на
+// роутере, вне ssh-сессий) — решают durable-штампы, тот же набор, что на
+// входах deploy/apply/rollback/purge.
+//
+// Политика вердиктов — зеркало windowGate (мутирующий вход):
+//   - живой reinstall.window (strict/legacy, возраст < TTL) → отказ;
+//   - протухший strict с ЖИВЫМ материалом в blue-асайде → отказ (сторож ещё
+//     должен откатить, ADR-0005 §3 — вход посреди неразвёрнутого окна);
+//   - протухший без материала / LEGACY → громкий WARN, пропуск;
+//   - непарсируемый штамп и нечитаемый (не-ENOENT) файл → отказ (fail-closed:
+//     «окно не доказано как отсутствующее»);
+//   - живой deploy.epoch → отказ; мусор/протухший/нет → пропуск (паритет
+//     deployInFlight: мусорное тело = не окно).
+//
+// Вызывается ДО первой мутации (main.go: до netlink-очистки и sh-хвоста);
+// `--print` не гейтится — read-only вывод для оператора.
+func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
+	raw, err := os.ReadFile(d.reinstallWindowStampPath())
+	switch {
+	case err == nil:
+		if st, perr := parseReinstallWindowStamp(raw); perr == nil {
+			if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
+				return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm, откат tun data-path отказан ДО первой мутации: дождись закрытия окна или поглощения штампа сторожем", d.reinstallWindowStampPath(), age.Round(time.Second), reinstallSurvivorTTL)
+			}
+			if len(survivorAsideMembers(st.blue)) > 0 {
+				return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s ЖИВОЙ — своп начинался, материал отката на диске, сторож обязан его развернуть (ADR-0005 §3 «тайм-аут ВСЕГДА откат»): откат tun data-path отказан ДО первой мутации; дождись вердикта гарда (survivor.log)", st.blue)
+			}
+			logger("routes: штамп окна reinstall ПРОТУХШИЙ и blue-асайд пуст — окно не живое, материала отката нет; продолжаю (если reinstall всё ещё идёт — останови его руками)")
+		} else if opened, legacy := legacyReinstallWindowStampBody(raw); legacy {
+			if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
+				return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (LEGACY-штамп без blue=, возраст %s из TTL %s) — откат tun data-path отказан ДО первой мутации", age.Round(time.Second), reinstallSurvivorTTL)
+			}
+			logger("routes: LEGACY-штамп окна reinstall протух (без пути материала) — окно не живое по часам тела; продолжаю с проверкой survivor.log")
+		} else {
+			return fmt.Errorf("routes rollback: на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно может владеть машиной, откат отказан (fail-closed); разбери и сними штамп осознанно (survivor.log)", d.reinstallWindowStampPath())
+		}
+	case os.IsNotExist(err):
+		// окна нет — штатно
+	default:
+		return fmt.Errorf("routes rollback: штамп окна reinstall не прочитан (%v) — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed, форма purgeWindowRefusal); разбери права/ФС на %s", err, d.reinstallWindowStampPath())
+	}
+	if d.deployInFlight() {
+		return fmt.Errorf("routes rollback: на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, TTL ≤%s) — деплой владеет файлами стека и ndm, откат tun data-path отказан; дождись снятия маркера (clear-on-done) или истечения TTL", deployInFlightWindow)
+	}
+	return nil
+}
+
 // rollbackScript — хвост отката из tun data-path (ADR-0002 п. 5–6,
 // обязательная часть контракта M1): снять KILLSWITCH-цепочки (каскад P1:
 // цепочки переживают смерть демона — явная уборка обязательна), вернуть
