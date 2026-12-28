@@ -11,28 +11,31 @@ package deploy
 // там откат — следствие провала гейта и его ошибка всегда ненулевая-полезная;
 // здесь откат — САМО действие, а вердикт его результата отдельный).
 //
-// Полный круг RollbackConfig:
-//   -1. гейт reinstall.window — живое окно переустановки отказывает откат ДО
+// Полный круг RollbackConfig (нумерация ЕДИНАЯ — как в плане dry-run
+// rollbackPlan(): шаг 0 = гейт, 1 = pre-probe, … 6 = verify; фикс-волна
+// 5C quality P8: прежний докблок жил схемой «-1 гейт / 0 pre-probe» и
+// расходился с планом и inline-комментариями):
+//   0. гейт reinstall.window — живое окно переустановки отказывает откат ДО
 //       первого скрипта (взаимное исключение rollback↔reinstall, фикс-волна
 //       5A design F4: обратная дыра — живой window прежде не отказывал ни
 //       apply, ни rollback, хотя владеет ndm/файлами стека);
-//   0. pre-probe config.json.bak — бэкапа нет → громкий отказ ДО ЛЮБЫХ
+//   1. pre-probe config.json.bak — бэкапа нет → громкий отказ ДО ЛЮБЫХ
 //      мутаций (fail-closed: без бэкапа откатывать нечем, молча рестартнуть
 //      «как будто откатили» недопустимо);
-//   1. deploy-маркер deploy.epoch — супервизор/автообновление молчат ≤4.5 мин
+//   2. deploy-маркер deploy.epoch — супервизор/автообновление молчат ≤4.5 мин
 //      (дисциплина ApplyConfigWithGate), FINALLY-снятие по ЛЮБОМУ вердикту
 //      (clear-on-done, defer);
-//   2. intent=up — урок gateRemedy: супервизор в красном окне мог adopt
+//   3. intent=up — урок gateRemedy: супервизор в красном окне мог adopt
 //      intent=down (stale startedAt), flapSelfHeal уважает intent=down и
 //      Proxy0 после рестарта сам не поднимется; штамп пишется ДО рестарта;
-//   3. возврат config.json.bak → config.json — ТОТ ЖЕ атомарный скрипт
+//   4. возврат config.json.bak → config.json — ТОТ ЖЕ атомарный скрипт
 //      configBackupRestoreScript, что и у авто-отката (cp в .rollback + mv в
 //      одной ФС); маркер restored обязателен, пустой/мусорный вывод = не
 //      успех (Entware-квирк транспорта) — рестарт под видом отката не
 //      выполняется;
-//   4. верифицированный рестарт — ТОТ ЖЕ s99RestartChain (stop && start &&
+//   5. верифицированный рестарт — ТОТ ЖЕ s99RestartChain (stop && start &&
 //      status), что у PushConfig и авто-отката;
-//   5. verify-вердикт — СУЩЕСТВУЮЩИЙ слой проб deploy-автогейта
+//   6. verify-вердикт — СУЩЕСТВУЮЩИЙ слой проб deploy-автогейта
 //      (waitDaemonBoot → waitUp-консультация → gateAttempt: proxy0 PTY-read
 //      + egress-стрик) с ОДНИМ автотоггл-ретраем и громким RollbackGateFailure.
 //      Ничего из пробной механики не дублируется — оркестрация только склеивает
@@ -111,7 +114,7 @@ func (r *Runner) RollbackConfig(daemonUp, waitUp, probe func() bool) error {
 	if err := r.windowGate(rollbackWindowOp); err != nil {
 		return err
 	}
-	// 0. pre-probe: бэкапа нет → громкий отказ ДО ЛЮБЫХ мутаций (fail-closed).
+	// 1. pre-probe: бэкапа нет → громкий отказ ДО ЛЮБЫХ мутаций (fail-closed).
 	out := r.step("проверка backup (config.json.bak)", backupProbeScript)
 	switch {
 	case strings.Contains(policy.StripANSI(out), "KGATE_BAK=absent"):
@@ -119,19 +122,19 @@ func (r *Runner) RollbackConfig(daemonUp, waitUp, probe func() bool) error {
 	case !strings.Contains(policy.StripANSI(out), "KGATE_BAK=present"):
 		return fmt.Errorf("rollback: состояние backup не прочитано достоверно (%q) — отказ ДО мутаций (fail-closed), роутер не тронут; повтори позже или проверь транспорт руками", strings.TrimSpace(firstLine(out)))
 	}
-	// 1. deploy-маркер: окно тишины супервизора на время отката. Провал —
+	// 2. deploy-маркер: окно тишины супервизора на время отката. Провал —
 	// отмена ДО свопа: без маркера демон может вмешаться в окно рестарта.
 	if err := r.stepErr("deploy-маркер: супервизор/автообновление молчат ≤4.5 мин (deploy.epoch)", deployEpochScript); err != nil {
 		return fmt.Errorf("rollback: deploy-маркер deploy.epoch не записан — отмена ДО мутаций (без маркера супервизор может вмешаться в окно): %w", err)
 	}
 	r.deployEpochStamped = true
 	defer r.ClearDeployEpoch()
-	// 2. intent=up ДО рестарта (урок gateRemedy: stale intent=down пережил бы
+	// 3. intent=up ДО рестарта (урок gateRemedy: stale intent=down пережил бы
 	// рестарт — flapSelfHeal уважает его, Proxy0 не поднялся бы сам).
 	if err := r.stepErr("intent=up (супервизор поднимет туннель после рестарта)", rollbackIntentScript); err != nil {
 		return fmt.Errorf("rollback: intent=up не записан — отмена ДО свопа (после рестарта без интенции супервизор может не поднять туннель): %w", err)
 	}
-	// 3. возврат бэкапа: маркер restored обязателен (тот же скрипт, что у
+	// 4. возврат бэкапа: маркер restored обязателен (тот же скрипт, что у
 	// авто-отката healthgate.go). Бэкап исчез между probe и restore (гонка) —
 	// честный отказ БЕЗ рестарта: слепой рестарт под видом отката оставил бы
 	// живой конфиг «откатенным».
@@ -142,12 +145,12 @@ func (r *Runner) RollbackConfig(daemonUp, waitUp, probe func() bool) error {
 	case !strings.Contains(policy.StripANSI(out), "restored"):
 		return fmt.Errorf("ОТКАТ НЕ УДАЛСЯ: возврат config.json.bak не подтверждён (пустой/мусорный вывод — транспорт или cp) — живой конфиг НЕ тронут, рестарт НЕ выполнялся; разберись руками: kgate verify, kgate logs")
 	}
-	// 4. верифицированный recycle — тот же s99RestartChain, что у PushConfig
+	// 5. верифицированный recycle — тот же s99RestartChain, что у PushConfig
 	// и авто-отката (&&-цепочка с честным rc, cascade wave-2 QA).
 	if err := r.stepErr("рестарт на прежнем конфиге (S99kgate, верифицированный recycle)", s99RestartChain); err != nil {
 		return fmt.Errorf("прежний конфиг возвращён НА ДИСК, но рестарт НЕ подтверждён — супервизор демона поднимет движок на нём сам; проверь kgate status; диагностика: kgate verify, kgate logs")
 	}
-	// 5. verify-вердикт — существующий слой проб deploy-автогейта.
+	// 6. verify-вердикт — существующий слой проб deploy-автогейта.
 	fmt.Println("→ verify отката: жду демона и подъём туннеля (proxy0 up + egress жив)")
 	if !r.waitDaemonBoot(daemonUp) {
 		return &RollbackGateFailure{fmt.Errorf("API демона не ожил за %v после верифицированного рестарта — движок не поднимается на прежнем конфиге; диагностика: kgate status, kgate logs, /opt/var/log/kgate-boot.log", gateBootDeadline)}
