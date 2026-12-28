@@ -103,11 +103,15 @@ type Daemon struct {
 	// тикера/autoup (boot-capture), читатели — bootAutoup (remedy-строка
 	// вместо тихого пропуска intent=down). Обычный false.
 	selfStopAtBoot bool
-	// quietRecheck — C4 (design F-1): одноразовый таймер отложенной сверки,
-	// вооружаемый на тихий пропуск bootAutoup при ЖИВОМ операционном окне
-	// (armQuietSkipRecheck). nil = сверка не вооружена. Писатель — горoutine
-	// bootAutoup (в проде один вызов на жизнь процесса).
-	quietRecheck *time.Timer
+	// quietRecheck — C4 (design F-1): таймер отложенной сверки, вооружаемый
+	// на тихий пропуск bootAutoup при ЖИВОМ операционном окне
+	// (armQuietSkipRecheck). nil = сверка не вооружена. C5 (design-1a):
+	// сверка БОУНДЕНО перевзводится (≤ quietRecheckMaxRearms), поэтому
+	// писателей два — горoutine bootAutoup и сам тикер AfterFunc; поле
+	// под quietRecheckMu (в проде один arm на жизнь процесса — гонку даёт
+	// только re-arm против потенциального второго arm).
+	quietRecheck   *time.Timer
+	quietRecheckMu sync.Mutex
 	// selfStopWarned — log-once строки подавления adoption в живом окне
 	// (сброс на тике без живого штампа). Единственный писатель — supervisor-
 	// горoutine тика (тот же контракт, что autoupNeverUpWarned).
@@ -1965,15 +1969,34 @@ func (d *Daemon) engineGuardBoot(logger func(string)) {
 // (менять владельца рестарта посреди deploy-пути дороже шума); пин
 // TestSelfStop_DeployInFlight_FailOpenPinned держит обе семантики видимыми.
 func (d *Daemon) deployInFlight() bool {
-	b, err := os.ReadFile(d.deployEpochPath())
+	return d.deployEpochRemaining() > 0
+}
+
+// deployEpochRemaining — C5 (design-4): ОДИН шов решения deploy.epoch на трёх
+// читателей (deployInFlight, windowRemaining, dnshealth-близнец
+// fileOperationWindowProbe): остаток живого окна деплоя; 0 = окна нет
+// (нет файла/мусорное тело/протух). Семантика fail-open НЕ меняется
+// (KGATE/P4: мусорное тело ≠ окно; часы писателя впереди — живой остаток
+// больше TTL, как и прежде у всех трёх).
+func (d *Daemon) deployEpochRemaining() time.Duration {
+	return deployEpochRemainingAt(d.deployEpochPath())
+}
+
+// deployEpochRemainingAt — шов по пути (мониторный близнец живёт без
+// *Daemon, dnshealth.go; каталог штампов — единый windowStateDir).
+func deployEpochRemainingAt(path string) time.Duration {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return 0
 	}
 	epoch, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err != nil {
-		return false
+		return 0
 	}
-	return time.Since(time.Unix(epoch, 0)) < deployInFlightWindow
+	if r := deployInFlightWindow - time.Since(time.Unix(epoch, 0)); r > 0 {
+		return r
+	}
+	return 0
 }
 
 // windowStateDir — ЕДИНЫЙ источник каталога операционных штампов демона
@@ -2040,7 +2063,23 @@ type windowStampRead struct {
 	Why    string        // класс недоверия (base, без mtime-хвоста)
 	MTAge  time.Duration // возраст mtime (отрицательный — часы ушли назад)
 	MTStat error         // stat не читается (mtime недоступен)
+	// Class — C5 (design-3): ЭНАМ класса отказа рядом с текстом Why.
+	// Единственный читатель веток (routes.go) раньше снюбфодил Why
+	// подстроками: формулировки принадлежат texts-читателю, и рассинхрон
+	// текста с sniff'ом тихо перекладывал класс (отказ «битой формы»
+	// читался бы как «не прочитан»). Класс ставится в точке генерации.
+	Class windowWhyClass
 }
+
+// windowWhyClass — класс недоверия штампа (winUntrustedLive/Dead).
+type windowWhyClass int
+
+const (
+	winWhyNone    windowWhyClass = iota // тело доверенно (незначимо)
+	winWhyUnread                        // ошибка чтения файла (не ENOENT): права/ФС
+	winWhyFuture                        // часы писателя впереди (форма тела парсится)
+	winWhyBadForm                       // чужая/битая форма тела
+)
 
 // windowBody — разбор тела; why != "" — тело НЕдоверенно (битая/чужая
 // форма), opened/legacy не значимы.
@@ -2065,22 +2104,23 @@ func readWindowStamp(path string, ttl time.Duration, body windowBody,
 	unread func(error) string, future func(legacy bool) string) windowStampRead {
 	raw, err := os.ReadFile(path)
 	var why string
+	var cls windowWhyClass
 	switch {
 	case err != nil && os.IsNotExist(err):
 		return windowStampRead{State: winAbsent}
 	case err != nil:
-		why = unread(err)
+		why, cls = unread(err), winWhyUnread
 	default:
 		opened, legacy, bwhy := body(raw)
 		switch {
 		case bwhy != "":
-			why = bwhy
+			why, cls = bwhy, winWhyBadForm
 		default:
 			age := time.Since(time.Unix(opened, 0))
 			if age < 0 {
 				// Часы писателя впереди: содержимому не доверяем (та же
 				// категория, что битой форме — S2/F6), граница — mtime.
-				why = future(legacy)
+				why, cls = future(legacy), winWhyFuture
 			} else if age < ttl {
 				return windowStampRead{State: winBodyLive, Opened: opened, Legacy: legacy, Age: age}
 			} else {
@@ -2088,7 +2128,7 @@ func readWindowStamp(path string, ttl time.Duration, body windowBody,
 			}
 		}
 	}
-	v := windowStampRead{State: winUntrustedDead, Why: why}
+	v := windowStampRead{State: winUntrustedDead, Why: why, Class: cls}
 	st, serr := os.Stat(path)
 	if serr != nil {
 		v.MTStat = serr
@@ -2155,7 +2195,12 @@ func windowTextsReinstall(ttl time.Duration) windowTexts {
 }
 
 // readReinstallWindow — reinstall.window демона примитивом (один шов для
-// reinstallWindowLive/survivor/routes).
+// reinstallWindowLive/routes и dnshealth-зонда; survivor с C5/design-2
+// идёт примитивом ПОСЛЕДОВАТЕЛЬНО: строгое тело он парсит СВОИМ парсером —
+// fire-решению нужно значение opened для конверта (шапка
+// reinstall_survivor.go), — а age-решение future-opened ветки приведено к
+// той же mtime-границе, что и здесь: нечитаемое/чужое тело у гарда имеет
+// собственные first-seen/grace-щеколды, не owns/dead).
 func readReinstallWindow(path string) windowStampRead {
 	return readWindowStamp(path, reinstallSurvivorTTL, windowBodyReinstall,
 		func(err error) string {
@@ -2287,16 +2332,15 @@ func selfStopE6RemedyLine() string {
 // windowRemaining — остаток живого операционного окна (секундомер для
 // отложенной сверки quiet-skip). Максимум по владельцам (окно может быть
 // короче и дольше — сверка обязана произойти ПОСЛЕ закрытия всех): протухший
-// deploy.epoch даёт ноль (fail-open как у readers), живой reinstall — TTL−age.
+// deploy.epoch даёт ноль (fail-open как у readers, общий шов
+// deployEpochRemaining), живой reinstall — TTL−age.
+// C5 (design-1в/W3q-2): untrusted-live с отрицательным MTAge (mtime впереди
+// — часы ушли назад сразу после записи) даёт TTL−MTAge СО ЗНАКОМ (TTL+skew):
+// прежний отброс знака стрелял сверкой РАНЬШЕ закрытия окна — owns на
+// срабатывании → преждевременная сдача (с bounded re-arm не навсегда, но
+// выстрелы в живое окно — пустые; теперь секундомер честный).
 func (d *Daemon) windowRemaining() time.Duration {
-	rem := time.Duration(0)
-	if b, err := os.ReadFile(d.deployEpochPath()); err == nil {
-		if epoch, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil {
-			if r := deployInFlightWindow - time.Since(time.Unix(epoch, 0)); r > rem {
-				rem = r
-			}
-		}
-	}
+	rem := d.deployEpochRemaining()
 	v := readReinstallWindow(d.reinstallWindowStampPath())
 	switch v.State {
 	case winBodyLive:
@@ -2304,16 +2348,21 @@ func (d *Daemon) windowRemaining() time.Duration {
 			rem = r
 		}
 	case winUntrustedLive:
-		r := reinstallSurvivorTTL
-		if v.MTAge > 0 {
-			r = reinstallSurvivorTTL - v.MTAge
-		}
-		if r > rem {
+		if r := reinstallSurvivorTTL - v.MTAge; r > rem {
 			rem = r
 		}
 	}
 	return rem
 }
+
+// quietRecheckMaxRearms — C5 (design-1a/1б, W3q-3): сколько раз сверка
+// перевзводится, если на срабатывании окно ещё живо или состояние Proxy0
+// не читается. Одноразовость давала две тихие дыры: (а) живое/перезаряженное
+// окно в момент сверки — сдача навсегда, а операция может умереть ПОСЛЕ
+// сверки (двух-оконный прогон scratch-ноги: SecondWindowSwallowsRecheck);
+// (б) unknown Proxy0 — тихий абандон без вердикта. Бесконечный re-arm тоже
+// запрещён (шум/таймеры), поэтому серия конечна: ≤3 перевзвода.
+const quietRecheckMaxRearms = 3
 
 // armQuietSkipRecheck — C4 (design F-1): ГРАНИЦА тихого пропуска. При
 // живом окне bootAutoup ТИХО уважает рестарт операции (шум на каждом
@@ -2321,31 +2370,88 @@ func (d *Daemon) windowRemaining() time.Duration {
 // означала: операция, умершая посреди окна (деплой/reinstall упал после
 // epoch/stamp, до re-raise intent=up), оставляет туннель внизу при
 // intent=down НАВСЕГДА — неотличимо от операторского off (сломан
-// дискриминатор AL M6.2; до C2 хотя бы ГРОМКАЯ строка была). Вооружаем ОДНУ
-// отложенную сверку на истечение TTL владея: на срабатывании — если окно не
-// подтверждено живыми признаками (перезаряженное = операция жива → тишина),
-// intent всё ещё down и Proxy0 внизу — та же E6-F1 remedy-строка. Вербов
-// нет; живой деплой не шумит (обратный пин TestC4_QuietSkip_WindowReArmed).
+// дискриминатор AL M6.2; до C2 хотя бы ГРОМКАЯ строка была). Вооружаем
+// отложенную сверку на истечение TTL владея (C5 — bounded re-arm ≤3):
+// на срабатывании — если окно не подтверждено живыми признаками
+// (перезаряженное = операция жива → тишина + перевзвод), intent всё ещё
+// down и Proxy0 внизу — та же E6-F1 remedy-строка. Вербов нет; живой
+// деплой не шумит (обратный пин TestC4_QuietSkip_WindowReArmed).
 func (d *Daemon) armQuietSkipRecheck(logger func(string)) {
+	d.armQuietSkipRecheckAt(logger, 0)
+}
+
+func (d *Daemon) armQuietSkipRecheckAt(logger func(string), attempt int) {
 	rem := d.windowRemaining()
 	if rem < time.Second {
 		rem = time.Second // floor: сверка не в той же миллисекунде, где stamp мог перезаармиться
 	}
+	d.quietRecheckMu.Lock()
 	if d.quietRecheck != nil {
 		d.quietRecheck.Stop()
 	}
 	d.quietRecheck = time.AfterFunc(rem, func() {
-		if _, owns := d.operationWindowOwns(); owns {
-			return // окно живо/перезаряжено — операция поднимает своим порядком
+		switch d.quietRecheckFire(logger) {
+		case recheckRearmWindow:
+			// живое/перезаряженное окно: перевзвод; на исчерпании серии —
+			// молчание верно (машина принадлежит операции, обратный пин
+			// TestC4_QuietSkip_WindowReArmed).
+			if attempt < quietRecheckMaxRearms {
+				d.armQuietSkipRecheckAt(logger, attempt+1)
+			}
+		case recheckRearmUnknown:
+			if attempt < quietRecheckMaxRearms {
+				d.armQuietSkipRecheckAt(logger, attempt+1)
+				return
+			}
+			// (б) серия исчерпана, conclusive-вердикт не собран — тихий
+			// абандон запрещён: честная ГРОМКАЯ строка (окно на живость
+			// смотрел quietRecheckFire перед тем, как вернуть unknown).
+			logger(quietRecheckInconclusiveLine())
 		}
-		if !d.intentDown() {
-			return // владелец включил туннель — дыры нет
-		}
-		if !strings.Contains(d.proxyState(), "state: down") {
-			return // туннель не внизу (операция/подъём доехали) — сверка не подтвердила дыру
-		}
-		logger(selfStopE6RemedyLine())
 	})
+	d.quietRecheckMu.Unlock()
+}
+
+type quietRecheckOutcome int
+
+const (
+	recheckSettled      quietRecheckOutcome = iota // вердикт вынесен (шум или чистое молчание)
+	recheckRearmWindow                             // окно живо/перезаряжено — перевзвод
+	recheckRearmUnknown                            // Proxy0 unknown — дыра недоказуема и неопровержима — перевзвод
+)
+
+// quietRecheckFire — один выстрел отложенной сверки (вынесен из замыкания
+// AfterFunc ради поведенческих тестов без TTL-масштабных sleeps). Логирует
+// remedy ровно при подтверждённой дыре (окно мертво + intent=down +
+// Proxy0 down); в остальных случаях возвращает исход.
+func (d *Daemon) quietRecheckFire(logger func(string)) quietRecheckOutcome {
+	if _, owns := d.operationWindowOwns(); owns {
+		return recheckRearmWindow // окно живо/перезаряжено — операция поднимает своим порядком
+	}
+	if !d.intentDown() {
+		return recheckSettled // владелец включил туннель — дыры нет
+	}
+	ps := d.proxyState()
+	switch {
+	case strings.Contains(ps, "state: down"):
+		logger(selfStopE6RemedyLine())
+		return recheckSettled
+	case strings.Contains(ps, "state: unknown"):
+		// C5 (1б): unknown — НЕ «дыры нет»: состояние не читается, дыра
+		// может сидеть под ним. Перевзвод; после серии — inconclusive.
+		return recheckRearmUnknown
+	}
+	// туннель не внизу (операция/подъём доехали) — сверка не подтвердила дыру
+	return recheckSettled
+}
+
+// quietRecheckInconclusiveLine — ГРОМКАЯ строка исчерпанной серии без
+// conclusive-вердикта (unknown Proxy0): честное признание, что сверка
+// слепла, с названными руками проверки; вербов нет.
+func quietRecheckInconclusiveLine() string {
+	return "autoup: ГРОМКО: отложенная сверка quiet-skip исчерпала " + strconv.Itoa(quietRecheckMaxRearms) +
+		" перевзвода, а состояние Proxy0 так и не прочиталось (unknown) — дыра KN-1810 ни подтверждена, ни опровергнута; " +
+		"проверьте руками: kgate status / kgate verify, при сомнении поднимите kgate toggle on (вербов сверка не выдавала)"
 }
 
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,

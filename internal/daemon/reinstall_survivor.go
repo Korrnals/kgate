@@ -367,6 +367,11 @@ func survivorLatchesReset() {
 		delete(reinstallSurvivorAsideUnreadSeen.first, k)
 	}
 	reinstallSurvivorAsideUnreadSeen.Unlock()
+	reinstallSurvivorFutureStatSeen.Lock()
+	for k := range reinstallSurvivorFutureStatSeen.first {
+		delete(reinstallSurvivorFutureStatSeen.first, k)
+	}
+	reinstallSurvivorFutureStatSeen.Unlock()
 }
 
 // bootSurvivorForeignGrace — grace от первого обнаружения до потребления
@@ -393,6 +398,15 @@ var bootSurvivorForeignGrace = 20 * time.Minute
 // значение = «сейчас» первого обнаружения. Новое тело = новый цикл
 // (одноразовая печать + свой grace); потребление снимает запись.
 var reinstallSurvivorForeignSeen = struct {
+	sync.Mutex
+	first map[string]time.Time
+}{first: map[string]time.Time{}}
+
+// reinstallSurvivorFutureStatSeen — C5 (design-2) once-латч четвертой ветки:
+// «future-opened strict-штамп, mtime не читается» (выстрел без границы и
+// молчание запрещены; одноразовая печать на тело, ретрай следующим тиком).
+// Тот же тип/механика, что у карт выше; сброс — survivorLatchesReset.
+var reinstallSurvivorFutureStatSeen = struct {
 	sync.Mutex
 	first map[string]time.Time
 }{first: map[string]time.Time{}}
@@ -575,10 +589,85 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 		return // чужое/живое окно супервизора владеет машиной — гар молчит до его снятия (шапка)
 	}
 	age := reinstallSurvivorNowFn().Sub(time.Unix(st.opened, 0))
+	if age < 0 {
+		// C5 (design-2, колесо-3): FUTURE-opened strict-штамп — часы тела
+		// не доверены (та же категория, что S2/F6 у readWindowStamp), а
+		// прежняя ветка `age < TTL` при отрицательном age вечнила ожидание
+		// в обход доктрины «вечная блокировка запрещена» (писатель с
+		// пере-армом/часами-вперёд глушил гард навсегда). Граница — mtime
+		// файла (os.Stat, не busybox-sh — тот же шов, что у winUntrusted
+		// читателей). Примитив целиком здесь не применим: fire-решению нужно
+		// ЗНАЧЕНИЕ opened (конверт max(opened+TTL, restamp-шейк) — шапка
+		// файла), поэтому к примитиву приводится именно age-решение, а
+		// тело остаётся доверенным по форме.
+		mt, serr := reinstallSurvivorStat(path)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return // штамп снят между чтением и stat — окно закрыто (clear-on-done)
+			}
+			// mtime не определяется (права/ФС): выстрел без границы
+			// запрещён, молчание — тоже: одноразовая печать на тело,
+			// ретрай следующим тиком (прецедент A1 #8 «гар не разоружён
+			// тихо»).
+			sum := fmt.Sprintf("%x", sha256.Sum256(raw))
+			if survivorLatchOnce(&reinstallSurvivorFutureStatSeen, sum, reinstallSurvivorNowFn()) {
+				logger(fmt.Sprintf("survivor: strict-штамп %s записан часами вперёд (opened на %s впереди), а mtime не читается (%v): гар НЕ стреляет и молчит не будет — граница окна не доказана, разбери права/ФС; одноразовая печать на тело (рестарт гарда сбрасывает)", path, (-age).Round(time.Second), serr))
+			}
+			return
+		}
+		mtAge := reinstallSurvivorNowFn().Sub(mt.ModTime())
+		if mtAge < reinstallSurvivorTTL {
+			// mtime свежий: операция могла идти по ЧАСАМ ФАЙЛА — ждём
+			// (заведомо дольше opened+TTL при скачке вперёд: честная цена
+			// недоверия часам тела).
+			return
+		}
+		// mtime старше TTL: штамп не трогали минимум TTL — окно закрыто,
+		// чем бы ни врал opened. Выстрел по mtime-возрасту; причина
+		// недоверия часам тела называется ГРОМКО (KGATE-дух: вердикт без
+		// «почему» — не вердикт).
+		logger(fmt.Sprintf("survivor: strict-штамп %s записан часами вперёд (opened впереди на %s), но mtime старше TTL %s (возраст файла %s): окно закрыто по границе файла, содержимому часовой метки не доверяю — выстреливаю (readWindowStamp-семантика winUntrusted/mtime-cap, C5 design-2)", path, (-age).Round(time.Second), reinstallSurvivorTTL, mtAge.Round(time.Second)))
+		d.reinstallSurvivorFire(path, raw, st, mtAge, logger)
+		return
+	}
 	if age < reinstallSurvivorTTL {
 		return // окно молодо: вердикт гейта обязан успеть, clear-on-done снимет штамп раньше TTL
 	}
 	d.reinstallSurvivorFire(path, raw, st, age, logger)
+}
+
+// reinstallSurvivorStat — seam mtime-границы future-ветки (тесты подменяют;
+// прод — os.Stat).
+var reinstallSurvivorStat = os.Stat
+
+// survivorLatchOnce — одноразовая щеколда на тело штампа в первой
+// first-seen-карте (тот же механизм cap/eviction, что у legacy/foreign/
+// aside-unread; выпаривание самого старого при переполнении).
+func survivorLatchOnce(latch *struct {
+	sync.Mutex
+	first map[string]time.Time
+}, sum string, now time.Time) bool {
+	latch.Lock()
+	defer latch.Unlock()
+	if _, seen := latch.first[sum]; seen {
+		return false
+	}
+	latch.first[sum] = now
+	if len(latch.first) > survivorLatchCap {
+		victim, victimAt := "", now
+		for k, v := range latch.first {
+			if k == sum {
+				continue
+			}
+			if victim == "" || v.Before(victimAt) {
+				victim, victimAt = k, v
+			}
+		}
+		if victim != "" {
+			delete(latch.first, victim)
+		}
+	}
+	return true
 }
 
 // reinstallSurvivorLegacyStamp — ветка legacy-штампа (каскад A1 #9): лог

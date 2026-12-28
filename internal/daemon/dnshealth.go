@@ -55,7 +55,6 @@ package daemon
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -457,11 +456,11 @@ func dnsHealthStateDir(cfg *model.Config) string {
 // FailOpenPinned, меняется не здесь).
 func fileOperationWindowProbe(stateDir string) func() (string, bool) {
 	return func() (string, bool) {
-		if b, err := os.ReadFile(filepath.Join(stateDir, "deploy.epoch")); err == nil {
-			epoch, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-			if perr == nil && time.Since(time.Unix(epoch, 0)) < deployInFlightWindow {
-				return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
-			}
+		// C5 (design-4): решение deploy.epoch — общим швом
+		// deployEpochRemainingAt (третья его копия жила здесь; fail-open
+		// семантика не меняется — KGATE/P4).
+		if deployEpochRemainingAt(filepath.Join(stateDir, "deploy.epoch")) > 0 {
+			return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
 		}
 		return readReinstallWindow(filepath.Join(stateDir, "reinstall.window")).
 			owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))

@@ -1145,7 +1145,7 @@ func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
 		// гонка на перечитывании = fail-closed отказ в той же форме).
 		raw, rerr := os.ReadFile(d.reinstallWindowStampPath())
 		if rerr != nil {
-			return fmt.Errorf("routes rollback: тело reinstal.window перечитано с ошибкой (%v) после доверенного разбора — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed)", rerr)
+			return fmt.Errorf("routes rollback: тело reinstall.window перечитано с ошибкой (%v) после доверенного разбора — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed)", rerr)
 		}
 		st, perr := parseReinstallWindowStamp(raw)
 		if perr != nil {
@@ -1162,10 +1162,14 @@ func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
 	case winUntrustedLive:
 		// Классы недоверия — три отказных формулировки (пин-строки
 		// оператора сохранены: НЕПАРСИРУЕМЫЙ / не прочитан / ЖИВОЕ).
-		switch {
-		case strings.Contains(v.Why, "часами вперёд"):
+		// C5 (design-3): развилка по ЭНАМУ класса (windowStampRead.Class),
+		// не по снюбфоду Why: тексты принадлежат windowTexts-читателю,
+		// их рассинхрон с подстроками тихо перекладывал класс отказа
+		// в default-ветку.
+		switch v.Class {
+		case winWhyFuture:
 			return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (%s; mtime штампа живой < TTL %s) — откат tun data-path отказан ДО первой мутации (fail-closed)", v.Why, reinstallSurvivorTTL)
-		case strings.HasPrefix(v.Why, "штамп reinstall.window чужой/битой"):
+		case winWhyBadForm:
 			return fmt.Errorf("routes rollback: на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — %s; mtime живой (< TTL %s): окно может владеть машиной, откат отказан (fail-closed); разбери и сними штамп осознанно (survivor.log)", d.reinstallWindowStampPath(), v.Why, reinstallSurvivorTTL)
 		default:
 			return fmt.Errorf("routes rollback: штамп окна reinstall не прочитан — %s; mtime живой (< TTL %s): отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed, форма purgeWindowRefusal); разбери права/ФС на %s", v.Why, reinstallSurvivorTTL, d.reinstallWindowStampPath())

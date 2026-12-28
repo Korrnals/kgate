@@ -10,8 +10,10 @@ package daemon
 // обе печати (nft и legacy) вставляют НЕЯВНЫЕ протокольные модули, которых
 // нет в desired-литералах эмиттера (`-p tcp -m tcp --tcp-flags`, `-p icmp
 // -m icmp --icmp-type 8`, `-p ipv6-icmp -m icmp6 --icmpv6-type 128`), а
-// rate/unit печатаются нормализованно (30/second → 30/sec; 120/minute →
-// 2/sec по print_rate libxt_hashlimit.c). Фейк C1 хранил desired-текст
+// rate/unit печатаются по print_rate libxt_hashlimit.c (таблица
+// day/hour/min/sec; C5/W3-QA: 120/minute возвращается печатью «120/min»,
+// НЕ «2/sec» — канонизация к pps на стороне ключа). connlimit nft печатает
+// под протокольным алиасом «-m tcp» (C5/N1). Фейк C1 хранил desired-текст
 // дословно → слеп. Следствие: missing[] вечен → applyKillChain каждый тик
 // (perma-flap дыра гарда) + observed врёт drift.
 //
@@ -45,59 +47,98 @@ import (
 
 // ---- N1: verbatim-фикстуры РЕАЛЬНОЙ печати `-S` против desired ----
 
-// c4NFTListing4 — verbatim nft-стиль (iptables-nft 1.8.11, capture
-// security-ноги колеса-2): неявный -m tcp у TCPMSS-клампов, -m icmp +
-// --icmp-type 8 (echo-request), rate в секундных спеллингах (30/sec,
-// 120/minute → 2/sec по print_rate), --hashlimit-srcmask = default семьи
-// из печати ЭЛИДИРОВАН, порядок опций hashlimit свой печати.
+// c4NFTListing4 — СТРОГО байт-в-байт capture iptables-nft 1.8.11
+// security-ноги колеса-2 (netns-проба, /tmp/kgw2sec/probe2_w2sec_test.go).
+// C5 (колесо-3, QA F-1/N1): прежняя фикстура была написана ОТ РУКИ и врала
+// подписью «verbatim»: connlimit печатался как «-m connlimit», тогда как
+// capture даёт «-p tcp -m tcp --connlimit-above» (протокольный алиас вместо
+// имени модуля), rate — «2/sec» вместо capture-спеллинга «120/min», mark —
+// без маски «/0x7000000». Capture-форма на прежнем ключе даёт missing=1
+// (перма-flap на живом железе при зелёной фиксации — находка QA W3).
+// Прочие черты реальной печати: неявные -m tcp/-m icmp при опциях
+// протокола, --icmp-type числом (8), --hashlimit-srcmask = default семьи
+// элидирован (hashlimit_mt_save: печать «srcmask != dmask»).
 func c4NFTListing4(cidr string) string {
 	return strings.Join([]string{
 		"-N KILLSWITCH4",
-		"-P FORWARD ACCEPT",
 		"-A KILLSWITCH4 -o utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-A KILLSWITCH4 -i utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-A KILLSWITCH4 -s " + cidr + " -p icmp -m icmp --icmp-type 8 -m hashlimit --hashlimit-above 30/sec --hashlimit-burst 10 --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with icmp-admin-prohibited",
-		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 2/sec --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset",
-		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m connlimit --connlimit-above 256 --connlimit-mask 32 -j REJECT --reject-with tcp-reset",
+		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/min --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset",
+		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m tcp --connlimit-above 256 --connlimit-mask 32 -j REJECT --reject-with tcp-reset",
 		"-A KILLSWITCH4 -s " + cidr + " -o utkg -j ACCEPT",
-		"-A KILLSWITCH4 -s " + cidr + " -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp-host-prohibited",
+		"-A KILLSWITCH4 -s " + cidr + " -o eth3 -m mark ! --mark 0x7000000/0x7000000 -j REJECT --reject-with icmp-host-prohibited",
 		"-A FORWARD -j KILLSWITCH4",
 		"-A INPUT -i utkg -j ACCEPT",
 	}, "\n")
 }
 
-// c4LegacyListing4 — legacy-стиль (Entware на старом ядре): `-m %s`
-// безусловно для каждого match, unit-спеллинги длинные (30/second,
-// 120/minute), --icmp-type тоже числом (8).
+// c4LegacyListing4 — legacy-ВЕТВЬ (iptables-legacy). C5 (находка F-3 QA):
+// capture-байтов legacy на стенде НЕ снималось, поэтому подпись честная:
+// форма СОБРАНА ПО ИСТОЧНИКАМ той же сборки 1.8.11, что и capture nft
+// (print_match_save, xshared.c:1130 — «-m %s» безусловно для каждого
+// match, включая протокольные; connlimit_save4 — имя модуля сохраняется,
+// mask печатается всегда; hashlimit_mt_save — srcmask элидируется при
+// = default семьи; print_rate — таблица day/hour/min/sec, т.е. КОРОТКИЕ
+// unit-спеллинги, а не «120/minute»: прежняя фикстура под old-1.4.x
+// легендой прикрывалась словом «capture»). Длинные спеллинги до-1.6 —
+// отдельный synthetic-ряд TestC4_SetCompare_LegacyOldLongUnits (без
+// притязаний на verbatim).
 func c4LegacyListing4(cidr string) string {
 	return strings.Join([]string{
 		"-N KILLSWITCH4",
 		"-A KILLSWITCH4 -o utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-A KILLSWITCH4 -i utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-		"-A KILLSWITCH4 -s " + cidr + " -p icmp -m icmp --icmp-type 8 -m hashlimit --hashlimit-above 30/second --hashlimit-burst 10 --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with icmp-admin-prohibited",
-		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/minute --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset",
+		"-A KILLSWITCH4 -s " + cidr + " -p icmp -m icmp --icmp-type 8 -m hashlimit --hashlimit-above 30/sec --hashlimit-burst 10 --hashlimit-mode srcip --hashlimit-name kgate_ks4_icmp -j REJECT --reject-with icmp-admin-prohibited",
+		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/min --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks4_tcp -j REJECT --reject-with tcp-reset",
 		"-A KILLSWITCH4 -s " + cidr + " -p tcp -m connlimit --connlimit-above 256 --connlimit-mask 32 -j REJECT --reject-with tcp-reset",
 		"-A KILLSWITCH4 -s " + cidr + " -o utkg -j ACCEPT",
-		"-A KILLSWITCH4 -s " + cidr + " -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp-host-prohibited",
+		"-A KILLSWITCH4 -s " + cidr + " -o eth3 -m mark ! --mark 0x7000000/0x7000000 -j REJECT --reject-with icmp-host-prohibited",
 		"-A FORWARD -j KILLSWITCH4",
 		"-A INPUT -i utkg -j ACCEPT",
 	}, "\n")
 }
 
-// c4NFTListing6 — v6: -p ipv6-icmp -m icmp6 --icmpv6-type 128, fail-fast
-// block-сегмента без протокольных модулей, v6-маски hashlimit/connlimit 128
-// (srcmask=default элидирован).
+// c4LegacyListing6 — legacy-v6. C5 (W3q-5: «verbatim legacy-v6 фикстуры
+// нет» — требовали security и QA ноги): синтетическая форма, capture-байтов
+// НЕТ — честно помечена synthetic-leg. Форма — print_match_save (xshared.c,
+// «-m %s» безусловно каждому match) + исторические v6-алиасы модулей
+// до-1.6 libip6t (tcp6/icmp6): ключ обязан сворачивать и алиас-имена, и
+// именованные (connlimit), и длинные unit-спеллинги. Отличие от nft-v6
+// ряда: connlimit под СВОИМ именем модуля, а не протокольным алиасом.
+func c4LegacyListing6(cidr6, blockIface string) string {
+	return strings.Join([]string{
+		"-N KILLSWITCH6",
+		"-A KILLSWITCH6 -i " + blockIface + " -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -p ipv6-icmp -m icmp6 --icmpv6-type 128 -m hashlimit --hashlimit-above 30/second --hashlimit-burst 10 --hashlimit-mode srcip --hashlimit-name kgate_ks6_icmp -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/minute --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-srcmask 128 --hashlimit-name kgate_ks6_tcp -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m connlimit --connlimit-above 256 --connlimit-mask 128 -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -o utkg -p tcp -m tcp6 --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"-A KILLSWITCH6 -i utkg -p tcp -m tcp6 --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"-A KILLSWITCH6 -s " + cidr6 + " -o utkg -j ACCEPT",
+		"-A KILLSWITCH6 -s " + cidr6 + " -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A FORWARD -j KILLSWITCH6",
+		"-A INPUT -i utkg -j ACCEPT",
+	}, "\n")
+}
+
+// c4NFTListing6 — v6-стиль nft (C5, честная подпись: СИНТЕТИЧЕСКАЯ форма
+// по capture-механике v4-ряда — capture-байтов v6 на стенде не снималось,
+// W3q-5): connlimit под протокольным алиасом «-m tcp», implicit icmp6,
+// v6-маски hashlimit/connlimit 128 (srcmask = default семьи элидирован),
+// rate в коротких спеллингах. Ключ выводит модуль из флагов — форма
+// сворачивается с desired независимо от печатаемого алиаса.
 func c4NFTListing6(cidr6, blockIface string) string {
 	return strings.Join([]string{
 		"-N KILLSWITCH6",
 		"-A KILLSWITCH6 -i " + blockIface + " -j REJECT --reject-with icmp6-adm-prohibited",
 		"-A KILLSWITCH6 -s " + cidr6 + " -p ipv6-icmp -m icmp6 --icmpv6-type 128 -m hashlimit --hashlimit-above 30/sec --hashlimit-burst 10 --hashlimit-mode srcip --hashlimit-name kgate_ks6_icmp -j REJECT --reject-with icmp6-adm-prohibited",
-		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 2/sec --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks6_tcp -j REJECT --reject-with icmp6-adm-prohibited",
-		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m connlimit --connlimit-above 256 --connlimit-mask 128 -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 120/min --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kgate_ks6_tcp -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -p tcp -m tcp --connlimit-above 256 --connlimit-mask 128 -j REJECT --reject-with icmp6-adm-prohibited",
 		"-A KILLSWITCH6 -o utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-A KILLSWITCH6 -i utkg -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-A KILLSWITCH6 -s " + cidr6 + " -o utkg -j ACCEPT",
-		"-A KILLSWITCH6 -s " + cidr6 + " -o eth3 -m mark ! --mark 0x7000000 -j REJECT --reject-with icmp6-adm-prohibited",
+		"-A KILLSWITCH6 -s " + cidr6 + " -o eth3 -m mark ! --mark 0x7000000/0x7000000 -j REJECT --reject-with icmp6-adm-prohibited",
 		"-A FORWARD -j KILLSWITCH6",
 		"-A INPUT -i utkg -j ACCEPT",
 	}, "\n")
@@ -196,16 +237,19 @@ func TestC4_Maintain_RealPrintSteady_NoApplyStorm(t *testing.T) {
 // красный каждой задачи проверяется НЕПОСРЕДСТВЕННО по значению) ----
 
 func TestC4_KeyTamperHashlimitRate_Flagged(t *testing.T) {
-	// 2/sec (desired 120/minute) → 20000/sec: DoS-гард на новых коннах
-	// тихо ослаблен. Верба КОНТЕНТ-СОВПАДАЕТ на незамазанном коде (ctstate/
-	// rate вне ключа, mods одинаковы) → до фикса missing по ней пуст →
-	// красный именно по значению (Q-4).
+	// capture-спеллинг 120/min (desired 120/minute) → 20000/sec: DoS-гард на
+	// новых коннах тихо ослаблен. Верба КОНТЕНТ-СОВПАДАЕТ на незамазанном
+	// коде (ctstate/rate вне ключа, mods одинаковы) → до фикса missing по
+	// ней пуст → красный именно по значению (Q-4).
 	listing := strings.ReplaceAll(c4NFTListing4("10.54.1.0/24"),
-		"--hashlimit-above 2/sec", "--hashlimit-above 20000/sec")
+		"--hashlimit-above 120/min", "--hashlimit-above 20000/sec")
 	want := killswitchScript4(c4Segs(), c4Kill(), true)
 	b := killParseFamily(listing, ksChain4, c4Kill(), true, want)
 	if !missingHas(b.missing, "kgate_ks4_tcp") {
-		t.Fatalf("подмена hashlimit-above (2/sec→20000/sec) не в missing[] — ключ без значений лимита (Q-4): missing=%v", b.missing)
+		t.Fatalf("подмена hashlimit-above (120/min→20000/sec) не в missing[] — ключ без значений лимита (Q-4): missing=%v", b.missing)
+	}
+	if len(b.missing) != 1 {
+		t.Fatalf("гранула: кроме подменённой вербы в missing ничего быть не должно (capture-ряд сходится целиком): %v", b.missing)
 	}
 	if b.good(c4Kill()) {
 		t.Fatal("good()=true при ослабленном rate-лимите")
@@ -281,19 +325,20 @@ func TestC4_KeyTamperMarkNegation_Flagged(t *testing.T) {
 
 func TestC4_KeyVolatileMarkValue_StillPresent(t *testing.T) {
 	// Обратный край (бриф: volatile-значения остаются вне ключа): смена
-	// ФОРМЫ/ЗНАЧЕНИЯ печати mark (capture security: «0x7000000/0x7000000»)
-	// не должна пложить missing[] — переприменение desired решает
-	// рассинхрон fp-каналом того же тика. Здесь пин: синхронный desired и
-	// маска печати mark сверку НЕ ломают.
+	// ФОРМЫ печати mark (capture security: «0x7000000/0x7000000», legacy
+	// save — тоже с маской; desired-литерал — без) не должна пложить
+	// missing[] — переприменение desired решает рассинхрон fp-каналом того
+	// же тика. Здесь пин: синхронный desired и снятая маска печати mark
+	// сверку НЕ ломают.
 	want := killswitchScript4(c4Segs(), c4Kill(), true)
 	b := killParseFamily(c4NFTListing4("10.54.1.0/24"), ksChain4, c4Kill(), true, want)
 	if len(b.missing) != 0 {
 		t.Fatalf("sync listing должен сходиться: %v", b.missing)
 	}
 	b2 := killParseFamily(strings.ReplaceAll(c4NFTListing4("10.54.1.0/24"),
-		"--mark 0x7000000", "--mark 0x7000000/0x7000000"), ksChain4, c4Kill(), true, want)
+		"--mark 0x7000000/0x7000000", "--mark 0x7000000"), ksChain4, c4Kill(), true, want)
 	if len(b2.missing) != 0 {
-		t.Fatalf("печать mark с явной маской (volatile-форма) не должна пложить missing: %v", b2.missing)
+		t.Fatalf("печать mark без явной маски (volatile-форма) не должна пложить missing: %v", b2.missing)
 	}
 }
 
@@ -573,8 +618,13 @@ func TestC4_Observed_KNIPv6Off_ScopePresent(t *testing.T) {
 	logs.lines = nil
 	d.tunTick(logs.add)
 	d.tunTick(logs.add)
-	if c := logs.count("kill-прoba не читается"); c != 0 { // защит от опечатки ключа
-		_ = c
+	// C5 (QA F-4/W3): мёртвая строка была ассертом — латинская «b» в
+	// «kill-прoba» не встречалась НИ в проде, НИ в пине ниже, и `_ = c`
+	// глушил это. Теперь проверка реальная: если продакшн-текст набит
+	// латиницей (опечатка), русскоязычный пин ниже даст 0 == 0 и смолчит —
+	// ловим прямо здесь.
+	if c := logs.count("kill-прoba не читается"); c != 0 {
+		t.Errorf("продакшн-строка набита латиницей («прoba») — пин ниже слеп: %v", logs.lines)
 	}
 	if c := strings.Count(strings.Join(logs.lines, "\n"), "kill-проба не читается"); c != 0 {
 		t.Errorf("sig-unknown warn на хосте, где v6 семья не применима (undeclared mode) — warn-storm каждый бут (F-7): %v", logs.lines)
@@ -602,6 +652,26 @@ func TestC4_Observed_KNIPv6Off_ScopePresent(t *testing.T) {
 	}
 	if c := strings.Count(strings.Join(logs2.lines, "\n"), "kill-проба не читается"); c != 1 {
 		t.Errorf("tunnel-режим потерял sig-unknown warn-once (ровно 1 надо): %d", c)
+	}
+	// C5 (W3q-1) binding-ряд: глобальная ось НЕ декларирована/заблокирована,
+	// но сегмент привязан в tunnel (EffectiveIPv6 сильнее mode, ADR-0002 п.1).
+	// Прежний предикат читал только глобальный mode → scope-форма
+	// «v6 off/undeclared» при декларированном через сегмент v6-гарде:
+	// обязательный гард отсутствовал МОЛЧА, sig-unknown не вооружался,
+	// 5-я форма observed врела. Тот же хост без ip6tables.
+	d3, logs3 := tunTickKS4Daemon(t, &ksStateTables{ip6Broken: true}, &hok, &wok)
+	d3.cfg.Policies.IPv6.Mode = model.IPv6Block
+	sb := d3.cfg.Policies.SegmentBindings["Home"]
+	sb.IPv6 = model.IPv6Tunnel
+	d3.cfg.Policies.SegmentBindings["Home"] = sb
+	d3.tunTick(logs3.add)
+	logs3.lines = nil
+	d3.tunTick(logs3.add)
+	if got := d3.killSwitchObservedField(d3.entryNow()); !strings.Contains(got, "unknown (проба не читается") || strings.Contains(got, "v6 off/undeclared") {
+		t.Errorf("сегментный tunnel не делает v6 обязательной (binding-ряд W3q-1): %q", got)
+	}
+	if c := strings.Count(strings.Join(logs3.lines, "\n"), "kill-проба не читается"); c != 1 {
+		t.Errorf("binding-tunnel потерял sig-unknown warn-once (ровно 1 надо): %d", c)
 	}
 }
 
@@ -693,15 +763,27 @@ func ksRealPrint(lines []string, style int) []string {
 			l = strings.ReplaceAll(l, "-p icmp --icmp-type echo-request", "-p icmp -m icmp --icmp-type 8")
 			l = strings.ReplaceAll(l, "-p ipv6-icmp --icmpv6-type echo-request", "-p ipv6-icmp -m icmp6 --icmpv6-type 128")
 			l = strings.ReplaceAll(l, "--hashlimit-above 30/second", "--hashlimit-above 30/sec")
-			l = strings.ReplaceAll(l, "--hashlimit-above 120/minute", "--hashlimit-above 2/sec")
+			// C5 (W3-QA N1/F-3): capture nft 1.8.11 печатает coarse-unit'ом
+			// (print_rate таблица day/hour/min/sec): 120/minute → «120/min»,
+			// НЕ «2/sec» (прежний фейк выдумывал секундный спеллинг); и
+			// connlimit — под протокольным алиасом «-m tcp», а не именем
+			// модуля (verbatim-строка capture).
+			l = strings.ReplaceAll(l, "--hashlimit-above 120/minute", "--hashlimit-above 120/min")
+			l = strings.ReplaceAll(l, "-p tcp -m connlimit --connlimit-above", "-p tcp -m tcp --connlimit-above")
 			l = strings.ReplaceAll(l, "--hashlimit-srcip-mask 32 ", "")
 			l = strings.ReplaceAll(l, "--hashlimit-srcip-mask 128 ", "")
 			l = strings.ReplaceAll(l, "--hashlimit-srcmask 32 ", "")
 			l = strings.ReplaceAll(l, "--hashlimit-srcmask 128 ", "")
 		case 2:
+			// legacy-ветвь 1.8.11 (xshared.c print_match_save «-m %s» всем
+			// match'ам — desired и так печатает имена, конвертер трогает
+			// только implicit-модули и rate): hashlimit_mt_save — те же
+			// print_rate короткие спеллинги, connlimit — СВОИМ именем.
 			l = strings.ReplaceAll(l, "-p tcp --tcp-flags", "-p tcp -m tcp --tcp-flags")
 			l = strings.ReplaceAll(l, "-p icmp --icmp-type echo-request", "-p icmp -m icmp --icmp-type 8")
 			l = strings.ReplaceAll(l, "-p ipv6-icmp --icmpv6-type echo-request", "-p ipv6-icmp -m icmp6 --icmpv6-type 128")
+			l = strings.ReplaceAll(l, "--hashlimit-above 30/second", "--hashlimit-above 30/sec")
+			l = strings.ReplaceAll(l, "--hashlimit-above 120/minute", "--hashlimit-above 120/min")
 			l = strings.ReplaceAll(l, "--hashlimit-srcip-mask 32 ", "")
 			l = strings.ReplaceAll(l, "--hashlimit-srcip-mask 128 ", "")
 			l = strings.ReplaceAll(l, "--hashlimit-srcmask 32 ", "")
