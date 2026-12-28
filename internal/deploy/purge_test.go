@@ -293,8 +293,14 @@ func (rr *purgeRouter) seedInstalled() {
 	rr.installed = []string{"openssh-server", "iptables", "kmod-usb-storage", "kgate"}
 	rr.putFile("/opt/lib/opkg/info/kgate.list", "kgate 1.19.5\n") // метаданные ipk-пакета (волна-2 P2-4)
 	// ndm-объекты (running-config): kgate + владельческие (SNX-статик, чужие
-	// name-server/записи, ЧУЖИЕ hotspot-привязки)
+	// name-server/записи, ЧУЖИЕ hotspot-привязки). Шапка рендера — поле 28.12
+	// fidelity: ndm переписывает Last change/Md5 при любом изменении конфига
+	// (реальный прогон красил именно эти две строки как «владельческое
+	// исчезло» → вечный skip-save).
 	rr.runningCfg = []string{
+		"! $$0 4.2.1 [config]",
+		"! $$$ Last change: Mon, 28 Dec 2026 12:44:35 GMT",
+		"! $$$ Md5 checksum: f3b15f6ddf21021262359b4066657edb",
 		"ip host nas.local 192.168.1.55",
 		"ip host owner-static.example 10.10.0.9",             // владельческая запись — НЕ трогается
 		"ip name-server 8.8.8.8",                             // владельческий name-server — НЕ декларация kgate
@@ -525,6 +531,25 @@ func removeRow(list []string, match func(string) bool) []string {
 	for _, l := range list {
 		if !match(l) {
 			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// bumpRCMetaRows — поле 28.12 fidelity эмулятора: ndm переписывает шапку
+// running-config (`! $$$ Last change: …`, `! $$$ Md5 checksum: …`) при любом
+// изменении конфига — реальный purge-прогон красил ровно эти две изменённые
+// строки как «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» → skip-save навсегда. Идемпотентно
+// (константные значения): второй бамп = нет дельты, паритет с
+// TestPurge_IdempotentSecondRun.
+func bumpRCMetaRows(rows []string) []string {
+	out := append([]string(nil), rows...)
+	for i, l := range out {
+		switch {
+		case strings.HasPrefix(l, "! $$$ Last change:"):
+			out[i] = "! $$$ Last change: Mon, 28 Dec 2026 12:46:02 GMT"
+		case strings.HasPrefix(l, "! $$$ Md5 checksum:"):
+			out[i] = "! $$$ Md5 checksum: 00112233445566778899aabbccddeeff"
 		}
 	}
 	return out
@@ -961,7 +986,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			}
 			out = append(out, l)
 		}
-		rr.runningCfg = out
+		rr.runningCfg = bumpRCMetaRows(out)
 		rr.event("ndm-objects-revert")
 		return "ndm objects reverted", nil
 
@@ -3909,5 +3934,286 @@ func TestPurge_DnsProxyBlockFormForeignScoped(t *testing.T) {
 	}
 	if bad := attributeRemovedLines(rc, "service dns-proxy\n", st); len(bad) == 0 {
 		t.Fatalf("удаление ЧУЖОЙ dns-proxy-секции (без kgate-членов) атрибутовано как kgate — do-not-touch ослеп: %v", bad)
+	}
+}
+
+// ==================== волна-Е (task:wave-e-purgeatt) — шум/ложная атрибуция ndm-ревербов ====================
+
+// TestPurge_RCStructuralMetadataNotOwnerLoss — поле 28.12 (purge на живом
+// Netcraze): на КАЖДОМ реальном прогоне do-not-touch красил ровно две строки
+// — шапку вывода ndm `show running-config` («! $$$ Last change: …»,
+// «! $$$ Md5 checksum: …»), которые законно меняются при ЛЮБОМ изменении
+// конфига. Изменение = «старая строка исчезла + новая появилась», т.е.
+// семейный false-positive D2 (атрибуция метаданных как владельческого
+// исчезновения) → diffClean=false → skip-save навсегда → dangling-объекты на
+// ребуте. Структурные строки рендера (префикс «! $»: версия схемы «! $$0 …»,
+// секционные заголовки «! $$$ System», транзиентные Last change/Md5) НЕ
+// могут нести владельческий объект — исчезновение атрибутуется объектными
+// строками. Гвард от перерасширения: реальная владельческая строка под теми
+// же изменёнными метаданными обязана оставаться КРАСНОЙ.
+func TestPurge_RCStructuralMetadataNotOwnerLoss(t *testing.T) {
+	st := &purgeState{
+		kgateIPs:    map[string]bool{"203.0.113.77": true},
+		kgateHosts:  map[string]string{},
+		upstreams:   []model.DNSUpstream{},
+		hotspotSegs: map[string]bool{},
+		hotspotMACs: map[string]bool{},
+	}
+	metaBefore := []string{
+		"! $$0 4.2.1 [config]",
+		"! $$$ System",
+		"! $$$ Last change: Mon, 28 Dec 2026 12:44:35 GMT",
+		"! $$$ Md5 checksum: f3b15f6ddf21021262359b4066657edb",
+	}
+	metaAfter := []string{
+		"! $$0 4.2.1 [config]",
+		"! $$$ System",
+		"! $$$ Last change: Mon, 28 Dec 2026 12:46:02 GMT",
+		"! $$$ Md5 checksum: 00112233445566778899aabbccddeeff",
+	}
+	owner := []string{
+		"ip host owner-static.example 10.10.0.9",
+		"ip route 185.98.80.138 ISP",
+		"interface Bridge0",
+		"    description \"Домашняя сеть\"",
+	}
+	kgate := []string{
+		"interface Proxy0",
+		"    proxy protocol socks5",
+		"ip policy VPN",
+		"    description \"Туннель\"",
+	}
+	join := func(parts ...[]string) string {
+		all := []string{}
+		for _, p := range parts {
+			all = append(all, p...)
+		}
+		return strings.Join(all, "\n")
+	}
+	cases := []struct {
+		name   string
+		before string
+		after  string
+		want   []string // обязательные НЕатрибутированные (владельческие) строки в bad
+	}{
+		{
+			// красный до фикса: две метастроки считались «владельческое исчезло»
+			name:   "метаданные изменились, объекты целы → чисто",
+			before: join(metaBefore, owner, kgate),
+			after:  join(metaAfter, owner, kgate),
+			want:   nil,
+		},
+		{
+			name:   "метаданные изменились + kgate-блок ушёл → чисто",
+			before: join(metaBefore, owner, kgate),
+			after:  join(metaAfter, owner),
+			want:   nil,
+		},
+		{
+			name:   "реальная владельческая строка исчезла → КРАСНО (гвард от перерасширения)",
+			before: join(metaBefore, owner, kgate),
+			after:  join(metaAfter, kgate),
+			want:   []string{"ip host owner-static.example 10.10.0.9", "ip route 185.98.80.138 ISP", "interface Bridge0", "    description \"Домашняя сеть\""},
+		},
+	}
+	for _, c := range cases {
+		bad := attributeRemovedLines(c.before, c.after, st)
+		if len(c.want) == 0 {
+			if len(bad) != 0 {
+				t.Errorf("%s: дифф помечен нарушением (cry-wolf поля 28.12): %v", c.name, bad)
+			}
+			continue
+		}
+		for _, w := range c.want {
+			found := false
+			for _, l := range bad {
+				if l == w {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s: владельческое исчезновение %q не поймано: %v", c.name, w, bad)
+			}
+		}
+		for _, l := range bad {
+			if strings.HasPrefix(strings.TrimSpace(l), "! $") {
+				t.Errorf("%s: метастрока %q попала в неатрибутированные: %v", c.name, l, bad)
+			}
+		}
+	}
+}
+
+// полевого рендера show ip route: шапка/разделитель + колонки F (флаг «U») и
+// Metric («1000»). До фикса свободный приём alphanumeric-токенов строки
+// (isRouteTargetToken) тащил их в `no ip route <ip> <tok>` → Command::Base
+// error[7405600]: no such command: U. + «No such route: …» на метрике, а
+// interface-токен ISP дублировал верб legacy on-link-чистки (тот же
+// «No such route … via ISP.» ×2). Финальное состояние при этом верифицировано
+// чистым — чистый ШУМ-дефект генерации вербов.
+func TestPurge_PinsScriptFieldTableColumns(t *testing.T) {
+	routeTable := strings.Join([]string{
+		"================================================================================",
+		"Destination         Gateway          Interface                        F  Metric",
+		"================================================================================",
+		"0.0.0.0/0           91.238.91.1      ISP                              U  700",
+		"176.109.101.84/32   91.238.91.1      ISP                              U  1000",
+		"198.51.100.7/32     0.0.0.0          ISP                              U  1000", // легаси on-link пин (GW-плейсхолдер)
+		"185.98.80.138/32    0.0.0.0          ISP                              U  1000", // SNX-статик владельца
+	}, "\n")
+	st := &purgeState{
+		serverIP:    "176.109.101.84",
+		kgateIPs:    map[string]bool{"176.109.101.84": true, "198.51.100.7": true, "77.88.8.8": true},
+		routeBefore: routeTable,
+	}
+	s := st.purgePinsScript()
+	// разбор сгенерированных no ip route вербов
+	targets := map[string][]string{}
+	ispCount := map[string]int{}
+	for _, l := range strings.Split(s, "\n") {
+		i := strings.Index(l, "ndmc -c 'no ip route ")
+		if i < 0 {
+			continue
+		}
+		rest := l[i+len("ndmc -c '"):]
+		j := strings.Index(rest, "'")
+		if j < 0 {
+			continue
+		}
+		verb := rest[:j]
+		f := strings.Fields(verb) // [no, ip, route, dest, tok...]
+		if len(f) < 4 {
+			continue
+		}
+		dest := f[3]
+		if dest == "0.0.0.0/0" {
+			continue // standby-верб — вне множества пинов
+		}
+		for _, tok := range f[4:] {
+			targets[dest] = append(targets[dest], tok)
+			if tok == "ISP" {
+				ispCount[dest]++
+			}
+		}
+	}
+	for _, want := range []struct{ ip, tok string }{
+		{"176.109.101.84", "ISP"},         // legacy on-link форма (фиксированный верб)
+		{"176.109.101.84", "91.238.91.1"}, // GW-форма из таблицы
+		{"198.51.100.7", "ISP"},           // on-link-легаси снимается interface-токеном
+	} {
+		found := false
+		for _, tok := range targets[want.ip] {
+			if tok == want.tok {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("нет верба no ip route %s %s: %v", want.ip, want.tok, targets[want.ip])
+		}
+	}
+	for ip, toks := range targets {
+		if ispCount[ip] > 1 {
+			t.Errorf("ISP-верб для %s продублирован (таблица + legacy форма): %v", ip, toks)
+		}
+		for _, tok := range toks {
+			switch tok {
+			case "U", "UG", "1000", "700", "0.0.0.0":
+				t.Errorf("колоночный шум просочился в верб no ip route %s %s (поле 28.12 «no such command: U.»)", ip, tok)
+			}
+		}
+	}
+	if _, ok := targets["185.98.80.138"]; ok {
+		t.Errorf("SNX-статик владельца попал в скрипт (do-not-touch!): %v", targets)
+	}
+	if !strings.Contains(s, "ndmc -c 'no ip route 0.0.0.0/0 Proxy0'") {
+		t.Errorf("standby-верб потерян:\n%s", s)
+	}
+}
+
+// TestPurge_NdmObjectsScriptDataDriven — поле 28.12: на чистом policy-v2
+// роутере три legacy-имени (VPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN), уже
+// мигрированные, давали по «argument parse error» [7405602] — ndm резолвит
+// имя после `no ip policy` в токен существующего объекта (тот же класс, что
+// «no such command: U»): отсутствующее имя = отказ грамматики парсера, не
+// «no such policy». Вербы — только по именам, фактически присутствующим в
+// снятом running-config (data-driven, та же доктрина, что пины); при
+// нечитаемом running-config (nil) — полный доктринальный набор: лучше шум,
+// чем недоудаление. Одноимённая владельческая политика недопустима
+// доктриной — свёртка до множеств безопасна.
+func TestPurge_NdmObjectsScriptDataDriven(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing map[string]bool
+		wantHave []string
+		wantNone []string
+	}{
+		{
+			name:     "чистый v2 (легаси нет) — легаси-вербов нет",
+			existing: map[string]bool{"VPN": true, "NO-VPN": true},
+			wantHave: []string{`ndmc -c "no ip policy VPN"`, `ndmc -c "no ip policy NO-VPN"`, `ndmc -c "no interface Proxy0"`},
+			wantNone: []string{"VPN-TV", "VPN-Laptops-Phones", "DIRECT-NOVPN"},
+		},
+		{
+			name:     "легаси живёт — верб на месте",
+			existing: map[string]bool{"VPN-TV": true},
+			wantHave: []string{`ndmc -c "no ip policy VPN-TV"`},
+			wantNone: []string{"no ip policy NO-VPN", "DIRECT-NOVPN"},
+		},
+		{
+			name:     "running-config нечитаем (nil) — полный доктринальный набор",
+			existing: nil,
+			wantHave: []string{
+				`ndmc -c "no ip policy VPN"`, `ndmc -c "no ip policy NO-VPN"`,
+				`ndmc -c "no ip policy VPN-TV"`, `ndmc -c "no ip policy VPN-Laptops-Phones"`,
+				`ndmc -c "no ip policy DIRECT-NOVPN"`, `ndmc -c "no interface Proxy0"`,
+			},
+			wantNone: nil,
+		},
+		{
+			name:     "пустое множество (прочитано — ни одной политики) — ни одного policy-верба",
+			existing: map[string]bool{},
+			wantHave: []string{`ndmc -c "no interface Proxy0"`},
+			wantNone: []string{"no ip policy"},
+		},
+	}
+	for _, c := range cases {
+		s := purgeNdmObjectsScript(c.existing)
+		for _, w := range c.wantHave {
+			if !strings.Contains(s, w) {
+				t.Errorf("%s: верб потерян %q:\n%s", c.name, w, s)
+			}
+		}
+		for _, n := range c.wantNone {
+			if strings.Contains(s, n) {
+				t.Errorf("%s: шумный верб на месте %q (поле 28.12 argument parse error):\n%s", c.name, n, s)
+			}
+		}
+	}
+}
+
+// TestPurge_ExistingPolicyNamesFromRC — экстрактор имён из field-рендеров
+// (односторочная форма `ip policy VPN description …`, блочная голова
+// `ip policy VPN` + отступное тело, владельческие имена мимо доктрины —
+// извлекаются, но вербы по ним не эмитятся; отступ-строки не имена).
+func TestPurge_ExistingPolicyNamesFromRC(t *testing.T) {
+	rc := strings.Join([]string{
+		"! $$0 4.2.1 [config]",
+		"ip policy VPN",
+		"    description \"Туннель\"",
+		"ip policy VPN-TV description \"ТВ\"",
+		"ip policy OWN-POL",
+		"    permit global ISP",
+		"!",
+		"    description \"не имя\"",
+		"ip policy",
+		"interface Proxy0",
+	}, "\n")
+	got := existingKgatePolicyNames(rc)
+	for _, w := range []string{"VPN", "VPN-TV", "OWN-POL"} {
+		if !got[w] {
+			t.Errorf("имя %q не извлечено: %v", w, got)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("лишние имена (отступ/битый хед не в счёт): %v", got)
 	}
 }

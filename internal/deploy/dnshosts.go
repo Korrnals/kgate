@@ -153,12 +153,32 @@ func dnsUpstreamsUnbindScript(ups []model.DNSUpstream, bridgeHost string) string
 			b.WriteString("echo \"UNSAFE-SKIP dns-bridge: мост НЕ снят декларационно — host декларации невалиден\"\n")
 		}
 	}
+	// дедуп волна-Е (поле 28.12): purge строит множество как декларация ∪
+	// применённый роутерный yaml ∪ Resolved (mergePurgeDeclSources) — один и
+	// тот же dot/doh-сервер из двух источников давал ДВОЙНОЙ no-верб: второй
+	// исполнялся по уже снятому объекту и шумел «Dns::Secure::ManagerDoh
+	// error[22610920]: no such DNS-over-HTTPS server: …» (идемпотентность
+	// верба не нарушена — финал чист, крик лишний). Ключ — рендеренный
+	// RemoveVerb: идентичный верб = идентичный ndm-объект; разные порты/URL
+	// (dot :853 vs :9999, doh-URL'ы) остаются разными ключами. UNSAFE-SKIP
+	// эхо — по (proto|server), индекс #N — первое вхождение.
+	seen := map[string]bool{}
 	for i, up := range ups {
 		if !dnsUpstreamVerbSafe(up) {
+			k := "unsafe:" + up.Proto + "|" + up.Server
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			fmt.Fprintf(&b, "echo \"UNSAFE-SKIP dns-upstreams: апстрим #%d вне ndm-барьера токенов — верб снятия пропущен\"\n", i+1)
 			continue
 		}
-		fmt.Fprintf(&b, "ndmc -c '%s'\n", up.RemoveVerb())
+		v := up.RemoveVerb()
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		fmt.Fprintf(&b, "ndmc -c '%s'\n", v)
 	}
 	b.WriteString("echo \"declarative dns upstreams unbound\"\n")
 	return b.String()

@@ -150,7 +150,7 @@ func purgeRegistry() []purgeItem {
 		{ID: "ndm-proxy0", Kind: purgeNdm, Path: "no interface Proxy0 (socks5 upstream 127.0.0.1:1090, ip global 1200)", Source: "examples/ndm-commands.sh:26-42,110"},
 		{ID: "ndm-standby-route", Kind: purgeNdm, Path: "no ip route 0.0.0.0/0 Proxy0", Source: "examples/ndm-commands.sh:118"},
 		{ID: "ndm-route-pins", Kind: purgeNdm, Path: "no ip route <kgate-IP> (ISP/GW/dev-формы; ТОЛЬКО из data-driven множества)", Source: "examples/ndm-commands.sh:50-87 + deploy.go:1365 (daemon-era /32)", Note: "мандат C7: blanket /32-свип запрещён — SNX-статики владельца не трогаются"},
-		{ID: "ndm-policies", Kind: purgeNdm, Path: "no ip policy VPN, NO-VPN (+legacy VPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN)", Source: "examples/ndm-commands.sh:125-136,174 + deploy.go:1353-1358"},
+		{ID: "ndm-policies", Kind: purgeNdm, Path: "no ip policy VPN, NO-VPN (+legacy VPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN)", Source: "examples/ndm-commands.sh:125-136,174 + deploy.go:1353-1358", Note: "вербы — data-driven по именам из снятого running-config (no-форма на отсутствующем имени = parse error[7405602], поле 28.12); нечитаемый running-config → полный доктринальный набор"},
 		{ID: "ndm-policy-bindings", Kind: purgeNdm, Path: "снятие ip hotspot привязок (декларация ∪ baseline)", Source: "internal/deploy/policies.go:626 (policiesUnbindScript)"},
 		{ID: "ndm-dns-hosts", Kind: purgeNdm, Path: "no ip host <fqdn> (декларация dns.hosts + Resolved подписки)", Source: "internal/deploy/dnshosts.go:103-119"},
 		{ID: "ndm-dns-upstreams", Kind: purgeNdm, Path: "no ip name-server / no dns-proxy tls/https upstream (декларация)", Source: "internal/deploy/dnshosts.go:147-165"},
@@ -222,7 +222,7 @@ ndm-ревербы (каждый с verify; маршруты/записи — Т
 			fmt.Fprintf(&b, "    - %s (%s)%s\n", it.Path, it.Source, note)
 		}
 	}
-	b.WriteString("\nДОПУЩЕНИЕ (доктрина имён): политики фиксированных имён VPN, NO-VPN,\nVPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN удаляются БЕЗУСЛОВНО — эти имена\nпринадлежат kgate по доктрине деплоя (deploy.go:1353-1358); одноимённая\nвладельческая политика не поддерживается — переименуй ДО purge.\n\nНИКОГДА НЕ ТРОГАЕТСЯ (владельческое):\n")
+	b.WriteString("\nДОПУЩЕНИЕ (доктрина имён): политики фиксированных имён VPN, NO-VPN,\nVPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN принадлежат kgate БЕЗУСЛОВНО по\nдоктрине деплоя (deploy.go:1353-1358) — одноимённая владельческая политика\nне поддерживается, переименуй ДО purge. Вербы снятия — по объектам,\nфактически присутствующим в снятом running-config: no-форма на отсутствующем\nимени = ndm «argument parse error»[7405602] (поле 28.12); при нечитаемом\nrunning-config — полный доктринальный набор.\n\nНИКОГДА НЕ ТРОГАЕТСЯ (владельческое):\n")
 	for _, s := range purgeDoNotTouch() {
 		fmt.Fprintf(&b, "    - %s\n", s)
 	}
@@ -1207,6 +1207,11 @@ func (st *purgeState) purgePinsScript() string {
 			if tok == ip || tok == "" {
 				continue
 			}
+			// ISP уже покрыт фиксированным legacy on-link вербом ниже —
+			// второй тот же верб давал в поле «No such route … via ISP.» ×2
+			if tok == "ISP" {
+				continue
+			}
 			if isRouteTargetToken(tok) && !tokensContain(tokens[ip], tok) {
 				tokens[ip] = append(tokens[ip], tok)
 			}
@@ -1227,18 +1232,44 @@ func purgePhaseMarkerQuote(phase string) string {
 	return `"` + purgePhaseMarker + phase + `"`
 }
 
-// isRouteTargetToken — токен строки маршрута, годный в no-форму: IP-шлюз или
-// имя интерфейса (ISP/ppp*/t2s*/eth*/wg* — те же семейства, что
-// ndm-commands.sh DEFIF-скан; только [A-Za-z0-9] — барьер инъекции).
+// routeIfaceFamilies — семейства имён интерфейсов в колонке Interface поля
+// `show ip route`: ровно набор DEFIF-скана (examples/ndm-commands.sh:69-72)
+// плюс dev-форма пина без next-hop (tun — ndm-commands.sh:79-82). Цифровой
+// хвост опционален (кроме eth*, где DEFIF-скан требует цифры).
+var routeIfaceFamilies = []string{"ppp", "pppoE", "PPPoE", "t2s", "tun", "wg", "eth", "Eth", "usb", "Usb", "wan", "Wan"}
+
+// isRouteTargetToken — токен строки маршрута, годный в no-форму: IPv4-шлюз
+// или имя интерфейса семейства DEFIF-скана (плюс exact ISP/Proxy0). Барьер
+// инъекции — прежний (в верб проходят только IPv4-литералы и фиксированные
+// семейства/имена). Поле 28.12 (purge на живом Netcraze): прежний свободный
+// приём любых [A-Za-z0-9] тащил в `no ip route <ip> <tok>` колонки F и
+// Metric табличного рендера — Command::Base error[7405600]: «no such
+// command: U.» и «No such route: …» на метрике/плейсхолдере шлюза при
+// верифицированно чистом финальном состоянии (тот же класс шума, что
+// no-форма на несуществующем имени политики). 0.0.0.0 — плейсхолдер колонки
+// Gateway у on-link строк, не next-hop: для легаси-пина важна interface-
+// форма, уже покрытая фиксированным ISP-вербом.
 func isRouteTargetToken(tok string) bool {
 	if tok == "" {
 		return false
 	}
 	if net.ParseIP(tok) != nil {
+		return tok != "0.0.0.0"
+	}
+	if tok == "ISP" || tok == "Proxy0" {
 		return true
 	}
-	for _, ch := range tok {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+	for _, fam := range routeIfaceFamilies {
+		if rest, ok := strings.CutPrefix(tok, fam); ok && (rest == "" || onlyDigits(rest)) {
+			return true
+		}
+	}
+	return false
+}
+
+func onlyDigits(s string) bool {
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
 			return false
 		}
 	}
@@ -1281,18 +1312,54 @@ func (st *purgeState) purgeDnsScript() string {
 	return b.String()
 }
 
+// existingKgatePolicyNames — имена политик, ФАКТИЧЕСКИ присутствующие в
+// снятом running-config: top-level строки `ip policy <NAME> ...` (односторочная
+// форма с продолжением и блочная голова — тот же detection по полям, что
+// kgatePolicyBlockHead, но без ограничения доктриной: владельческие имена
+// извлекаются для честного множества, вербы по ним не эмитятся). Пустой
+// (не nil) результат = «прочитано, ни одной политики»; nil для пустого входа
+// не отличается намеренно — вызывающий решает по st.rcBefore.
+func existingKgatePolicyNames(rc string) map[string]bool {
+	names := map[string]bool{}
+	for _, raw := range strings.Split(rc, "\n") {
+		l := strings.TrimRight(raw, "\r")
+		if l == "" || strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t") {
+			continue
+		}
+		f := strings.Fields(l)
+		if len(f) >= 3 && f[0] == "ip" && f[1] == "policy" {
+			names[f[2]] = true
+		}
+	}
+	return names
+}
+
 // purgeNdmObjectsScript — политики (после снятия привязок) + Proxy0.
 // Привязки D∪B рендерит policiesUnbindScript (Вызывающий препровождает
 // baseline ДО удаления /opt/etc/kgate).
-func purgeNdmObjectsScript() string {
-	return `echo ` + purgePhaseMarkerQuote("ndm-objects") + `
-ndmc -c "no ip policy VPN" 2>/dev/null
-ndmc -c "no ip policy NO-VPN" 2>/dev/null
-ndmc -c "no ip policy VPN-TV" 2>/dev/null
-ndmc -c "no ip policy VPN-Laptops-Phones" 2>/dev/null
-ndmc -c "no ip policy DIRECT-NOVPN" 2>/dev/null
-ndmc -c "no interface Proxy0" 2>/dev/null
-echo "ndm objects reverted"`
+// Поле 28.12: `no ip policy <NAME>` на отсутствующем объекте — не тихая
+// идемпотентная проверка, а Command::Base error[7405602]: argument parse
+// error (ndm резолвит имя в токен существующего объекта — тот же класс, что
+// «no such command: U» у колоночного шума пинов): на чистом policy-v2
+// роутере три уже мигрированных legacy-имени давали по красной строке на
+// КАЖДЫЙ прогон. Вербы — data-driven по именам из снятого running-config
+// (existing; доктрина имён не позволяет владельцу держать эти имена, а
+// одноимённая владельческая политика по-прежнему не поддерживается); nil =
+// running-config не читался — полный доктринальный набор: лучше шум, чем
+// недоудаление. Идемпотность второго прогона: после save политик нет →
+// existing пусто → policy-вербов нет вообще.
+func purgeNdmObjectsScript(existing map[string]bool) string {
+	var b strings.Builder
+	b.WriteString("echo " + purgePhaseMarkerQuote("ndm-objects") + "\n")
+	for _, n := range kgatePolicyNameOrder {
+		if existing != nil && !existing[n] {
+			continue
+		}
+		fmt.Fprintf(&b, "ndmc -c \"no ip policy %s\" 2>/dev/null\n", n)
+	}
+	b.WriteString("ndmc -c \"no interface Proxy0\" 2>/dev/null\n")
+	b.WriteString("echo \"ndm objects reverted\"\n")
+	return b.String()
 }
 
 // ---- верификация ndm-чистоты (Go-сторона по pty-валидированным образцам) ----
@@ -1394,16 +1461,29 @@ func (c purgeCleanliness) describe() string {
 
 // ---- атрибуция диффа running-config (do-not-touch NVRAM байт-инвариант) ----
 
-// kgatePolicyNames — доктринальное множество имён политик kgate
-// (deploy.go:206: v2 VPN/NO-VPN + legacy v1 VPN-TV/VPN-Laptops-Phones/
-// DIRECT-NOVPN; ndm-commands.sh:125-136,173-174). По ДОПУЩЕНИЮ плана purge
-// эти имена принадлежат kgate и удаляются БЕЗУСЛОВНО (одноимённая
-// владельческая политика не поддерживается — переименуй ДО purge) — поэтому
-// тело блока такой политики атрибутируется kgate. ТОЧНОЕ сравнение поля —
+// kgatePolicyNameOrder — доктринальный список имён политик kgate в порядке
+// снятия (v2 VPN/NO-VPN + legacy v1 VPN-TV/VPN-Laptops-Phones/DIRECT-NOVPN;
+// deploy.go:206, ndm-commands.sh:125-136,173-174). Единый источник для
+// множества ниже и для вербов purgeNdmObjectsScript (стабильный порядок
+// скрипта — пин тестов/registry-паритета).
+var kgatePolicyNameOrder = []string{"VPN", "NO-VPN", "VPN-TV", "VPN-Laptops-Phones", "DIRECT-NOVPN"}
+
+// kgatePolicyNames — множество тех же имён. По ДОПУЩЕНИЮ плана purge эти
+// имена принадлежат kgate безусловно (одноимённая владельческая политика не
+// поддерживается — переименуй ДО purge) — поэтому тело блока такой политики
+// атрибутируется kgate. ВЕРБЫ снятия — data-driven по объектам из снятого
+// running-config (purgeNdmObjectsScript; поле 28.12: no-форма на несущест-
+// вующем имени = argument parse error[7405602]). ТОЧНОЕ сравнение поля —
 // без prefix-дрейфа (урок волны-3 P3: «policy VPN» в Contains-критериях
 // остатков — отдельная свёртка, здесь она не нужна).
-var kgatePolicyNames = map[string]bool{
-	"VPN": true, "NO-VPN": true, "VPN-TV": true, "VPN-Laptops-Phones": true, "DIRECT-NOVPN": true,
+var kgatePolicyNames = buildKgatePolicyNames()
+
+func buildKgatePolicyNames() map[string]bool {
+	m := make(map[string]bool, len(kgatePolicyNameOrder))
+	for _, n := range kgatePolicyNameOrder {
+		m[n] = true
+	}
+	return m
 }
 
 // kgatePolicyBlockHead — top-level заголовок БЛОЧНОЙ формы политики kgate в
@@ -1496,9 +1576,22 @@ func dnsProxyKgateHeads(before string, st *purgeState) map[int]bool {
 	return heads
 }
 
+// rcStructuralMeta — структурная строка рендера `show running-config`
+// (префикс «! $»): штамп схемы «! $$0 <вер> [config]», секционные заголовки
+// и транзиентные «! $$$ Last change: …» / «! $$$ Md5 checksum: …» — последние
+// меняются при ЛЮБОМ изменении конфига (поле 28.12: именно они красили
+// «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО» на каждом реальном прогоне, D2/D7-семейный
+// false-positive). Владеть таким объектом владелец не может — ndm
+// генерирует шапку сам.
+func rcStructuralMeta(l string) bool {
+	return strings.HasPrefix(strings.TrimSpace(l), "! $")
+}
+
 // attributeRemovedLines — ВСЕ строки running-config, исчезнувшие после purge,
 // обязаны быть kgate-атрибутуемыми. Возвращает список НЕатрибутуемых
 // (владельческих) удалённых строк — непустой = нарушение do-not-touch.
+// Из диффа исключены структурные строки рендера: закрытка «!» и шапка
+// «! $…» (rcStructuralMeta) — объектные строки атрибутируются как прежде.
 // Атрибуция: kgate-паттерны (политики kgate, ip host множества, name-server
 // декларации/моста, маршруты множества) + целостные kgate-блоки (top-level
 // заголовок и отступ-тело исчезают вместе при `no interface Proxy0` /
@@ -1530,6 +1623,23 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 			// секции красил бы cry-wolf). Трекинг блока закрывает, как и
 			// прежде (топ-level строка).
 			inRemovedKgateBlock = false
+			continue
+		}
+		if rcStructuralMeta(l) {
+			// поле 28.12 (тот же класс, что D2 тела политик и D7 F4 шапки
+			// dns-proxy): на КАЖДОМ реальном прогоне do-not-touch красил
+			// шапку рендера `show running-config` — «! $$$ Last change: …» и
+			// «! $$$ Md5 checksum: …» меняются при ЛЮБОМ изменении конфига,
+			// т.е. «старое значение строки исчезло» ложно равно владельческой
+			// потере → diffClean=false → skip-save навсегда → dangling-
+			// объекты на ребуте. Структурные строки рендера (префикс «! $»:
+			// штамп схемы «! $$0 …», секционные заголовки «! $$$ …») не
+			// могут нести владельческий объект — исчезновение атрибутируют
+			// объектные строки; трекер блока закрывают, как любая top-level
+			// граница секции.
+			if !strings.HasPrefix(l, " ") && !strings.HasPrefix(l, "\t") {
+				inRemovedKgateBlock = false
+			}
 			continue
 		}
 		removed := !afterSet[l]
@@ -1793,7 +1903,14 @@ func (r *Runner) Purge() error {
 	// структурный свип мостов :5354 (независимо от декларации — прецедент
 	// destroy deploy.go:1327-1342); ДО удаления политик, порядок destroy
 	r.purgeBridgeSweep()
-	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript())
+	// вербы политик — data-driven по объектам из снятого ДО ревербов
+	// running-config (nil = не читался → полный доктринальный набор,
+	// поведение до волны-Е)
+	var polExisting map[string]bool
+	if st.rcBefore != "" {
+		polExisting = existingKgatePolicyNames(st.rcBefore)
+	}
+	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript(polExisting))
 	// verify: остатки считаются ТОЛЬКО по kgate-множеству
 	rcAfter, okRC := r.readStateValidated(`ndmc -c "show running-config"`)
 	rqAfter, okRQ := r.readStateValidated(`ndmc -c "show ip route"`)

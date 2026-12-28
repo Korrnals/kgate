@@ -202,3 +202,44 @@ func TestDNSHostsPlanWithModelConfig(t *testing.T) {
 		t.Fatalf("no-op сломан: %v", dnsVerbsCmds(plan))
 	}
 }
+
+// TestDnsUpstreamsUnbindScriptDedup — волна-Е (поле 28.12, purge на живом
+// Netcraze): st.upstreams = декларация роутера ∪ локальная (mergePurgeDeclSources,
+// hosts дедупятся map'ом, апстримы — срез-конкатенация). Одни и те же
+// doh/dot-серверы в обоих источниках рендерились ДВОЙНО: первый `no
+// dns-proxy …` снимает, второй — «Dns::Secure::ManagerDoh error[22610920]:
+// no such DNS-over-HTTPS server: …» ×2 пары. Дедуп по рендеренному
+// RemoveVerb-ключу (identical verb = identical ndm-объект); UNSAFE-SKIP-эхо
+// — по ключу (proto|server) тоже один раз (индекс #N — первое вхождение).
+// Уникальные записи не схлопываются (port/sni/spki различают RemoveVerb у
+// dot; доh различает URL).
+func TestDnsUpstreamsUnbindScriptDedup(t *testing.T) {
+	doh := model.DNSUpstream{Server: "https://1.1.1.1/dns-query", Proto: model.DNSProtoDOH}
+	dot := model.DNSUpstream{Server: "1.1.1.1", Proto: model.DNSProtoDOT}
+	count := strings.Count
+	// декларация ∪ применённое состояние: один и тот же состав дважды
+	s := dnsUpstreamsUnbindScript([]model.DNSUpstream{doh, dot, doh, dot}, "")
+	if got := count(s, "ndmc -c 'no dns-proxy https upstream https://1.1.1.1/dns-query'"); got != 1 {
+		t.Errorf("doh-верб продублирован (%d×): поле 28.12 ×2 «no such DNS-over-HTTPS server»\n%s", got, s)
+	}
+	if got := count(s, "ndmc -c 'no dns-proxy tls upstream 1.1.1.1 853'"); got != 1 {
+		t.Errorf("dot-верб продублирован (%d×):\n%s", got, s)
+	}
+	// unsafe-дубликаты: громкое эхо один раз, живого токена в скрипте нет
+	bad := model.DNSUpstream{Server: "a'b", Proto: model.DNSProtoUDP}
+	s2 := dnsUpstreamsUnbindScript([]model.DNSUpstream{bad, bad, doh}, "")
+	if got := count(s2, "UNSAFE-SKIP dns-upstreams"); got != 1 {
+		t.Errorf("UNSAFE-SKIP эхо продублировано (%d×):\n%s", got, s2)
+	}
+	if strings.Contains(s2, "no ip name-server a'b") {
+		t.Errorf("evil-токен протёк вербом:\n%s", s2)
+	}
+	// разные порты dot — НЕ схлопываются (разные ndm-объекты)
+	s3 := dnsUpstreamsUnbindScript([]model.DNSUpstream{
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 853},
+		{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Port: 9999},
+	}, "")
+	if !strings.Contains(s3, "tls upstream 1.1.1.1 853") || !strings.Contains(s3, "tls upstream 1.1.1.1 9999") {
+		t.Errorf("разные dot-порты схлопнуты дедупом:\n%s", s3)
+	}
+}
