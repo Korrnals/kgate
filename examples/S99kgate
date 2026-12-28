@@ -24,6 +24,10 @@ BOOTLOG=/opt/var/log/kgate-boot.log
 MARKER="dns-health: монитор стартовал"
 MARKER_FB="supervisor: принял стек"
 LOCK=/opt/var/run/kgate.init.lock
+# KN-1810 (волна-E E6): штамп собственности стоп-последовательности — пишется
+# в stop ДО ndm-down, читается демоном (daemon.go selfStopWindow). Каталог
+# совпадает с state-dir демона (рядом с intent).
+STOPSTAMP=/opt/etc/kgate/self-stop
 START_TIMEOUT=30  # сек: ждать живой pid + свежий boot-маркер после старта
 STOP_TIMEOUT=20   # сек: ждать смерть демона после SIGTERM; graceful >=2-3с,
                   # worst-case тик ~7с (+ тело: DNS-резолв, sing-box check) —
@@ -266,6 +270,16 @@ case "$1" in
     ;;
   stop)
     acquire_lock
+    # KN-1810 (E6-F1): опускание Proxy0 ниже выполняется ДО SIGTERM, пока
+    # супервизор ещё жив. Без различимого следа его тик в зазоре stop→start
+    # читает НАШ down как «веб-тумблер», угоняет intent=down, и autoup
+    # рестарта тихо пропускает подъём (чёрная дыра до ручного toggle on).
+    # Штамп — epoch-число; окно закрывает старт демона (снимает) или TTL
+    # (daemon.go selfStopWindow). Пишется ОБЯЗАТЕЛЬНО до верба (порядок пинит
+    # харнес и selfstop_v1196_test.go); не записан — громкий WARN, молчать
+    # нельзя (дыра = исход KN-1810).
+    mkdir -p "$(dirname "$STOPSTAMP")" 2>/dev/null
+    date +%s > "$STOPSTAMP" 2>/dev/null || echo "kgate: WARNING: self-stop штамп не записан ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1

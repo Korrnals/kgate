@@ -25,8 +25,12 @@ func autoupDaemon(t *testing.T, bootFlag *bool) (*Daemon, *fakeNDM, func()) {
 	bootAutoupRetryPause = 0
 	// already-up egress-гейт (поле 27.12): окна пауз — сеамы (прод: пробы 5s,
 	// состояния Proxy0 5s/15s с шагом 1s); в тестах все паузы нулевые.
-	oldGate := gateSeams{bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause}
+	// E6-F2 (KN-1810): отложенная серия подтверждения после красного вердикта —
+	// сеам (прод 60с), в тестах 1мс; ноль ставить нельзя — ветки с задержкой
+	// обязаны переживать сон реально.
+	oldGate := gateSeams{bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause, reraiseConfirmDelay}
 	bootEgressProbePause, bootProxySettleWait, bootProxyRaiseWait, bootProxyStatePause = 0, 0, 0, 0
+	reraiseConfirmDelay = time.Millisecond
 	// П.6: лестница — сеам (прод-значения 1/2/5/10/20м). Реальных пауз в
 	// тестах нет; длина остаётся ровно 5 шагов (пин «ровно 5» в wedge-тесте).
 	oldLadder := autoupLadder
@@ -354,7 +358,7 @@ func TestBootAutoup_IntentFlipDuringRetry_Aborts(t *testing.T) {
 // прежде — TestBootAutoup_AlreadyUp_NoVerb); ниже сеам подключён явно.
 
 // gateSeams — снимок пауз гейта для restore (autoupDaemon).
-type gateSeams [4]time.Duration
+type gateSeams [5]time.Duration
 
 // verbCount — сколько раз fake получил ровно этот верб.
 func verbCount(f *fakeNDM, cmd string) int {
@@ -670,14 +674,18 @@ func TestBootAutoup_AlreadyUp_EgressDead_StillDead_LoudNoLoop(t *testing.T) {
 	}
 	// QA P2-2 (фикс-подсрез): «мёртв» = ВСЁ окно красное — красный путь жгут
 	// ровно bootEgressProbeAttempts проб (окно до переподъёма + окно
-	// подтверждения). Мутант attempts=1 («вердикт по первой красной») краснеет
-	// здесь структурой, плюс на пине «ровно 3» и на EgressOK/PartialWarmup.
-	if probes != 2*bootEgressProbeAttempts {
-		t.Fatalf("egress-проб %d, want %d (два полных окна): мёртвый egress обязан жечь окно целиком, не первую пробу", probes, 2*bootEgressProbeAttempts)
+	// подтверждения + ровно одна отложенная серия E6-F2, KN-1810: mipsel-
+	// прогрев озеленяется позже вердикта — ГРОМКО печатается только если и
+	// отложенная серия красная). Мутант attempts=1 («вердикт по первой
+	// красной») краснеет здесь структурой, плюс на пине «ровно 3» и на
+	// EgressOK/PartialWarmup; мутант «лестница отложенных серий» краснеет на
+	// счётчике (3 окна, не больше).
+	if probes != 3*bootEgressProbeAttempts {
+		t.Fatalf("egress-проб %d, want %d (три полных окна): мёртвый egress обязан жечь окно целиком, не первую пробу", probes, 3*bootEgressProbeAttempts)
 	}
 	joined := strings.Join(*lines, "\n")
 	for _, sub := range []string{"ГРОМКО", "второй переподъём не делаю", "S99kgate restart",
-		"egress-проба 3/3", "3 красных проб"} {
+		"egress-проба 3/3", "3 красных проб", "отложенная"} {
 		if !strings.Contains(joined, sub) {
 			t.Fatalf("в логах нет %q: %v", sub, *lines)
 		}

@@ -154,7 +154,16 @@ grep -q 'rm -f \$PIDFILE' "$S99" || fail "нет вычистки pidfile"
 # безусловного рапорта успеха больше нет
 grep -q '^    echo "kgate daemon started"$' "$S99" \
   && fail "остался безусловный «kgate daemon started» без верификации"
-ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock"
+# KN-1810 E6-F1: self-stop штамп пишется в СТОП-ветке ДО ndm-down верба —
+# иначе живой супервизор в зазоре stop→start принимает опускание как веб-тумблер.
+# Порядок пинится по номерам строк (литеры уникальны в скрипте).
+L_STAMP=$(grep -n '> "\$STOPSTAMP"' "$S99" | head -1 | cut -d: -f1 || true)
+L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -1 | cut -d: -f1 || true)
+[ -n "$L_STAMP" ] || fail "stop не пишет штамп self-stop (KN-1810: окно само-стопа не оставляемо)"
+[ -n "$L_DOWN" ] || fail "нет пиновемого ndm-down верба (харнес протух)"
+[ "$L_STAMP" -lt "$L_DOWN" ] || fail "штамп self-stop пишется ПОСЛЕ ndm-down — окно стартует задним числом"
+grep -q 'self-stop штамп не записан' "$S99" || fail "пропущен громкий WARN на непись штампа (молчаливая дыра = исход KN-1810)"
+ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop"
 
 # ---------- 3. функциональная песочница ----------
 # фейк-супервизор = копия /bin/sh (comm=kgate); поведение — через ./serve
@@ -198,6 +207,7 @@ mk_sandbox() {
       -e "s|^LOG=.*|LOG=$T/kgate.log|" \
       -e "s|^BOOTLOG=.*|BOOTLOG=$T/boot.log|" \
       -e "s|^LOCK=.*|LOCK=$T/init.lock|" \
+      -e "s|^STOPSTAMP=.*|STOPSTAMP=$T/self-stop|" \
       -e "s|^START_TIMEOUT=.*|START_TIMEOUT=6|" \
       "$S99" > "$T/S99sandbox"   # STOP_TIMEOUT не ужимаем: эскалация на 12-й сек
   chmod +x "$T/S99sandbox"
@@ -305,6 +315,7 @@ ok "c3: жив без маркера → честный отказ по тайм
 assert_no_kgate "c4"
 write_serve "$M1"
 mk_sandbox
+rm -f "$T/self-stop"   # граница кейса: штамп обязан появиться именно этим stop
 OUT=$(run start) || fail "c4: первичный старт: $OUT"
 PID_A=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
 FAKE_PIDS="$FAKE_PIDS $PID_A"
@@ -313,7 +324,13 @@ OUT=$(run stop) && RC=0 || RC=$?
 echo "$OUT" | grep -q "verified dead" || fail "c4: нет verified dead: $OUT"
 [ -f "$T/kgate.pid" ] && fail "c4: pidfile не вычищен"
 pidof kgate >/dev/null 2>&1 && fail "c4: pidof kgate видит процесс после stop"
-ok "c4: stop верифицирован (pidfile вычищен, pidof пуст)"
+# KN-1810 E6-F1: stop оставил различимый след — числовой штамп self-stop
+# (супервизор в окне stop→start не принимает down как операторский intent)
+[ -s "$T/self-stop" ] || fail "c4: stop не написал штамп self-stop (пуст/нет $T/self-stop)"
+case "$(cat "$T/self-stop")" in
+  ''|*[!0-9]*) fail "c4: штамп self-stop не числовая эпоха: $(cat "$T/self-stop")" ;;
+esac
+ok "c4: stop верифицирован (pidfile вычищен, pidof пуст, штамп self-stop записан)"
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
