@@ -104,9 +104,10 @@ func TestFiles_EnginePin_LiveShaGateOnDowngrade(t *testing.T) {
 	alienSHA := wantEngineSHA([]byte("alien-swap-in")) // живой бинарь — НЕ payload
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\n" + livePin + "\nEGPIN-END\nsing-box version 1.14.10\n" +
-				"EGSHA-BEGIN\n" + alienSHA + "  " + engineguard.EnginePath + "\nEGSHA-END\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			// C5 (S1): области nonce-маркированы; форж static-маркерами —
+			// TestFiles_EnginePin_StaticForgeIgnoredEndToEnd
+			return c5ProbeRender(t, script, livePin, "sing-box version 1.14.10", alienSHA+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -119,7 +120,7 @@ func TestFiles_EnginePin_LiveShaGateOnDowngrade(t *testing.T) {
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
 		t.Fatal("подмена затёрла engine-backup (restore-подсказка ведёт к отравленному бэкапу)")
 	}
-	if !strings.Contains(joined, "engine-backup/deploy-sing-box-"+alienSHA[:8]) {
+	if !strings.Contains(joined, "engine-backup/deploy-sing-box-"+alienSHA[:12]) {
 		t.Fatalf("чужой бинарь не сохранён для разбора (зеркало ipk-sing-box-*):\n%s", joined)
 	}
 	if !strings.Contains(out, "ГРОМКИЙ") || !strings.Contains(out, "подмена") {
@@ -142,9 +143,8 @@ func TestFiles_EnginePin_DowngradeRotatesBackupPrev(t *testing.T) {
 	livePin := "version=1.14.11 sha256=" + wantEngineSHA([]byte("newer-engine"))
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\n" + livePin + "\nEGPIN-END\nsing-box version 1.14.10\n" +
-				"EGSHA-BEGIN\n" + payloadSHA + "  " + engineguard.EnginePath + "\nEGSHA-END\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			return c5ProbeRender(t, script, livePin, "sing-box version 1.14.10", payloadSHA+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -179,9 +179,8 @@ func TestFiles_EnginePin_SubstitutionFirstWriteSeedsNoBackup(t *testing.T) {
 	alienSHA := wantEngineSHA([]byte("alien-swap-in"))
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\nEGPIN-END\nsing-box version 1.14.10\n" +
-				"EGSHA-BEGIN\n" + alienSHA + "  " + engineguard.EnginePath + "\nEGSHA-END\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			return c5ProbeRender(t, script, "", "sing-box version 1.14.10", alienSHA+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -194,7 +193,7 @@ func TestFiles_EnginePin_SubstitutionFirstWriteSeedsNoBackup(t *testing.T) {
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
 		t.Fatal("write-once бэкап посеян байтами ДОКАЗАННОГО чужого (отравленный restore-источник)")
 	}
-	if !strings.Contains(joined, "engine-backup/deploy-sing-box-"+alienSHA[:8]) {
+	if !strings.Contains(joined, "engine-backup/deploy-sing-box-"+alienSHA[:12]) {
 		t.Fatalf("улика не сохранена:\n%s", joined)
 	}
 	if !strings.Contains(out, "подмена") {

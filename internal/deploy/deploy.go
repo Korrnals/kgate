@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"kgate/internal/bindings"
 	"kgate/internal/certs"
@@ -355,7 +356,13 @@ func printStepEcho(out string) {
 // stripRouterControl — вычищает управляющие последовательности из вывода
 // роутера перед печатью в терминал оператора: CSI (ESC [ … final 0x40–0x7E),
 // OSC (ESC ] … BEL | ESC \), одиночный ESC, прочие C0 кроме \n/\t и DEL.
-// UTF-8 (>=0x80) не трогается: многобайтные коды — не control-канал.
+// S5 (security, каскад-Е C5): плюс C1-канал — изолированные байты
+// 0x80–0x9F (в не-UTF-8 терминале 0x9B=CSI, 0x9D=OSC: зонд probe3
+// «a\x9b2Kb» проходил раньше без изменений) и легально закодированные
+// U+0080–U+009F (C2 80–9F — те же контрольные коды в UTF-8 локали).
+// Многобайтные коды UTF-8 вне C1-диапазона не трогаются байт-в-байт:
+// байты 0x80–0x9F внутри валидных последовательностей (кириллица, эмодзи)
+// — continuation-байты, а не control-канал.
 // Возвращаемый текст остаётся читаемым (посимвольный dropout, не drop-line):
 // evidence шага должна оставаться объяснимой, просто без способности
 // управлять терминалом.
@@ -364,6 +371,15 @@ func stripRouterControl(s string) string {
 	needs := false
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; c < 0x20 && c != '\n' && c != '\t' || c == 0x1b || c == 0x7f {
+			needs = true
+			break
+		}
+		// S5: одиночный C1 или закодированный C2-лидом — тоже повод в медленный путь
+		if c := s[i]; c >= 0x80 && c <= 0x9f {
+			needs = true
+			break
+		}
+		if s[i] == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
 			needs = true
 			break
 		}
@@ -410,7 +426,26 @@ func stripRouterControl(s string) string {
 			i++
 		case c < 0x20 || c == 0x7f:
 			i++ // C0 (\r в т.ч.) и DEL — в терминал не едут
+		case c >= 0x80 && c <= 0x9f:
+			i++ // S5: изолированный C1 (вне валидной UTF-8-последовательности
+			// — она разобрана ниже и копируется целиком) в терминал не едет
 		default:
+			if c >= 0x80 {
+				// Валидная многобайтная последовательность копируется ЦЕЛИКОМ
+				// (иначе continuation-байты кириллицы/эмодзи 0x80–0x9F
+				// просядут в изолированный кейс выше), легальный код
+				// U+0080–U+009F (C2 80–9F) снимается целиком как C1-канал,
+				// невалидный лид/мусор (size==1) решается посимвольно.
+				if r, size := utf8.DecodeRuneInString(s[i:]); size >= 2 {
+					if r <= 0x9f {
+						i += size
+						continue
+					}
+					out = append(out, s[i:i+size]...)
+					i += size
+					continue
+				}
+			}
 			out = append(out, c)
 			i++
 		}
