@@ -391,6 +391,16 @@ fi
 grep -q 'FATAL: ARCH' "$T/arch.log" || fail "build-ipk.sh: нет FATAL на битом ARCH: $(cat "$T/arch.log")"
 ok "build-ipk.sh: VER/ARCH regex-валидация fail-loud"
 
+# W9: тест-версии мipsel-ноги (Makefile клеит $(VERSION)-mipsel) — форма
+# X.Y.Z-test.N-mipsel легальна (regex допускает несколько дефис-сегментов),
+# метасимволы по-прежнему fail-loud.
+if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh '1.19.6-test.1-mipsel' "$T/kgate-bin" "$T/sb-bin" 'mipsel-3.4' >"$T/ver-ok.log" 2>&1; then
+	: # полная сборка на заглушках может уйти дальше regex — это тоже приемлемо
+elif grep -q 'FATAL: VER' "$T/ver-ok.log"; then
+	fail "build-ipk.sh: форма 1.19.6-test.1-mipsel отвергнута VER_RE (W9-дефект): $(cat "$T/ver-ok.log")"
+fi
+ok "build-ipk.sh: VER принимает X.Y.Z-test.N-mipsel (W9), метасимволы всё так же reject"
+
 # ---------- KGATE_INTERNAL_IPK: гейт cred-embedded one-shot (каскад 16.12 G0) ----------
 # Песочница с examples/assets-копиями и маркер-кредом в local/etc: dev-машина с
 # local/etc обязана давать САНИТИЗИРОВАННЫЙ ipk по умолчанию, cred-embedded —
