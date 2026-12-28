@@ -396,7 +396,8 @@ strict\-штамп с живым, нечитаемым или непроклас
 без материала (доказанный ABSENT) или LEGACY;
 живой \fIdeploy.epoch\fR (окно деплоя/мутирующего круга, взводится на входе
 deploy до первой мутации, TTL 4.5 мин)
-отказывает reinstall до захвата lease. В пределах операции жив и lease\-лок
+отказывает reinstall (до захвата lease) и локальный \fBroutes rollback\fR
+(до первой мутации — гейт читает тот же штамп). В пределах операции жив и lease\-лок
 \fI/opt/var/run/kgate\-purge.lock\fR. НЕ трогаются: \fIconfig.json\fR и \fIkgate.yaml\fR (конфиг — не
 поколение), серты, kernel/iptables, владельческие authorized_keys, путь
 управления \fB:22\fR/\fB:222\fR.
