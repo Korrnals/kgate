@@ -333,12 +333,24 @@ func killProbeFamilies(out string) (f4, f6 string, ok4, ok6 bool) {
 	if execFailed(out) {
 		return "", "", false, false // транспорт: весь probe нечитаем
 	}
-	i := strings.Index(out, ksProbeSplitMark)
-	if i < 0 {
+	// C5 (W2-3/V-5): режем по ПОЛНОЙ СТРОКЕ = маркеру (первое вхождение).
+	// Прежний strings.Index резал и по подстроке ВНУТРИ текста правила
+	// (чужое `-m comment --comment "KGATE-KS-SPLIT"` разрывало секции:
+	// хвост v4-листинга утекал в v6 и наоборот, v6-факты контаминировались
+	// — пин TestC5_SplitMarker_CommentLookalikeDoesNotSplit).
+	idx := -1
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		if strings.TrimSpace(l) == ksProbeSplitMark {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		return "", "", false, false
 	}
-	f4, ok4 = ksTakeFamilyRC(out[:i], ksFam4RCMark)
-	f6, ok6 = ksTakeFamilyRC(out[i+len(ksProbeSplitMark):], ksFam6RCMark)
+	f4, ok4 = ksTakeFamilyRC(strings.Join(lines[:idx], "\n"), ksFam4RCMark)
+	f6, ok6 = ksTakeFamilyRC(strings.Join(lines[idx+1:], "\n"), ksFam6RCMark)
 	return f4, f6, ok4, ok6
 }
 
@@ -382,8 +394,12 @@ func ksTakeFamilyRC(section, mark string) (listing string, ok bool) {
 //     `-p icmp --icmp-type` → `-p icmp -m icmp`, `-p ipv6-icmp --icmpv6-type`
 //     → `-p ipv6-icmp -m icmp6`;
 //   - --icmp-type echo-request → 8, --icmpv6-type echo-request → 128;
-//   - rate hashlimit нормализуется к секундам (print_rate,
-//     libxt_hashlimit.c: 120/minute → 2/sec, 30/second → 30/sec), а
+//   - rate hashlimit печатается по print_rate (libxt_hashlimit.c): таблица
+//     единиц day/hour/min/sec (КОРОТКИЕ спеллинги обеих ветвей 1.8.11),
+//     величина выбирается в грубейшую целую единицу: desired 120/minute
+//     возвращается печатью «120/min», 30/second — «30/sec» (capture
+//     W3-QA; прежняя формулировка «→ 2/sec» была выдумкой фикстуры).
+//     ksCanonicalRate приводит любой спеллинг/единицу к пакетам/сек; а
 //     --hashlimit-srcmask = default семьи (32/128) ЭЛИДИРУЕТСЯ из печати.
 // Прежний ключ сверял mods как напечатанные → на живом железе missing[] не
 // сходился никогда → applyKillChain каждый тик (перма-флап) + drift врал.
@@ -400,18 +416,54 @@ func ksTakeFamilyRC(section, mark string) (listing string, ok bool) {
 // `0x…/0x…` на разных backend-ах в ключе дала бы перма-drift). В ключе —
 // СТРУКТУРА исключений: число `-m mark`-матчей и число инверсий `!`
 // (флип `! --mark X` → `--mark X` инвертирует per-device исключение —
-// семантика kill-слоя обязана быть наблюдаема). --hashlimit-srcmask вне
-// ключа по построению печати (hashlimit_mt_save элидирует default семьи).
+// семантика kill-слоя обязана быть наблюдаема).
+//
+// C5 (колесо-3, QA F-1 + security S3 + QA V-2/W3q-4) — три дыри ключа:
+//   - capture nft 1.8.11 печатает connlimit ПОД ПРОТОКОЛЬНЫМ АЛИАСОМ
+//     (`-p tcp -m tcp --connlimit-above …`, см. verbatim-ряд в
+//     TestC4_SetCompare_RealNFTListing), тогда как desired/legacy печатают
+//     имя модуля. Ключ выводит модуль ИЗ ФЛАГОВ: `--connlimit-*` ⇒
+//     connlimit, `--hashlimit-*` ⇒ hashlimit; печатаемый алиас незначим.
+//     голая `-m connlimit/-m hashlimit` БЕЗ опций остаётся в ключе
+//     (структурно другой match);
+//   - инверсии и кратность: `-p/-m/--ctstate/--hashlimit-*/--connlimit-*`
+//     с `!` и повторные match-инстансы ранее схлопывались в desired-ключ
+//     (зонд /tmp/kgate_c4_leg/probe1: 8 «KEY EQUALS DESIRED», вкл.
+//     `-s CIDR ! -p tcp … -j REJECT`, которое никогда не матчит). Теперь
+//     каждое поле — МУЛЬТИСЕТ вхождений с negation-битом по образцу `mk=`:
+//     `--ctstate A --ctstate B` из двух `-m conntrack` ≠ `{A}`;
+//   - `--hashlimit-srcmask` В КЛЮЧЕ (тампер 32→24/0 читался present).
+//     Печать обеих ветвей ЭЛИДИРУЕТ default семьи (hashlimit_mt_save /
+//     print-путь nft: «srcmask != dmask»), поэтому канон: отсутствие
+//     == default семьи (32 v4 / 128 v6, семья — по цепочке правила).
+
+const (
+	// ksOccSep — разделитель вхождений мультисет-полей: значение control-
+	// класса, физически невозможное в печатаемом токен iptables (имена
+	// модулей/опций ограничены регистром библиотек, адреса/rate —
+	// символами xtables; кавычное содержимое в эти поля не попадает —
+	// ksFields). «+» не годился: легитимен в чужих --hashlimit-name.
+	ksOccSep = "\x01"
+	// ksNegMark — префикс-маркер инверсии вхождения (`!` перед опцией).
+	ksNegMark = "!"
+)
 
 type ksRuleLine struct {
-	verb    string // "-N" | "-A"
-	chain   string
-	in      string // значение отдельного токена -i ("" = нет)
-	out     string // значение отдельного токена -o
-	proto   string // -p
-	src     string // -s
-	target  string // явный -j
-	mods    string // значения -m через "+" (канонизируются в key())
+	verb  string // "-N" | "-A"
+	chain string
+	in    string // значение отдельного токена -i ("" = нет)
+	out   string // значение отдельного токена -o
+	proto string // -p
+	// protoNeg — C5 (S3): инверсия `-p` («! -p tcp» матчит ВСЁ, кроме tcp:
+	// REJECT-ряд, никогда не стреляющий, но present-вердикт при схлопывании).
+	protoNeg bool
+	src      string // -s
+	target   string // явный -j
+	// C5 (S3): кейдовые опции — МУЛЬТИСЕТЫ вхождений (разделитель
+	// ksOccSep, каждый элемент с "!"-префиксом при инверсии), канонизи-
+	// руются ksOccCanon в key(). Кратность инстанса match и negation-бит
+	// наблюдаемы; желаемые эмиттером ряды содержат по одному вхождению.
+	mods    string // -m (алиас-модули сняты/выведены в canonMods)
 	hlName  string // --hashlimit-name (идентификатор rate-вербов)
 	clAbove string // --connlimit-above
 	clMask  string // --connlimit-mask
@@ -424,32 +476,69 @@ type ksRuleLine struct {
 	hlAbove  string // --hashlimit-above/-upto: "a|u"+канон packets-per-second
 	hlBurst  string // --hashlimit-burst (целое)
 	hlMode   string // --hashlimit-mode (sorted CSV)
+	hlSrc    string // --hashlimit-srcmask (канон: отсутствие = default семьи)
 	marks    string // --mark структура: "<инверсий>i/<всего>" (значения — volatile, вне ключа)
 	norm     string // строка после ksFields (для логов/missing-форм)
 }
 
+// ksOccAdd — добавить вхождение опции в мультисет-поле (neg — был ли токен
+// preceded "!", val — уже канонизированное значение).
+func ksOccAdd(field *string, neg bool, val string) {
+	if neg {
+		val = ksNegMark + val
+	}
+	if *field == "" {
+		*field = val
+		return
+	}
+	*field += ksOccSep + val
+}
+
+// ksOccCanon — канон мультисета: сортировка вхождений (разные match-инстансы
+// печатаются в ядреном порядке, который не обязан совпадать с порядком
+// объявления; смысл — набор с кратностью).
+func ksOccCanon(s string) string {
+	if s == "" {
+		return s
+	}
+	parts := strings.Split(s, ksOccSep)
+	sort.Strings(parts)
+	return strings.Join(parts, ksOccSep)
+}
+
 // key — канонический ключ правила для set-сверки (см. шапку блока).
 func (r ksRuleLine) key() string {
+	p := r.proto
+	if r.protoNeg {
+		p = ksNegMark + p
+	}
 	return strings.Join([]string{
-		r.verb, r.chain, "i=" + r.in, "o=" + r.out, "p=" + r.proto, "s=" + r.src,
-		"j=" + r.target, "m=" + r.canonMods(), "hl=" + r.hlName,
-		"cl=" + r.clAbove + "/" + r.clMask, "rw=" + r.rejWith,
+		r.verb, r.chain, "i=" + r.in, "o=" + r.out, "p=" + p, "s=" + r.src,
+		"j=" + r.target, "m=" + r.canonMods(), "hl=" + ksOccCanon(r.hlName),
+		"cl=" + ksOccCanon(r.clAbove) + "/" + ksOccCanon(r.clMask),
+		"rw=" + ksOccCanon(r.rejWith),
 		"clamp=" + strconv.FormatBool(r.clamp),
-		"tf=" + r.tcpFlags, "cs=" + r.ctstate, "ic=" + r.icmpType,
-		"ha=" + r.hlAbove, "hb=" + r.hlBurst, "hm=" + r.hlMode, "mk=" + r.marks,
+		"tf=" + ksOccCanon(r.tcpFlags), "cs=" + ksOccCanon(r.ctstate), "ic=" + ksOccCanon(r.icmpType),
+		"ha=" + ksOccCanon(r.hlAbove), "hb=" + ksOccCanon(r.hlBurst), "hm=" + ksOccCanon(r.hlMode),
+		"hs=" + r.canonSrcMask(), "mk=" + r.marks,
 	}, " ")
 }
 
 // ksProtoMod сообщает, что match-модуль mod неявно подразумевается протоколом
 // proto и потому эквивалентен своему отсутствию в печати обеих веток
 // (nft 1.8.11 вставляет при опциях, legacy печатает безусловно). esp/ah для
-// полноты списка брифа (v4-имена и v6-алитасы esp6/ah6).
+// полноты списка брифа (v4-имена и v6-алитасы esp6/ah6). tcp6/udp6 — алиасы
+// до-1.6 libip6t-семейства (capture-байтов v6 нет — W3q-5; сворачиваем
+// defense-in-depth: desired алиасом не печатает, а чужая legacy-v6 сборка
+// печатью «-m tcp6» не обязана ломать сверку). Инверсия протокола —
+// отдельный бит (protoNeg), на снятие алиаса не влияет: главное различие
+// несёт поле p=.
 func ksProtoMod(proto, mod string) bool {
 	switch proto {
 	case "tcp":
-		return mod == "tcp"
+		return mod == "tcp" || mod == "tcp6"
 	case "udp":
-		return mod == "udp"
+		return mod == "udp" || mod == "udp6"
 	case "icmp":
 		return mod == "icmp"
 	case "ipv6-icmp", "icmpv6":
@@ -462,23 +551,80 @@ func ksProtoMod(proto, mod string) bool {
 	return false
 }
 
-// canonMods — mods к канону: снять неявные протокольные модули, дедуп,
-// сортировка (много-match семантика не зависит от порядка объявления).
+// ksDerivedMod — модуль, идентифицируемый СВОИМИ ОПЦИЯМИ независимо от
+// печатаемого имени: capture nft 1.8.11 печатает connlimit под протокольным
+// алиасом («-p tcp -m tcp --connlimit-above …»), legacy — «-m connlimit»,
+// desired — тоже «-m connlimit». Опции --connlimit-*/--hashlimit-* уникальны
+// в своих модулях, поэтому печатаемое имя-модуля избыточно и снимается из
+// канона, ТОЛЬКО если соответствующие опции в правиле есть; голое
+// «-m connlimit/-m hashlimit» без опций остаётся (структурно другой match).
+func (r ksRuleLine) ksDerivedMod(mod string) bool {
+	switch mod {
+	case "connlimit":
+		return r.clAbove != "" || r.clMask != ""
+	case "hashlimit":
+		return r.hlPresent()
+	}
+	return false
+}
+
+// hlPresent — есть ли хоть одно hashlimit-вхождение (опции или имя).
+func (r ksRuleLine) hlPresent() bool {
+	return r.hlName != "" || r.hlAbove != "" || r.hlBurst != "" || r.hlMode != "" || r.hlSrc != ""
+}
+
+// canonSrcMask — канон --hashlimit-srcmask: отсутствие == default семьи
+// (печать обеих ветвей элидирует default — hashlimit_mt_save «srcmask !=
+// dmask», nft-путь так же; см. capture). Семья — по цепочке правила:
+// KILLSWITCH6 — v6 (128), иначе v4 (32).
+func (r ksRuleLine) canonSrcMask() string {
+	if r.hlSrc != "" {
+		return ksOccCanon(r.hlSrc)
+	}
+	if r.hlPresent() || strings.Contains(r.mods, "hashlimit") {
+		if r.chain == ksChain6 {
+			return ksConnMask6
+		}
+		return ksConnMask
+	}
+	return ""
+}
+
+// canonMods — mods к канону: снять неявные протокольные модули и имена,
+// выведенные из опций (C5), дедуп (кратность match'ей наблюдается
+// мультисетами полей опций), сортировка (много-match семантика не зависит
+// от порядка объявления). Инверсия «!» в токене — отдельный канон-элемент
+// (не инвертируется и не снимается как алиас: `! -m tcp` ≠ отсутствию).
 func (r ksRuleLine) canonMods() string {
 	if r.mods == "" {
 		return ""
 	}
 	seen := map[string]bool{}
 	var keep []string
-	for _, m := range strings.Split(r.mods, "+") {
-		if m == "" || ksProtoMod(r.proto, m) || seen[m] {
+	for _, m := range strings.Split(r.mods, ksOccSep) {
+		if m == "" || seen[m] {
 			continue
+		}
+		if !strings.HasPrefix(m, ksNegMark) {
+			if ksProtoMod(r.proto, m) || r.ksDerivedMod(m) {
+				continue
+			}
 		}
 		seen[m] = true
 		keep = append(keep, m)
 	}
 	sort.Strings(keep)
 	return strings.Join(keep, "+")
+}
+
+// ksCanonInt — числовая канонизация целых опций (маски/burst/srcmask):
+// ведущие нули сняты, не-число остаётся как есть (обе стороны печатают
+// одинаково).
+func ksCanonInt(v string) string {
+	if n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
+		return strconv.FormatUint(n, 10)
+	}
+	return v
 }
 
 // ksSortedCSV — "b,a" → "a,b" (списки iptables печатает не всегда в
@@ -538,11 +684,13 @@ func ksCanonicalIcmpType(tok string, v6 bool) string {
 	return strings.ToLower(ty)
 }
 
-// ksCanonicalRate — «30/second»/«30/sec»/«120/minute»/«2/sec» → кanon
-// пакет в секунду (print_rate libxt_hashlimit.c 1.8.11 печатает unit-ы
-// sec|min|hour|day с пересчётом: 120/minute → «2/sec»; старые сборки —
-// длинные спеллинги — та же величина). Парсинг не удался — строка как есть
-// (обе стороны печатают её одинаково).
+// ksCanonicalRate — «30/second»/«30/sec»/«120/minute»/«120/min»/«2/sec» →
+// канон пакет в секунду. print_rate libxt_hashlimit.c 1.8.11 печатает
+// unit-ы sec|min|hour|day, выбирая грубейшую ЦЕЛУЮ единицу (capture:
+// 120/minute возвращается как «120/min», не «2/sec»); старые сборки —
+// длинные спеллинги — та же величина. Пересчёт сюда единицу не меняет:
+// канонизация к pps делает все спеллинги одной точки данных равными.
+// Парсинг не удался — строка как есть (обе стороны печатают её одинаково).
 func ksCanonicalRate(tok string) string {
 	v, u, ok := strings.Cut(tok, "/")
 	if !ok {
@@ -650,14 +798,10 @@ func ksParseRules(listing string) []ksRuleLine {
 			}
 			return f[i+1], true
 		}
-		addMod := func(v string) {
-			if r.mods == "" {
-				r.mods = v
-			} else {
-				r.mods += "+" + v
-			}
-		}
-		neg := false // отдельный токен "!" перед опцией (модульная инверсия)
+		// C5 (S3): neg-бит снимается следующим опционным токеном; каждое
+		// кейдовое значение ложится в мультисет СВОИМ вхождением (префикс
+		// "!" при инверсии) — инверсия и кратность match'ей наблюдаемы.
+		neg := false
 		markTotal, markInv := 0, 0
 		for i := 2; i < len(f); i++ {
 			if q[i] {
@@ -685,7 +829,7 @@ func ksParseRules(listing string) []ksRuleLine {
 				}
 			case "-p":
 				if v, ok := val(i); ok {
-					r.proto = v
+					r.proto, r.protoNeg = v, neg
 				}
 			case "-s":
 				if v, ok := val(i); ok {
@@ -697,42 +841,42 @@ func ksParseRules(listing string) []ksRuleLine {
 				}
 			case "-m":
 				if v, ok := val(i); ok {
-					addMod(v)
+					ksOccAdd(&r.mods, neg, v)
 				}
 			case "--hashlimit-name":
 				if v, ok := val(i); ok {
-					r.hlName = v
+					ksOccAdd(&r.hlName, neg, v)
 				}
 			case "--connlimit-above":
 				if v, ok := val(i); ok {
-					r.clAbove = v
+					ksOccAdd(&r.clAbove, neg, ksCanonInt(v))
 				}
 			case "--connlimit-mask":
 				if v, ok := val(i); ok {
-					r.clMask = v
+					ksOccAdd(&r.clMask, neg, ksCanonInt(v))
 				}
 			case "--reject-with":
 				if v, ok := val(i); ok {
-					r.rejWith = v
+					ksOccAdd(&r.rejWith, neg, v)
 				}
 			case "--clamp-mss-to-pmtu":
 				r.clamp = true
 			case "--tcp-flags": // ДВА значения: маска проверяемых флагов + сравнение
 				if i+2 < len(f) && !q[i+1] && !q[i+2] {
-					r.tcpFlags = ksSortedCSV(f[i+1]) + "|" + ksSortedCSV(f[i+2])
+					ksOccAdd(&r.tcpFlags, neg, ksSortedCSV(f[i+1])+"|"+ksSortedCSV(f[i+2]))
 					i += 2
 				}
 			case "--ctstate":
 				if v, ok := val(i); ok {
-					r.ctstate = ksSortedCSV(v)
+					ksOccAdd(&r.ctstate, neg, ksSortedCSV(v))
 				}
 			case "--icmp-type":
 				if v, ok := val(i); ok {
-					r.icmpType = ksCanonicalIcmpType(v, false)
+					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, false))
 				}
 			case "--icmpv6-type":
 				if v, ok := val(i); ok {
-					r.icmpType = ksCanonicalIcmpType(v, true)
+					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, true))
 				}
 			case "--hashlimit-above", "--hashlimit-upto":
 				if v, ok := val(i); ok {
@@ -740,18 +884,19 @@ func ksParseRules(listing string) []ksRuleLine {
 					if tok == "--hashlimit-upto" {
 						flag = "u"
 					}
-					r.hlAbove = flag + ksCanonicalRate(v)
+					ksOccAdd(&r.hlAbove, neg, flag+ksCanonicalRate(v))
 				}
 			case "--hashlimit-burst":
 				if v, ok := val(i); ok {
-					if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-						v = strconv.FormatUint(n, 10)
-					}
-					r.hlBurst = v
+					ksOccAdd(&r.hlBurst, neg, ksCanonInt(v))
 				}
 			case "--hashlimit-mode":
 				if v, ok := val(i); ok {
-					r.hlMode = strings.ToLower(ksSortedCSV(v))
+					ksOccAdd(&r.hlMode, neg, strings.ToLower(ksSortedCSV(v)))
+				}
+			case "--hashlimit-srcmask":
+				if v, ok := val(i); ok {
+					ksOccAdd(&r.hlSrc, neg, ksCanonInt(v))
 				}
 			case "--mark":
 				// ЗНАЧЕНИЕ вне ключа (volatile-discovery, см. шапку

@@ -486,9 +486,10 @@ func (d *Daemon) maintainKillChainsStale(logger func(string)) {
 // зелёной семье; st.badSince — старейший из живых эпизодов.
 //
 // C4 (design F-7): scopeV4Only — KN-норма: v4 зелёная, v6 нечитаема И семья
-// не применима по декларации (policies.ipv6.mode ≠ tunnel) — статус подаёт
-// аддитивную present-форму со scope вместо вечного unknown (гард зелёный в
-// применимой области; см. killSwitchObservedField).
+// не применима по декларации (ЭФФЕКТИВНАЯ v6-ось ≠ tunnel: глобальный mode
+// И ни один сегмент снимка не в tunnel — C5/W3q-1, см. v6KillApplicable) —
+// статус подаёт аддитивную present-форму со scope вместо вечного unknown
+// (гард зелёный в применимой области; см. killSwitchObservedField).
 // atomic.Value — читает status() без tickMu из HTTP-горутин (паттерн
 // routeGuard). Пишется только тиковой горутиной под tickMu.
 func (d *Daemon) storeKsObserved(b4, b6 ksFamilyBits, ok4, ok6 bool, kill ksKill) {
@@ -553,8 +554,24 @@ func oldestBadSince(a, b time.Time) time.Time {
 // При block/undeclared v6 data-path спит, и нечитаемая из-за отсутствующих
 // ip6tables семья — НЕ unknown-дыра, а KN-норма (design F-7): observed
 // подаёт scope-форму, sig-unknown-строка не вооружается.
+// C5 (колесо-3 W3q-1): предикат по ЭФФЕКТИВНОЙ оси, не только глобальной:
+// сегментный override EffectiveIPv6 (config.go, ADR-0002 п.1) сильнее режима —
+// при глобальном block и tunnel-привязке сегмента v6-гард декларирован, и
+// прежний глобальный предикат молча подавал scope-форму («v6 off/undeclared»)
+// вместо честного unknown — обязательный v6-гард отсутствовал необнаружимо
+// (пятая форма observed врёт). Источник сегментов — снимок тика d.tunKsSegs
+// (пишется тиковой горутиной до свёрки; nil = снимка ещё нет → только
+// глобальная декларация, как прежде).
 func (d *Daemon) v6KillApplicable() bool {
-	return d.cfg != nil && d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel
+	if d.cfg != nil && d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel {
+		return true
+	}
+	for _, s := range d.tunKsSegs {
+		if s.IPv6 == model.IPv6Tunnel {
+			return true
+		}
+	}
+	return false
 }
 
 // cloneTunSegs — копия снимка сегментов (slice-backed; тик переиспользует

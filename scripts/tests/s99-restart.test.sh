@@ -16,7 +16,8 @@
 #     (comm=sing-box; cp sleep нельзя — coreutils-мультиколл по argv[0]).
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
 #     жив без маркера → таймаут / stop verified / stop каталог-на-штампе →
-#     WARN (F-4 read-back публикации, c4d) / restart e2e (pid сменился) /
+#     WARN (F-4 read-back публикации, c4d) / tmp write fail → WARN (c4e,
+#     F-4 leg записи, колесо-3) / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
 #     посреди окна (re-baseline) / кап boot.log 8MB / валидация OLDPID
 #     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
@@ -367,6 +368,30 @@ echo "$OUT" | grep -q "self-stop штамп не записан/не подтв�
   || fail "c4d: вектор не состоялся — mv не положил tmp внутрь каталога (харнес деградировал, ассерт слеп)"
 rm -rf "$T/self-stop"
 ok "c4d: каталог на STOPSTAMP → WARN-ветка (F-4 read-back публикации)"
+
+# --- c4e: F-4/W3-QA leg «tmp write fail» — первая ссылка &&-цепочки ---
+# `date +%s > "$STOPSTAMP.tmp"` не пишет (каталог на tmp-пути, EISDIR):
+# mv/read-back не исполняются вовсе, WARN-ветка обязана сработать, stop —
+# не упасть, штамп — не появиться. Пин на регресс «&& → ;»/потерю первой
+# ссылки (самый тихий класс: stop без штампа молча).
+assert_no_kgate "c4e"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+OUT=$(run start) || fail "c4e: первичный старт: $OUT"
+PID_E=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+FAKE_PIDS="$FAKE_PIDS $PID_E"
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop.tmp"
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4e: stop с непубликуемым tmp обязан не падать (WARN, не отказ): $OUT"
+echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+  || fail "c4e: отказ записи tmp не дал WARN — цепочка потеряла первую ссылку (F-4 tmp-leg): $OUT"
+[ ! -f "$T/self-stop" ] || fail "c4e: штамп появился при мёртвом tmp (цепочка не закорочена?)"
+[ -d "$T/self-stop.tmp" ] \
+  || fail "c4e: вектор не состоялся — tmp-каталог пропал (харнес деградировал, ассерт слеп)"
+rm -rf "$T/self-stop.tmp"
+ok "c4e: tmp write fail → WARN-ветка (F-4 leg записи)"
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
