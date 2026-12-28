@@ -136,7 +136,7 @@ var changelogCitePin = map[string]map[int]string{
 	},
 	"tun_apply.go": {
 		535: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
-		380: "d.ksClearWarn(\"sig-unknown\")", // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7]
+		380: "d.ksClearWarn(\"sig-unknown\")",                                 // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7]
 	},
 	"client.go": {
 		523: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5]
