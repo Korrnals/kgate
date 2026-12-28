@@ -106,15 +106,15 @@ var changelogCitePin = map[string]map[int]string{
 	// стадии; purge.go 1387->1397 (+10), 1545->1555 (+10); purge.go:238,
 	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
 	"deploy.go": {
-		347:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		660:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		798:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1683: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		348:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
+		695:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
+		833:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
+		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
-		96:  "const enginePinProbeScript",            // sha256 живой пробы в one-shot-пробе пина [wave-e C4b F-3]
-		364: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b сдвинул 266->364]
-		435: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка]
+		147: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func, сдвиг 96->147]
+		510: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b сдвинул 266->364]
+		585: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка]
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
@@ -122,20 +122,22 @@ var changelogCitePin = map[string]map[int]string{
 		1555: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555]
 	},
 	"daemon.go": {
-		814:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка]
-		2064: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2]
-		2329: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1]
-		3492: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5]
+		2365: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1]
+		818:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка]
+		2103: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2]
+		2379: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1]
+		3598: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5]
 	},
 	"security_chains.go": {
+		561: "func (r ksRuleLine) ksDerivedMod(mod string) bool {",                            // модуль из опций вербы, печатный алиас незначим [wave-e C5a print-canon]
 		209: "--hashlimit-srcmask",                                                            // N6: имя опции эмиттера rate-верба [wave-e C4a N6]
 		332: "func killProbeFamilies(out string) (f4, f6 string, ok4, ok6 bool) {",            // per-family rc пробы: нечитаемо≠снос [wave-e C1 F-1, сводка]
-		432: "func (r ksRuleLine) key() string {",                                             // канон ключа под фактическую -S печать [wave-e C4a N1]
-		589: "func ksFields(line string) (fields []string, quoted []bool, unbalanced bool) {", // backslash-экран кавычек xtables [wave-e C4a N2]
-		815: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
+		510: "func (r ksRuleLine) key() string {",                                             // канон ключа под фактическую -S печать [wave-e C4a N1]
+		737: "func ksFields(line string) (fields []string, quoted []bool, unbalanced bool) {", // backslash-экран кавычек xtables [wave-e C4a N2]
+		960: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
 	},
 	"tun_apply.go": {
-		535: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
+		536: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
 		380: "d.ksClearWarn(\"sig-unknown\")",                                 // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7]
 	},
 	"client.go": {
