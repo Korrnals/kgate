@@ -88,6 +88,15 @@ type Daemon struct {
 	autoupReason        string
 	autoupFailedAt      time.Time
 	autoupNeverUpWarned bool
+	// selfStopAtBoot — свежий при СТАРТЕ демона штамп self-stop (E6-F1,
+	// KN-1810): окно собственности S99kgate stop. Писатель — Run до спавна
+	// тикера/autoup (boot-capture), читатели — bootAutoup (remedy-строка
+	// вместо тихого пропуска intent=down). Обычный false.
+	selfStopAtBoot bool
+	// selfStopWarned — log-once строки подавления adoption в живом окне
+	// (сброс на тике без живого штампа). Единственный писатель — supervisor-
+	// горoutine тика (тот же контракт, что autoupNeverUpWarned).
+	selfStopWarned bool
 	// route-pin: источник истины — фактический `show ip route`; pins содержит
 	// только пины, которые мы сами подтвердили (ip → хост-владелец из конфига;
 	// "" = seed ServerIP от deploy до первой сверки)
@@ -1541,6 +1550,9 @@ func (d *Daemon) intentFile() string {
 //	                                  autoup (п.6): down НЕ принимаем — ретраи
 //	                                  за лестницей bootAutoup, тик тихий
 //	down + intent=up + sing-box МЁРТВ → крэш движка — flap self-heal: поднимаем
+//	down + штамп self-stop жив (окно stop→start, E6/KN-1810) → НЕ принимаем:
+//	                                  ни adoption, ни self-heal — стоп владеет
+//	                                  машиной, подъём сделает bootAutoup
 //	up + intent=down + sing-box ЖИВ  → внешнее включение — принимаем: intent := up
 //
 // Ветку never-up вводит v1.19.0 п.6 (acf5144d): без перехода up→down
@@ -1581,6 +1593,20 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 		if d.selfToggleFresh() {
 			return // собственное действие демона в полёте — не вмешиваемся
 		}
+		if why, live := d.selfStopStampLive(); live {
+			// E6-F1 (KN-1810): опускание принадлежит `S99kgate stop` — штамп
+			// написан скриптом ДО своего ndm-down. В окне stop→start супервизор
+			// молчит целиком (ни adoption, ни flap self-heal): демон прямо сейчас
+			// убивают/перезапускают, подъём сделает bootAutoup по intent=up.
+			// Без этого окно — исход поля: «веб-тумблер» → intent=down →
+			// тихий skip → чёрная дыра до ручного toggle on.
+			if !d.selfStopWarned {
+				d.selfStopWarned = true
+				logger("supervisor: Proxy0 down — " + why + ": идёт собственный стоп kgate — down не операторский тумблер, не принимаю и не залечиваю (подъём сделает autoup при старте; KN-1810)")
+			}
+			return
+		}
+		d.selfStopWarned = false // окно закрыто (TTL/снятие) — следующая отметка снова громкая
 		// движок жив ДОЛГОЕ ВРЕМЯ + Proxy0 вниз = оператор (веб-тумблер).
 		// Свежий движок + Proxy0 вниз = рестарт/warm-up — НЕ оператор:
 		// adoption рвал сессии на каждом рестарте стека (поле 2026-11-11 ×2).
@@ -1620,6 +1646,7 @@ func (d *Daemon) flapSelfHeal(logger func(string)) {
 	// переходов down (up→down различим), снимает маркер autoup-failed по
 	// правилу «успешный up любым путём».
 	if strings.Contains(state, "state: up") {
+		d.selfStopWarned = false // туннель жив — следующий стоп-цикл обязан звенеть снова
 		d.markProxyUp(logger)
 	}
 	// Proxy0 поднят, но intent говорит down: внешний up (веб-тумблер ON) —
@@ -1877,6 +1904,75 @@ func (d *Daemon) dnsHealthWindowProbe() func() (string, bool) {
 // файл пишут CLI-деплой и круг мутации демона — читатель один, deployInFlight).
 func (d *Daemon) deployEpochPath() string {
 	return filepath.Join(d.windowStateDir(), "deploy.epoch")
+}
+
+// ---- E6-F1 (KN-1810, поле 28.12): штамп собственности стоп-последовательности ----
+//
+// `S99kgate stop` (ручной рестарт, site-side kg-watchdog) выполняет
+// `interface Proxy0 down` ДО SIGTERM живому демону. Тик flapSelfHeal в зазоре
+// stop→start видит down при intent=up, живом движке (>90с) и proxyUpSeen — и
+// принимает его за «веб-тумблер»: writeIntent(down). Рестартует новый демон —
+// bootAutoup уважает intent=down и ТИХО пропускает подъём; при WiFi=VPN +
+// kill_switch=strict сегмент висит в чёрной дыре до ручного toggle on
+// (поле: ~10 мин). deploy.epoch/reinstall.window (operationWindowOwns) этот
+// путь НЕ покрывают: голый S99-стоп не деплой и не reinstall — полевая улика
+// подтверждена кодом (штамп пишут только CLI-деплой/rollback/круг мутации).
+//
+// Фикс — отдельный штамп self-stop: скрипт stop пишет его ДО своего ndm-down
+// (examples/S99kgate, STOPSTAMP); consumers:
+//   - flapSelfHeal: живое окно — down не принимается вообще (ни adoption, ни
+//     crash-heal) — симметрично доктрине «живое окно владеет машиной целиком»;
+//   - Run→consumeSelfStopAtBoot: старт демона закрывает окно (штамп снимается),
+//     но факт свежести запоминается для bootAutoup — recoverability: если
+//     intent=down всё же стоит при свежем штампе (легаси-бинарь успел угнать,
+//     гонка тика, сбой записи) — тихий пропуск превращается в ГРОМКУЮ строку с
+//     remedy, а не в дыру.
+//
+// Легитимные пути не тронуты: `kgate toggle off` / API пишут intent напрямую
+// (штамп не вооружён — тихий skip сохранён бит-в-бит), веб-тумблер вне окна
+// принимается как прежде (прецеденты TestSuperviseProxy_ExternalDown_*,
+// D6-семья).
+const selfStopWindow = 3 * time.Minute
+
+func (d *Daemon) selfStopStampPath() string {
+	return filepath.Join(d.windowStateDir(), "self-stop")
+}
+
+// selfStopStampLive — живо ли окно само-стопа. why — стабильный текст для
+// log-once (без меняющегося возраста: тик 15с пережил бы «раз за тик»).
+// Fail-closed по прецеденту reinstallWindowLive: нечитаемый/чужой/битой формы
+// или часы писателя впереди = окно живое (цена ложного подавления ≤TTL ниже
+// цены угона intent посреди рестарт-последовательности). Нет файла — false.
+func (d *Daemon) selfStopStampLive() (why string, live bool) {
+	raw, err := os.ReadFile(d.selfStopStampPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		return "штамп self-stop не читается", true
+	}
+	ts, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if perr != nil {
+		return "штамп self-stop чужой/битой формы", true
+	}
+	if age := time.Since(time.Unix(ts, 0)); age < 0 {
+		return "штамп self-stop записан часами вперёд", true
+	} else if age < selfStopWindow {
+		return "штамп self-stop записан меньше " + selfStopWindow.String() + " назад", true
+	}
+	return "", false
+}
+
+// consumeSelfStopAtBoot — boot-capture в Run: запоминает свежесть окна для
+// remedy-ветки bootAutoup и ЗАКРЫВАЕТ окно стартом демона (штамп снимается;
+// не снялся — подстрахует TTL). Единственный писатель selfStopAtBoot —
+// горoutine Run до спавна supervisor-тика/autoup (happens-before по go).
+func (d *Daemon) consumeSelfStopAtBoot(logger func(string)) {
+	_, live := d.selfStopStampLive()
+	d.selfStopAtBoot = live
+	if err := os.Remove(d.selfStopStampPath()); err != nil && !os.IsNotExist(err) {
+		logger("self-stop штамп " + d.selfStopStampPath() + " не снят стартом демона — окно закроет TTL (" + selfStopWindow.String() + "): " + err.Error())
+	}
 }
 
 // operationWindowOwns — живой операционный окно-владелец машины (P2-2,
@@ -2509,25 +2605,65 @@ func (d *Daemon) autoupDropStaleUp(logger func(string), ladder string, step int)
 	return false, false
 }
 
+// reraiseConfirmDelay — E6-F2 (KN-1810, поле 28.12 17:04:43→17:05:40): окно
+// egress-проб подтверждения (3×~5c + паузы) короче прогрева движка на mipsel
+// softfloat — первые dial'ы после bounce идут контекстами ~1м, и вердикт
+// «egress НЕ подтверждён» опережает фактическое озеленение ~на минуту. После
+// красного окна — РОВНО ОДНА отложенная серия подтверждения (вердикт, не
+// вербы: доктрина ровно-один-переподъём PR-2/D6 не тронута, бесконечного
+// авторетрая нет). Озеленилась — переподъём подтверждён с лагом; красная —
+// прежний ГРОМКО-remedy, но уже с честным участием обеих серий.
+// var — сеам тестов (harness ужимает до мс).
+var reraiseConfirmDelay = 60 * time.Second
+
 // autoupConfirmReraise — подтверждение переподъёма: state up в окне
 // bootProxyRaiseWait, повторная egress-проба тем же гейтом, результат — в лог.
 // Зелёная = полевой эталон (ручной S99kgate restart 27.12 17:01: Proxy0 поднят
-// ПОСЛЕ готовности движка — egress жив). Красная = громкая строка с remedy:
-// второй переподъём на вызов bootAutoup не делается (шторм недопустим) —
-// дальше лестницы/супервизор и руки владельца.
+// ПОСЛЕ готовности движка — egress жив). Красная — ещё не вердикт для медленных
+// платформ: одна отложенная серия (reraiseConfirmDelay, E6-F2); ГРОМКО с remedy
+// — только если и она красная. Второй переподъём на вызов bootAutoup не
+// делается ни при каком исходе (шторм недопустим) — дальше лестницы/супервизор
+// и руки владельца.
 func (d *Daemon) autoupConfirmReraise(logger func(string)) {
 	if !d.waitProxyState("up", bootProxyRaiseWait) {
 		logger("autoup: ГРОМКО: Proxy0 переподнимается, но state up не подтверждён за " + bootProxyRaiseWait.String() +
 			" (" + strings.TrimSpace(d.proxyState()) + ") — egress не проверял; remedy: kgate toggle on, диагностика: kgate status")
 		return
 	}
-	if d.alreadyUpEgressDead(logger) {
-		logger("autoup: ГРОМКО: Proxy0 переподнят после готовности движка, но egress НЕ подтверждён (" +
-			strconv.Itoa(bootEgressProbeAttempts) + " красных проб через " + d.egressProbeAddr() +
-			") — второй переподъём не делаю; remedy: kgate toggle on / S99kgate restart, диагностика: kgate verify, kgate logs")
+	if !d.alreadyUpEgressDead(logger) {
+		logger("autoup: Proxy0 переподнят после готовности движка — egress подтверждён (проба через " + d.egressProbeAddr() + ")")
 		return
 	}
-	logger("autoup: Proxy0 переподнят после готовности движка — egress подтверждён (проба через " + d.egressProbeAddr() + ")")
+	// красное окно подтверждения — E6-F2: ровно одна отложенная серия.
+	// Стоп/off-клик в этом окне отменяет серию (вердикта нет — не кричим на
+	// умирающий процесс и не зовём toggle on при свежем off-клике владельца).
+	if v := d.reraiseStopCheck(); v != reraiseProceed {
+		d.confirmReraiseCancel(logger, v)
+		return
+	}
+	time.Sleep(reraiseConfirmDelay)
+	if v := d.reraiseStopCheck(); v != reraiseProceed {
+		d.confirmReraiseCancel(logger, v)
+		return
+	}
+	if !d.alreadyUpEgressDead(logger) {
+		logger("autoup: отложенная egress-серия (+" + reraiseConfirmDelay.String() + " после красного окна) озеленилась: переподъём подтверждён с лагом прогрева движка (KN-1810) — вербов больше нет")
+		return
+	}
+	logger("autoup: ГРОМКО: Proxy0 переподнят после готовности движка, но egress НЕ подтверждён (" +
+		strconv.Itoa(bootEgressProbeAttempts) + " красных проб через " + d.egressProbeAddr() +
+		", отложенная серия +" + reraiseConfirmDelay.String() + " — тоже красные) — второй переподъём не делаю; remedy: kgate toggle on / S99kgate restart, диагностика: kgate verify, kgate logs")
+}
+
+// confirmReraiseCancel — честная отмена отложенной серии E6-F2 (оба терминала
+// различимы в логе: стоп-сигнал ≠ off-клик, прецедент reraiseStop/reraiseStillWanted).
+func (d *Daemon) confirmReraiseCancel(logger func(string), v reraiseStop) {
+	switch v {
+	case reraiseBySignal:
+		logger("autoup: отложенная egress-серия отменена стоп-сигналом — вердикта нет, ГРОМКО не печатаю (Code-F3)")
+	case reraiseByIntent:
+		logger("autoup: отложенная egress-серия отменена — intent=down (off-клик владельца уважён, вербов нет)")
+	}
 }
 
 // waitProxyState — ограниченное ожидание состояния Proxy0 (шаг
@@ -2629,6 +2765,17 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 		return
 	}
 	if d.intentDown() {
+		if d.selfStopAtBoot {
+			// E6-F1 recoverability (KN-1810): down стоящий сразу после
+			// собственного стопа — с вероятностью артефакт прежнего
+			// супервизора (легаси-бинарь до фикса успел угнать adoption,
+			// гонка тика до записи штампа, сбой записи — скрипт тогда печатает
+			// WARN). Тихий skip = та самая чёрная дыра; кричать вербами тоже
+			// нельзя — off-клик владельца легок. Итог: ГРОМКО + remedy, intent
+			// уважается (мутаций нет).
+			logger("autoup: ГРОМКО: intent=down, но при старте штамп self-stop был свеж (< " + selfStopWindow.String() + ") — возможно это не владелец выключил, а прежний супервизор принял опускание Proxy0 при S99kgate stop/restart за веб-тумблер (KN-1810). Если выключали не вы: поднимите kgate toggle on; если выключали — ничего не требуется, intent=down уважаю, вербов нет")
+			return
+		}
 		logger("autoup: пропущен — intent=down (туннель явно выключен владельцем)")
 		return
 	}
@@ -3698,6 +3845,11 @@ func (d *Daemon) Run() error {
 	// сироты sh-деревьев прошлого процесса (рестарт посреди wedged вызова):
 	// валидированный групповой kill по журналу — ДО первого тика (sh_ledger.go)
 	shLedgerSweep(logger)
+	// E6-F1 (KN-1810): boot-capture штампа self-stop — окно S99kgate stop
+	// закрывается стартом этого демона (штамп снимается), свежесть помнит
+	// bootAutoup для ГРОМКОЙ remedy-строки при уведенном intent=down. До
+	// первого supervisor-тика и до спавна autoup-горутины.
+	d.consumeSelfStopAtBoot(logger)
 	d.warnPlaceholders(logger)
 	logger("supervisor: принял стек (sing-box)")
 	// DNS health monitor (kgate-015) стартует ДО tunTick: первый раунд идёт в
