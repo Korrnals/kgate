@@ -1915,6 +1915,13 @@ func (d *Daemon) engineGuardBoot(logger func(string)) {
 // без маркера adoption принимал бы деплой за «веб-тумблер» и глушил intent
 // (поле 2026-11-11: туннель завис вниз после деплоя, autoup пропустил
 // подъём по принятому intent=down).
+//
+// TODO(quality F-4, каскад-Е — кандидат в реестр CR-071, вне скоупа C2):
+// deployInFlight FAIL-OPEN (нечитаемый/битой формы штамп = «окна нет»),
+// тогда как selfStopStampLive/reinstallWindowLive — fail-CLOSED на том же
+// readWindowStamp-классе. Асимметрия осознанно НЕ правилась в этой волне
+// (менять владельца рестарта посреди deploy-пути дороже шума); пин
+// TestSelfStop_DeployInFlight_FailOpenPinned держит обе семантики видимыми.
 func (d *Daemon) deployInFlight() bool {
 	b, err := os.ReadFile(d.deployEpochPath())
 	if err != nil {
@@ -1991,24 +1998,49 @@ func (d *Daemon) selfStopStampPath() string {
 // Fail-closed по прецеденту reinstallWindowLive: нечитаемый/чужой/битой формы
 // или часы писателя впереди = окно живое (цена ложного подавления ≤TTL ниже
 // цены угона intent посреди рестарт-последовательности). Нет файла — false.
+// C2 (security S2 + design F6, каскад-Е): fail-closed НЕ вечный — контенту
+// такого штампа не доверяем, но граница по mtime (os.Stat) обязана жить:
+// S99kgate писал штамп неатомарно (date+%s > file), рваный запись = битая
+// форма, а «живой forever» без окна = перманентное подавление flapSelfHeal.
+// Свежий mtime (< selfStopWindow) — окно живое; протухший — ГРОМКО снять
+// (caller печатает returned why на boot-capture).
 func (d *Daemon) selfStopStampLive() (why string, live bool) {
 	raw, err := os.ReadFile(d.selfStopStampPath())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", false
 		}
-		return "штамп self-stop не читается", true
+		return d.selfStopMtimeBound("штамп self-stop не читается")
 	}
 	ts, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
 	if perr != nil {
-		return "штамп self-stop чужой/битой формы", true
+		return d.selfStopMtimeBound("штамп self-stop чужой/битой формы")
 	}
 	if age := time.Since(time.Unix(ts, 0)); age < 0 {
-		return "штамп self-stop записан часами вперёд", true
+		return d.selfStopMtimeBound("штамп self-stop записан часами вперёд")
 	} else if age < selfStopWindow {
 		return "штамп self-stop записан меньше " + selfStopWindow.String() + " назад", true
 	}
 	return "", false
+}
+
+// selfStopMtimeBound — граница окна для штампа с НЕдоверенным содержимым
+// (S2/F6): mtime ставит ядро при записи, он не подделается без root-записи
+// в каталог. mtime свежий (< selfStopWindow) — fail-closed, окно живое;
+// mtime старше окна (или часы гуляли назад дальше окна) — окно снято,
+// why называет причину ГРОМКО (caller печатает на boot-capture). Файл не
+// статится — окно не живо (файл всё равно на исходе).
+func (d *Daemon) selfStopMtimeBound(why string) (string, bool) {
+	st, err := os.Stat(d.selfStopStampPath())
+	if err != nil {
+		return why + ", mtime не читается (" + err.Error() + ") — окно снято", false
+	}
+	if age := time.Since(st.ModTime()); age >= 0 && age < selfStopWindow {
+		return why + ", mtime штампа меньше " + selfStopWindow.String() + " назад", true
+	} else if age < 0 && -age < selfStopWindow {
+		return why + ", часы ушли назад сразу после записи штампа (mtime впереди на " + (-age).Round(time.Second).String() + ")", true
+	}
+	return why + ", mtime старше окна " + selfStopWindow.String() + " — ГРОМКО снимаю окно само-стопа (штамп неликвиден, вечная блокировка запрещена)", false
 }
 
 // consumeSelfStopAtBoot — boot-capture в Run: запоминает свежесть окна для
@@ -2016,8 +2048,14 @@ func (d *Daemon) selfStopStampLive() (why string, live bool) {
 // не снялся — подстрахует TTL). Единственный писатель selfStopAtBoot —
 // горoutine Run до спавна supervisor-тика/autoup (happens-before по go).
 func (d *Daemon) consumeSelfStopAtBoot(logger func(string)) {
-	_, live := d.selfStopStampLive()
+	why, live := d.selfStopStampLive()
 	d.selfStopAtBoot = live
+	if !live && why != "" {
+		// C2 (S2/F6): ГРОМКО снятие штампа с недоверенным содержимым, чей
+		// mtime старше окна — окно не живо, но факт «штамп был и не читался»
+		// оператор видит (вечная тишина = вечное окно до этого фикса).
+		logger("self-stop штамп при старте демона: " + why)
+	}
 	if err := os.Remove(d.selfStopStampPath()); err != nil && !os.IsNotExist(err) {
 		logger("self-stop штамп " + d.selfStopStampPath() + " не снят стартом демона — окно закроет TTL (" + selfStopWindow.String() + "): " + err.Error())
 	}
@@ -2814,6 +2852,15 @@ func (d *Daemon) bootAutoup(logger func(string)) {
 	}
 	if d.intentDown() {
 		if d.selfStopAtBoot {
+			// C2 (design F1, каскад-Е): живой window-штамп (deploy.epoch /
+			// reinstall.window) значит, что рестарт принадлежит ОПЕРАЦИИ —
+			// S99kgate stop её штатная часть, а не голый ручной стоп. Тревога
+			// KN-1810 здесь — гарантированный шум на каждом деплое (поле
+			// 28.12); тихий skip с названным владельцем окна.
+			if who, owns := d.operationWindowOwns(); owns {
+				logger("autoup: пропущен — intent=down, при старте живо " + who + ": рестарт принадлежит операции (деплой/переустановка), подъём/спуск — её порядок, вербов нет")
+				return
+			}
 			// E6-F1 recoverability (KN-1810): down стоящий сразу после
 			// собственного стопа — с вероятностью артефакт прежнего
 			// супервизора (легаси-бинарь до фикса успел угнать adoption,

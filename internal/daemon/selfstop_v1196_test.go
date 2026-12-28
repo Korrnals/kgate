@@ -265,8 +265,15 @@ func TestSelfStop_S99StampNamePin(t *testing.T) {
 	if !strings.Contains(text, `STOPSTAMP=/opt/etc/kgate/self-stop`) {
 		t.Fatal("S99kgate потерял STOPSTAMP=/opt/etc/kgate/self-stop — путь разошёлся с демоном (selfStopStampPath)")
 	}
-	// порядок: запись штампа ОБЯЗАНА предшествовать down-вербу (смысл окна)
-	iStamp := strings.Index(text, `> "$STOPSTAMP"`)
+	// порядок: запись штампа ОБЯЗАНА предшествовать down-вербу (смысл окна).
+	// C2 (security S2, каскад-Е): форма записи — АТОМАРНАЯ (tmp + mv -f):
+	// прямой `> "$STOPSTAMP"` запрещён (рваная запись = битой формы штамп,
+	// а до mtime-границы в демоне такое окно было вечным).
+	iStamp := strings.Index(text, `> "$STOPSTAMP.tmp"`)
+	iMV := strings.Index(text, `mv -f "$STOPSTAMP.tmp" "$STOPSTAMP"`)
+	if iMV < 0 {
+		t.Fatal("штамп self-stop пишется неатомарно (нет tmp+mv -f) — S99kgate деградировал (C2/S2)")
+	}
 	iDown := strings.Index(text, `ndmc -c "interface Proxy0 down"`)
 	if iStamp < 0 || iDown < 0 {
 		t.Fatalf("нет пиновемых строк (stamp=%d, down=%d)", iStamp, iDown)

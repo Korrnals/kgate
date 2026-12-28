@@ -1,33 +1,24 @@
 // engine_pin.go — E4-F1 (поле Netcraze 28.12): deploy-путь писал пин движка.
-//
-// Инцидент-класс: гард подмены движка (engineguard, v1.19.4 P1-2) живёт на
-// объявлении — файле /opt/etc/kgate/engine.pin. Писал его только ipk
-// postinst (scripts/build-ipk.sh), и деплой-установка («purge → kgate
-// deploy») оставляла гард слепым: чек при старте демона печатал
-// «пин отсутствует — чек пропущен (легаси-инсталляция)» и подмена
-// /opt/sbin/sing-box на деплой-стеке была невидима. Асимметрия двух путей
-// сборки — та же семья, что ca-bundle/config-пути (filesUntarScript).
-//
-// Формат и семантика — паритет с ipk (единственный источник формата —
-// engineguard.FormatPin/ParsePin; тест TestEnginePinFormatParityIPK):
-//   - пин = «version=<v> sha256=<hex>», sha — ИЗ PAYLOAD (декларативный
-//     артефакт собранного бинаря, не полевое измерение: подмена в пути
-//     «распаковка→mv» тоже попадает в mismatch следующего тика);
-//   - version-label — из пробы `sing-box version` на роутере (тот же
-//     semver-скан, что у демоновской probes; payload кросс-архитектурен,
-//     клиент его не исполнит);
-//   - бэкап /opt/etc/kgate/engine-backup/sing-box — write-once при первой
-//     записи, refresh при принятии нового пина (зеркало ipk);
-//   - поверх живого пина — зеркало ipk-решения: равный sha = та же
-//     декларация (идемпотентно), payload НЕ строго старше живого пина =
-//     ГРОМКО держим старый пин (класс инцидента 25.12 «равная версия с
-//     другими байтами»), строго старше = принимаем.
-//
-// Расхождение с ipk (осознанное, задокументировано): ipk при отказе
-// восстанавливает полевой движок из бэкапа; deploy только что сам выложил
-// payload-движок — откатывать «свои же руки» скриптом нельзя, поэтому
-// пин держится, а расхождение видит демон на следующем тике гарда (шум —
-// intended: оператор решает руками, restore-подсказка в loud-строке).
+// Инцидент-класс: гард подмены (engineguard, v1.19.4 P1-2) живёт на объявлении
+// /opt/etc/kgate/engine.pin; писал его только ipk postinst, и деплой-установка
+// оставляла гард слепым (подмена /opt/sbin/sing-box невидима) — асимметрия
+// путей сборки, семья ca-bundle/config (filesUntarScript).
+// Формат — паритет с ipk (источник — engineguard.FormatPin/ParsePin, пин
+// TestEnginePinFormatParityIPK): «version=<v> sha256=<hex>», sha ИЗ PAYLOAD
+// (декларация артефакта, не полевое измерение), label — из пробы
+// `sing-box version` (semver-скан семьи demos probes); бэкап — write-once +
+// refresh при принятии пина.
+// Поверх живого пина — D-F3 (арбитраж каскада-Е, ipk-зеркало заменено):
+// равный sha — идемпотентно; payload строго НОВЕЕ пина — принимаем (апгрейд);
+// payload строго СТАРШЕ — пин смещается ВНИЗ ГРОМКО (deploy владеет стеком;
+// вечный mismatch «движок≠пин» с откатной подсказкой дороже шума); равная
+// версия/другие байты (tamper 25.12), sha-мусор, возраст не измерен — держим.
+// Расхождение с ipk (осознанное): ipk при отказе откатывает движок из бэкапа;
+// deploy только что сам выложил payload — откатывать «свои же руки» скриптом
+// нельзя, в keep-ветке mismatch видит демон на тике гарда (шум intended,
+// restore-подсказка в loud-строке).
+// S1 (security, каскад-Е): old.Version из врайтего пина проходит ParsePin без
+// валидации — в Reason/echo/терминал он едет только через pinVerDisplay.
 
 package deploy
 
@@ -82,10 +73,10 @@ func payloadEngineSHA(payload []byte) (string, error) {
 }
 
 // enginePinProbeScript — ОДНА проба: живой пин (первая строка) + версия
-// установленного движка. Маркеры EGPIN-* разделяют области (версии и пину
-// нечего терять на «маркер потерялся» при честном выводе); вывод движка
-// best-effort (head -2), как в execEngineVersion демона.
-const enginePinProbeScript = `echo "EGPIN-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-END"; ` + engineguard.EnginePath + ` version 2>/dev/null | head -2`
+// движка. EGPIN-* деляют области; вывод движка best-effort (head -2) под
+// бюджетом timeout 5 (F5, каскад-Е: чужой/битый бинарь не вешает ssh-сессию
+// деплоя; busybox timeout есть — семья execEngineVersion ctx 5s).
+const enginePinProbeScript = `echo "EGPIN-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-END"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2`
 
 // pinProbeRE — области пробы (DOTALL-режим не нужен: маркеры на своих
 // строках, флаг (?s) для тела пина, если cat вернёт несколько строк).
@@ -113,10 +104,11 @@ func parseEngineProbe(out string) (string, bool, string) {
 type enginePinAction int
 
 const (
-	pinWriteFirst   enginePinAction = iota // пина нет/нечитается/без sha — пишем, бэкап write-once
-	pinWriteSame                           // sha payload == sha пина — та же декларация (идемпотентно)
-	pinWriteUpgrade                        // payload строго старше живого пина — принимаем, бэкап refresh
-	pinKeep                                // payload НЕ строго старше — держим живой пин (no regress)
+	pinWriteFirst     enginePinAction = iota // пина нет/нечитается/без sha — пишем, бэкап write-once
+	pinWriteSame                             // sha payload == sha пина — та же декларация (идемпотентно)
+	pinWriteUpgrade                          // payload строго НОВЕЕ живого пина — принимаем, бэкап refresh
+	pinWriteDowngrade                        // payload строго СТАРШЕ — D-F3: пишем ГРОМКО (смещён вниз), бэкап refresh
+	pinKeep                                  // tamper (равная версия/другие байты) / sha-мусор / возраст не измерен
 )
 
 // enginePinDecision — вердикт писателя deploy-пути. Line — строка пина
@@ -135,7 +127,7 @@ var (
 	pinSHA_RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// pinVersionGT — «a строго старше b» по трём semver-компонентам (зеркало
+// pinVersionGT — «a строго НОВЕЕ b» по трём semver-компонентам (зеркало
 // eg_ver_gt из build-ipk.sh: awk-сравнение x[i]+0 vs y[i]+0 на трёх полях;
 // равные → false — «равная версия с другими байтами» это класс инцидента).
 // Пустой/неполный ввод = недостающие компоненты 0.
@@ -166,9 +158,11 @@ func pinVerParts(v string) [3]int {
 
 // decideEnginePin — чистое решение (табличные тесты): живой пин old
 // (oldOK=false — файла нет/нечитаем/без sha по вкусу вызывающего) против
-// payload-декларации (newVer — измеренная на роутере версия, может быть
-// ""; newSHA — sha entry из payload).
+// payload-декларации (newVer — измеренная на роутере версия, может быть "";
+// newSHA — sha entry из payload). D-F3 (каскад-Е): смещение вниз на
+// deploy-пути — write loud; keep остаётся за tamper/sha-мусором/возрастом.
 func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA string) enginePinDecision {
+	oldVer := pinVerDisplay(old.Version) // S1: сырой old.Version в Reason не едет
 	if !pinSHA_RE.MatchString(newSHA) {
 		// sha из payloadEngineSHA всегда валидный hex64; ветка — страховка
 		// против вызова с пустой декларацией (мусор в пин не пишется).
@@ -194,40 +188,46 @@ func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA string) eng
 		return enginePinDecision{Action: pinKeep,
 			Reason: "version payload-движка не измерена (проба `sing-box version` пуста) — возраст не доказать, живой пин держим"}
 	}
-	if !pinVersionGT(newVer, old.Version) {
-		return enginePinDecision{Action: pinKeep,
-			Reason: fmt.Sprintf("движок payload (%s) НЕ строго старше пина поля (%s) — пин держим (no regress, зеркало ipk)", newVer, old.Version)}
+	if pinVersionGT(newVer, old.Version) {
+		return enginePinDecision{Action: pinWriteUpgrade, Line: engineguard.FormatPin(newVer, newSHA),
+			Reason: fmt.Sprintf("движок payload %s строго новее пина поля %s — принят как новый пин", newVer, oldVer)}
 	}
-	return enginePinDecision{Action: pinWriteUpgrade, Line: engineguard.FormatPin(newVer, newSHA),
-		Reason: fmt.Sprintf("движок payload %s строго старше пина поля %s — принят как новый пин", newVer, old.Version)}
+	if pinVersionGT(old.Version, newVer) {
+		// D-F3: пин смещается вниз вместе со стеком — осознанно и громко;
+		// вечный mismatch «движок≠пин» с откатной подсказкой дороже этого шага.
+		return enginePinDecision{Action: pinWriteDowngrade, Line: engineguard.FormatPin(newVer, newSHA),
+			Reason: fmt.Sprintf("пин смещён вниз %s→%s (deploy-путь, осознанно) — бэкап refresh", oldVer, newVer)}
+	}
+	return enginePinDecision{Action: pinKeep,
+		Reason: fmt.Sprintf("движок payload (%s) равной версии с пином поля (%s), sha differs — класс инцидента 25.12: живой пин держим (no regress)", newVer, oldVer)}
 }
 
-// enginePinScript — sh-исполнение вердикта. Формы Line валидируются
-// беллистами перед подстановкой (инъекция в скрипт невозможна по
-// построению); невалидная форма — громкая строка без записи.
+// enginePinScript — sh-исполнение вердикта. Line валидируется беллистами
+// (splitValidPinLine); S1 (каскад-Е): Reason embed-ится ТОЛЬКО через shQuote —
+// квота гасит $()/backtick, двойных кавычек в скрипте не остаётся.
 func enginePinScript(d enginePinDecision) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "mkdir -p /opt/etc/kgate/engine-backup 2>/dev/null\n")
 	switch d.Action {
 	case pinKeep:
-		fmt.Fprintf(&b, "echo \"engine-guard: ГРОМКИЙ WARN: живой пин НЕ перезаписан (deploy-путь) — %s\"\n", d.Reason)
-		fmt.Fprintf(&b, "echo \"engine-guard:   restore-подсказка: %s\"\n", engineguard.RestoreHint)
+		b.WriteString("echo " + shQuote("engine-guard: ГРОМКИЙ WARN: живой пин НЕ перезаписан (deploy-путь) — "+d.Reason) + "\n")
+		b.WriteString("echo " + shQuote("engine-guard:   restore-подсказка: "+engineguard.RestoreHint) + "\n")
 		return b.String()
-	case pinWriteFirst, pinWriteSame, pinWriteUpgrade:
+	case pinWriteFirst, pinWriteSame, pinWriteUpgrade, pinWriteDowngrade:
 		ver, sha, ok := splitValidPinLine(d.Line)
 		if !ok {
-			return "echo \"engine-guard: ГРОМКИЙ WARN: форма пина вне беллиста — пин НЕ записан (" + d.Reason + ")\"\n"
+			return "echo " + shQuote("engine-guard: ГРОМКИЙ WARN: форма пина вне беллиста — пин НЕ записан ("+d.Reason+")") + "\n"
 		}
 		fmt.Fprintf(&b, "echo %s > %s\n", shQuote(engineguard.FormatPin(ver, sha)), engineguard.PinPath)
 		switch d.Action {
-		case pinWriteUpgrade:
+		case pinWriteUpgrade, pinWriteDowngrade:
 			// бэкап = объявленный движок (ipk accept-ветка: безусловный refresh)
 			fmt.Fprintf(&b, "cp -f %s %s 2>/dev/null || true\n", engineguard.EnginePath, engineguard.BackupPath)
 		default:
 			// write-once (preinst-семантика ipk): существующий restore-исходник не сжигаем
 			fmt.Fprintf(&b, "[ -f %s ] || cp -f %s %s 2>/dev/null || true\n", engineguard.BackupPath, engineguard.EnginePath, engineguard.BackupPath)
 		}
-		fmt.Fprintf(&b, "echo \"engine-guard: пин записан deploy-путём: %s (%s)\"\n", engineguard.FormatPin(ver, sha), d.Reason)
+		fmt.Fprintf(&b, "echo %s\n", shQuote("engine-guard: пин записан deploy-путём: "+engineguard.FormatPin(ver, sha)+" ("+d.Reason+")"))
 		return b.String()
 	}
 	return ""
@@ -309,7 +309,30 @@ func (r *Runner) enginePinStep() {
 			r.warnMark(), d.Reason, engineguard.RestoreHint)
 		name = "engine-guard: пин держится — " + d.Reason
 	}
+	if d.Action == pinWriteDowngrade {
+		// D-F3 (каскад-Е): смещение пина вниз видно оператору в консоли ДО
+		// шага (эхо живёт в скрипте роутера) — верб не падал, это вердикт.
+		fmt.Printf("  %s engine-guard: ГРОМКИЙ: живой пин смещён вниз deploy-путём — %s\n", r.warnMark(), d.Reason)
+		name = "engine-guard: пин смещён вниз — " + d.Reason
+	}
 	if script := enginePinScript(d); script != "" {
 		r.step(name, script)
 	}
+}
+
+// pinVerDisplay — санитизированный view версии живого пина для loud-строк
+// (S1, каскад-Е): поле гарда ParsePin принимает произвольный токен
+// version=… (engineguard.go:209-211), а Reason embed-ится и в sh-echo
+// роутера, и в терминал оператора. Сырой токен = канал инъекции
+// (скомпрометированный pin-файл — ровно threat-класс гарда); вне
+// pinVerRE — placeholder, числовой смысл сравнения при этом не теряется
+// (pinVerParts и так читает только цифры).
+func pinVerDisplay(v string) string {
+	if v == "" {
+		return "без-label"
+	}
+	if !pinVerRE.MatchString(v) {
+		return "нечитаемая версия"
+	}
+	return v
 }

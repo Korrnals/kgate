@@ -20,6 +20,7 @@ package deploy
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -118,7 +119,11 @@ func nodeSize(v any) int {
 }
 
 // removedSectionsNotice — loud-строки деликтов (формат единый: и в консоли,
-// и в пинах тестов).
+// и в пинах тестов). F6 (security, каскад-Е): ПУТЬ ключа проходит
+// strconv.Quote — роутерный yaml может нести контрольные символы в именах
+// (ESC/BEL/BS), печатать их в терминал оператора сырыми нельзя (спуфинг
+// строк/ANSI). String() остаётся чистой dot-формой — табличные пины.
 func (d yamlSectionDelta) notice() string {
-	return d.String() + " — правка владельца исчезнет с роутера; демон синхронизирует ndm с пустой декларацией"
+	return strconv.Quote(d.Path) + fmt.Sprintf(": %d → %d", d.Old, d.New) +
+		" — правка владельца исчезнет с роутера; демон синхронизирует ndm с пустой декларацией"
 }

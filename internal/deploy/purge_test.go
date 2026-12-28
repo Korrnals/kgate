@@ -1857,12 +1857,60 @@ func TestPurge_MarkerFailWarnsNotRed(t *testing.T) {
 }
 
 // Форма скрипта записи: фазовый маркер + read-back по собственному маркеру
-// (rc=0 сам по себе ничего не доказывает — прецедент purgeOpensshRemoveScript).
+// (rc=0 сам по себе ничего не доказывает — прецедент purgeOpensshRemoveScript)
+// + chmod 600 (F4, security каскад-Е: доктрина backup.go P2-6 — файлы стейта
+// kgate на роутере не world-readable; маркер — операторский факт, не публичный).
 func TestPurge_MarkerScriptShape(t *testing.T) {
 	s := purgeMarkerWriteScript("2026-12-28T13:00:00Z")
 	for _, want := range []string{"phase:kgate-purge-marker", "purged-at: 2026-12-28T13:00:00Z", purgeMarkerPath, "grep -q", "PURGE-MARKER:OK", "PURGE-MARKER:FAILED"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("в скрипте нет %q:\n%s", want, s)
+		}
+	}
+	// mode-ассерт: chmod 600 стоит между записью и read-back (после echo >,
+	// до вердикта OK — иначе окно world-readable экранируется фактом чтения)
+	chmodAt := strings.Index(s, "chmod 600 '"+purgeMarkerPath+"'")
+	echoAt := strings.Index(s, "> '"+purgeMarkerPath+"'")
+	grepAt := strings.Index(s, "grep -q '^purged-at: 2' '"+purgeMarkerPath+"'")
+	if chmodAt < 0 {
+		t.Fatalf("нет chmod 600 на маркере (доктрина backup.go P2-6):\n%s", s)
+	}
+	if !(echoAt >= 0 && echoAt < chmodAt && chmodAt < grepAt) {
+		t.Fatalf("chmod 600 стоит не между записью и read-back (echo@%d chmod@%d grep@%d):\n%s", echoAt, chmodAt, grepAt, s)
+	}
+}
+
+// F8 (design, каскад-Е): isRouteTargetToken фильтрует ТОЛЬКО цели v4-верба
+// `no ip route`: IPv6-литерал (net.ParseIP проходит) в v4-верб тащит тот же
+// Command::Base шум, что колоночные токены (28.12), а bare `eth` не матчится
+// DEFIF-сканом (eth[0-9]+ — цифра обязательна, examples/ndm-commands.sh:72).
+func TestRouteTargetToken_V4GateAndEthDigits(t *testing.T) {
+	cases := []struct {
+		tok  string
+		want bool
+	}{
+		{"91.238.91.1", true},  // v4-шлюз
+		{"0.0.0.0", false},     // on-link плейсхолдер
+		{"2001:db8::1", false}, // IPv6-литерал — не цель v4-верба (To4-гейт)
+		{"fe80::1", false},     // link-local v6
+		{"::", false},          // v6 unspecified
+		{"ISP", true},          // exact
+		{"Proxy0", true},       // exact
+		{"ppp0", true}, {"ppp", true},
+		{"t2s0", true}, {"tun", true}, {"wg1", true},
+		{"eth1", true}, {"eth12", true},
+		{"eth", false}, // DEFIF-скан требует цифру — bare eth не токен
+		{"Eth0", true}, {"Eth", false},
+		{"usb0", true}, {"wan", true}, {"Wan1", true},
+		{"U", false},    // колонка F
+		{"1000", false}, // колонка Metric
+		{"ethx", false},
+		{"", false},
+		{"203.0.113.10 ISP", false}, // токен целиком, не пара
+	}
+	for _, tc := range cases {
+		if got := isRouteTargetToken(tc.tok); got != tc.want {
+			t.Errorf("isRouteTargetToken(%q) = %v, want %v", tc.tok, got, tc.want)
 		}
 	}
 }
