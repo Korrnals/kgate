@@ -376,10 +376,13 @@ durable-штампы `/opt/etc/kgate/reinstall.window` (TTL 12 мин) и
 | `kgate subscribe update` (apply), `kgate rollback` | то же, что deploy | то же, что deploy |
 | `kgate purge` / `kgate destroy` | отказ (протухший crash-leftover ещё может выстрелить откатом гарда) | отказ (fail-closed) |
 | второй `kgate reinstall` | отказ | отказ; ошибка транспорта пробы — WARN и проход (recovery-операция не кирпичается) |
-| `kgate routes rollback` (локально на роутере) | strict с живым blue-материалом — отказ; пустой/LEGACY — пропуск с WARN | отказ (fail-closed); `--print` (read-only) не гейтится |
+| `kgate routes rollback` (локально на роутере) | strict с живым blue-материалом — отказ; нечитаемый blue-асайд (stat-ошибка ≠ ENOENT) — отказ (материал не доказан); доказанно пустой/LEGACY — пропуск с WARN | отказ (fail-closed); `--print` (read-only) не гейтится, но печатает WARNING в stderr: пайпнутое на роутер исполнение идёт мимо гейта |
 
 Симметрично: живой `deploy.epoch` отказывает `kgate reinstall` до захвата
-lease; мусор/протухший — не отказ (координационная fail-open). Деплой
+lease и локальный `kgate routes rollback` (тот же вход
+`RoutesRollbackCoordinationRefusal`, до первой мутации; с 1.19.6 и `--print`
+сопровождается предупреждением об обходе); мусор/протухший — не отказ
+(координационная fail-open). Деплой
 взводит `deploy.epoch` на входе, до первой мутации (с 1.19.6 — не только на
 стадии services; стадия лишь перезабивает штамп, TTL-refresh), снимает по
 любому вердикту, TTL — только crash-fallback.

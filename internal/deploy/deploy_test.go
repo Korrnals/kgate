@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -837,7 +838,10 @@ func TestScanBridgeHosts_MixedSingleCall(t *testing.T) {
 // сносил штамп — survivor-гард молча разоружался на ENOENT, откат по
 // ADR-0005 §3 НЕ происходил (нарушение исхода, а не логики). Форма —
 // purgeWindowRefusal (fail-closed: живой/протухший/битый/нечитаемый =
-// отказ). Отказ = нуль мутирующих скриптов (стоп/opkg/rm не выпущены).
+// отказ). Отказ = нуль мутирующих скриптов (стоп/opkg/rm не выпущены),
+// а текст отказа (want-колонка) ассертится в stdout по классу ветки —
+// колесо 6 QA P3: без ассерта подмена сообщения молчаливой «отказкой»
+// прошла бы зелёной (panic-seam доказывал только факт выхода).
 // Red на базе: destroy шёл до конца, штамп снесён, 0 отказов.
 func TestDestroy_WindowStampRefusesBeforeMutations(t *testing.T) {
 	now := time.Now().Unix()
@@ -845,7 +849,7 @@ func TestDestroy_WindowStampRefusesBeforeMutations(t *testing.T) {
 		name         string
 		body         string
 		transportErr bool
-		want         string
+		want         string // подстрока текста отказа (r.fatal печатает в stdout) — ассертится ниже (колесо 6 QA P3)
 	}{
 		{"живой strict", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-x\n", now-60), false, "ЖИВОЕ окно reinstall"},
 		{"живой LEGACY (crash-leftover)", fmt.Sprintf("opened=%d\nop=reinstall\n", now-60), false, "ЖИВОЕ окно reinstall"},
@@ -876,7 +880,29 @@ func TestDestroy_WindowStampRefusesBeforeMutations(t *testing.T) {
 			savedExit := deployExitFn
 			deployExitFn = func(int) { panic(fakeExit{}) }
 			var exited bool
+			var out string
 			func() {
+				// stdout-перехват panic-safe (свой defer до recover): текст
+				// отказа печатает r.fatal, наружу он не возвращается —
+				// want-колонка ассертится по печати (колесо 6 QA P3;
+				// captureStdout для этого не годится — не раскручивает панику).
+				orig := os.Stdout
+				pr, pw, perr := os.Pipe()
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				os.Stdout = pw
+				done := make(chan string, 1)
+				go func() {
+					var sb strings.Builder
+					io.Copy(&sb, pr) //nolint:errcheck // читаем до закрытия writer
+					done <- sb.String()
+				}()
+				defer func() {
+					os.Stdout = orig
+					pw.Close()
+					out = <-done
+				}()
 				defer func() {
 					if rec := recover(); rec != nil {
 						if _, ok := rec.(fakeExit); ok {
@@ -891,6 +917,13 @@ func TestDestroy_WindowStampRefusesBeforeMutations(t *testing.T) {
 			deployExitFn = savedExit
 			if !exited {
 				t.Fatalf("destroy под окном (%s) не отказан: %d скриптов в журнале", tc.name, len(tr.scripts))
+			}
+			// Отказ обязан называть причину именно текстом purgeWindowRefusal
+			// (классификация живой/протухший/битый/нечитаемый), а не просто
+			// фактом выхода: раньше колонка want не ассертилась вовсе и
+			// подмена сообщения молчаливой «отказкой» прошла бы зелёной.
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("отказ destroy (%s) не называет причину: в печати нет %q:\n%s", tc.name, tc.want, out)
 			}
 			joined := strings.Join(tr.scripts, "\n")
 			for _, forbidden := range []string{

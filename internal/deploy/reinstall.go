@@ -55,8 +55,10 @@
 // «супервизор молчит»); TTL в коде (P3 считает его от opened; deploy.epoch
 // имеет СВОЙ демон-TTL 270s и снимается clear-on-done КАЖДОГО deploy/apply —
 // конкурирующая операция стёрла бы штамп чужого окна); re-arm только свежим
-// штампом (перезапись файла целиком, mv-атомарность не нужна: файл читается
-// как данные). deploy.epoch в окне ТОЖЕ пишется и снимается clear-on-done —
+// штампом (писатель с 4A идёт через tmp.$$+mv с cat-rc, «mv && armed» и
+// read-back — см. reinstallWindowStampScript: rваное тело не доходит до
+// гарда; сам файл читается как данные). deploy.epoch в окне ТОЖЕ пишется
+// и снимается clear-on-done —
 // но это семантика супервизора, не survivor'а. Точка взвода/снятия — сеам
 // (reinstallArmWindowStampFn / reinstallClearWindowStampFn); P3 потребляет
 // файл как данные, его логика здесь не пишется. Состав штампа (P3, минимальное
@@ -791,7 +793,8 @@ func ReinstallPlan(c *model.Config) string {
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
 Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
   закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
-  reinstall, и purge, и deploy (стадии apply/rollback — тем же ядром), и destroy,
+  reinstall, и purge, и deploy/setup (setup делегирует то же тело деплоя —
+  тот же choke, стадии apply/rollback ядром), и destroy,
   и локальный kgate routes rollback (5C design P2-2 / quality P10); живой штамп
   деплоя (deploy.epoch, TTL 4.5 мин)
   отказывает reinstall — две пары рук на одни файлы/ndm запрещены (каскад A1 #2,

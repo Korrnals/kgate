@@ -55,8 +55,10 @@ func TestRollbackConfig_HappyPath(t *testing.T) {
 			t.Fatalf("шаг отката %q не исполнялся", sub)
 		}
 	}
-	// clear-on-done: маркер снят по зелёному вердикту
-	if !ranScriptContaining(tr, "rm -f /opt/etc/kgate/deploy.epoch") {
+	// clear-on-done: маркер снят по зелёному вердикту. Точное равенство
+	// (колесо 6 security P3-1): честный штамп в отказной ветке сам несёт
+	// rm -f строку — Contains был бы тавтологией на одном штампе.
+	if !ranScriptEqual(tr, "rm -f /opt/etc/kgate/deploy.epoch") {
 		t.Fatal("deploy-маркер не снят по вердикту (clear-on-done)")
 	}
 	if toggleCount(r) != 0 {
@@ -102,8 +104,9 @@ func TestRollbackConfig_RestoreUnconfirmed_NoRestart(t *testing.T) {
 	if ranScriptContaining(tr, "S99kgate stop") {
 		t.Fatal("рестарт под видом отката при неподтверждённом restore недопустим")
 	}
-	// clear-on-done обязан сработать и на отказе (штамп уже жив)
-	if !ranScriptContaining(tr, "rm -f /opt/etc/kgate/deploy.epoch") {
+	// clear-on-done обязан сработать и на отказе (штамп уже жив); точное
+	// равенство — см. TestRollbackConfig_HappyPath (rm-ветка штампа)
+	if !ranScriptEqual(tr, "rm -f /opt/etc/kgate/deploy.epoch") {
 		t.Fatal("deploy-маркер не снят по отказу (clear-on-done)")
 	}
 }

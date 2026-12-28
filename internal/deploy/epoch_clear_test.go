@@ -19,6 +19,32 @@ import (
 
 const wantEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 
+// Точные дискриминаторы снятия (колесо 6 security P3-1): единый честный
+// штамп в отказной ветке сам содержит rm -f строку — Contains-поиск шага
+// снятия стал бы тавтологией (проходил бы на одном штампе). Снятие ищется
+// и индексируется только равенством всего скрипта.
+func ranScriptEqual(tr *fakeTransport, want string) bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, s := range tr.scripts {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func scriptIndexEqual(tr *fakeTransport, want string) int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for i, s := range tr.scripts {
+		if s == want {
+			return i
+		}
+	}
+	return -1
+}
+
 func TestClearDeployEpoch_ScriptByteExact(t *testing.T) {
 	if deployEpochClearScript != wantEpochClearScript {
 		t.Fatalf("скрипт снятия маркера изменился против пина (rm -f идемпотентен, путь фиксирован):\n%s", deployEpochClearScript)
@@ -58,14 +84,14 @@ func TestApplyConfigWithGate_Green_ClearsEpoch(t *testing.T) {
 		func() bool { return true }, func() bool { return true }, func() bool { return true }, confirmAlive); err != nil {
 		t.Fatalf("живой гейт обязан пройти: %v", err)
 	}
-	if !ranScriptContaining(tr, wantEpochClearScript) {
+	if !ranScriptEqual(tr, wantEpochClearScript) {
 		t.Fatalf("по зелёному вердикту маркер обязан быть снят: %v", tr.scripts)
 	}
 	assertEpochBeforeRestart(t, tr) // штамп ДО рестарт-цепочки (регресс P1)
-	if idxStamp, idxClear := scriptIndex(tr, "date +%s > /opt/etc/kgate/deploy.epoch"), scriptIndex(tr, wantEpochClearScript); idxStamp > idxClear {
+	if idxStamp, idxClear := scriptIndex(tr, "date +%s > /opt/etc/kgate/deploy.epoch"), scriptIndexEqual(tr, wantEpochClearScript); idxStamp > idxClear {
 		t.Fatalf("снятие обязано идти ПОСЛЕ штампа: stamp=%d clear=%d", idxStamp, idxClear)
 	}
-	if idxState, idxClear := scriptIndex(tr, "subscribe-state.json.new"), scriptIndex(tr, wantEpochClearScript); idxState > idxClear {
+	if idxState, idxClear := scriptIndex(tr, "subscribe-state.json.new"), scriptIndexEqual(tr, wantEpochClearScript); idxState > idxClear {
 		t.Fatalf("снятие — финальный шаг, после записи состояния: state=%d clear=%d", idxState, idxClear)
 	}
 	if r.deployEpochStamped {
@@ -93,7 +119,7 @@ func TestApplyConfigWithGate_GateFail_ClearsEpoch(t *testing.T) {
 	if !ranScriptContaining(tr, "config.json.bak") {
 		t.Fatalf("зелёная база обязана дать откат: %v", tr.scripts)
 	}
-	if !ranScriptContaining(tr, wantEpochClearScript) {
+	if !ranScriptEqual(tr, wantEpochClearScript) {
 		t.Fatalf("по FAILED-вердикту маркер обязан быть снят (откатанное окно не висло до TTL): %v", tr.scripts)
 	}
 }
@@ -114,7 +140,7 @@ func TestApplyConfigWithGate_PushConfigFail_ClearsEpoch(t *testing.T) {
 	if err == nil {
 		t.Fatal("провал check обязан вернуть ошибку")
 	}
-	if !ranScriptContaining(tr, wantEpochClearScript) {
+	if !ranScriptEqual(tr, wantEpochClearScript) {
 		t.Fatalf("отказ PushConfig после штампа обязан снять маркер: %v", tr.scripts)
 	}
 }
@@ -192,7 +218,7 @@ func TestServices_StampedForClearOnDone(t *testing.T) {
 		t.Fatal("Services (не dry) обязан помечать штамп для FINALLY-снятия")
 	}
 	r.ClearDeployEpoch()
-	if !ranScriptContaining(tr, wantEpochClearScript) {
+	if !ranScriptEqual(tr, wantEpochClearScript) {
 		t.Fatalf("после Services снятие обязано исполнить rm -f: %v", tr.scripts)
 	}
 	if lastScript(tr) != wantEpochClearScript {

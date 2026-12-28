@@ -96,14 +96,61 @@ func TestRoutesRollbackRunE_RouterGuardRefusesNonRouterHost(t *testing.T) {
 		t.Errorf("отказ без честной причины: %v", err)
 	}
 
-	// --print не обязан быть роутером: скрипт печатается без исполнения
+	// --print не обязан быть роутером: скрипт печатается без исполнения.
+	// Колесо 6 security P3-2: печать обязана сопровождать вывод предупреждением
+	// об обходе гейта — В STDERR (stdout под пайп-контрактом «ТОЛЬКО sh-хвост»
+	// остаётся чистым; строка предупреждения, уехавшая в ssh, исполнилась бы
+	// как команда).
 	if err := cmd.Flags().Set("print", "true"); err != nil {
 		t.Fatal(err)
 	}
 	defer cmd.Flags().Set("print", "false") //nolint:errcheck — сброс флага
-	if err := cmd.RunE(cmd, nil); err != nil {
-		t.Errorf("--print на не-роутере обязан печатать скрипт без отказа: %v", err)
+	out := captureStdout(t, func() {
+		if err := cmd.RunE(cmd, nil); err != nil {
+			t.Errorf("--print на не-роутере обязан печатать скрипт без отказа: %v", err)
+		}
+	})
+	if !strings.HasPrefix(out, "#!/bin/sh") {
+		t.Errorf("stdout --print обязан начинаться с хвоста (пайп в ssh), got %q", firstChars(out))
 	}
+	warn := captureStderr(t, func() {
+		_ = cmd.RunE(cmd, nil)
+	})
+	for _, want := range []string{"В ОБХОД координационного гейта", "только вручную, зная окно"} {
+		if !strings.Contains(warn, want) {
+			t.Errorf("в предупреждении --print нет %q: %q", want, warn)
+		}
+	}
+}
+
+// captureStderr — перехват stderr (паттерн captureStdout); нужен пинам
+// предупреждений, которым нельзя занимать stdout.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		io.Copy(&sb, r) //nolint:errcheck // читаем до закрытия writer
+		done <- sb.String()
+	}()
+	fn()
+	w.Close()
+	os.Stderr = orig
+	return <-done
+}
+
+// firstChars — усечённый срез для диагностики в Errorf.
+func firstChars(s string) string {
+	if len(s) > 120 {
+		return s[:120] + "…"
+	}
+	return s
 }
 
 // serve — контракт валидатора на структурном слое (модель без yaml): отказ на

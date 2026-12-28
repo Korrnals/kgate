@@ -117,8 +117,15 @@
 // Здоровому reinstall это не мешает: он сам не держит deploy.epoch дольше
 // фаз мутаций (restamp — только перед осями), clear-on-done снимает штамп
 // окна раньше TTL. Худший случай (смерть CLI сразу после restampDeployEpoch
-// осей) откладывает выстрел на ≤270s — при условии арифметики конверта выше
-// (last restamp ≤ opened+630s) откат всё ещё укладывается в ≤15 мин.
+// осей) откладывает выстрел на ≤270s. Честно (колесо 6 quality P3-4): при
+// арифметике конверта выше (last restamp ≤ opened+630s) в ≤15 мин
+// укладывается МОМЕНТ ОГНЯ, а завершение restore — сверху ещё бюджет
+// restore (стоп+восстановление+старт+verify, десятки секунд), та же
+// семантика, что в §3/§7 ADR-0005: в штатном пути (fire на opened+720s)
+// этот бюджет вмещается в остаток ~3 мин того же конверта, на краевой
+// границе (restamp съел весь запас 630s) завершение может выйти за
+// ≤15 мин на десятки секунд; прежняя формулировка смешивала момент
+// выстрела с завершением исполнителя.
 // deploy.epoch гар НЕ ПИШЕТ и НЕ СНИМАЕТ (чужая семантика супервизора —
 // скоуп-гвард: только reinstall.window).
 //
@@ -424,17 +431,37 @@ func legacyReinstallWindowStampBody(raw []byte) (int64, bool) {
 	return opened, true
 }
 
+// survivorAsideMembersProbe — члены blue-aside с ЧЕСТНОЙ классификацией
+// откосов stat (колесо 6 design P3-2): ENOENT члена = «материала нет»
+// (штатно), прочая ошибка (EACCES/ENOTDIR/IO) = материал НЕ прочитан —
+// наружу probeErr, вызывающий обязан fail-closed (WARN-pass на «членов нет»
+// легален только при доказанном отсутствии; зеркало CLI-side windowGate,
+// где непроклассифицированная проба асайда = отказ с 5C security P3).
+func survivorAsideMembersProbe(blue string) (members [][2]string, probeErr error) {
+	var out [][2]string
+	for _, p := range reinstallSwapPairs {
+		_, err := os.Stat(filepath.Join(blue, p[1]))
+		switch {
+		case err == nil:
+			out = append(out, p)
+		case errors.Is(err, os.ErrNotExist):
+			// члена нет — штатно
+		default:
+			return nil, fmt.Errorf("stat %s: %w", filepath.Join(blue, p[1]), err)
+		}
+	}
+	return out, nil
+}
+
 // survivorAsideMembers — члены blue-aside, существующие на диске (зеркало
 // манифеста поколения internal/deploy/reinstall.go ReinstallSwapPairs:
 // aside-имя → live-путь). Пусто = материала отката нет (своп не начинался
-// или green подтверждён и асайд снесён).
+// или green подтверждён и асайд снесён). Ошибки stat, НЕ равные ENOENT,
+// здесь сливаются в «нет члена» — осознанно для гарда-исполнителя (ветка
+// «материала нет» и так не откатывает вслепую); гейты-потребители, где
+// отсутствие обязано быть ДОКАЗАНЫМ, зондируют survivorAsideMembersProbe.
 func survivorAsideMembers(blue string) [][2]string {
-	var out [][2]string
-	for _, p := range reinstallSwapPairs {
-		if _, err := os.Stat(filepath.Join(blue, p[1])); err == nil {
-			out = append(out, p)
-		}
-	}
+	out, _ := survivorAsideMembersProbe(blue)
 	return out
 }
 

@@ -1030,14 +1030,19 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 //   - живой reinstall.window (strict/legacy, возраст < TTL) → отказ;
 //   - протухший strict с ЖИВЫМ материалом в blue-асайде → отказ (сторож ещё
 //     должен откатить, ADR-0005 §3 — вход посреди неразвёрнутого окна);
-//   - протухший без материала / LEGACY → громкий WARN, пропуск;
+//   - протухший strict с НЕЧИТАЕМЫМ асайдом (stat-ошибка ≠ ENOENT) → отказ
+//     (колесо 6 design P3-2: «материала нет» обязан быть доказан; паритет
+//     CLI-side windowGate);
+//   - протухший с доказанно пустым асайдом / LEGACY → громкий WARN, пропуск;
 //   - непарсируемый штамп и нечитаемый (не-ENOENT) файл → отказ (fail-closed:
 //     «окно не доказано как отсутствующее»);
 //   - живой deploy.epoch → отказ; мусор/протухший/нет → пропуск (паритет
 //     deployInFlight: мусорное тело = не окно).
 //
 // Вызывается ДО первой мутации (main.go: до netlink-очистки и sh-хвоста);
-// `--print` не гейтится — read-only вывод для оператора.
+// `--print` не гейтится — read-only вывод для оператора, НО с предупреждением
+// в stderr о том, что исполняемый по пайпу хвост идёт мимо этого гейта
+// (колесо 6 security P3-2).
 func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
 	raw, err := os.ReadFile(d.reinstallWindowStampPath())
 	switch {
@@ -1046,7 +1051,16 @@ func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
 			if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
 				return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm, откат tun data-path отказан ДО первой мутации: дождись закрытия окна или поглощения штампа сторожем", d.reinstallWindowStampPath(), age.Round(time.Second), reinstallSurvivorTTL)
 			}
-			if len(survivorAsideMembers(st.blue)) > 0 {
+			// Зонд асайда с различением «нет»/«не прочитано» (колесо 6
+			// design P3-2, паритет CLI-side windowGate 5A F2 / 5C security P3):
+			// stat-ошибка, не равная ENOENT (EACCES/ENOTDIR/IO), раньше
+			// сливалась в «членов нет» и давала WARN-pass поверх
+			// potentially живого материала отката.
+			members, merr := survivorAsideMembersProbe(st.blue)
+			if merr != nil {
+				return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, мутирующий откат отказан (fail-closed, форма нечитаемого штампа этой же функции; паритет CLI-side windowGate): разбери права/ФС на %s и повтори", st.blue, merr, st.blue)
+			}
+			if len(members) > 0 {
 				return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s ЖИВОЙ — своп начинался, материал отката на диске, сторож обязан его развернуть (ADR-0005 §3 «тайм-аут ВСЕГДА откат»): откат tun data-path отказан ДО первой мутации; дождись вердикта гарда (survivor.log)", st.blue)
 			}
 			logger("routes: штамп окна reinstall ПРОТУХШИЙ и blue-асайд пуст — окно не живое, материала отката нет; продолжаю (если reinstall всё ещё идёт — останови его руками)")
