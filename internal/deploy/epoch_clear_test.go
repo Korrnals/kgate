@@ -88,7 +88,7 @@ func TestApplyConfigWithGate_Green_ClearsEpoch(t *testing.T) {
 		t.Fatalf("по зелёному вердикту маркер обязан быть снят: %v", tr.scripts)
 	}
 	assertEpochBeforeRestart(t, tr) // штамп ДО рестарт-цепочки (регресс P1)
-	if idxStamp, idxClear := scriptIndex(tr, "date +%s > /opt/etc/kgate/deploy.epoch"), scriptIndexEqual(tr, wantEpochClearScript); idxStamp > idxClear {
+	if idxStamp, idxClear := scriptIndex(tr, "date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$"), scriptIndexEqual(tr, wantEpochClearScript); idxStamp > idxClear {
 		t.Fatalf("снятие обязано идти ПОСЛЕ штампа: stamp=%d clear=%d", idxStamp, idxClear)
 	}
 	if idxState, idxClear := scriptIndex(tr, "subscribe-state.json.new"), scriptIndexEqual(tr, wantEpochClearScript); idxState > idxClear {
@@ -211,8 +211,8 @@ func TestServices_StampedForClearOnDone(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)
 	r.Services()
-	if !ranScriptContaining(tr, "date +%s > /opt/etc/kgate/deploy.epoch") {
-		t.Fatalf("Services обязан ставить штамп: %v", tr.scripts)
+	if !ranScriptContaining(tr, "date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$") {
+		t.Fatalf("Services обязан ставить штамп атомарной refresh-формой (tmp+mv): %v", tr.scripts)
 	}
 	if !r.deployEpochStamped {
 		t.Fatal("Services (не dry) обязан помечать штамп для FINALLY-снятия")

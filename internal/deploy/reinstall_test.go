@@ -588,6 +588,9 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 		return "LOCK:RELEASED", nil
 
 	case strings.Contains(script, "date +%s > /opt/etc/kgate/deploy.epoch"):
+		// Подстрока намеренно без «.tmp»: матчит и взвод, и refresh (оба несут
+		// tmp+mv-форму как префикс); развилка «взвод vs перезабив» ниже — по
+		// маркеру «deploy epoch stamped», который есть только у взвода.
 		rr.event("epoch-stamp")
 		// фикс-волна 5C design P2-1: взвод на входе деплоя обязан уметь
 		// падать честно (провал = отказ входа ДО мутаций).
@@ -1551,8 +1554,11 @@ func TestReinstall_StopScriptSharedBuilder(t *testing.T) {
 	if purgeStopStackScript() != wantPurge {
 		t.Fatal("purgeStopStackScript не собран единым билдером (каскад A1 #10)")
 	}
-	if !strings.Contains(reinstallStopScript(), "date +%s > /opt/etc/kgate/deploy.epoch") {
-		t.Error("reinstall-вариант потерял refresh deploy-маркера (окно рестарта = «внешнее выключение»)")
+	if !strings.Contains(reinstallStopScript(), "date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$") {
+		t.Error("reinstall-вариант потерял refresh deploy-маркера атомарной формой tmp+mv (окно рестарта = «внешнее выключение»; колесо 8 design P3-1)")
+	}
+	if !strings.Contains(reinstallStopScript(), "mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch") {
+		t.Error("refresh в стоп-скрипте не атомален (нет mv-шага) — голый truncate при обрыве = «не окно» (колесо 8 design P3-1)")
 	}
 	if strings.Contains(purgeStopStackScript(), "deploy.epoch") {
 		t.Error("purge-вариант не должен трогать deploy-маркер")

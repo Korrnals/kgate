@@ -873,8 +873,10 @@ func StackStopVerifiedDeadScript(phaseMarker string, refreshDeployEpoch bool) st
 set -e
 `
 	if refreshDeployEpoch {
-		head += `date +%s > /opt/etc/kgate/deploy.epoch
-`
+		// атомарный tmp+mv refresh (колесо 8 design P3-1) — тот же
+		// deployEpochRefreshScript, что у Services(); голая truncate-запись
+		// при обрыве оставляла пустое тело = «не окно» (fail-open).
+		head += deployEpochRefreshScript + "\n"
 	}
 	return head + `command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true

@@ -143,9 +143,10 @@ const configBackupRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; 
 // no-change навсегда (тихая нулевая ротация). С колеса 6 (security P3-1)
 // это алиас ЕДИНОЙ честной формы deployEpochStampScript (deploy.go): у
 // apply/второго круга (restampDeployEpoch)/rollback/reinstall-круга тот же
-// rc+read-back строгим числом и тот же mkdir-этап, что у полного деплоя —
-// прежде эти писатели клали голую date-строку, и оборванная запись читалась
-// потребителями как «не окно» (пустое тело). Байт-парити пин:
+// rc+read-back строгим числом, тот же mkdir-этап и та же tmp+mv-атомарность
+// записи (колесо 8 design P3-1), что у полного деплоя — прежде эти писатели
+// клали голую date-строку, и оборванная запись читалась потребителями как
+// «не окно» (пустое тело). Байт-парити пин:
 // TestDeployEpoch_SingleHonestFormatAcrossWriters.
 const deployEpochScript = deployEpochStampScript
 
