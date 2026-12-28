@@ -357,6 +357,33 @@ spool вне whitelist — доступны вручную (`tar -tzf …` / `ta
 [uninstall.md](uninstall.md); маркер источника CA-пина в отчёте reinstall —
 `REINSTALL_CA_SOURCE` (man `kgate(1)`, секция reinstall).
 
+## ⛔ Взаимное исключение мутирующих операций (штампы окон, 1.19.6)
+
+Межкомандная координация — не lease-pid (каждая команда kgate несёт свежий
+ssh-сеанс, локальный pid умирает вместе с сессией): живое окно доказывают
+durable-штампы `/opt/etc/kgate/reinstall.window` (TTL 12 мин) и
+`/opt/etc/kgate/deploy.epoch` (TTL 4.5 мин). Взвод окна честный: провал
+записи в arm-скрипте (ENOSPC/EACCES/EROFS на cat или mv) — удаление tmp,
+печать `FAILED`, rc=1; после взвода тело читается обратно, и `armed` rc=0
+без видимого strict-штампа — отказ (false-armed окно не открывает).
+
+Живой штамп `reinstall.window` отказывает всем этим входам ДО первой
+мутации:
+
+| Потребитель | Протухший штамп | Битая/нечитаемая форма |
+|---|---|---|
+| `kgate deploy` / `kgate setup` | strict с живым/непроклассифицированным blue-асайдом — отказ; доказанный ABSENT или LEGACY без пути — пропуск с громким WARN | отказ (fail-closed) |
+| `kgate subscribe update` (apply), `kgate rollback` | то же, что deploy | то же, что deploy |
+| `kgate purge` / `kgate destroy` | отказ (протухший crash-leftover ещё может выстрелить откатом гарда) | отказ (fail-closed) |
+| второй `kgate reinstall` | отказ | отказ; ошибка транспорта пробы — WARN и проход (recovery-операция не кирпичается) |
+| `kgate routes rollback` (локально на роутере) | strict с живым blue-материалом — отказ; пустой/LEGACY — пропуск с WARN | отказ (fail-closed); `--print` (read-only) не гейтится |
+
+Симметрично: живой `deploy.epoch` отказывает `kgate reinstall` до захвата
+lease; мусор/протухший — не отказ (координационная fail-open). Деплой
+взводит `deploy.epoch` на входе, до первой мутации (с 1.19.6 — не только на
+стадии services; стадия лишь перезабивает штамп, TTL-refresh), снимает по
+любому вердикту, TTL — только crash-fallback.
+
 ## 🔘 Тумблер в веб-интерфейсе vs CLI
 
 Механика (установлена экспериментально 06.11, см. полный разбор в
@@ -765,7 +792,7 @@ kgate ru devices remove abyss    # abyss — обратно RU напрямую
 | Устройство из списка выходит не с IP cloud.ru | имя не резолвится (offline/опечатка) или политика не VPN | `kgate logs` → строка `exit_devices: устройство "…" …`; `kgate policy list` — устройство в VPN? живо в `show ip hotspot`? |
 | Гранула в конфиге есть, RU идёт напрямую (VPN-политика) | src-теряющий путь: exit-правила 96/97 не стоят (демон до 1.18.9 / host-таблица не читалась на пересборке) | `ip rule show` — 96/97 из IP устройства; `kgate logs` → строки `exit-правила`; демона обновить/перезапустить |
 | Правила 96/97 стоят, а src в clash-connections — `10.54.1.1` | ndm маскарадит LAN-src на `utkg`, а исключение `KGEXITNAT` не стоит/снесено (демон до 1.18.10) | `/opt/sbin/iptables -t nat -S KGEXITNAT` — ACCEPT из /32 устройства; `iptables -t nat -S POSTROUTING` — jump `KGEXITNAT` первым; `kgate logs` → строки `KGEXITNAT`; демона обновить/перезапустить |
-| Устройство из списка в reject | outbound `ru-exit` недоступен (учётка/фронт) | громкая строка `RU-EXIT: FAIL-LOUD` в `kgate.log`; `kgate ru status` — учётка/узел |
+| Устройство из списка в reject | outbound `ru-exit` недоступен (учётка/фронт) | громкая строка `RU-EXIT: FAIL-LOUD` в `kgate.log`; `kgate ru` — учётка/узел |
 | RU-трафик всей сети в cloud.ru | так больше не бывает: LAN-wide правила (source 192.168.1.0/24) заменены per-device | в применённом конфиге `source_ip_cidr` у ru-exit-правил — только /32 устройств из списка |
 
 ## 🧰 Инструментальные нюансы Entware / ndm
@@ -865,7 +892,7 @@ TCP/UDP-сессии клиентов рвутся (reconnect-шторм) — э
 
 > [!NOTE]
 > Passthrough операторских аутбаундов (design-P2 17.12, вместо WARN 1.16.1
-> о стирании): `kgate subscribe add/update/apply` и деплой в подписочном
+> о стирании): `kgate subscribe add/update` и деплой в подписочном
 > доме НЕ стирают ручные аутбаунды живого конфига (например, `reality-out`).
 > Владение по тегам: kgate-owned = скелетные `hy2-out`/`sub-proxy`/`direct` +
 > узлы прошлой подписки (состояние `~/subscribe.json`); всё остальное в
@@ -966,7 +993,7 @@ subscription:
    proposal CR-071. Churn-guard: не больше одной такой пары на refresh-цикл,
    цикл не чаще 5 минут. Переполнение капа выдачи (8 MiB) — явная ошибка
    цикла, молчаливое усечение конверта запрещено.
-2. **Merge тем же кодом, что `kgate subscribe apply`** (live-as-skeleton):
+2. **Merge тем же кодом, что `kgate subscribe update`** (live-as-skeleton):
    операторские аутбаунды переживают refresh, все fail-loud гейты действуют —
    коллизия тега / безтеговый / дубль = цикл отложен, не применён частично.
 3. **Изменения применяются только по факту**: тот же фид (хэш контента узлов
@@ -984,13 +1011,14 @@ subscription:
 6. **Backoff**: подряд неудачные циклы — интервал растёт ×2 (до 24h),
    сброс по успеху; переживает рестарт демона.
 
-Bootstrap честный: если на роутере нет состояния (файл пишет `kgate subscribe
-apply` с ноутбука), автообновление работает в degraded-режиме — фетч и разбор
+Bootstrap честный: если на роутере нет состояния (файл пишет
+`kgate subscribe add/update` с ноутбука), автообновление работает в
+degraded-режиме — фетч и разбор
 фида идут, применение откладывается с громкой подсказкой выполнить
-`kgate subscribe apply` один раз. Владельческий список узлов не выдумывается.
+`kgate subscribe update` один раз. Владельческий список узлов не выдумывается.
 
-**Health-gate CLI apply (мёртвый туннель не остаётся «готово»).** `subscribe
-add/update/apply` после swap+рестарта ждёт подтверждение подъёма (mTLS API,
+**Health-gate CLI apply (мёртвый туннель не остаётся «готово»).** `kgate
+subscribe add/update` после swap+рестарта ждёт подтверждение подъёма (mTLS API,
 до 90s), затем **commit-confirm-revert** (v1.19.0): handshake-проба живого
 подключения в окне 15с — auth-отказ при живом прежнем поколении = немедленный
 автоматический откат (инвариант: неподтверждённое поколение не остаётся
@@ -1016,7 +1044,7 @@ socks (2 зелёных подряд, boot-tolerant окно — зеркало 
 **Hostname-узлы: роутеру резолвер не нужен (bootstrap-пины).** Фид может нести
 узлы с `server = hostname` (полевой кейс hysteria: cdn-фронт под доменным
 фильтром, внешний DNS провайдером перекрыт — после apply без пинов туннель
-ложится с `lookup REFUSED`). Механика: `kgate subscribe add/update/apply`
+ложится с `lookup REFUSED`). Механика: `kgate subscribe add/update`
 исполняется на ноутбуке и резолвит hostname-узлы **system-DNS'ом ноутбука**
 (при кризисе ротации — интернет через телефон/hotspot), подставляет IP в
 outbound (`server` = IP, hostname сохраняется в `server_host` как источник
