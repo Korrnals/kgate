@@ -783,8 +783,8 @@ src в clash-connections — `10.54.1.1`, RU-выход списочного у�
 
 ```sh
 kgate ru devices list            # текущий список
-kgate ru devices add abyss       # abyss — RU через российский узел
-kgate ru devices remove abyss    # abyss — обратно RU напрямую
+kgate ru devices add kids-tv     # kids-tv — RU через российский узел
+kgate ru devices remove kids-tv  # kids-tv — обратно RU напрямую
 ```
 
 Повторный add/remove — честный no-op без перезаписи yaml; мусорное имя —
