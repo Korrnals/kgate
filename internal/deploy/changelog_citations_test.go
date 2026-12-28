@@ -98,7 +98,7 @@ var changelogCitePin = map[string]map[int]string{
 		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
 	},
 	"tun_apply.go": {
-		170: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x]
+		182: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x; +12 — шапка E1 tun_apply.go]
 	},
 	"ndmread.go": {
 		85: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]

@@ -242,6 +242,21 @@ type Daemon struct {
 	// DoS-гард несёт connlimit (он жив на этом ядре).
 	ksHLOnce sync.Once
 	ksHLok   atomic.Bool
+	// ---- наблюдаемый факт kill-гарда (волна-Е E1, поле 28.12: статус рапортовал
+	// kill_switch: strict — намерение, а не факт; цепочки сносились молча ----
+	// ksFp — fingerprint последнего применённого desired (steady = ноль
+	// мутаций); ksEverGood — хоть раз observed green в этой жизни процесса
+	// (холодный первый тик НЕ объявляется «сносом»); tunKsSegs/tunKsSegsAt —
+	// снимок сегментов последнего успешного резолва (обслуживание цепочек при
+	// флапe host-таблицы); ksBadSince — момент перехода в bad (age сноса).
+	// Пишет ТОЛЬКО тиковая горутина под tickMu (паттерн reconfigRecycle);
+	// ksObs — атомарный снапшот для status() без tickMu (паттерн routeGuard).
+	ksFp        string
+	ksEverGood  bool
+	tunKsSegs   []tunSegmentInput
+	tunKsSegsAt time.Time
+	ksBadSince  time.Time
+	ksObs       atomic.Value // ksObsSnap
 	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
 	// gracefulRestore зовёт Stop() (stopping-гейт + mu-wait) ДО
 	// iptables-restore — SIGTERM посреди rebuild не укладывает правила после
@@ -2922,6 +2937,52 @@ func (d *Daemon) autoupRetryLadder(logger func(string), engineReadyAt time.Time)
 
 // ---- status / verification ----
 
+// ksObsSnap — снапшот наблюдаемого факта kill-гарда (волна-Е E1): что
+// РЕАЛЬНО в filter-таблицах по последней тиковой свёрке, а не конфиг-намерение.
+type ksObsSnap struct {
+	seen     bool      // тиковая свёрка состоялась хотя бы раз
+	v4       string    // вердикт KILLSWITCH4: present | absent | drift(bits) | unreadable
+	v6       string    // вердикт KILLSWITCH6
+	allGood  bool      // обе семьи зелёные на той свёрке
+	at       time.Time // момент свёрки (возраст факта)
+	badSince time.Time // переход в текущий bad-эпизод (возраст сноса); zero = good
+}
+
+// killSwitchObservedField — значение status kill_switch_observed (факт, не
+// намерение; парное к kill_switch=strict|backup).легаси (tun.segments пуст)
+// — "" (ключ omit: гарда нет по декларации, выдумывать факт нечего).
+// Формы: «unknown (первый tun-тик не был)» | «present (сверка Ns назад)» |
+// «KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms назад».
+func (d *Daemon) killSwitchObservedField(now time.Time) string {
+	if len(d.cfg.Tun.Segments) == 0 {
+		return ""
+	}
+	v := d.ksObs.Load()
+	if v == nil {
+		return "unknown (первый tun-тик не был)"
+	}
+	s, _ := v.(ksObsSnap)
+	if !s.seen {
+		return "unknown (первый tun-тик не был)"
+	}
+	checked := int(now.Sub(s.at).Seconds())
+	if checked < 0 {
+		checked = 0
+	}
+	if s.allGood {
+		return "present (сверка " + strconv.Itoa(checked) + "s назад)"
+	}
+	drift := "—"
+	if !s.badSince.IsZero() {
+		a := int(now.Sub(s.badSince).Seconds())
+		if a < 0 {
+			a = 0
+		}
+		drift = strconv.Itoa(a) + "s"
+	}
+	return s.v4 + " " + s.v6 + " — снос/дрейф " + drift + ", сверка " + strconv.Itoa(checked) + "s назад"
+}
+
 type Status struct {
 	Version  string `json:"version"` // версия РАБОТАЮЩЕГО демона (build.Version, вшита ldflags) — инцидент 16.11: старый код крутился 4 дня после апгрейда бинарника
 	SingBox  string `json:"singbox"`
@@ -3075,6 +3136,17 @@ type Status struct {
 	// (ин-мемори кэш, b83f0d40-совместимо); чтение не материализует guard
 	// (nil = нет состояния). ТОЛЬКО в конце структуры (совместимость).
 	RelayGuard string `json:"relay_guard"`
+	// KillSwitchObserved — наблюдаемый ФАКТ kill-гарда (волна-Е E1, поле
+	// 28.12: kill_switch=strict годами значил намерение конфига, пока
+	// KILLSWITCH4 сносился ndm-штормом молча). Словарь: «unknown (первый
+	// tun-тик не был)» | «present (сверка Ns назад)» |
+	// «KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms
+	// назад» (drift(bits) — цепочка цела, джуп/INPUT/kill-REJECT съехали).
+	// Источник — кэш тиковой свёрки (killProbeScript), ноль iptables-проб в
+	// status() (дисциплина b83f0d40/TestStatus_DNSChain_NoLiveProbes).
+	// Легаси (tun.segments пуст) — "" (ключ omit): гарда нет по декларации.
+	// ТОЛЬКО в конце структуры (совместимость, как RelayGuard выше).
+	KillSwitchObserved string `json:"kill_switch_observed,omitempty"`
 }
 
 // RelayStatus — relay-блок статуса (словарь причин — константы relayClose*
@@ -3252,6 +3324,9 @@ func (d *Daemon) status() Status {
 	st.ExitIP = d.exitIPCached()
 	// C4b: сводка rebirth/quiet guard'ов — после ExitIP (struct-tail discipline).
 	st.RelayGuard = d.relayGuardSummary()
+	// волна-Е E1: наблюдаемый факт kill-гарда — из кэша тиковой свёрки,
+	// ноль iptables-вызовов на status() (struct-tail discipline)
+	st.KillSwitchObserved = d.killSwitchObservedField(time.Now())
 	return st
 }
 
@@ -4010,10 +4085,22 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 		f.stop()
 	}
 	// tun-эпоха: снять KILLSWITCH-цепочки вместе с остальным хозяйством
-	// (цепочки переживают смерть демона в iptables — явная уборка обязательна)
+	// (цепочки переживают смерть демона в iptables — явная уборка обязательна).
+	// Волна-Е E1: вердикт — пост-проверкой листингами, не rc скрипта
+	// (killswitchRemoveScript идемпотентен, echo в конце всегда rc0;
+	// «Directory not empty» при чужом джупе раньше озвучивался успехом —
+	// класс «отказ не должен съедаться»). Остаток громкий: он переживёт
+	// рестарт, в легаси его снимет подтверждённый downgrade, в tun-режиме
+	// перезаложит тик.
 	if len(d.cfg.Tun.Segments) > 0 {
 		if out := d.shRun(killswitchRemoveScript()); iptablesApplyFailed(out) {
 			logger("tun: снятие KILLSWITCH-цепочек не удалось: " + firstLine(out))
+		}
+		if r4, r6, ok := killProbeFamilies(d.shRun(killProbeScript())); ok {
+			if left := killGhostClasses(r4, r6); len(left) > 0 {
+				logger("tun: снятие KILLSWITCH НЕ подтверждено (остались: " + strings.Join(left, ", ") +
+					") — переживут рестарт; downgrade-путь в легаси снимет их подтверждённо, tun-тик перезаложит")
+			}
 		}
 	}
 	if out := d.iptablesApplyDirect(); iptablesApplyFailed(out) {

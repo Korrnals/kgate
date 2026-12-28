@@ -19,8 +19,11 @@ package daemon
 // исключение пустое + WARN (fail-closed: значения не выдумываются;
 // верификация реальных марок на роутере и наличия mark/connlimit-модулей
 // в Entware-iptables — пробы M1, kgate-011/014). Цепочки по source-subnet
-// иммунны к route-drift ndm (п.6b) и восстанавливают позицию 1 каждый тик
-// (гейт G2).
+// иммунны к route-drift ndm (п.6b); позиция 1 сверяется фактом КАЖДЫЙ тик
+// и чинится при расхождении (гейт G2 в форме волна-Е E1: не unconditional
+// apply, а killProbeScript-сверка + ремонт при дрейфе — steady-тик
+// read-only, внешний снос озвучен пере-apply того же тика; поле 28.12
+// «снос без единой строки в логе»).
 //
 // kill-направление слоя (b) действует ТОЛЬКО при kill_switch=strict (каскад
 // P1): backup — это осознанный ISP-fallback (ADR-0002 п.6: правило 8000 →
@@ -280,6 +283,134 @@ func killswitchScript6(segs []tunSegmentInput, kill ksKill) string {
 	e.raw(`echo "killswitch6-applied kill-wan=` + kill.echo() + ` ndm-marks=` + strconv.Itoa(len(kill.Marks)) +
 		` nf_conntrack.max=not-applied(M1-manual,ADR-0002.8)"`)
 	return e.String()
+}
+
+// ---- наблюдаемый факт (волна-Е E1, поле 28.12: «снос без единой строки») ----
+//
+// killProbeScript — read-only свёрка обеих filter-таблиц ОДНИМ sh-вызовом:
+// полные листинги `iptables/ip6tables -t filter -S` с внутренним
+// разделителем. Из одного листинга читаются ВСЕ наблюдаемые факты гарда:
+// наличие цепочки, гард -o utkg в её содержимом, kill-REJECT на WAN,
+// джуп FORWARD на ПОЗИЦИИ 1 (гейт G2 сверяется фактом, а не вербой:
+// прежняя сигнатура смотрела только листинг цепочки и не видела снос
+// джупа/INPUT-accept — поле 28.12) и INPUT-accept tun data-path.
+// iptables-чтение — ядро, не ndm: шторм ndmc (полевые флапки discovery)
+// его не блокирует, свёрка живёт при мёртвом ndm.
+const ksProbeSplitMark = "KGATE-KS-SPLIT"
+
+func killProbeScript() string {
+	return "/opt/sbin/iptables -t filter -S 2>/dev/null\n" +
+		"echo " + ksProbeSplitMark + "\n" +
+		"/opt/sbin/ip6tables -t filter -S 2>/dev/null"
+}
+
+// killProbeFamilies — разбор combined-пробы на семьи; ok=false — проба
+// не читается (транзиент: UNKNOWN, не «пусто» — разрушающие решения по
+// неизвестному не принимаются, латч-канон 48c03179).
+func killProbeFamilies(out string) (f4, f6 string, ok bool) {
+	i := strings.Index(out, ksProbeSplitMark)
+	if i < 0 {
+		return "", "", false
+	}
+	return out[:i], out[i+len(ksProbeSplitMark):], true
+}
+
+// ksFamilyBits — наблюдаемые биты одной kill-цепочки из листинга таблицы.
+type ksFamilyBits struct {
+	chainPresent bool // "-N KILLSWITCHn"
+	guardOK      bool // правило цепочки содержит "-o utkg"
+	killOK       bool // строгий слой (b): REJECT "-o <WAN>" в цепочке
+	jumpPos1     bool // ПЕРВОЕ правило FORWARD — "-A FORWARD -j KILLSWITCHn"
+	inputOK      bool // "-A INPUT -i utkg -j ACCEPT"
+	fwdSeen      bool
+	wantKill     bool // desired этой семьи эмитит kill-REJECT (reqKill)
+}
+
+// good — обязанность гарда на этом тике: структура цела; kill-REJECT
+// требуется только когда desired-скрипт семьи его вообще эмитит
+// (reqKill=strict+WAN-опознан+есть сегментная нога в этой семье — та же
+// асимметрия предиката, что в kgate-014: backup — осознанный ISP-fallback;
+// block/non-tunnel сегменты REJECT-ветки не несут, v6-нога без tunnel-CIDR
+// не обязана показывать то, чего в desired нет).
+func (b ksFamilyBits) good(kill ksKill) bool {
+	return b.chainPresent && b.guardOK && b.jumpPos1 && b.inputOK &&
+		(!b.wantKill || b.killOK)
+}
+
+// killParseFamily — разбор полного `-S` листинга одной таблицы. iptables -S
+// перечисляет правила в ядреном порядке: первое "-A FORWARD" = позиция 1.
+// reqKill — обязанность kill-REJECT в этой семье (caller вычисляет по
+// desired-скрипту: strings.Contains(want, "-o "+kill.Wan+" ")).
+func killParseFamily(listing, chain string, kill ksKill, reqKill bool) ksFamilyBits {
+	var b ksFamilyBits
+	b.wantKill = reqKill
+	for _, line := range strings.Split(listing, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "-N "+chain:
+			b.chainPresent = true
+		case strings.HasPrefix(line, "-A "+chain+" "):
+			if strings.Contains(line, "-o "+tunIfaceName) {
+				b.guardOK = true
+			}
+			if reqKill && strings.Contains(line, "-o "+kill.Wan+" ") &&
+				strings.Contains(line, "-j REJECT") {
+				b.killOK = true
+			}
+		case strings.HasPrefix(line, "-A FORWARD"):
+			if !b.fwdSeen {
+				b.fwdSeen = true
+				b.jumpPos1 = line == "-A FORWARD -j "+chain
+			}
+		case strings.HasPrefix(line, "-A INPUT ") && strings.Contains(line, ksInputAccept):
+			b.inputOK = true
+		}
+	}
+	return b
+}
+
+// verdict — вербальный бит семьи для loud-строк и статуса: absent (цепочки
+// нет вовсе — снос) | present | drift(...) — что именно рассогласовано.
+func (b ksFamilyBits) verdict(chain string, kill ksKill) string {
+	if !b.chainPresent {
+		return chain + "=absent"
+	}
+	var bad []string
+	if !b.guardOK {
+		bad = append(bad, "guard -o utkg")
+	}
+	if !b.jumpPos1 {
+		bad = append(bad, "FORWARD-jump(pos1)")
+	}
+	if !b.inputOK {
+		bad = append(bad, "INPUT-accept")
+	}
+	if b.wantKill && !b.killOK {
+		bad = append(bad, "kill-REJECT "+kill.Wan)
+	}
+	if len(bad) == 0 {
+		return chain + "=present"
+	}
+	return chain + "=drift(" + strings.Join(bad, ", ") + ")"
+}
+
+// killGhostClasses — классы kill-призраков по листингам таблиц (downgrade/
+// SIGTERM-пост-проверка): цепочка или INPUT-accept tun-эпохи живы.
+func killGhostClasses(f4, f6 string) []string {
+	var g []string
+	if strings.Contains(f4, "-N "+ksChain4) {
+		g = append(g, ksChain4)
+	}
+	if strings.Contains(f6, "-N "+ksChain6) {
+		g = append(g, ksChain6)
+	}
+	if strings.Contains(f4, "-A INPUT "+ksInputAccept) {
+		g = append(g, "INPUT-accept v4")
+	}
+	if strings.Contains(f6, "-A INPUT "+ksInputAccept) {
+		g = append(g, "INPUT-accept v6")
+	}
+	return g
 }
 
 // echo — честный вербальный статус kill-слоя в echo-строке скрипта (M1

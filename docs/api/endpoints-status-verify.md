@@ -50,6 +50,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
   "debug": "raw=\"...\"",
   "tun": "absent",
   "kill_switch": "strict",
+  "kill_switch_observed": "present (сверка 4s назад)",
   "dns": "healthy",
   "failover": "off",
   "ru_mode": "direct",
@@ -80,7 +81,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 Порядок ключей в JSON = порядок полей структуры демона; новые поля
 (`aaaa`, `tun`, `kill_switch`, `dns`, `failover`, `ru_mode`, `memory_limit`,
 `autoup`, `dns_state`, `dns_chain`, `conntrack`, `heap_mb`, `mem`, `relay_stats`,
-`relay_guard`) добавлены
+`relay_guard`, `kill_switch_observed`) добавлены
 В КОНЕЦ — клиенты, читающие JSON как есть, остаются совместимы
 (≤1.18.11 читают прежние словари `dns`/`dns_rules`/`failover` без изменений;
 `dns_state`/`dns_chain` — дериват первичной машины, 1.19.0).
@@ -100,6 +101,7 @@ curl --cacert ~/.kgate/ca.crt --cert ~/.kgate/client.crt --key ~/.kgate/client.k
 | `debug` | сырой дамп интерфейса Proxy0 — прикладывайте к отчёту об ошибке |
 | `tun` | data-path интерфейса utkg (ADR-0002, спит до активации): `up` \| `down` (секция tun задана, интерфейса нет) \| `absent` (секции tun нет в конфиге) |
 | `kill_switch` | значение `tun.kill_switch`: `strict` (дефолт, fail-closed) \| `backup`; на живом демоне всегда заполнено — `Load` ставит strict на пустую секцию |
+| `kill_switch_observed` | (волна-Е E1, 1.19.6) наблюдаемый ФАКТ kill-гарда из тиковой свёрки filter-таблиц — парное к намерению `kill_switch`: `present (сверка Ns назад)` \| `KILLSWITCH4=absent KILLSWITCH6=present — снос/дрейф Ns, сверка Ms назад` (drift(bits) — цепочка цела, съехал FORWARD-jump/INPUT-accept/kill-REJECT) \| `unknown (первый tun-тик не был)`; ключ отсутствует (omit) в легаси (tun.segments пуст) и у демонов до E1. Живых iptables-проб в момент status — ноль (кэш тика, класс b83f0d40) |
 | `dns` | поле health-монитора `dns.upstreams` (1.12.0, kgate-015): `healthy` \| `degraded (<proto> <server> dead)` — первый dead по порядку декларации \| `degraded (<proto> <server> <latency>)` — худший degraded \| `degraded (ndnproxy <lat>)` — p50 ndnproxy выше порога \| `degraded (ndnproxy dead)` — проба 127.0.0.1:53 не отвечает 2 подряд, локальный резолв LAN под вопросом \| `dead (all upstreams)` \| `unmanaged` (секция `dns.upstreams` пуста) \| `starting` (проб ещё не было); к любой форме добавляется суффикс `(manage unsupported: ndm отклонил верб [...])` при syntax-отказе ndm-вербов. Словарь значений НЕ изменён и в 1.19.0 (аддитивность ≤1.18.11); изменился только ВЫХОД degraded→healthy: recoverStreak=2 + dwell ≥2 probe-раунда (одиночный транзиент = один ~2-мин эпизод вместо строба; вход 1/3 — не тронут) |
 | `dns_state` | 1.19.0 (archcom п.5, task:dns-dwell-v1190) — ПЕРВИЧНАЯ строка dns state-машины, одна на весь dns-блок: `healthy` \| `degraded(since <RFC3339>)` \| `dead(all,since <RFC3339>)` \| `failover-ON(since <RFC3339>[, pending <n>/10 to OFF])` \| `<base> \| failover-pending(<n>/3 to ON)` \| `unmanaged` \| `starting (проб не было)`. since — РАНЕЕ начало активного эпизода (по апстримам и ndn-плечу). Собрана из того же кэшированного состояния, что и дериват `dns` — рассинхрон двух полей (флап degraded↔failover, 3bd9fe18) убивается как класс |
 | `dns_chain` | 1.19.0 — chain-view вишлиста №4 (68a885ef): `{tick_at, stale: ok\|stale Ns\|never, dns_in: {addr, mode detour\|absent, answers yes\|no\|unknown\|n/a, at, listen}, detour, upstreams: [{id, proto, server, detour, state, since, last_probe, last_ms, p50_ms, loss: «ok ok LOSS» стар→нов, backoff_rounds}], ndn: {state, since, p50_ms, streak_fails}, failover?: {monitor, on, since, pending «2/3 to ON», last_probe, stale}, cache}`. ВСЕ поля — из кэшированного валидированного tick-состояния мониторов; живых iptables/ndm-проб в момент status нет (класс b83f0d40), протухший кэш честно помечен `stale Ns`. Ключ отсутствует при `unmanaged` (omit). Волна C: `dns_in.listen` — «слушает ли dns-in» из tracked-живости движка (не socket-проба): `yes` \| `no` (detour-конфиг есть, движок мёртв) \| `unknown` (dns-in нет в конфиге/живость неизвестна); процесс жив ≠ порт принял соединение — финальное доказательство несут свежие пробы `answers`. `cache` — отрендеренные параметры кэша движка (kgate владеет рендером в detour-режиме; hit/miss-счётчики движок наружу не несёт): `mode: optimistic` (serve-stale до 3d включён рендером) \| `legacy` (детур-режима нет — кэш скелета не тронут); `capacity` (4096) и `strategy` (`ipv4_only`) — только в detour-режиме; `serve_stale: yes\|no` |

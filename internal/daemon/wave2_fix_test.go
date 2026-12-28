@@ -52,6 +52,26 @@ func (g *ksGhostTables) run(script string) string {
 	for _, line := range strings.Split(script, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
+		case strings.Contains(line, "-t filter -S 2>/dev/null"):
+			// волна-Е E1 combined-проба downgrade: синтетический листинг
+			// таблицы из состояния (цепочка/INPUT-призрак), по семьям
+			if strings.Contains(line, "ip6tables") {
+				if len(g.chains6) > 0 {
+					out = append(out, g.chains6...)
+				}
+				if g.input6 {
+					out = append(out, "-A INPUT -i utkg -j ACCEPT")
+				}
+			} else {
+				if len(g.chains4) > 0 {
+					out = append(out, g.chains4...)
+				}
+				if g.input4 {
+					out = append(out, "-A INPUT -i utkg -j ACCEPT")
+				}
+			}
+		case strings.HasPrefix(line, "echo "):
+			out = append(out, strings.Trim(strings.TrimPrefix(line, "echo "), `"`))
 		case strings.Contains(line, " -S KILLSWITCH4"):
 			out = append(out, g.chains4...)
 		case strings.Contains(line, " -S KILLSWITCH6"):
@@ -90,10 +110,13 @@ func (g *ksGhostTables) run(script string) string {
 	return strings.Join(out, "\n")
 }
 
-// Контракт P2-1 (+ поле 16.12): kill -9 в tun-режиме оставил цепочки И
-// INPUT-accept; владелец перевёл конфиг в легаси; S99 start (downgrade-тик) —
-// после sweep'а `-S` обеих цепочек пусты и INPUT-призраки сняты, removal
-// выполнен ОДИН раз, лог честный и log-once.
+// Контракт P2-1 (+ поле 16.12 + волна-Е E1): kill -9 в tun-режиме оставил
+// цепочки И INPUT-accept; владелец перевёл конфиг в легаси; S99 start —
+// разрушающий removal только после ksGhostConfirmTicks подряд
+// подтверждённых тиков («видны… подтверждаю» — громко), затем цепочки и
+// INPUT пусты, removal ОДИН прогон, лог «сняты подтверждённые» (каждый
+// снос озвучен; log-once-залипание wave-2 убрано как корень
+// «тихо сносится»).
 func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	g := &ksGhostTables{
 		chains4: []string{"-N KILLSWITCH4", "-A KILLSWITCH4 -o utkg -j ACCEPT", "-A KILLSWITCH4 -o eth3 -j REJECT"},
@@ -105,7 +128,19 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
 	e := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g.run, warned: map[string]bool{}}
 
-	e.rebuild(logs.add) // downgrade-тик после kill -9 → легаси → S99 start
+	for i := 1; i < ksGhostConfirmTicks; i++ {
+		e.rebuild(logs.add) // подтверждение копится, разрушающих вербов нет
+		g.mu.Lock()
+		runs := g.removeRuns
+		g.mu.Unlock()
+		if runs != 0 {
+			t.Fatalf("тик %d: removal БЕЗ подтверждения (%d прогонов)", i, runs)
+		}
+	}
+	if !logs.has("подтверждаю") {
+		t.Errorf("нет loud-строки подтверждения перед сносом: %v", logs.lines)
+	}
+	e.rebuild(logs.add) // тик N — снос
 
 	g.mu.Lock()
 	c4, c6, i4, i6, runs := append([]string(nil), g.chains4...), append([]string(nil), g.chains6...), g.input4, g.input6, g.removeRuns
@@ -119,7 +154,7 @@ func TestRouteEngineDowngrade_KillswitchGhosts(t *testing.T) {
 	if runs != 1 {
 		t.Errorf("прогонов killswitchRemoveScript %d, хочу ровно 1", runs)
 	}
-	if !logs.has("сняты kill-цепочки и INPUT-accept tun-эпохи") {
+	if !logs.has("сняты подтверждённые kill-призраки") {
 		t.Errorf("нет честного лога снятия: %v", logs.lines)
 	}
 
@@ -161,7 +196,9 @@ func TestRouteEngineDowngrade_InputAcceptGhostOnly(t *testing.T) {
 	cfg := routeTestConfig(t, model.KillSwitchStrict, model.IPv6Block) // легаси: segments пуст
 	e := &routeEngine{cfg: cfg, transport: newFakeTransport(), run: g.run, warned: map[string]bool{}}
 
-	e.rebuild(logs.add)
+	for i := 0; i < ksGhostConfirmTicks; i++ {
+		e.rebuild(logs.add) // E1: снос только после подтверждения N тиками
+	}
 
 	g.mu.Lock()
 	i4, i6, runs := g.input4, g.input6, g.removeRuns
@@ -172,7 +209,7 @@ func TestRouteEngineDowngrade_InputAcceptGhostOnly(t *testing.T) {
 	if runs != 1 {
 		t.Errorf("прогонов removal %d, хочу ровно 1", runs)
 	}
-	if !logs.has("сняты kill-цепочки и INPUT-accept tun-эпохи") {
+	if !logs.has("сняты подтверждённые kill-призраки") {
 		t.Errorf("нет честного лога снятия: %v", logs.lines)
 	}
 
