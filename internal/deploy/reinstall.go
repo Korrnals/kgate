@@ -791,7 +791,9 @@ func ReinstallPlan(c *model.Config) string {
 Маршруты/пины ndm: data-driven множество kgate (server_ip %s + Resolved + 77.88.8.8).
 Взаимное исключение: reinstall занимает lease-лок на ВСЮ операцию (зелёная фаза →
   закрытие окна); живой штамп окна reinstall (reinstall.window) отказывает и второй
-  reinstall, и purge, и deploy; живой штамп деплоя (deploy.epoch, TTL 4.5 мин)
+  reinstall, и purge, и deploy (стадии apply/rollback — тем же ядром), и destroy,
+  и локальный kgate routes rollback (5C design P2-2 / quality P10); живой штамп
+  деплоя (deploy.epoch, TTL 4.5 мин)
   отказывает reinstall — две пары рук на одни файлы/ndm запрещены (каскад A1 #2,
   фикс-волна 4A design P2-1).
 
