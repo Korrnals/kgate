@@ -15,7 +15,8 @@
 #     Фейк-движок для эскалации — копия /bin/sh под именем sing-box
 #     (comm=sing-box; cp sleep нельзя — coreutils-мультиколл по argv[0]).
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
-#     жив без маркера → таймаут / stop verified / restart e2e (pid сменился) /
+#     жив без маркера → таймаут / stop verified / stop каталог-на-штампе →
+#     WARN (F-4 read-back публикации, c4d) / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
 #     посреди окна (re-baseline) / кап boot.log 8MB / валидация OLDPID
 #     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
@@ -25,7 +26,7 @@
 #     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
 #     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip) /
 #     s8 инвертированный self-тест (живой pid в pid-листе → self-check роняет).
-#     ИТОГО 22 исполняемых кейса (c10 — одна логическая единица с двумя
+#     ИТОГО 23 исполняемых кейса (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # КОНВЕНЦИЯ ЗЕЛЁНОГО ЛОГА: в зелёном прогоне НЕТ ни одной FAIL-строки;
@@ -169,7 +170,12 @@ L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -1 | cut -d: -f
 [ "$L_STAMP" -lt "$L_DOWN" ] || fail "штамп self-stop пишется ПОСЛЕ ndm-down — окно стартует задним числом"
 [ "$L_MV" -lt "$L_DOWN" ] || fail "атомарная публикация штампа идёт ПОСЛЕ ndm-down — окно стартует задним числом"
 grep -q 'self-stop штамп не записан' "$S99" || fail "пропущен громкий WARN на непись штампа (молчаливая дыра = исход KN-1810)"
-ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop"
+# F-4 (design, каскад-Е C4): публикация проверяется read-back числа ПОСЛЕ mv
+# (mv-в-каталог даёт rc=0, файл внутри каталога ≠ опубликованный штамп —
+# прежняя `|| WARN` на этом векторе не исполнялась).
+grep -qF 'grep -Eq "[0-9]{6,}" "$STOPSTAMP"' "$S99" \
+  || fail "нет read-back публикации штампа после mv — mv-в-каталог проходит успехом (F-4)"
+ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop+F-4"
 
 # ---------- 3. функциональная песочница ----------
 # фейк-супервизор = копия /bin/sh (comm=kgate); поведение — через ./serve
@@ -337,6 +343,30 @@ case "$(cat "$T/self-stop")" in
   ''|*[!0-9]*) fail "c4: штамп self-stop не числовая эпоха: $(cat "$T/self-stop")" ;;
 esac
 ok "c4: stop верифицирован (pidfile вычищен, pidof пуст, штамп self-stop записан)"
+
+# --- c4d: F-4 (design, каскад-Е C4) вектор «каталог на STOPSTAMP» ---
+# `mv -f tmp КАТАЛОГ` даёт rc=0 и кладёт файл ВНУТРЬ (пробой на живом shell
+# доказан): прежняя `|| WARN` не исполнялась — stop шёл без различимого
+# следа, живой супервизор угонял intent (KN-дыра с ПОТЕРЕЙ предупреждения).
+# Read-back числа обязан проводить этот вектор в WARN-ветку.
+assert_no_kgate "c4d"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+OUT=$(run start) || fail "c4d: первичный старт: $OUT"
+PID_D=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+FAKE_PIDS="$FAKE_PIDS $PID_D"
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop"
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4d: stop с непубликуемым штампом обязан не падать (WARN, не отказ): $OUT"
+echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+  || fail "c4d: mv-в-каталог (rc=0) не дал WARN — публикация не проверена read-back (F-4 KN-дыра): $OUT"
+[ -d "$T/self-stop" ] || fail "c4d: каталог-мишень перезаписан файлом (семантика vector сломана)"
+[ -f "$T/self-stop/self-stop.tmp" ] \
+  || fail "c4d: вектор не состоялся — mv не положил tmp внутрь каталога (харнес деградировал, ассерт слеп)"
+rm -rf "$T/self-stop"
+ok "c4d: каталог на STOPSTAMP → WARN-ветка (F-4 read-back публикации)"
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)

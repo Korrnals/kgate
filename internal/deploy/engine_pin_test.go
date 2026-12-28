@@ -103,6 +103,7 @@ func TestParseEngineProbe(t *testing.T) {
 		wantPin    string
 		wantHasPin bool
 		wantVer    string
+		wantSHA    string // измеренный sha живого EnginePath ("" — не измерено)
 	}{
 		{
 			name:       "нет пина, версия есть",
@@ -110,6 +111,7 @@ func TestParseEngineProbe(t *testing.T) {
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "1.14.10",
+			wantSHA:    "",
 		},
 		{
 			name:       "живой пин + версия (upgrade-over-live)",
@@ -117,6 +119,7 @@ func TestParseEngineProbe(t *testing.T) {
 			wantPin:    "version=1.14.11 sha256=64063d77000000000000000000000000000000000000000000000000000000aa",
 			wantHasPin: true,
 			wantVer:    "1.14.10",
+			wantSHA:    "",
 		},
 		{
 			name:       "битый вывод версии — пин всё равно читается",
@@ -124,6 +127,7 @@ func TestParseEngineProbe(t *testing.T) {
 			wantPin:    "version= sha256=aaa",
 			wantHasPin: true,
 			wantVer:    "",
+			wantSHA:    "",
 		},
 		{
 			name:       "маркеры потеряны (транспорт обрезал) — без пина, без версии",
@@ -131,13 +135,47 @@ func TestParseEngineProbe(t *testing.T) {
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "",
+			wantSHA:    "",
+		},
+		{
+			// F-3 (каскад-Е C4): sha-область пробы
+			name:       "EGSHA: sha256sum-форма (hex64 + путь)",
+			out:        "EGPIN-BEGIN\nEGPIN-END\nsing-box version 1.14.10\nEGSHA-BEGIN\n" + strings.Repeat("ab", 32) + "  /opt/sbin/sing-box\nEGSHA-END\n",
+			wantPin:    "",
+			wantHasPin: false,
+			wantVer:    "1.14.10",
+			wantSHA:    strings.Repeat("ab", 32),
+		},
+		{
+			name:       "EGSHA пусто (нет applet/файл пропал) — sha НЕ измерен",
+			out:        "EGPIN-BEGIN\nEGPIN-END\nEGSHA-BEGIN\nEGSHA-END\n",
+			wantPin:    "",
+			wantHasPin: false,
+			wantVer:    "",
+			wantSHA:    "",
+		},
+		{
+			name:       "EGSHA мусор (таймаут-клип, короткий hex) — не форма",
+			out:        "EGSHA-BEGIN\nabc123  /opt/sbin/sing-box\nEGSHA-END\nEGPIN-BEGIN\nEGPIN-END\n",
+			wantPin:    "",
+			wantHasPin: false,
+			wantVer:    "",
+			wantSHA:    "",
+		},
+		{
+			name:       "EGSHA без маркеров области — только EGSHA-строка в выводе движка не считается",
+			out:        "EGPIN-BEGIN\nEGPIN-END\nsha256: EGSHA-BEGIN " + strings.Repeat("cd", 32) + "\n",
+			wantPin:    "",
+			wantHasPin: false,
+			wantVer:    "",
+			wantSHA:    "",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pin, hasPin, ver := parseEngineProbe(tc.out)
-			if pin != tc.wantPin || hasPin != tc.wantHasPin || ver != tc.wantVer {
-				t.Fatalf("получено (%q,%v,%q), want (%q,%v,%q)", pin, hasPin, ver, tc.wantPin, tc.wantHasPin, tc.wantVer)
+			pin, hasPin, ver, sha := parseEngineProbe(tc.out)
+			if pin != tc.wantPin || hasPin != tc.wantHasPin || ver != tc.wantVer || sha != tc.wantSHA {
+				t.Fatalf("получено (%q,%v,%q,%q), want (%q,%v,%q,%q)", pin, hasPin, ver, sha, tc.wantPin, tc.wantHasPin, tc.wantVer, tc.wantSHA)
 			}
 		})
 	}
@@ -164,27 +202,39 @@ func TestDecideEnginePin(t *testing.T) {
 		old      string // содержимое живого пина ("" = файла нет)
 		newVer   string
 		newSHA   string
+		liveSHA  string // измеренный sha256 живого EnginePath ("" — не измерено)
 		wantAct  enginePinAction
+		wantSub  bool   // вердикт обязан нести Substitute (подмена доказана)
 		contains string // подстрока Reason
 	}{
-		{"нет пина (свежий deploy после purge)", "", "1.14.10", fldSHA, pinWriteFirst, ""},
-		{"битый пин", "мутор-не-пин", "1.14.10", fldSHA, pinWriteFirst, ""},
-		{"легаси-пин без sha", "version=1.10.0", "1.14.10", fldSHA, pinWriteFirst, ""},
-		{"равный sha — та же декларация (идемпотентный deploy)", "version=1.14.10 sha256=" + fldSHA, "1.14.10", fldSHA, pinWriteSame, ""},
-		{"равный sha, пин без version-label — дополняем label", "version= sha256=" + fldSHA, "1.14.10", fldSHA, pinWriteSame, ""},
+		{"нет пина (свежий deploy после purge)", "", "1.14.10", fldSHA, "", pinWriteFirst, false, ""},
+		{"битый пин", "мутор-не-пин", "1.14.10", fldSHA, "", pinWriteFirst, false, ""},
+		{"легаси-пин без sha", "version=1.10.0", "1.14.10", fldSHA, "", pinWriteFirst, false, ""},
+		{"равный sha — та же декларация (идемпотентный deploy)", "version=1.14.10 sha256=" + fldSHA, "1.14.10", fldSHA, "", pinWriteSame, false, ""},
+		{"равный sha, пин без version-label — дополняем label", "version= sha256=" + fldSHA, "1.14.10", fldSHA, "", pinWriteSame, false, ""},
 		// класс инцидента 25.12: равная версия с ДРУГИМИ байтами — не апгрейд,
 		// единственный (помимо нечитаемого возраста/sha-мусора) класс keep
-		{"равная версия, другой sha (tamper-класс) — держим пин", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, pinKeep, "sha differs"},
+		{"равная версия, другой sha (tamper-класс) — держим пин", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, paySHA, pinKeep, false, "sha differs"},
 		// D-F3 (арбитраж каскада-Е): downgrade на deploy-пути — пин смещается
-		// вниз ГРОМКО; «держим» за рамками tamper-класса перманентный mismatch
-		// «движок≠пин», который демон вменяет подменой с откатной подсказкой.
-		{"движок СТАРШЕ пина — даунгрейд deploy-путём: пишем громко (D-F3)", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, pinWriteDowngrade, "смещён вниз"},
-		{"движок строго новее пина — апгрейд: пишем", "version=1.14.10 sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, "строго новее"},
-		{"пин без version-label + другой sha — возраст пина=0, payload строго новее: пишем (зеркало ipk eg_ver_gt)", "version= sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, ""},
-		{"payload-версия не измерена — возраст не доказать: держим", "version=1.14.10 sha256=" + fldSHA, "", paySHA, pinKeep, "не измерена"},
+		// вниз ГРОМКО; «держим» остаётся за tamper-классом (равная версия,
+		// другие байты) и sha-мусором — см. TestFiles_EnginePin_TamperKeepsPin.
+		{"движок СТАРШЕ пина — даунгрейд deploy-путём: пишем громко (D-F3)", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, paySHA, pinWriteDowngrade, false, "смещён вниз"},
+		{"движок строго новее пина — апгрейд: пишем", "version=1.14.10 sha256=" + fldSHA, "1.14.11", paySHA, paySHA, pinWriteUpgrade, false, "строго новее"},
+		{"пин без version-label + другой sha — возраст пина=0, payload строго новее: пишем (зеркало ipk eg_ver_gt)", "version= sha256=" + fldSHA, "1.14.11", paySHA, paySHA, pinWriteUpgrade, false, ""},
+		{"payload-версия не измерена — возраст не доказать: держим", "version=1.14.10 sha256=" + fldSHA, "", paySHA, paySHA, pinKeep, false, "не измерена"},
 		// S1 (security, каскад-Е): невалидный old.Version — в Reason только
 		// placeholder, сырой токен (shell-меты) не едет ни в echo, ни в терминал
-		{"нечитаемая версия живого пина — placeholder в Reason (S1)", "version=99.0.0$(id>/tmp/x) sha256=" + fldSHA, "1.14.10", paySHA, pinWriteDowngrade, "нечитаемая версия"},
+		{"нечитаемая версия живого пина — placeholder в Reason (S1)", "version=99.0.0$(id>/tmp/x) sha256=" + fldSHA, "1.14.10", paySHA, paySHA, pinWriteDowngrade, false, "нечитаемая версия"},
+		// F-3 (design, каскад-Е C4): вердикт по ВЕРСИИ живого бинаря
+		// недействителен при доказанной подмене (live sha ≠ payload sha).
+		{"F-3: downgrade при доказанной подмене — pinKeep, не смещение", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, strings.Repeat("ee", 32), pinKeep, true, "подмена"},
+		{"F-3: upgrade при доказанной подмене — pinKeep (версия чужого не аргумент)", "version=1.14.10 sha256=" + fldSHA, "1.14.11", paySHA, strings.Repeat("ee", 32), pinKeep, true, "подмена"},
+		{"F-3: равная версия/другой sha + подмена — pinKeep с формулировкой подмены", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, strings.Repeat("ee", 32), pinKeep, true, "подмена"},
+		{"F-3: первой записи подмена не мешает декларации (гард не должен слепнуть)", "", "1.14.10", paySHA, strings.Repeat("ee", 32), pinWriteFirst, true, "подмена"},
+		{"F-3: та же декларация при подмене пишется, но бэкап не refresh", "version=1.14.10 sha256=" + paySHA, "1.14.10", paySHA, strings.Repeat("ee", 32), pinWriteSame, true, "подмена"},
+		// не измерено ≠ подмена: sha256sum недоступен — вердикт прежний
+		// (declared-sha в пине от этого не меняется, тик демона mismatch видит)
+		{"F-3: live sha не измерен — вердикт по версии без блокировки", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, "", pinWriteDowngrade, false, "смещён вниз"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,9 +249,15 @@ func TestDecideEnginePin(t *testing.T) {
 					oldOK = false
 				}
 			}
-			d := decideEnginePin(old, oldOK, tc.newVer, tc.newSHA)
+			d := decideEnginePin(old, oldOK, tc.newVer, tc.newSHA, tc.liveSHA)
 			if d.Action != tc.wantAct {
 				t.Fatalf("action = %v, want %v (reason %q)", d.Action, tc.wantAct, d.Reason)
+			}
+			if (d.Substitute != "") != tc.wantSub {
+				t.Fatalf("Substitute=%q, хочу установленность %v", d.Substitute, tc.wantSub)
+			}
+			if tc.wantSub && d.Substitute != tc.liveSHA {
+				t.Fatalf("Substitute=%q != live sha пробы %q", d.Substitute, tc.liveSHA)
 			}
 			if tc.contains != "" && !strings.Contains(d.Reason, tc.contains) {
 				t.Fatalf("reason = %q, хочу подстроку %q", d.Reason, tc.contains)
@@ -279,6 +335,59 @@ func TestEnginePinScript(t *testing.T) {
 	}
 }
 
+// F-3 (design, каскад-Е C4): downgrade-sha-gate на уровне скрипта. До фикса
+// скрипт mv-ит (фактически cp -f EnginePath→backup) БЕЗ гейта: вердикт
+// «payload старше/новее» считался по ВЕРСИИ живого бинаря, а подмена в окне
+// unpack→pin-step смещала пин по версии подмены И затирала engine-backup
+// байтами подмены — restore-подсказка вела к отравленному бэкапу. Фикс:
+// приняты-upgrade/downgrade и refresh бэкапа гейтятся live-sha==payload-sha;
+// при доказанном неравенстве — pinKeep + сохранение чужого в
+// engine-backup/deploy-sing-box-* (зеркало ipk-формы build-ipk.sh:134);
+// легитимный downgrade ротирует backup→backup.prev перед перезаписью
+// («как минимум» из находки — не сжигать последний хороший материал).
+func TestEnginePinScript_LiveShaGateOnDowngrade(t *testing.T) {
+	sha := wantEngineSHA([]byte("x"))
+	alien := strings.Repeat("ee", 32)
+	old := engineguard.Pin{Version: "1.14.11", SHA256: strings.Repeat("aa", 32)}
+
+	// вердикт downgrade при live sha ≠ payload — смещения нет
+	d := decideEnginePin(old, true, "1.14.10", sha, alien)
+	if d.Action == pinWriteDowngrade || d.Action == pinWriteUpgrade {
+		t.Fatalf("подмена не сместила вердикт в keep (D-F3 без sha-гейта = red): %v", d.Action)
+	}
+	if d.Action != pinKeep || d.Substitute != alien {
+		t.Fatalf("ожидался pinKeep+Substitute, получено %v/%q", d.Action, d.Substitute)
+	}
+	scr := enginePinScript(d)
+	if strings.Contains(scr, "> "+engineguard.PinPath) {
+		t.Fatalf("keep-ветка подмены пишет пин:\n%s", scr)
+	}
+	if strings.Contains(scr, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
+		t.Fatalf("keep-ветка подмены refresh'ит бэкап байтами чужого (отравленный restore-источник):\n%s", scr)
+	}
+	if !strings.Contains(scr, "engine-backup/deploy-sing-box-"+alien[:8]) {
+		t.Fatalf("чужой не сохранён уликой в ipk-зеркальной форме:\n%s", scr)
+	}
+	if !strings.Contains(scr, "ГРОМКИЙ") || !strings.Contains(scr, "подмена") {
+		t.Fatalf("keep-подмена обязана быть громкой и называть подмену:\n%s", scr)
+	}
+	shSyntaxOK(t, "keep-substitution", scr)
+
+	// легитимный downgrade (live sha == payload): пин смещён, бэкап refresh,
+	// но prev-ротация ДО перезаписи
+	ok := decideEnginePin(old, true, "1.14.10", sha, sha)
+	if ok.Action != pinWriteDowngrade {
+		t.Fatalf("живой sha равен payload — даунгрейд обязан приниматься (D-F3): %v", ok.Action)
+	}
+	wr := enginePinScript(ok)
+	iPrev := strings.Index(wr, "mv -f "+engineguard.BackupPath+" "+engineguard.BackupPath+".prev")
+	iCP := strings.Index(wr, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath)
+	if iPrev < 0 || iCP < 0 || iPrev > iCP {
+		t.Fatalf("downgrade не ротирует backup→.prev перед refresh (потеря последнего хорошего материала):\n%s", wr)
+	}
+	shSyntaxOK(t, "downgrade-prev", wr)
+}
+
 // S1 (security, каскад-Е): old.Version из живого пина проходит ParsePin без
 // валидации (engineguard.go:209-211 — произвольный токен) и раньше попадал в
 // d.Reason сырым, а из Reason — в `echo "…"` роутерского sh (pinKeep/pinWrite-
@@ -308,8 +417,10 @@ func TestEnginePinScript_KeepReasonInjection(t *testing.T) {
 		}
 	}
 
-	// keep (tamper-равенство чисел: {99,0,0} vs 99.0.0 — та же версия)
-	keepD := decideEnginePin(old, true, "99.0.0", paySHA)
+	// keep (tamper-равенство чисел: {99,0,0} vs 99.0.0 — та же версия);
+	// live sha == payload (подмены нет) — иначе F-3-гейт уводит вердикт в
+	// подменную ветку раньше tamper-сравнения
+	keepD := decideEnginePin(old, true, "99.0.0", paySHA, paySHA)
 	if keepD.Action != pinKeep {
 		t.Fatalf("tamper-класс должен держать пин, получили %v (reason %q)", keepD.Action, keepD.Reason)
 	}
@@ -318,8 +429,9 @@ func TestEnginePinScript_KeepReasonInjection(t *testing.T) {
 	}
 	check("pinKeep", enginePinScript(keepD))
 
-	// downgrade-write (payload численно младше) — Reason с placeholder
-	dg := decideEnginePin(old, true, "1.14.10", paySHA)
+	// downgrade-write (payload численно младше) — Reason с placeholder;
+	// live sha == payload (F-3-гейт открыт)
+	dg := decideEnginePin(old, true, "1.14.10", paySHA, paySHA)
 	if dg.Action != pinWriteDowngrade {
 		t.Fatalf("даунгрейд deploy-путём обязан писать пин (D-F3), получили %v", dg.Action)
 	}
@@ -374,6 +486,19 @@ func TestEnginePinProbeScript_Budget(t *testing.T) {
 	// маркеры пина — вне бюджета timeout: пин читается всегда
 	if i := strings.Index(enginePinProbeScript, "timeout 5"); i < strings.Index(enginePinProbeScript, "EGPIN-END") {
 		t.Fatal("timeout поставлен ДО EGPIN-END — пин пробы под бюджетом")
+	}
+	// F-3 (каскад-Е C4): sha живого EnginePath — часть пробы. Бюджет отдельный
+	// и щедрее версии (sha256sum ~30MB на мультисекундных CPU не влезает в
+	// 5s; висячий спец-файл гасится тем же timeout), область — за EGPIN-END
+	// (маркеры пина вне бюджетов), форма вывода — sha256sum + head -1.
+	if !strings.Contains(enginePinProbeScript, "sha256sum "+engineguard.EnginePath) {
+		t.Fatalf("проба не меряет sha256 живого EnginePath (гейт подмены F-3):\n%s", enginePinProbeScript)
+	}
+	if !strings.Contains(enginePinProbeScript, "timeout 20 sha256sum "+engineguard.EnginePath) {
+		t.Fatalf("sha256sum запущен без бюджета timeout 20 (висячий симлинг EnginePath вешает ssh-сессию):\n%s", enginePinProbeScript)
+	}
+	if i := strings.Index(enginePinProbeScript, "EGSHA-BEGIN"); i <= strings.Index(enginePinProbeScript, "EGPIN-END") {
+		t.Fatal("EGSHA-маркер влез в область пина — форма разбора поедет")
 	}
 }
 
