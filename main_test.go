@@ -601,3 +601,27 @@ func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
 		t.Fatalf("стадии начались при непринятом штампе epoch: %v", stages)
 	}
 }
+
+// TestRoutesRollbackWiring_GateBeforeMutations — фикс-волна 5C quality P10:
+// на роутерном (не --print) пути `kgate routes rollback` координационный
+// гейт штампов обязан стоять ДО netlink-очистки и sh-хвоста (wiring-пин по
+// исходнику runE: порядок строк в main.go). --print — выше гейта (read-only).
+func TestRoutesRollbackWiring_GateBeforeMutations(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	iGate := strings.Index(s, "RoutesRollbackCoordinationRefusal")
+	iNetlink := strings.Index(s, "daemon.RouteRollback(load()")
+	iSh := strings.Index(s, `exec.Command("/bin/sh", "-s")`)
+	if iGate < 0 || iNetlink < 0 || iSh < 0 {
+		t.Fatalf("маркеры не найдены (gate=%d netlink=%d sh=%d) — проводка переименована, обнови пин осознанно", iGate, iNetlink, iSh)
+	}
+	if iGate > iNetlink || iGate > iSh {
+		t.Errorf("гейт штампов обязан идти до netlink-очистки и sh-хвоста: gate@%d netlink@%d sh@%d", iGate, iNetlink, iSh)
+	}
+	if iPrint := strings.Index(s, "if rollbackPrint {"); iPrint < 0 || iPrint > iGate {
+		t.Errorf("--print обязан возвращаться ДО гейта (read-only вывод не кирпичим): print@%d gate@%d", iPrint, iGate)
+	}
+}

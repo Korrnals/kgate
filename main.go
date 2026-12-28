@@ -1011,6 +1011,16 @@ func newRootCmd() *cobra.Command {
 			if _, err := os.Stat(routerIptablesPath); err != nil {
 				return fmt.Errorf("это не роутер (%s отсутствует) — исполнение rollback отклонено; с ноутбука: kgate routes rollback --print | ssh router 'sh -s -' (маршрутную часть выполняет kgate на роутере)", routerIptablesPath)
 			}
+			// Фикс-волна 5C quality P10: routes rollback мутирует data-path
+			// (netlink-таблицы, iptables-цепочки, sing-box конфиг, Proxy0,
+			// DNS) локально на роутере — тот же класс опасности «две пары
+			// рук», что deploy/apply/rollback/purge под живым reinstall.window
+			// и живым deploy.epoch. Lease тут не писатель (локальный CLI),
+			// поэтому гейт — durable-штампы (Daemon.RoutesRollbackCoordinationRefusal,
+			// политика windowGate). --print выше не гейтится (read-only).
+			if err := daemon.New(load()).RoutesRollbackCoordinationRefusal(func(s string) { fmt.Println("  WARN " + s) }); err != nil {
+				return err
+			}
 			// 1) маршруты/таблицы — движковая netlink-очистка (kgate-017):
 			// отказ = прерывание ДО sh-хвоста (нет частичного отката, где
 			// цепочки переставлены, а правила живы); повтор идемпотентен.
