@@ -4,7 +4,10 @@
 // ПУТЬ (выбор и lifetime — мандат P4, residual-риск «ключи mTLS на флеше»):
 //
 //	/opt/etc/kgate-backup/kgate-backup-<ts>.tar.gz  — сам тар (0600);
-//	/opt/etc/kgate-backup/backup.state              — digest-пин (0600).
+//	/opt/etc/kgate-backup/backup.state              — digest-пин (0600);
+//	/opt/etc/kgate-backup/purge-marker              — E3-A post-purge маркер
+//	  (пишет финальный свип purge, читает один раз стадия Policies deploy;
+//	  обоснование пути — там же, где у тара: сосед вне инвентаря).
 //
 // Почему СОСЕД /opt/etc/kgate-backup, а не внутрь /opt/etc/kgate/: фаза
 // удаления файлов purge исполняет `rm -rf /opt/etc/kgate` (реестр kgate-dir)

@@ -34,7 +34,10 @@
 //     spool) →
 //  7. удаление файлов →
 //  8. финальный свип: каждый элемент инвентаря = отсутствует; каждый
-//     do-not-touch = цел (sha256/tcp/атрибуция диффа running-config).
+//     do-not-touch = цел (sha256/tcp/атрибуция диффа running-config); при
+//     чистом вердикте — post-purge маркер (E3-A, purge.go ниже): следующий
+//     deploy по нему отличает «пусто, потому что purge» от «пусто, потому
+//     что руки» и применяет декларацию вместо keep-дефолта.
 //
 // Идемпотентность: все rm/no-формы идемпотентны; на чистом роутере прогон
 // репортует «уже чисто» и не выполняет мутаций. fail-loud на каждом шаге.
@@ -2119,6 +2122,65 @@ func (r *Runner) PurgeLeaseBusy() bool {
 	return err == nil && strings.Contains(policy.StripANSI(out), "PURGE_LEASE:BUSY")
 }
 
+// ---- post-purge маркер (волна E, E3-A, поле 28.12 Netcraze) ----------------
+//
+// Корень дефекта: после свежего purge живое состояние хост-биндингов пусто
+// НЕ по воле владельца — его снёс purge; policy-baseline.json при этом тоже
+// отсутствует (B неизвестен). Дрейф-гейт стадии Policies интерпретировал
+// эту пустоту как «ручное» и на keep-дефолте вне tty декларацию не
+// применял: полный цикл purge→deploy оставлял сеть без политик. Маркер —
+// честный сигнал «пустота создана purge», записываемый финальным свипом
+// purge и однократно потребляемый deploy (TTL-страховка на случай обрыва).
+//
+// Путь выбран сознательно: /opt/etc/kgate-backup (персистентный каталог
+// таров, переживает purge по контракту C7/ADR-0005), а НЕ /opt/etc/kgate —
+// последний сносится инвентарём purge полностью, маркер внутри него был бы
+// либо остатком (красный свип, ложь «ЧИСТО»), либо требовал бы carve-out в
+// probe (второй прецедент carve-out уже есть — транспортные ключи; тащить
+// сюда ещё один значит множить исключения вместо честного «вне инвентаря»).
+// Файл лежит во flash — переживает ребут; штамп времени — ЧАСЫ КЛИЕНТА
+// (писатель и читатель — один и тот же Go-процесс на ноутбуке/роутере-хосте,
+// поэтому возраст маркера не зависит от кривого date роутера до NTP-синхронизации).
+//
+// Контент (одна значимая строка): `purged-at: <RFC3339 UTC>`.
+
+// purgeMarkerPath — post-purge маркер (писатель — purge, читатель —
+// стадия Policies деплоя; единая константа обоих берегов).
+const purgeMarkerPath = backupPersistentDir + "/purge-marker"
+
+// purgeMarkerTTL — окно жизни маркера: purge→deploy штатно идут одной
+// операторской сессией; протухший маркер не имеет права превращать
+// последующие деплои в enforce (ручное состояние к тому времени может
+// жить месяцами). Вне окна = «маркера нет» + громкая строка + снятие.
+const purgeMarkerTTL = time.Hour
+
+// purgeMarkerWriteScript — запись маркера с read-back по маркеру (тот же
+// rc-недоверчивый паттерн, что purgeOpensshRemoveScript: rc=0 сам по себе
+// ничего не доказывает — вердикт только по строке PURGE-MARKER:OK после
+// grep-подтверждения содержимого).
+func purgeMarkerWriteScript(stamp string) string {
+	return fmt.Sprintf(`echo "phase:kgate-purge-marker"
+mkdir -p '%s' && echo 'purged-at: %s' > '%s' && grep -q '^purged-at: 2' '%s' && echo PURGE-MARKER:OK || echo PURGE-MARKER:FAILED`,
+		backupPersistentDir, stamp, purgeMarkerPath, purgeMarkerPath)
+}
+
+// writePurgeMarker — вызывается из purgeSweep ПОСЛЕ чистого вердикта.
+// Отказ записи НЕ красит purge (разрушение состоялось и верифицировано —
+// это свершившийся факт, а маркер — аддендум к нему): вместо этого
+// громкая строка с точным remedy — оператор получает честное знание, что
+// первый deploy теперь сохранит keep-дефолт (прежнее поведение).
+func (r *Runner) writePurgeMarker() {
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	out, err := r.ssh.run(purgeMarkerWriteScript(stamp))
+	if err != nil || !strings.Contains(policy.StripANSI(out), "PURGE-MARKER:OK") {
+		fmt.Printf("  %s post-purge маркер НЕ записан (%v: %s) — первый deploy после purge сохранит keep-дефолт (прежнее поведение): декларации применяй явно kgate deploy --enforce-declaration\n",
+			r.mark(false), err, strings.TrimSpace(out))
+		return
+	}
+	fmt.Printf("  %s post-purge маркер: %s (TTL %v, читается ОДИН раз стадией Policies следующего deploy) — пустое живое состояние после purge не будет принято за «ручное»\n",
+		r.mark(true), purgeMarkerPath, purgeMarkerTTL)
+}
+
 // snapPathOr — путь снапшота для отчётов (fallback-текст, если не записан).
 func (st *purgeState) snapPathOr(fallback string) string {
 	if st.snapPath == "" {
@@ -2270,6 +2332,16 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	if dtFail {
 		r.failures++
 		return fmt.Errorf("purge: do-not-touch верификация провалена")
+	}
+	// E3-A (волна E, поле 28.12): post-purge маркер — ТОЛЬКО при доказанно
+	// чистом свипе. С остатками свип уже покрасил прогон, а «пустое живое =
+	// разрушенное» там не доказано (что-то kgate-совместимое выжило) —
+	// enforce-дефолт следующего deploy был бы ложью; маркер не пишется,
+	// дефолт остаётся прежним (keep).
+	if len(leftovers) == 0 {
+		r.writePurgeMarker()
+	} else {
+		fmt.Printf("  %s post-purge маркер НЕ записан (свип с остатками) — первый deploy после такого purge сохранит keep-дефолт\n", r.warnMark())
 	}
 	// итоговый отчёт
 	fmt.Println("\n=== ОТЧЁТ PURGE ===")

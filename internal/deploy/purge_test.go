@@ -69,6 +69,7 @@ type purgeRouter struct {
 	failChanStop        bool            // :2222 продолжает слушать (каскад P2-17)
 	failOpkgRemove      bool            // opkg remove openssh-server провален (каскад P2-13)
 	failKgateRemove     bool            // opkg remove kgate провален (волна-2 P2-4)
+	failPurgeMarker     bool            // E3-A: запись post-purge маркера отказала (громкий warn, purge НЕ краснеет)
 	crashAccountMv      bool            // обрыв посреди атомарной записи passwd (волна-2 P3-13)
 	refuseDnsUnbind     bool            // ndm не отпустил :5354-мост — строка живёт после ревербов (волна-2 P2-1)
 	noNetstat           bool            // netstat отсутствует на роутере (волна-2 P3-11, fail-closed)
@@ -898,6 +899,23 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		rr.event("files-rm")
 		return "files removed", nil
+
+	case strings.Contains(script, "phase:kgate-purge-marker"):
+		// E3-A: запись post-purge маркера (чистый свип). Симуляция честная:
+		// read-back grep часть скрипта, но вердикт симулятора — по флагу
+		// отказа (PURGE-MARKER:FAILED без записи файла).
+		if rr.failPurgeMarker {
+			rr.event("purge-marker-failed")
+			return "PURGE-MARKER:FAILED", nil
+		}
+		stamp := scriptSingleQuotedAfter(script, "echo '")
+		if !strings.HasPrefix(stamp, "purged-at: ") {
+			rr.t.Fatalf("эмулятор: маркер-скрипт без штампа purged-at: %.200q", script)
+		}
+		rr.dirs[backupPersistentDir] = true
+		rr.files[purgeMarkerPath] = stamp + "\n"
+		rr.event("purge-marker")
+		return "PURGE-MARKER:OK", nil
 
 	case strings.Contains(script, purgePhaseMarker+"pins"):
 		// verb-driven эмуляция ndm: удаляем ТОЛЬКО маршруты, чьи IP названы
@@ -1750,6 +1768,102 @@ func TestPurge_FullRun(t *testing.T) {
 	}
 	if rr.pidAlive("444") {
 		t.Error("наш легаси xray (kgate-cmdline) пережил purge")
+	}
+}
+
+// ---- E3-A: post-purge маркер (писатель финального свипа) ----
+
+// Чистый свип → маркер записан во flash-области, ПЕРЕКРЫВАЮЩЕЙ порядок
+// «после files-rm и свипа» (маркер — пост-фактум вердикт ЧИСТО, до него
+// свип не должен видеть ни следа).
+func TestPurge_MarkerWrittenAfterCleanSweep(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	if err := r.Purge(); err != nil {
+		t.Fatalf("Purge(): %v (failures=%d)", err, r.Failures())
+	}
+	if !rr.saw("purge-marker") {
+		t.Fatalf("чистый свип обязан оставить post-purge маркер: events=%v", rr.events)
+	}
+	if idxM, idxR := rr.eventIndex("purge-marker"), rr.eventIndex("files-rm"); idxM < idxR {
+		t.Fatalf("маркер записан ДО files-rm (rm-фаза снесла бы его): marker=%d files=%d", idxM, idxR)
+	}
+	body := rr.files[purgeMarkerPath]
+	if !strings.HasPrefix(strings.TrimSpace(body), "purged-at: ") {
+		t.Fatalf("маркер без штампа purged-at: %q", body)
+	}
+	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "purged-at: "))); err != nil {
+		t.Fatalf("штамп маркера не RFC3339: %q: %v", body, err)
+	}
+	// маркер — ВНЕ инвентаря (сосед персистентного тара): сам purge его
+	// свипом не красит, и повторный purge перезаписывает свежим
+	if !strings.HasPrefix(purgeMarkerPath, backupPersistentDir+"/") {
+		t.Fatalf("маркер обязан жить в персистентном соседнем каталоге: %s", purgeMarkerPath)
+	}
+}
+
+// Свип с остатками — enforce-дефолт следующего deploy был бы ложью
+// («пусто не потому что purge, а потому что не дочистили»): маркер НЕ
+// пишется, дефолт остаётся прежним (keep), в консоли — громкая строка.
+func TestPurge_MarkerSkippedOnLeftovers(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.noRm["/opt/etc/kgate"] = true // каталог сопротивляется — свип с остатком
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	out := captureStdout(t, func() { _ = r.Purge() })
+	if rr.saw("purge-marker") {
+		t.Fatal("маркер записан при нечистом свипе — enforce следующего deploy будет ложью")
+	}
+	if r.Failures() == 0 {
+		t.Fatal("прецедент SweepVerdictLeftovers сломан: остаток не покрасил прогон")
+	}
+	if !strings.Contains(out, "post-purge маркер НЕ записан") {
+		t.Fatalf("нет честной строки о причинах отсутствия маркера:\n%s", out)
+	}
+}
+
+// Отказ записи маркера НЕ красит purge (разрушение состоялось и
+// верифицировано) — но громко называет remedy: первый deploy сохранит
+// keep, энфорс вручную.
+func TestPurge_MarkerFailWarnsNotRed(t *testing.T) {
+	savedAlive := purgeTCPAlive
+	purgeTCPAlive = func(string, int) bool { return true }
+	defer func() { purgeTCPAlive = savedAlive }()
+
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.failPurgeMarker = true
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	var perr error
+	out := captureStdout(t, func() { perr = r.Purge() })
+	if perr != nil || r.Failures() != 0 {
+		t.Fatalf("отказ записи маркера не имеет права красить чистый purge (err=%v, failures=%d):\n%s", perr, r.Failures(), out)
+	}
+	if !strings.Contains(out, "post-purge маркер НЕ записан") || !strings.Contains(out, "--enforce-declaration") {
+		t.Fatalf("нет громкого remedy при отказе записи:\n%s", out)
+	}
+	if _, ok := rr.files[purgeMarkerPath]; ok {
+		t.Fatal("отказавшая запись оставила файл")
+	}
+}
+
+// Форма скрипта записи: фазовый маркер + read-back по собственному маркеру
+// (rc=0 сам по себе ничего не доказывает — прецедент purgeOpensshRemoveScript).
+func TestPurge_MarkerScriptShape(t *testing.T) {
+	s := purgeMarkerWriteScript("2026-12-28T13:00:00Z")
+	for _, want := range []string{"phase:kgate-purge-marker", "purged-at: 2026-12-28T13:00:00Z", purgeMarkerPath, "grep -q", "PURGE-MARKER:OK", "PURGE-MARKER:FAILED"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("в скрипте нет %q:\n%s", want, s)
+		}
 	}
 }
 

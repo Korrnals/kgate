@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"kgate/internal/model"
 )
@@ -174,8 +175,14 @@ func TestNDM_ProbeUnconvincing_VerifyStays(t *testing.T) {
 }
 
 // Proxy0 есть, но маршрут 0/0 отсутствует — прежний провал verify сохранён
-// (presence-гейт ослабил только fallback-кейс, не сам ассерт).
+// (presence-гейт ослабил только fallback-кейс, не сам ассерт). E3-B: окно
+// материализации теперь предшествует красному вердикту — шов лестницы
+// обнуляется (вердикт важен, секунды нет; финал — честный FAIL по-прежнему:
+// ровно один failures++ по исчерпании окна).
 func TestNDM_Proxy0Present_RouteMissingFails(t *testing.T) {
+	saved := standbyRetryLadder
+	standbyRetryLadder = []time.Duration{0, 0}
+	defer func() { standbyRetryLadder = saved }()
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, `show interface Proxy0`) {
 			return "Interface: Proxy0\n State: up\n", nil

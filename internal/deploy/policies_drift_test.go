@@ -26,6 +26,9 @@ type policyMock struct {
 	result      string
 	routerYaml  string // v1.19.2 D1b: ответ на cat kgate.yaml (policies-merge); "" = файла нет
 	routerReads int    // v1.19.2: число cat роутерного yaml (пин «нет повода — нет чтения»)
+	purgeMarker string // E3-A: содержимое /opt/etc/kgate-backup/purge-marker ("" = нет файла)
+	markerReads int    // E3-A: число чтений маркера (пин «не читаем при известном baseline»)
+	markerCuts  int    // E3-A: число rm -f маркера (read-once пин)
 	uploaded    map[string]string
 	verbCalls   []string
 	verbalFail  map[string]bool // верб → вербальный отказ ndm (rc=0 + error[…])
@@ -64,6 +67,13 @@ func (m *policyMock) run(script string) (string, error) {
 	case strings.Contains(script, "system configuration save"):
 		m.saves++
 		return "OK\n", nil
+	case strings.Contains(script, "rm -f "+purgeMarkerPath): // E3-A read-once снятие
+		m.markerCuts++
+		m.purgeMarker = ""
+		return "PURGE-MARKER:CLEARED\n", nil
+	case strings.Contains(script, purgeMarkerPath): // E3-A чтение
+		m.markerReads++
+		return m.purgeMarker, nil
 	case strings.Contains(script, baselinePath):
 		return m.baseline, nil
 	}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"kgate/internal/bindings"
 	"kgate/internal/decl"
@@ -123,9 +124,87 @@ func dashOrVal(v string) string {
 	return v
 }
 
+// ---- E3-A: чтение/потребление post-purge маркера (писатель — purge.go) ----
+
+// parsePurgeMarker — вердикт по содержимому маркера: present=файл есть;
+// fresh=доверять (прочитан штамп, возраст в окне [0, purgeMarkerTTL]);
+// reason=текст для громкой строки, когда present ∧ ¬fresh. Отрицательный
+// возраст (часы писателя вразнобой с читателем) — НЕ свежесть: enforce по
+// недоказуемому сигналу хуже прежнего keep.
+func parsePurgeMarker(raw string, now time.Time) (present, fresh bool, reason string) {
+	// StripANSI внутри парсера — defense-in-depth (PTY-мусор \x1b[K полевых
+	// чтений); вызывающий тоже снимает — идемпотентно.
+	out := strings.TrimSpace(policy.StripANSI(raw))
+	if out == "" {
+		return false, false, "" // файла нет (cat >/dev/null || true даёт пустоту) — тихо, как прежде
+	}
+	for _, line := range strings.Split(out, "\n") {
+		v := strings.TrimSpace(line)
+		if !strings.HasPrefix(v, "purged-at: ") {
+			continue
+		}
+		stamp := strings.TrimSpace(strings.TrimPrefix(v, "purged-at: "))
+		t, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			return true, false, fmt.Sprintf("штамп %q не читается как RFC3339", stamp)
+		}
+		age := now.Sub(t)
+		switch {
+		case age < 0:
+			return true, false, fmt.Sprintf("штамп из будущего (%s, skew %v) — часы вразнобой, маркер не достоверен", stamp, -age)
+		case age > purgeMarkerTTL:
+			return true, false, fmt.Sprintf("протух (возраст %v > TTL %v)", age.Round(time.Second), purgeMarkerTTL)
+		}
+		return true, true, ""
+	}
+	return true, false, fmt.Sprintf("нет строки «purged-at:» в %q — маркер битый/чужой", strings.TrimSpace(out))
+}
+
+// readPurgeMarker — вызывается из Policies() при ДРЕЙФЕ и НЕизвестном
+// baseline (тот самый полевой кейс: после purge baseline снесён вместе с
+// /opt/etc/kgate, живое пусто). true = маркер свежий: дефолт авторазрешения
+// — enforce декларации. Битый/протухший маркер — громкая строка + снятие
+// (мусор не должен жить вечно); отсутствие — тихо, бит-в-бит прежнее
+// поведение; транспортная ошибка — ГРОМКО и без enforce (fail-safe к
+// прежнему поведению: маркер обязан быть доказан, а не предположен).
+func (r *Runner) readPurgeMarker() bool {
+	// Идемпотентная форма чтения — тот же idiom, что cat baseline:
+	// отсутствие файла не ошибка транспорта (`|| true`).
+	out, err := r.ssh.run(`cat ` + purgeMarkerPath + ` 2>/dev/null || true`)
+	if err != nil {
+		fmt.Printf("  %s маркер post-purge (%s) не прочитан (%v) — дефолт дрейфа как прежде (keep)\n", r.warnMark(), purgeMarkerPath, err)
+		return false
+	}
+	present, fresh, reason := parsePurgeMarker(policy.StripANSI(out), time.Now())
+	if !present {
+		return false
+	}
+	if fresh {
+		return true
+	}
+	fmt.Printf("  %s маркер post-purge (%s) не годен: %s — дефолт дрейфа как прежде (keep), маркер снят\n", r.warnMark(), purgeMarkerPath, reason)
+	r.deletePurgeMarker()
+	return false
+}
+
+// deletePurgeMarker — снятие потреблённого/негодного маркера (read-once
+// дисциплина E3-A). Провал — громкий warn без красного вердикта: следующий
+// прогон либо прочтёт свежий (повторный enforce — законно, состояние не
+// доведено до конца), либо упрётся в TTL и снимется сам.
+func (r *Runner) deletePurgeMarker() {
+	out, err := r.ssh.run(`rm -f ` + purgeMarkerPath + ` && echo PURGE-MARKER:CLEARED`)
+	if err != nil || !strings.Contains(policy.StripANSI(out), "PURGE-MARKER:CLEARED") {
+		fmt.Printf("  %s маркер post-purge НЕ снят (%v: %s) — при следующем дрейфе он будет учтён ещё раз (или упрётся в TTL %v)\n",
+			r.warnMark(), err, strings.TrimSpace(out), purgeMarkerTTL)
+	}
+}
+
 // resolveDrift — раздача решений по всем дрейф-строкам (спека): tty и без
 // bulk-флага → построчные вопросы; bulk-флаг → одно решение всем; non-tty
-// или --yes → auto keep-user (таблица уже напечатана + WARN).
+// или --yes → auto keep-user (таблица уже напечатана + WARN). E3-A: при
+// свежем post-purge маркере (r.purgeFresh) авто-дефолт вне tty —
+// enforce-декларации вместо keep; в tty — построчные вопросы с Enter=revert
+// и громким баннером; bulk-флаги старше маркера (воля оператора).
 func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecision {
 	decisions := make(map[bindings.Key]policyDecision, len(drift))
 	interactive := r.stdinTTY && !r.autoYes && r.resolution == ResolveInteractive
@@ -136,6 +215,17 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 			def = decisionRevert
 		case ResolveAdoptUser:
 			def = decisionAdopt
+		}
+		// E3-A (поле 28.12): свежий post-purge маркер меняет АВТО-дефолт
+		// keep→revert при ОТСУТСТВИИ bulk-флага (ResolveInteractive — и
+		// --yes остаётся в этой ветке, флаг намерения не подан): пустое/
+		// расходящееся живое после purge — разрушенное purge состояние,
+		// а не руки владельца; keep консервировал именно это разрушение.
+		// --keep-user (воля старше маркера) и --enforce-declaration
+		// (тот же вердикт явно) не затронуты — флагом задан def ≠ keep
+		// или явный keep.
+		if def == decisionKeep && r.purgeFresh && r.resolution == ResolveInteractive {
+			def = decisionRevert
 		}
 		// binding-persist v1.19.2 (D3, аудит 7711424d, поле 23.12): дефолт
 		// АВТОРАЗРЕШЕНИЯ (non-tty/--yes без bulk-флагов) для U4-строк —
@@ -176,11 +266,22 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 				fmt.Printf("  %s U4: %d привязок снесено при известном baseline — по умолчанию реставрируются из декларации (восстановлено: снесено не владельцем); --keep-user отменяет\n", r.warnMark(), u4Restored)
 			}
 		case decisionRevert:
-			fmt.Printf("  %s --enforce-declaration: %d строк будет возвращено к декларации\n", r.mark(true), len(drift))
+			if r.resolution == ResolveEnforceDeclaration {
+				fmt.Printf("  %s --enforce-declaration: %d строк будет возвращено к декларации\n", r.mark(true), len(drift))
+			} else {
+				// E3-A: enforce включил маркер, НЕ флаг — ГРОМКОЕ
+				// предупреждение скриптованному оператору (field 28.12:
+				// keep по умолчанию после purge оставлял сеть без политик;
+				// молча переключать дефолт нельзя — видно должно быть).
+				fmt.Printf("  %s post-purge маркер (%s) свежий: %d строк по умолчанию ВОЗВРАЩАЮТСЯ К ДЕКЛАРАЦИИ (enforce) — пустое живое после purge разрушено purge, а не руками; kgate deploy --keep-user отменяет\n", r.warnMark(), purgeMarkerPath, len(drift))
+			}
 		case decisionAdopt:
 			fmt.Printf("  %s --adopt-user: %d строк будет усыновлено в %s\n", r.mark(true), len(drift), r.cfgPath)
 		}
 		return decisions
+	}
+	if r.purgeFresh {
+		fmt.Printf("  %s post-purge маркер (%s) свежий: живое после purge разрушено purge, а не руками владельца — Enter теперь ОТВЕЧАЕТ ДЕКЛАРАЦИЕЙ (revert); ручное защищается клавишей [k]\n", r.warnMark(), purgeMarkerPath)
 	}
 	for _, row := range drift {
 		decisions[row.Key] = r.promptDecision(row)
@@ -191,10 +292,17 @@ func (r *Runner) resolveDrift(drift []bindings.Row) map[bindings.Key]policyDecis
 // promptDecision — построчный вопрос оператору ([k]ивое/[r]евернуть/[a]оптим,
 // Enter = keep — дефолт спеки). Три невалидных ответа → keep с WARN: опечатка
 // не должна ронять деплой, но и не должна молча ревертировать.
+// E3-A: при свежем post-purge маркере Enter = REVERT (дефолт спеки защищал
+// руки; после purge рук не было — защита консервировала разрушение).
+// Формулировка вопроса и все прочие ветки бит-в-бит прежние.
 func (r *Runner) promptDecision(row bindings.Row) policyDecision {
+	enterDefault := "оставить как есть"
+	if r.purgeFresh {
+		enterDefault = "вернуть декларацию — post-purge"
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		fmt.Printf("  ? %s %s: декларация %q, живое %q — [k]ивое / [r]евернуть / [a]оптим (Enter = оставить как есть): ",
-			row.Key.Type(), row.Key.Raw(), dashOrVal(row.D), dashOrVal(row.L))
+		fmt.Printf("  ? %s %s: декларация %q, живое %q — [k]ивое / [r]евернуть / [a]оптим (Enter = %s): ",
+			row.Key.Type(), row.Key.Raw(), dashOrVal(row.D), dashOrVal(row.L), enterDefault)
 		if r.stdinScanner == nil {
 			r.stdinScanner = bufio.NewScanner(r.stdin)
 		}
@@ -203,7 +311,12 @@ func (r *Runner) promptDecision(row bindings.Row) policyDecision {
 			return decisionKeep
 		}
 		switch strings.ToLower(strings.TrimSpace(r.stdinScanner.Text())) {
-		case "", "k":
+		case "k":
+			return decisionKeep
+		case "":
+			if r.purgeFresh {
+				return decisionRevert
+			}
 			return decisionKeep
 		case "r":
 			return decisionRevert
