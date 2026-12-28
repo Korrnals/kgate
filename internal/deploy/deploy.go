@@ -386,16 +386,16 @@ func standbyWindowTotal() time.Duration {
 
 // ndmVerifyStandby — шаг NDM «verify standby 0/0 via Proxy0» с retry-окном
 // материализации (E3-B). Вердикты:
-//   - маршрут в таблице → [OK], failures НЕ растёт (консоль — зеркало
-//     ndmStep; при попадании не на первое чтение — честная приписка);
+//   - маршрут в таблице → [OK], failures НЕ растёт (консоль — зеркало ndmStep,
+//     приписка при попадании не на первое чтение);
 //   - MISSING на всё окно → РОВНО ОДИН failures++ и красная строка: окно
-//     задерживает вердикт, но не отменяет — честный FAIL глушён не был
-//     (прежняя rc-семантика ndmStep: ошибки нет, стадия продолжает,
-//     итоговый rc деплоя краснеет по failures);
-//   - зависание ×ndmcAttempts → ошибка → вызывающий r.fatal (та же
-//     сигнатура, что ndmStep);
-//   - rc/транспортная ошибка БЕЗ MISSING-маркера → один failures++, окна
-//     нет (не гонка).
+//     задерживает вердикт, но не отменяет (прежняя rc-семантика ndmStep:
+//     стадия продолжает, итоговый rc краснеет по failures; честный FAIL не глушён);
+//   - зависание ×ndmcAttempts → ОДИН учёт (F-5, каскад-Е): failures++ здесь
+//     есть учёт отказа; ошибка → вызывающий r.fatal делает exit 1 БЕЗ
+//     инкремента счётчика (см. fatal) — двойного счёта нет, та же конвенция,
+//     что в hang-ветке ndmStep (пин TestNDMStep_HangFiresWatchdog);
+//   - rc/транспортная ошибка БЕЗ MISSING-маркера → один failures++ (не гонка).
 func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) error {
 	if r.dry {
 		fmt.Printf("  %s %s (dry-run, скрипт пропущен)\n", r.mark(true), label)
@@ -1596,20 +1596,20 @@ echo "pins removed"`
 	if policiesDeclared(r.c.Policies) {
 		r.step("снятие policies-привязок kgate (декларация ∪ baseline)", policiesUnbindScript(r.c.Policies, r.fetchBaselineForDestroy()))
 	}
-	// policy-v2: VPN/NO-VPN + legacy-эскейпы v1 (установка до миграции ещё
-	// держит их; сносим в любом случае — destroy должен чистить обе эпохи).
-	// E4-F2 (канон «близнецов чиним ОБА», поле 28.12): вербы — общий
-	// помощник с purge (existing по тому же валидированному sample выше):
-	// нечитаемый rc → полный доктринальный набор (fail-loud шумом лучше
-	// недоудаления), читаемый → только фактические объекты; ndmc на
-	// отсутствующем имени отдаёт «argument parse error»[7405602] при rc=0 —
-	// прежние unconditional-пять шумели на каждом втором прогоне.
+	// policy-v2: VPN/NO-VPN + legacy-эскейпы v1 (destroy обязан чистить обе
+	// эпохи). E4-F2 (канон «близнецов чиним ОБА», поле 28.12) + F7 (волна-Е):
+	// вербы data-driven по тому же валидированному sample (близнец purge):
+	// нечитаемый rc → полный доктринальный набор (fail-loud лучше недоудаления),
+	// читаемый → только фактические объекты; ndmc при rc=0 на отсутствующем
+	// имени/политике эхо-ит «parse error»[7405602] — тот же класс у Proxy0.
 	var polExisting map[string]bool
 	if rcSampleOK {
 		polExisting = existingKgatePolicyNames(policy.StripANSI(rcSample))
 	}
-	r.step("удаление интерфейса Proxy0 и политик (v2 + legacy v1)", kgatePolicyRevertVerbs(polExisting)+`ndmc -c "no interface Proxy0"
-echo "ndm objects removed"`)
+	// F7: Proxy0-верб — по факту выборки (читаемый rc без интерфейса → тише).
+	proxy0Verb := proxy0RevertVerb(rcSampleOK, policy.StripANSI(rcSample))
+	r.step("удаление интерфейса Proxy0 и политик (v2 + legacy v1)", kgatePolicyRevertVerbs(polExisting)+proxy0Verb+
+		`echo "ndm objects removed"`)
 	// save после удаления: без него снятые ndm-объекты воскресают при ребуте
 	// (running-config не равен startup; объекты жили только в running)
 	// wave-3 NEW-5: СНАЧАЛА свип daemon-era /32 ISP-пинов (мульти-хост,
@@ -1657,6 +1657,38 @@ echo "ndm objects removed"`)
 		r.step("следы kgate в running-config (ожидаем 0)", gate)
 	}
 	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
+}
+
+// proxy0RevertVerb — F7 (design F7 + security open#2, каскад-Е): верб
+// разрушения Proxy0 эмитится только при фактическом head `interface Proxy0`
+// в валидном running-config (тот же критерий, что скан остатков purge).
+// ndmc при rc=0 на отсутствующем объекте печатает «argument parse
+// error»[7405602] в вывод шага — прежний unconditional-верб штормил на
+// каждом втором destroy. Нечитаемый выборка — верб остаётся (недоудаление
+// хуже шума, открытый выбор архкома E2) и уже с глушением stderr
+// (паритет purge.go:1375).
+func proxy0RevertVerb(rcOK bool, rc string) string {
+	if rcOK && !rcHasNdmInterface(rc, "Proxy0") {
+		return ""
+	}
+	return `ndmc -c "no interface Proxy0" 2>/dev/null` + "\n"
+}
+
+// rcHasNdmInterface — top-level голова `interface <name>` (точно или с
+// параметрами, не `interface <name>Extra`) в нечитаемых-из-режима строках
+// running-config.
+func rcHasNdmInterface(rc, name string) bool {
+	head := "interface " + name
+	for _, raw := range strings.Split(rc, "\n") {
+		l := strings.TrimRight(raw, "\r")
+		if l == "" || l[0] == ' ' || l[0] == '\t' || l[0] == '!' {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(l, head); ok && (rest == "" || rest[0] == ' ') {
+			return true
+		}
+	}
+	return false
 }
 
 // cleanlinessGateScript рендерит cleanliness-гейт destroy по pty-fed

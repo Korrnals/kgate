@@ -56,19 +56,32 @@ func validRCSample(policies ...string) string {
 	return b.String()
 }
 
+// rc-форма объекта Proxy0 (top-level голова блока) — детектор data-driven
+// верба разрушения (F7, каскад-Е): в running-config ndm интерфейс live
+// head'ом `interface Proxy0 ...` (тот же критерий, что скан остатков purge).
+// Вставляется ПЕРЕД маркером NDMC_RC — форма валидного снимка сохраняется.
+func rcWithProxy0(s string) string {
+	return strings.Replace(s, "NDMC_RC=0\n", "interface Proxy0 socks5 upstream 127.0.0.1:1090\n ip global 1200\n!\nNDMC_RC=0\n", 1)
+}
+
 // живой rc с двумя политиками: вербы — ТОЛЬКО по факту; legacy-имена,
 // уже мигрированные с волны v2, не штормят parse error[7405602].
 func TestDestroy_PolicyVerbs_DataDriven(t *testing.T) {
-	r, tr := destroyFakeRouter(t, validRCSample("VPN", "NO-VPN"), "0.0.0.0/0 via 192.0.2.1 ISP\n")
+	r, tr := destroyFakeRouter(t, rcWithProxy0(validRCSample("VPN", "NO-VPN")), "0.0.0.0/0 via 192.0.2.1 ISP\n")
 	captureStdout(t, func() { r.Destroy() })
 	var obj string
 	for _, s := range tr.scripts {
-		if strings.Contains(s, "no interface Proxy0") {
+		if strings.Contains(s, "ndm objects removed") {
 			obj = s
 		}
 	}
 	if obj == "" {
 		t.Fatal("destroy не выпустил шаг удаления объектов")
+	}
+	// Proxy0 ЖИВ в выборке — верб на месте, и уже с глушением stderr
+	// (паритет purge.go:1375): даже легитимный пропуск ndm не шумит в stdout.
+	if !strings.Contains(obj, `ndmc -c "no interface Proxy0" 2>/dev/null`) {
+		t.Fatalf("живой Proxy0 без верба снятия (или без 2>/dev/null):\n%s", obj)
 	}
 	for _, present := range []string{"VPN", "NO-VPN"} {
 		if !strings.Contains(obj, `no ip policy `+present) {
@@ -93,7 +106,7 @@ func TestDestroy_PolicyVerbs_UnreadableRcFullSet(t *testing.T) {
 	captureStdout(t, func() { r.Destroy() })
 	var obj string
 	for _, s := range tr.scripts {
-		if strings.Contains(s, "no interface Proxy0") {
+		if strings.Contains(s, "ndm objects removed") {
 			obj = s
 		}
 	}
@@ -101,6 +114,11 @@ func TestDestroy_PolicyVerbs_UnreadableRcFullSet(t *testing.T) {
 		if !strings.Contains(obj, `no ip policy `+n) {
 			t.Fatalf("при нечитаемом rc нет верба доктринальной политики %s:\n%s", n, obj)
 		}
+	}
+	// Proxy0 при слепой выборке остаётся вербом (недоудаление хуже шума) —
+	// но с глушением stderr, паритет purge.go:1375.
+	if !strings.Contains(obj, `ndmc -c "no interface Proxy0" 2>/dev/null`) {
+		t.Fatalf("при нечитаемом rc нет зашумлённого-в-stderr верба Proxy0 (fail-safe выборка):\n%s", obj)
 	}
 }
 
@@ -126,15 +144,50 @@ func TestDestroy_PolicyVerbs_ParityWithPurge(t *testing.T) {
 	}
 }
 
-// второй прогон идемпотен: чистый rc → ни одного policy-верба (после save
-// объектов нет; шум нулевой — та же арифметика, что TestPurge_Idempotent-
-// SecondRun на purge-стороне).
+// второй прогон идемпотен: чистый rc → ни одного policy-верба И ни одного
+// `no interface Proxy0` (после save объектов нет; шум parse error[7405602]
+// нулевой — та же арифметика, что TestPurge_IdempotentSecondRun на
+// purge-стороне; F7, design+security open#2, каскад-Е).
 func TestDestroy_PolicyVerbs_IdempotentSecondRun(t *testing.T) {
 	r, tr := destroyFakeRouter(t, validRCSample(), "")
 	captureStdout(t, func() { r.Destroy() })
 	for _, s := range tr.scripts {
 		if strings.Contains(s, "no ip policy ") {
 			t.Fatalf("на чистом роутере destroy слажит policy-вербы:\n%s", s)
+		}
+		// источник шума [7405602] — сам unconditional-верб: на чистом
+		// роутере его не должно быть вовсе (data-driven по rcSample)
+		if strings.Contains(s, "no interface Proxy0") {
+			t.Fatalf("второй destroy на чистом роутере слажит Proxy0-верб (parse error[7405602] канал):\n%s", s)
+		}
+	}
+}
+
+// F7 (design F7 + security open#2, каскад-Е): Proxy0 разрушается только
+// при фактическом присутствии головы `interface Proxy0` в валидном
+// running-config — второй destroy на чистом роутере не эмитит верб вовсе
+// (прежний unconditional `ndmc -c "no interface Proxy0"` без редиректа
+// печатал «argument parse error[7405602]» при rc=0 в вывод шага).
+func TestDestroy_Proxy0_DataDrivenPresence(t *testing.T) {
+	// живой Proxy0 в выборке — верб есть
+	r, tr := destroyFakeRouter(t, rcWithProxy0(validRCSample("VPN")), "")
+	captureStdout(t, func() { r.Destroy() })
+	found := false
+	for _, s := range tr.scripts {
+		if strings.Contains(s, `no interface Proxy0`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("Proxy0 в running-config есть, а верба снятия нет")
+	}
+
+	// чистый rc (чтение валидное, Proxy0 нет) — верба нет ни в одном скрипте
+	r2, tr2 := destroyFakeRouter(t, validRCSample("SOME-OWNER-POLICY"), "")
+	captureStdout(t, func() { r2.Destroy() })
+	for _, s := range tr2.scripts {
+		if strings.Contains(s, `no interface Proxy0`) {
+			t.Fatalf("на чистом по Proxy0 роутере верб эмитится (шум[7405602], поле второго destroy):\n%s", s)
 		}
 	}
 }

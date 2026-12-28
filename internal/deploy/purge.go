@@ -1257,28 +1257,28 @@ func purgePhaseMarkerQuote(phase string) string {
 var routeIfaceFamilies = []string{"ppp", "pppoE", "PPPoE", "t2s", "tun", "wg", "eth", "Eth", "usb", "Usb", "wan", "Wan"}
 
 // isRouteTargetToken — токен строки маршрута, годный в no-форму: IPv4-шлюз
-// или имя интерфейса семейства DEFIF-скана (плюс exact ISP/Proxy0). Барьер
-// инъекции — прежний (в верб проходят только IPv4-литералы и фиксированные
-// семейства/имена). Поле 28.12 (purge на живом Netcraze): прежний свободный
-// приём любых [A-Za-z0-9] тащил в `no ip route <ip> <tok>` колонки F и
-// Metric табличного рендера — Command::Base error[7405600]: «no such
-// command: U.» и «No such route: …» на метрике/плейсхолдере шлюза при
-// верифицированно чистом финальном состоянии (тот же класс шума, что
-// no-форма на несуществующем имени политики). 0.0.0.0 — плейсхолдер колонки
-// Gateway у on-link строк, не next-hop: для легаси-пина важна interface-
-// форма, уже покрытая фиксированным ISP-вербом.
+// (To4-гейт, F8 каскад-Е — v6-литерал не цель v4-верба), имя интерфейса
+// семейства DEFIF-скана (eth*/Eth* — с цифрой) либо exact ISP/Proxy0. Барьер
+// прежний: в верб проходят только валидированные литералы/имена. Поле 28.12
+// (purge на живом Netcraze): свободный приём любых [A-Za-z0-9] тащил в
+// `no ip route <ip> <tok>` колонки F и Metric табличного рендера —
+// Command::Base error[7405600] на метрике/плейсхолдере даже при чистом
+// финале (класс тот же, что no-форма на несуществующей политике). 0.0.0.0 —
+// плейсхолдер колонки Gateway у on-link строк, не next-hop.
 func isRouteTargetToken(tok string) bool {
 	if tok == "" {
 		return false
 	}
-	if net.ParseIP(tok) != nil {
-		return tok != "0.0.0.0"
+	if ip := net.ParseIP(tok); ip != nil {
+		return ip.To4() != nil && tok != "0.0.0.0" // F8: IPv6 — не цель v4-верба
 	}
 	if tok == "ISP" || tok == "Proxy0" {
 		return true
 	}
 	for _, fam := range routeIfaceFamilies {
-		if rest, ok := strings.CutPrefix(tok, fam); ok && (rest == "" || onlyDigits(rest)) {
+		// F8: eth*/Eth* — DEFIF-скан требует цифру (examples/ndm-commands.sh:72).
+		if rest, ok := strings.CutPrefix(tok, fam); ok && onlyDigits(rest) &&
+			(rest != "" || fam != "eth" && fam != "Eth") {
 			return true
 		}
 	}
@@ -2206,11 +2206,12 @@ const purgeMarkerTTL = time.Hour
 // purgeMarkerWriteScript — запись маркера с read-back по маркеру (тот же
 // rc-недоверчивый паттерн, что purgeOpensshRemoveScript: rc=0 сам по себе
 // ничего не доказывает — вердикт только по строке PURGE-MARKER:OK после
-// grep-подтверждения содержимого).
+// grep-подтверждения содержимого). F4 (security, каскад-Е): chmod 600 после
+// записи — доктрина backup.go P2-6, файлы стейта kgate не world-readable.
 func purgeMarkerWriteScript(stamp string) string {
 	return fmt.Sprintf(`echo "phase:kgate-purge-marker"
-mkdir -p '%s' && echo 'purged-at: %s' > '%s' && grep -q '^purged-at: 2' '%s' && echo PURGE-MARKER:OK || echo PURGE-MARKER:FAILED`,
-		backupPersistentDir, stamp, purgeMarkerPath, purgeMarkerPath)
+mkdir -p '%s' && echo 'purged-at: %s' > '%s' && chmod 600 '%s' && grep -q '^purged-at: 2' '%s' && echo PURGE-MARKER:OK || echo PURGE-MARKER:FAILED`,
+		backupPersistentDir, stamp, purgeMarkerPath, purgeMarkerPath, purgeMarkerPath)
 }
 
 // writePurgeMarker — вызывается из purgeSweep ПОСЛЕ чистого вердикта.

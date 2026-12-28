@@ -279,7 +279,11 @@ case "$1" in
     # харнес и selfstop_v1196_test.go); не записан — громкий WARN, молчать
     # нельзя (дыра = исход KN-1810).
     mkdir -p "$(dirname "$STOPSTAMP")" 2>/dev/null
-    date +%s > "$STOPSTAMP" 2>/dev/null || echo "kgate: WARNING: self-stop штамп не записан ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2
+    # C2 (security S2, каскад-Е): запись АТОМАРНА (tmp + mv -f). `date > файл`
+    # неатомарен: обрыв/полная перезапись роняет в файл рваную форму, а читатель
+    # (selfStopStampLive) до фикса считал битой штамп ВЕЧНЫМ окном. mv на одном
+    # fs атомарен — читатель видит старый или полный новый штамп.
+    date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null || { rm -f "$STOPSTAMP.tmp" 2>/dev/null; echo "kgate: WARNING: self-stop штамп не записан ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2; }
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1

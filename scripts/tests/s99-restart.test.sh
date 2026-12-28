@@ -157,11 +157,17 @@ grep -q '^    echo "kgate daemon started"$' "$S99" \
 # KN-1810 E6-F1: self-stop штамп пишется в СТОП-ветке ДО ndm-down верба —
 # иначе живой супервизор в зазоре stop→start принимает опускание как веб-тумблер.
 # Порядок пинится по номерам строк (литеры уникальны в скрипте).
-L_STAMP=$(grep -n '> "\$STOPSTAMP"' "$S99" | head -1 | cut -d: -f1 || true)
+# C2 (security S2, каскад-Е): форма записи — АТОМАРНАЯ tmp+mv (прямой `> "$STOPSTAMP"`
+# запрещён: рваная запись даёт штамп битой формы, а вечное окно читателя закрыто
+# теперь только mtime-границей — атомарность снимает причину).
+L_STAMP=$(grep -n '> "\$STOPSTAMP\.tmp"' "$S99" | head -1 | cut -d: -f1 || true)
+L_MV=$(grep -n 'mv -f "\$STOPSTAMP\.tmp" "\$STOPSTAMP"' "$S99" | head -1 | cut -d: -f1 || true)
 L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -1 | cut -d: -f1 || true)
-[ -n "$L_STAMP" ] || fail "stop не пишет штамп self-stop (KN-1810: окно само-стопа не оставляемо)"
+[ -n "$L_STAMP" ] || fail "stop не пишет штамп self-stop через tmp (KN-1810: окно само-стопа не оставляемо)"
+[ -n "$L_MV" ] || fail "штамп self-stop не атомарен (нет mv -f tmp→STOPSTAMP) — класс рваной записи S2"
 [ -n "$L_DOWN" ] || fail "нет пиновемого ndm-down верба (харнес протух)"
 [ "$L_STAMP" -lt "$L_DOWN" ] || fail "штамп self-stop пишется ПОСЛЕ ndm-down — окно стартует задним числом"
+[ "$L_MV" -lt "$L_DOWN" ] || fail "атомарная публикация штампа идёт ПОСЛЕ ndm-down — окно стартует задним числом"
 grep -q 'self-stop штамп не записан' "$S99" || fail "пропущен громкий WARN на непись штампа (молчаливая дыра = исход KN-1810)"
 ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop"
 

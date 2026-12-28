@@ -7,9 +7,12 @@ package deploy
 // раскладки считает sha256 sing-box ИЗ PAYLOAD (декларативный артефакт, не
 // полевое измерение) и пишет пин в том же формате, что ipk
 // («version=<v> sha256=<hex>» + write-once бэкап); поверх живого пина —
-// зеркало ipk-решения: равный sha → та же декларация, строго старше —
-// принимается, иначе ГРОМКО держим старый пин (апгрейд-поверх-живого не
-// регрессит защиту).
+// D-F3 (арбитраж каскада-Е, заменило ipk-зеркало): равный sha → та же декларация;
+// payload строго НОВЕЕ пина → принимаем; payload строго СТАРШЕ → на
+// deploy-пути пин смещается ВНИЗ ГРОМКО (перманентный mismatch
+// «движок≠пин» с откатной подсказкой дороже осознанного даунгрейда стека);
+// равная версия с другими байтами (tamper 25.12) / недоказуемый возраст —
+// ГРОМКО держим старый пин.
 
 import (
 	"archive/tar"
@@ -19,6 +22,7 @@ import (
 	"encoding/hex"
 	"math/rand"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -168,12 +172,19 @@ func TestDecideEnginePin(t *testing.T) {
 		{"легаси-пин без sha", "version=1.10.0", "1.14.10", fldSHA, pinWriteFirst, ""},
 		{"равный sha — та же декларация (идемпотентный deploy)", "version=1.14.10 sha256=" + fldSHA, "1.14.10", fldSHA, pinWriteSame, ""},
 		{"равный sha, пин без version-label — дополняем label", "version= sha256=" + fldSHA, "1.14.10", fldSHA, pinWriteSame, ""},
-		// класс инцидента 25.12: равная версия с ДРУГИМИ байтами — не апгрейд
-		{"равная версия, другой sha (tamper-класс) — держим пин", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, pinKeep, "строго старше"},
-		{"движок СТАРШЕ пина — держим пин (no regress)", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, pinKeep, "строго старше"},
-		{"движок строго младше пина — легитимный даунгрейд-апгрейд: пишем", "version=1.14.10 sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, ""},
-		{"пин без version-label + другой sha — возраст пина=0, payload старше: пишем (зеркало ipk eg_ver_gt)", "version= sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, ""},
+		// класс инцидента 25.12: равная версия с ДРУГИМИ байтами — не апгрейд,
+		// единственный (помимо нечитаемого возраста/sha-мусора) класс keep
+		{"равная версия, другой sha (tamper-класс) — держим пин", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, pinKeep, "sha differs"},
+		// D-F3 (арбитраж каскада-Е): downgrade на deploy-пути — пин смещается
+		// вниз ГРОМКО; «держим» за рамками tamper-класса перманентный mismatch
+		// «движок≠пин», который демон вменяет подменой с откатной подсказкой.
+		{"движок СТАРШЕ пина — даунгрейд deploy-путём: пишем громко (D-F3)", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, pinWriteDowngrade, "смещён вниз"},
+		{"движок строго новее пина — апгрейд: пишем", "version=1.14.10 sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, "строго новее"},
+		{"пин без version-label + другой sha — возраст пина=0, payload строго новее: пишем (зеркало ipk eg_ver_gt)", "version= sha256=" + fldSHA, "1.14.11", paySHA, pinWriteUpgrade, ""},
 		{"payload-версия не измерена — возраст не доказать: держим", "version=1.14.10 sha256=" + fldSHA, "", paySHA, pinKeep, "не измерена"},
+		// S1 (security, каскад-Е): невалидный old.Version — в Reason только
+		// placeholder, сырой токен (shell-меты) не едет ни в echo, ни в терминал
+		{"нечитаемая версия живого пина — placeholder в Reason (S1)", "version=99.0.0$(id>/tmp/x) sha256=" + fldSHA, "1.14.10", paySHA, pinWriteDowngrade, "нечитаемая версия"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -218,12 +229,12 @@ func TestPinVersionGT(t *testing.T) {
 	}{
 		{"1.14.11", "1.14.10", true},
 		{"1.14.10", "1.14.11", false},
-		{"1.14.10", "1.14.10", false}, // равные — НЕ строго старше (класс инцидента)
+		{"1.14.10", "1.14.10", false}, // равные — НЕ строго новее (класс инцидента)
 		{"1.15.0", "1.14.11", true},
 		{"2.0.0", "1.99.99", true},
 		{"", "1.0.0", false}, // не-возраст не доказывает апгрейд
 		{"1.15", "1.14.9", true},
-		{"1.0.0", "", true}, // пин без label = возраст 0: любой измеримый старше
+		{"1.0.0", "", true}, // пин без label = возраст 0: любой измеримый новее
 	}
 	for _, tc := range cases {
 		if got := pinVersionGT(tc.a, tc.b); got != tc.want {
@@ -248,11 +259,13 @@ func TestEnginePinScript(t *testing.T) {
 	if !strings.Contains(write, "[ -f /opt/etc/kgate/engine-backup/sing-box ] ||") {
 		t.Fatal("first-запись не сеет бэкап write-once (зеркало ipk)")
 	}
-	up := enginePinScript(enginePinDecision{Action: pinWriteUpgrade, Line: "version=1.14.11 sha256=" + sha})
-	if !strings.Contains(up, "cp -f /opt/sbin/sing-box /opt/etc/kgate/engine-backup/sing-box") {
-		t.Fatal("upgrade-запись не обновляет бэкап (бэкап = объявленный движок, зеркало ipk accept-ветки)")
+	for _, act := range []enginePinAction{pinWriteUpgrade, pinWriteDowngrade} {
+		wr := enginePinScript(enginePinDecision{Action: act, Line: "version=1.14.11 sha256=" + sha})
+		if !strings.Contains(wr, "cp -f /opt/sbin/sing-box /opt/etc/kgate/engine-backup/sing-box") {
+			t.Fatalf("запись (%v) не обновляет бэкап (бэкап = объявленный движок, зеркало ipk accept-ветки)", act)
+		}
 	}
-	keep := enginePinScript(enginePinDecision{Action: pinKeep, Reason: "не строго старше"})
+	keep := enginePinScript(enginePinDecision{Action: pinKeep, Reason: "не строго новее"})
 	if strings.Contains(keep, "> /opt/etc/kgate/engine.pin") || strings.Contains(keep, "engine.pin\"") && strings.Contains(keep, " > ") {
 		t.Fatalf("keep-ветка пишет пин (регресс защиты):\n%s", keep)
 	}
@@ -263,6 +276,104 @@ func TestEnginePinScript(t *testing.T) {
 	bad := enginePinScript(enginePinDecision{Action: pinWriteFirst, Line: "version=1 sha256=abc\"; reboot; #"})
 	if strings.Contains(bad, "reboot") {
 		t.Fatal("sha/version вне беллиста протёк в скрипт")
+	}
+}
+
+// S1 (security, каскад-Е): old.Version из живого пина проходит ParsePin без
+// валидации (engineguard.go:209-211 — произвольный токен) и раньше попадал в
+// d.Reason сырым, а из Reason — в `echo "…"` роутерского sh (pinKeep/pinWrite-
+// ветки). Врайт пина (скомпрометированный opkg-пакет — ровно threat-класс
+// гарда) получал root-шелл на роутере; тот же Reason печатался в терминал
+// оператора. Фикс: pinVerRE-валидация до подстановки (placeholder «нечитаемая
+// версия») + shQuote всего embed-аргумента. Вектор: pin вида
+// version=99.0.0$(id>/tmp/x).
+func TestEnginePinScript_KeepReasonInjection(t *testing.T) {
+	const fldSHA = "64063d77000000000000000000000000000000000000000000000000000000aa"
+	old := engineguard.Pin{Version: "99.0.0$(id>/tmp/x)", SHA256: fldSHA}
+	paySHA := strings.Repeat("bb", 32)
+
+	check := func(name, scr string) {
+		for _, meta := range []string{"$(id", "`", `"; `, "$(("} {
+			if strings.Contains(scr, meta) {
+				t.Fatalf("%s: shell-мета %q протекла в скрипт:\n%s", name, meta, scr)
+			}
+		}
+		// кавычки: после shQuote скрипт не содержит ДВОЙНЫХ кавычек вообще, а
+		// одинарные сбалансированы (последовательность '\'' — экранирование)
+		if strings.Contains(scr, `"`) {
+			t.Fatalf("%s: echo-embed в двойных кавычках остался (канал $()/backtick):\n%s", name, scr)
+		}
+		if c := strings.Count(strings.ReplaceAll(scr, `'\''`, ""), "'"); c%2 != 0 {
+			t.Fatalf("%s: незакрытые одинарные кавычки (%d):\n%s", name, c, scr)
+		}
+	}
+
+	// keep (tamper-равенство чисел: {99,0,0} vs 99.0.0 — та же версия)
+	keepD := decideEnginePin(old, true, "99.0.0", paySHA)
+	if keepD.Action != pinKeep {
+		t.Fatalf("tamper-класс должен держать пин, получили %v (reason %q)", keepD.Action, keepD.Reason)
+	}
+	if strings.Contains(keepD.Reason, "99.0.0$(id") || !strings.Contains(keepD.Reason, "нечитаемая версия") {
+		t.Fatalf("сырой old.Version протёк в Reason (терминал-канал S1): %q", keepD.Reason)
+	}
+	check("pinKeep", enginePinScript(keepD))
+
+	// downgrade-write (payload численно младше) — Reason с placeholder
+	dg := decideEnginePin(old, true, "1.14.10", paySHA)
+	if dg.Action != pinWriteDowngrade {
+		t.Fatalf("даунгрейд deploy-путём обязан писать пин (D-F3), получили %v", dg.Action)
+	}
+	if strings.Contains(dg.Reason, "99.0.0$(id") {
+		t.Fatalf("сырой old.Version в downgrade-Reason: %q", dg.Reason)
+	}
+	scr := enginePinScript(dg)
+	check("pinWriteDowngrade", scr)
+	if !strings.Contains(scr, "смещён вниз") {
+		t.Fatalf("downgrade не громкий в echo роутера:\n%s", scr)
+	}
+
+	// прямое построение решения с инъекционным Reason (глубина обороны): даже
+	// мимо decideEnginePin embed квотирует весь аргумент. Проверяем не строкой
+	// (заквотированный текст обязан остаться читаемым), а синтаксисом:
+	// sh -n ловит разрыв кавытации/висячий оператор; плюс паритет кавычек.
+	sneaky := enginePinScript(enginePinDecision{Action: pinKeep, Reason: "x'); reboot; echo ('y"})
+	shSyntaxOK(t, "sneaky-Reason", sneaky)
+	shSyntaxOK(t, "keep", enginePinScript(keepD))
+	shSyntaxOK(t, "downgrade", scr)
+}
+
+// shSyntaxOK — скрипт вердикта обязан быть валидным POSIX sh (синтаксис —
+// первое, что ломает quote-разрыв; исполнения нет).
+func shSyntaxOK(t *testing.T, name, script string) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "pin-script-*.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command("sh", "-n", f.Name()).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: sh -n отверг скрипт (%v): %s\n%s", name, err, out, script)
+	}
+}
+
+// F5 (security, каскад-Е): проба `sing-box version` без бюджета — чужой/битый
+// бинарь на роутере вешает ssh-сессию деплоя. busybox timeout есть (поле);
+// бюджет 5с — семья execEngineVersion (daemon, ctx 5s). Ветка обрезанной
+// пробы (маркеры потеряны) остаётся — timeout режет ХВОСТ версии, не пин.
+func TestEnginePinProbeScript_Budget(t *testing.T) {
+	if !strings.Contains(enginePinProbeScript, "timeout 5 "+engineguard.EnginePath+" version") {
+		t.Fatalf("проба версии без timeout 5 (бюджет не выше демоновского ctx):\n%s", enginePinProbeScript)
+	}
+	if !strings.Contains(enginePinProbeScript, "| head -2") {
+		t.Fatal("best-effort хвост пробы потерян")
+	}
+	// маркеры пина — вне бюджета timeout: пин читается всегда
+	if i := strings.Index(enginePinProbeScript, "timeout 5"); i < strings.Index(enginePinProbeScript, "EGPIN-END") {
+		t.Fatal("timeout поставлен ДО EGPIN-END — пин пробы под бюджетом")
 	}
 }
 
@@ -355,9 +466,16 @@ func TestFiles_WritesEnginePin_FreshInstall(t *testing.T) {
 	}
 }
 
-// upgrade-поверх-живого: payload-движок НЕ строго старше живого пина —
-// пин обязан остаться прежним (no regress), скрипт-регресс не emission.
-func TestFiles_EnginePin_UpgradeOverLiveNoRegress(t *testing.T) {
+// D-F3 (арбитраж каскада-Е, находка design F3): downgrade на deploy-пути
+// — payload старше живого пина — раньше оставлял ПЕРМАНЕНТНЫЙ mismatch
+// «движок≠пин»: демон вменяет его подменой с откатной подсказкой, а стек
+// легитимно другой (purge→deploy другого артефакта). Решение: пин смещается
+// вниз вместе со стеком ГРОМКО («пин смещён вниз N→M (deploy-путь,
+// осознанно)»); «держим» остаётся только для tamper-класса (равная версия,
+// другие байты) и sha-мусора — см. TestFiles_EnginePin_TamperKeepsPin.
+// Прежний пин этого вектора — TestFiles_EnginePin_UpgradeOverLiveNoRegress
+// (no regress) — снят арбитражем осознанно.
+func TestFiles_EnginePin_DowngradeWritesLoud(t *testing.T) {
 	old := Payload
 	Payload = buildTestPayload(t, []byte("older-engine"))
 	t.Cleanup(func() { Payload = old })
@@ -373,11 +491,47 @@ func TestFiles_EnginePin_UpgradeOverLiveNoRegress(t *testing.T) {
 	out := filesQuiet(t, r)
 
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
-		t.Fatal("deploy перезаписал живой пин движком НЕ строго старше — защита регрессит")
+	if !strings.Contains(joined, "> "+engineguard.PinPath) {
+		t.Fatal("downgrade deploy-путём не сместил пин — mismatch «движок≠пин» вечен (D-F3)")
+	}
+	if !strings.Contains(joined, "version=1.14.10 sha256="+wantEngineSHA([]byte("older-engine"))) {
+		t.Fatalf("пин не равен payload-декларации (старый пин смещён не тем значением):\n%s", joined)
+	}
+	if !strings.Contains(joined, "смещён вниз") {
+		t.Fatalf("echo роутера не громкое про смещение:\n%s", joined)
 	}
 	if !strings.Contains(out, "ГРОМКИЙ") {
-		t.Fatalf("нет громкой строки о удержанном пине:\n%s", out)
+		t.Fatalf("нет громкой консоли о смещении пина вниз:\n%s", out)
+	}
+	// бэкап refresh — зеркало accept-ветки ipk (бэкап = объявленный движок)
+	if !strings.Contains(joined, "cp -f /opt/sbin/sing-box /opt/etc/kgate/engine-backup/sing-box") {
+		t.Fatal("downgrade-запись не обновила бэкап restore-источника")
+	}
+}
+
+// tamper-класс (инцидент 25.12): равная версия payload с ДРУГИМИ байтами —
+// пин держится (no regress живой защиты), скрипт-регресс не emission.
+func TestFiles_EnginePin_TamperKeepsPin(t *testing.T) {
+	old := Payload
+	Payload = buildTestPayload(t, []byte("same-version-other-bytes"))
+	t.Cleanup(func() { Payload = old })
+
+	livePin := "version=1.14.10 sha256=" + wantEngineSHA([]byte("field-engine"))
+	r, tr := enginePinRunner(t)
+	tr.respond = func(script string) (string, error) {
+		if strings.Contains(script, "EGPIN-BEGIN") {
+			return "EGPIN-BEGIN\n" + livePin + "\nEGPIN-END\nsing-box version 1.14.10\n", nil
+		}
+		return "", nil
+	}
+	out := filesQuiet(t, r)
+
+	joined := strings.Join(tr.scripts, "\n")
+	if strings.Contains(joined, "> "+engineguard.PinPath) {
+		t.Fatal("deploy перезаписал пин движком РАВНОЙ версии с другими байтами — tamper не замечен")
+	}
+	if !strings.Contains(out, "ГРОМКИЙ") {
+		t.Fatalf("нет громкой строки об удержанном пине:\n%s", out)
 	}
 }
 
