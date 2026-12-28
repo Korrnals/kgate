@@ -614,7 +614,9 @@ func parseBackupFileRestore(out string) (restored int, dirs int, errs []string) 
 			continue
 		}
 		if strings.HasPrefix(l, "BK_FILE=ERR-") {
-			errs = append(errs, l)
+			// S6 (C5): ERR-строка печатается в консоль оператора — имя члена
+			// тара врайтего, control bytes (BEL/DEL/C1) через stripRouterControl.
+			errs = append(errs, stripRouterControl(l))
 		}
 	}
 	return restored, dirs, errs
@@ -758,11 +760,16 @@ func (r *Runner) restoreBackupAccount(tar, digest string, members []string) erro
 		return backupRefuse("restore учётки: в таре нет строки kgate (%v) — восстанавливать нечего, разбирай тар руками (tar -xzOf %s opt/etc/passwd)", err, tar)
 	case err != nil || strings.Contains(stripped, "ERR-INVARIANT") || strings.Contains(stripped, "acct:ERR-"):
 		r.failures++
-		return fmt.Errorf("restore учётки не завершился чисто (md5-инвариант чужих строк / mv-атомарность — fail-loud): %s (%v)", strings.TrimSpace(firstLine(stripped)), err)
+		// S6 (security, каскад-Е C5): router-derived строка в error-text идёт
+		// через stripRouterControl (policy.StripANSI не снимает одиночные
+		// BEL/BS/VT/FF/DEL и C1 0x80–0x9F).
+		return fmt.Errorf("restore учётки не завершился чисто (md5-инвариант чужих строк / mv-атомарность — fail-loud): %s (%v)", strings.TrimSpace(stripRouterControl(firstLine(stripped))), err)
 	}
 	for _, l := range strings.Split(stripped, "\n") {
 		if strings.HasPrefix(l, "acct:") || strings.HasPrefix(l, "acct-restore:") {
-			fmt.Printf("  %s\n", strings.TrimSpace(l))
+			// S6: acct-строки — вывод роутера (тар врайтего), эх через общий
+			// санитайзер терминала, а не только через StripANSI.
+			fmt.Printf("  %s\n", strings.TrimSpace(stripRouterControl(l)))
 		}
 	}
 	return nil

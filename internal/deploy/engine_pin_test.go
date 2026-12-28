@@ -97,6 +97,18 @@ func TestPayloadEngineSHA(t *testing.T) {
 // ---- разбор пробы (пин + версия с роутера) ----
 
 func TestParseEngineProbe(t *testing.T) {
+	// C5 (S1): области nonce-маркированы; статические маркеры из врайтего
+	// вывода парсером не читаются (форж-кейсы — TestParseEngineProbe_C5NonceOnly).
+	const n = "aabbccdd"
+	pinned := func(body string) string {
+		return "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + body + "EGPIN-" + n + "-END\n"
+	}
+	shad := func(body string) string {
+		if body == "" {
+			return "EGSHA-" + n + "-BEGIN\nEGSHA-" + n + "-END\n"
+		}
+		return "EGSHA-" + n + "-BEGIN\n" + body + "\nEGSHA-" + n + "-END\n"
+	}
 	cases := []struct {
 		name       string
 		out        string
@@ -107,7 +119,7 @@ func TestParseEngineProbe(t *testing.T) {
 	}{
 		{
 			name:       "нет пина, версия есть",
-			out:        "EGPIN-BEGIN\nEGPIN-END\nsing-box version 1.14.10\ncommit deadbeef\n",
+			out:        pinned("") + "sing-box version 1.14.10\ncommit deadbeef\n",
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "1.14.10",
@@ -115,7 +127,7 @@ func TestParseEngineProbe(t *testing.T) {
 		},
 		{
 			name:       "живой пин + версия (upgrade-over-live)",
-			out:        "EGPIN-BEGIN\nversion=1.14.11 sha256=64063d77000000000000000000000000000000000000000000000000000000aa\nEGPIN-END\nsing-box version 1.14.10\n",
+			out:        pinned("version=1.14.11 sha256=64063d77000000000000000000000000000000000000000000000000000000aa\n") + "sing-box version 1.14.10\n",
 			wantPin:    "version=1.14.11 sha256=64063d77000000000000000000000000000000000000000000000000000000aa",
 			wantHasPin: true,
 			wantVer:    "1.14.10",
@@ -123,7 +135,7 @@ func TestParseEngineProbe(t *testing.T) {
 		},
 		{
 			name:       "битый вывод версии — пин всё равно читается",
-			out:        "EGPIN-BEGIN\nversion= sha256=aaa\nEGPIN-END\ncommand not found\n",
+			out:        pinned("version= sha256=aaa\n") + "command not found\n",
 			wantPin:    "version= sha256=aaa",
 			wantHasPin: true,
 			wantVer:    "",
@@ -140,7 +152,7 @@ func TestParseEngineProbe(t *testing.T) {
 		{
 			// F-3 (каскад-Е C4): sha-область пробы
 			name:       "EGSHA: sha256sum-форма (hex64 + путь)",
-			out:        "EGPIN-BEGIN\nEGPIN-END\nsing-box version 1.14.10\nEGSHA-BEGIN\n" + strings.Repeat("ab", 32) + "  /opt/sbin/sing-box\nEGSHA-END\n",
+			out:        pinned("") + "sing-box version 1.14.10\n" + shad(strings.Repeat("ab", 32)+"  /opt/sbin/sing-box"),
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "1.14.10",
@@ -148,7 +160,7 @@ func TestParseEngineProbe(t *testing.T) {
 		},
 		{
 			name:       "EGSHA пусто (нет applet/файл пропал) — sha НЕ измерен",
-			out:        "EGPIN-BEGIN\nEGPIN-END\nEGSHA-BEGIN\nEGSHA-END\n",
+			out:        pinned("") + shad(""),
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "",
@@ -156,7 +168,7 @@ func TestParseEngineProbe(t *testing.T) {
 		},
 		{
 			name:       "EGSHA мусор (таймаут-клип, короткий hex) — не форма",
-			out:        "EGSHA-BEGIN\nabc123  /opt/sbin/sing-box\nEGSHA-END\nEGPIN-BEGIN\nEGPIN-END\n",
+			out:        shad("abc123  /opt/sbin/sing-box") + pinned(""),
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "",
@@ -164,7 +176,7 @@ func TestParseEngineProbe(t *testing.T) {
 		},
 		{
 			name:       "EGSHA без маркеров области — только EGSHA-строка в выводе движка не считается",
-			out:        "EGPIN-BEGIN\nEGPIN-END\nsha256: EGSHA-BEGIN " + strings.Repeat("cd", 32) + "\n",
+			out:        pinned("") + "sha256: EGSHA-" + n + "-BEGIN " + strings.Repeat("cd", 32) + "\n",
 			wantPin:    "",
 			wantHasPin: false,
 			wantVer:    "",
@@ -232,9 +244,11 @@ func TestDecideEnginePin(t *testing.T) {
 		{"F-3: равная версия/другой sha + подмена — pinKeep с формулировкой подмены", "version=1.14.11 sha256=" + fldSHA, "1.14.11", paySHA, strings.Repeat("ee", 32), pinKeep, true, "подмена"},
 		{"F-3: первой записи подмена не мешает декларации (гард не должен слепнуть)", "", "1.14.10", paySHA, strings.Repeat("ee", 32), pinWriteFirst, true, "подмена"},
 		{"F-3: та же декларация при подмене пишется, но бэкап не refresh", "version=1.14.10 sha256=" + paySHA, "1.14.10", paySHA, strings.Repeat("ee", 32), pinWriteSame, true, "подмена"},
-		// не измерено ≠ подмена: sha256sum недоступен — вердикт прежний
-		// (declared-sha в пине от этого не меняется, тик демона mismatch видит)
-		{"F-3: live sha не измерен — вердикт по версии без блокировки", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, "", pinWriteDowngrade, false, "смещён вниз"},
+		// S2 (каскад-Е C5): не измерено ≠ безопасно — на ветках СМЕНЫ версии
+		// pinKeep: вердикт «старше/новее» по неподтверждённым байрам
+		// недействителен, подмена не исключена (первая запись/та же
+		// декларация — см. строки выше и TestDecideEnginePin_C5UnmeasuredKeeps).
+		{"C5 S2: live sha не измерен на downgrade — pinKeep, пин держим", "version=1.14.11 sha256=" + fldSHA, "1.14.10", paySHA, "", pinKeep, false, "НЕ ИЗМЕРЕН"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,7 +379,7 @@ func TestEnginePinScript_LiveShaGateOnDowngrade(t *testing.T) {
 	if strings.Contains(scr, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
 		t.Fatalf("keep-ветка подмены refresh'ит бэкап байтами чужого (отравленный restore-источник):\n%s", scr)
 	}
-	if !strings.Contains(scr, "engine-backup/deploy-sing-box-"+alien[:8]) {
+	if !strings.Contains(scr, "engine-backup/deploy-sing-box-"+alien[:12]) {
 		t.Fatalf("чужой не сохранён уликой в ipk-зеркальной форме:\n%s", scr)
 	}
 	if !strings.Contains(scr, "ГРОМКИЙ") || !strings.Contains(scr, "подмена") {
@@ -477,27 +491,29 @@ func shSyntaxOK(t *testing.T, name, script string) {
 // бюджет 5с — семья execEngineVersion (daemon, ctx 5s). Ветка обрезанной
 // пробы (маркеры потеряны) остаётся — timeout режет ХВОСТ версии, не пин.
 func TestEnginePinProbeScript_Budget(t *testing.T) {
-	if !strings.Contains(enginePinProbeScript, "timeout 5 "+engineguard.EnginePath+" version") {
-		t.Fatalf("проба версии без timeout 5 (бюджет не выше демоновского ctx):\n%s", enginePinProbeScript)
+	probe := enginePinProbeScript()
+	if !strings.Contains(probe, "timeout 5 "+engineguard.EnginePath+" version") {
+		t.Fatalf("проба версии без timeout 5 (бюджет не выше демоновского ctx):\n%s", probe)
 	}
-	if !strings.Contains(enginePinProbeScript, "| head -2") {
+	if !strings.Contains(probe, "| head -2") {
 		t.Fatal("best-effort хвост пробы потерян")
 	}
-	// маркеры пина — вне бюджета timeout: пин читается всегда
-	if i := strings.Index(enginePinProbeScript, "timeout 5"); i < strings.Index(enginePinProbeScript, "EGPIN-END") {
+	// маркеры пина — вне бюджета timeout: пин читается всегда (C5: маркеры
+	// nonce-развёрнутые, литерал в скрипте — $N)
+	if i := strings.Index(probe, "timeout 5"); i < strings.Index(probe, `EGPIN-$N-END`) {
 		t.Fatal("timeout поставлен ДО EGPIN-END — пин пробы под бюджетом")
 	}
 	// F-3 (каскад-Е C4): sha живого EnginePath — часть пробы. Бюджет отдельный
 	// и щедрее версии (sha256sum ~30MB на мультисекундных CPU не влезает в
 	// 5s; висячий спец-файл гасится тем же timeout), область — за EGPIN-END
 	// (маркеры пина вне бюджетов), форма вывода — sha256sum + head -1.
-	if !strings.Contains(enginePinProbeScript, "sha256sum "+engineguard.EnginePath) {
-		t.Fatalf("проба не меряет sha256 живого EnginePath (гейт подмены F-3):\n%s", enginePinProbeScript)
+	if !strings.Contains(probe, "sha256sum "+engineguard.EnginePath) {
+		t.Fatalf("проба не меряет sha256 живого EnginePath (гейт подмены F-3):\n%s", probe)
 	}
-	if !strings.Contains(enginePinProbeScript, "timeout 20 sha256sum "+engineguard.EnginePath) {
-		t.Fatalf("sha256sum запущен без бюджета timeout 20 (висячий симлинг EnginePath вешает ssh-сессию):\n%s", enginePinProbeScript)
+	if !strings.Contains(probe, "timeout 20 sha256sum "+engineguard.EnginePath) {
+		t.Fatalf("sha256sum запущен без бюджета timeout 20 (висячий симлинг EnginePath вешает ssh-сессию):\n%s", probe)
 	}
-	if i := strings.Index(enginePinProbeScript, "EGSHA-BEGIN"); i <= strings.Index(enginePinProbeScript, "EGPIN-END") {
+	if i := strings.Index(probe, `EGSHA-$N-BEGIN`); i <= strings.Index(probe, `EGPIN-$N-END`) {
 		t.Fatal("EGSHA-маркер влез в область пина — форма разбора поедет")
 	}
 }
@@ -562,8 +578,8 @@ func TestFiles_WritesEnginePin_FreshInstall(t *testing.T) {
 
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\nEGPIN-END\nsing-box version 1.14.10\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			return c5ProbeRender(t, script, "", "sing-box version 1.14.10", ""), nil
 		}
 		return "", nil
 	}
@@ -608,8 +624,11 @@ func TestFiles_EnginePin_DowngradeWritesLoud(t *testing.T) {
 	livePin := "version=1.14.11 sha256=" + wantEngineSHA([]byte("newer-engine"))
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\n" + livePin + "\nEGPIN-END\nsing-box version 1.14.10\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			// легитимный downgrade: sha живого == sha payload (иначе C5 S2
+			// держит пин: неизмеренный/чужой sha не аргумент для смещения)
+			return c5ProbeRender(t, script, livePin, "sing-box version 1.14.10",
+				wantEngineSHA([]byte("older-engine"))+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -644,8 +663,11 @@ func TestFiles_EnginePin_TamperKeepsPin(t *testing.T) {
 	livePin := "version=1.14.10 sha256=" + wantEngineSHA([]byte("field-engine"))
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\n" + livePin + "\nEGPIN-END\nsing-box version 1.14.10\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			// sha живого == payload (байты на поле — из этого же deploy),
+			// пин поля с другим sha равной версии → tamper-класс
+			return c5ProbeRender(t, script, livePin, "sing-box version 1.14.10",
+				wantEngineSHA([]byte("same-version-other-bytes"))+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -672,8 +694,8 @@ func TestFiles_EnginePin_IdempotentSameEngine(t *testing.T) {
 	sha := wantEngineSHA(body)
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\nversion=1.14.10 sha256=" + sha + "\nEGPIN-END\nsing-box version 1.14.10\n", nil
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			return c5ProbeRender(t, script, "version=1.14.10 sha256="+sha, "sing-box version 1.14.10", sha+"  "+engineguard.EnginePath), nil
 		}
 		return "", nil
 	}
@@ -696,8 +718,10 @@ func TestFiles_EnginePin_TruncatedProbeSkips(t *testing.T) {
 	livePin := "version=1.14.11 sha256=" + wantEngineSHA([]byte("newer-engine"))
 	r, tr := enginePinRunner(t)
 	tr.respond = func(script string) (string, error) {
-		if strings.Contains(script, "EGPIN-BEGIN") {
-			return "EGPIN-BEGIN\n" + livePin[:20], nil // клик по середине пина
+		if strings.Contains(script, "EGPIN-$N-BEGIN") {
+			n := c5ProbeScriptNonce(t, script)
+			// клик по середине пина: nonce-строка есть, закрытия области нет
+			return "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + livePin[:20], nil
 		}
 		return "", nil
 	}

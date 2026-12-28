@@ -639,6 +639,9 @@ func (r *Runner) windowGate(op windowGateOp) error {
 	if f.absent {
 		return nil
 	}
+	// W3q-7 (каскад-Е): вечный отказ по битому штампу — сознательная асимметрия
+	// к демону: CLI-входы человек-оперируемы, remedy (rm) виден оператору;
+	// автоматические читатели остаются на примитиве readWindowStamp.
 	if f.class == WindowClassBroken {
 		r.failures++
 		return fmt.Errorf("на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно reinstall может владеть машиной, %s отказан (фикс-волна 4A design P2-1); разбери и сними штамп осознанно (rm %s; журнал сторожа /opt/etc/kgate/survivor.log)", reinstallWindowStampPath, op.noun, reinstallWindowStampPath)

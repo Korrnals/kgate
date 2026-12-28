@@ -17,7 +17,8 @@
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
 #     жив без маркера → таймаут / stop verified / stop каталог-на-штампе →
 #     WARN (F-4 read-back публикации, c4d) / tmp write fail → WARN (c4e,
-#     F-4 leg записи, колесо-3) / restart e2e (pid сменился) /
+#     F-4 leg записи, колесо-3) / read-only каталог штампа → WARN первой
+#     записи date>tmp (c4f, C5 V-8) / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
 #     посреди окна (re-baseline) / кап boot.log 8MB / валидация OLDPID
 #     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
@@ -27,7 +28,7 @@
 #     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
 #     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip) /
 #     s8 инвертированный self-тест (живой pid в pid-листе → self-check роняет).
-#     ИТОГО 23 исполняемых кейса (c10 — одна логическая единица с двумя
+#     ИТОГО 25 исполняемых кейсов (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # КОНВЕНЦИЯ ЗЕЛЁНОГО ЛОГА: в зелёном прогоне НЕТ ни одной FAIL-строки;
@@ -392,6 +393,33 @@ echo "$OUT" | grep -q "self-stop штамп не записан/не подтв�
   || fail "c4e: вектор не состоялся — tmp-каталог пропал (харнес деградировал, ассерт слеп)"
 rm -rf "$T/self-stop.tmp"
 ok "c4e: tmp write fail → WARN-ветка (F-4 leg записи)"
+
+# --- c4f: C5-deploy (W3QA V-8) ветка «date > tmp упал» — первая запись в ----
+# нечитаемый каталог: open(2) на создание $STOPSTAMP.tmp даёт rc!=0,
+# &&-цепочка (mv, read-back) не исполняется, WARN обязан сработать, а stop —
+# остаться rc=0 (штамп — предупреждение, не отказ). Merge TL: кейс C5b,
+# переименован из столкнувшегося c4e (C5a держит c4e = EISDIR-на-tmp вектор).
+# Root обходит права каталога (прецедент s7) — на root честный skip.
+assert_no_kgate "c4f"
+if [ "$(id -u)" = "0" ]; then
+  echo "ok: c4f пропущен (root обходит права каталога — ветка читается по коду S99kgate)"
+else
+  write_serve "$M1"
+  mk_sandbox
+  mkdir -p "$T/ro-stamp" && chmod 555 "$T/ro-stamp"
+  sed -i "s|^STOPSTAMP=.*|STOPSTAMP=$T/ro-stamp/self-stop|" "$T/S99sandbox"
+  OUT=$(run start) || fail "c4f: первичный старт: $OUT"
+  PID_E=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+  FAKE_PIDS="$FAKE_PIDS $PID_E"
+  OUT=$(run stop) && RC=0 || RC=$?
+  [ "$RC" -eq 0 ] || fail "c4f: stop при отказе первой записи штампа обязан не падать (WARN, не отказ): $OUT"
+  echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+    || fail "c4f: отказ первой записи (date>tmp в read-only каталог) не дал WARN — непиненная ветка: $OUT"
+  echo "$OUT" | grep -q "verified dead" || fail "c4f: stop не верифицирован (кейс деградировал в функциональный сбой): $OUT"
+  [ ! -e "$T/ro-stamp/self-stop" ] || fail "c4f: штамп всё же появился в read-only каталоге (вектор не состоялся)"
+  chmod 755 "$T/ro-stamp" 2>/dev/null || true
+  ok "c4f: read-only каталог штампа → WARN-ветка первой записи (date>tmp)"
+fi
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
