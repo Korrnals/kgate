@@ -25,6 +25,7 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -90,15 +91,24 @@ func TestC1_Maintain_V6Broken_V4Green_SteadyNoMutation(t *testing.T) {
 		t.Errorf("вечная loud-строка на KN-хосте с IPv6-off: %v", logs.lines)
 	}
 	got := d.killSwitchObservedField(d.entryNow())
-	if !strings.Contains(got, ksChain4+"=present") {
-		t.Errorf("v4-факт должен читаться present (v6 — unknown, не «пусто»): %q", got)
+	// C4 (design F-7) переписал KN-ожидание этого контура: при нечитаемой v6
+	// с НЕдекларированной v6-осью семья вне применимости — статус подаёт
+	// аддитивную present-форму со scope вместо вечного unknown (гард зелёный
+	// в применимой области), а sig-unknown warn-once на каждый бут снят.
+	// Tunnel-mode остаётся честным unknown — пин в
+	// TestC4_Observed_KNIPv6Off_ScopePresent (c4_daemon_fix_test.go).
+	if !strings.HasPrefix(got, "present") || !strings.Contains(got, "v6 off/undeclared") {
+		t.Errorf("v4-зелёная + v6-неприменима: хочу present со scope (F-7), got %q", got)
 	}
-	if !strings.Contains(got, "unknown (проба не читается") {
-		t.Errorf("v6-не читаема — форма unknown, не drift: %q", got)
+	if strings.Contains(got, "drift") {
+		t.Errorf("v6-не читаема — не drift: %q", got)
+	}
+	if c := strings.Count(strings.Join(logs.lines, "\n"), "kill-проба не читается"); c != 0 {
+		t.Errorf("sig-unknown на неприменимой v6 — warn-storm вернулась (F-7): %v", logs.lines)
 	}
 	// badSince не двигается неизвестной пробой (F-3 тот же корень)
-	if !d.ksBadSince.IsZero() {
-		t.Errorf("badSince сдвинут нечитаемой пробой: %v", d.ksBadSince)
+	if bs := oldestBadSince(d.ksBadSince4, d.ksBadSince6); !bs.IsZero() {
+		t.Errorf("badSince сдвинут нечитаемой пробой: %v", bs)
 	}
 }
 
@@ -274,15 +284,15 @@ func TestC1_ObservedField_UnknownFromGood_NoBadSinceAdvance(t *testing.T) {
 	f := &ksStateTables{}
 	d, logs := tunTickKS4Daemon(t, f, &hok, &wok)
 	d.tunTick(logs.add) // зелёный факт
-	if !d.ksBadSince.IsZero() {
-		t.Fatalf("precondition: badSince обязан быть нулевым: %v", d.ksBadSince)
+	if bs := oldestBadSince(d.ksBadSince4, d.ksBadSince6); !bs.IsZero() {
+		t.Fatalf("precondition: badSince обязан быть нулевым: %v", bs)
 	}
 	f.mu.Lock()
 	f.transportDead = true
 	f.mu.Unlock()
 	d.tunTick(logs.add) // проба не читается — НЕ «снос/дрейф»
-	if !d.ksBadSince.IsZero() {
-		t.Errorf("storeKsObserved двинул badSince на нечитаемой пробе (F-3): %v", d.ksBadSince)
+	if bs := oldestBadSince(d.ksBadSince4, d.ksBadSince6); !bs.IsZero() {
+		t.Errorf("storeKsObserved двинул badSince на нечитаемой пробе (F-3): %v", bs)
 	}
 	got := d.killSwitchObservedField(d.entryNow())
 	if strings.Contains(got, "снос/дрейф") {
@@ -507,21 +517,34 @@ func TestC1_EntryRingCadence_CoversWarmupGrace(t *testing.T) {
 	}
 }
 
-// ---- F-3: тик-база статусных строк из константы (литерал ×15 выведен) ----
+// ---- F-3: тик-база статусных строк из КОНФИГУРАЦИИ (C4: N5 + design F-5) ----
 
-func TestC1_TickBase_FromConstant(t *testing.T) {
+// Переделан из TestC1_TickBase_FromConstant: живой тикер Run живёт на
+// cfg.Daemon.Interval (model.Dur с фолбэком supervisorTickDefault), ETA
+// статусной строки обязан выводиться из ЭФФЕКТИВНОГО интервала, а не из
+// константного произведения ×15 (иначе при interval=60s строка врёт в 4 раза).
+func TestC1_TickBase_FromConfigInterval(t *testing.T) {
 	if supervisorTickDefault != 15*time.Second {
 		t.Fatalf("supervisorTickDefault=%v (Run-тиккер живёт на дефолте 15с)", supervisorTickDefault)
-	}
-	if got := entryProbeETASeconds(); got != entryProbeEveryTicks*15 {
-		t.Fatalf("entryProbeETASeconds=%d, хочу %d (проба каждые %d тика по %v)", got, entryProbeEveryTicks*int(supervisorTickDefault/time.Second), entryProbeEveryTicks, supervisorTickDefault)
 	}
 	cfg := &model.Config{}
 	cfg.Tun.EntryFailover = []string{"hy2-a", "hy2-b"}
 	d := &Daemon{cfg: cfg}
+	if got := d.entryProbeETASeconds(); got != entryProbeEveryTicks*15 {
+		t.Fatalf("entryProbeETASeconds=%d, хочу %d (недекларированный interval = дефолт %v)", got, entryProbeEveryTicks*int(supervisorTickDefault/time.Second), supervisorTickDefault)
+	}
 	got := d.failoverStatusField()
 	if !strings.Contains(got, "~"+strconv.Itoa(entryProbeEveryTicks*int(supervisorTickDefault/time.Second))+"s)") {
 		t.Errorf("pending-строка не выведена из тик-базы: %q", got)
+	}
+	// эффективный интервал из конфига (тот же шов, что у Run-тиккера)
+	d60 := &Daemon{cfg: cfg}
+	d60.cfg.Daemon.Interval = "60s"
+	if got := d60.entryProbeETASeconds(); got != entryProbeEveryTicks*60 {
+		t.Fatalf("entryProbeETASeconds при interval=60s: %d, хочу %d (N5/F-5)", got, entryProbeEveryTicks*60)
+	}
+	if got := d60.failoverStatusField(); !strings.Contains(got, "~"+fmt.Sprint(entryProbeEveryTicks*60)+"s)") {
+		t.Errorf("pending-строка не следует cfg.Daemon.Interval: %q", got)
 	}
 }
 

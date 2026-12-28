@@ -1109,8 +1109,11 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 //     (колесо 6 design P3-2: «материала нет» обязан быть доказан; паритет
 //     CLI-side windowGate);
 //   - протухший с доказанно пустым асайдом / LEGACY → громкий WARN, пропуск;
-//   - непарсируемый штамп и нечитаемый (не-ENOENT) файл → отказ (fail-closed:
-//     «окно не доказано как отсутствующее»);
+//   - непарсируемый/нечитаемый/будущий штамп — ОБЩИЙ readWindowStamp-примитив
+//     (C4, security N4): живой mtime (<TTL) → отказ (fail-closed: «окно не
+//     доказано как отсутствующее»), протухший mtime → ГРОМКО снятие и пропуск
+//     (паритет MtimeBounded reinstall/self-stop: вечный отказ rollback по
+//     неликвидному штампу запрещён);
 //   - живой deploy.epoch → отказ; мусор/протухший/нет → пропуск (паритет
 //     deployInFlight: мусорное тело = не окно).
 //
@@ -1119,38 +1122,57 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 // в stderr о том, что исполняемый по пайпу хвост идёт мимо этого гейта
 // (колесо 6 security P3-2).
 func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
-	raw, err := os.ReadFile(d.reinstallWindowStampPath())
-	switch {
-	case err == nil:
-		if st, perr := parseReinstallWindowStamp(raw); perr == nil {
-			if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
-				return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm, откат tun data-path отказан ДО первой мутации: дождись закрытия окна или поглощения штампа сторожем", d.reinstallWindowStampPath(), age.Round(time.Second), reinstallSurvivorTTL)
-			}
-			// Зонд асайда с различением «нет»/«не прочитано» (колесо 6
-			// design P3-2, паритет CLI-side windowGate 5A F2 / 5C security P3):
-			// stat-ошибка, не равная ENOENT (EACCES/ENOTDIR/IO), раньше
-			// сливалась в «членов нет» и давала WARN-pass поверх
-			// potentially живого материала отката.
-			members, merr := survivorAsideMembersProbe(st.blue)
-			if merr != nil {
-				return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, мутирующий откат отказан (fail-closed, форма нечитаемого штампа этой же функции; паритет CLI-side windowGate): разбери права/ФС на %s и повтори", st.blue, merr, st.blue)
-			}
-			if len(members) > 0 {
-				return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s ЖИВОЙ — своп начинался, материал отката на диске, сторож обязан его развернуть (ADR-0005 §3 «тайм-аут ВСЕГДА откат»): откат tun data-path отказан ДО первой мутации; дождись вердикта гарда (survivor.log)", st.blue)
-			}
-			logger("routes: штамп окна reinstall ПРОТУХШИЙ и blue-асайд пуст — окно не живое, материала отката нет; продолжаю (если reinstall всё ещё идёт — останови его руками)")
-		} else if opened, legacy := legacyReinstallWindowStampBody(raw); legacy {
-			if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
-				return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (LEGACY-штамп без blue=, возраст %s из TTL %s) — откат tun data-path отказан ДО первой мутации", age.Round(time.Second), reinstallSurvivorTTL)
-			}
-			logger("routes: LEGACY-штамп окна reinstall протух (без пути материала) — окно не живое по часам тела; продолжаю с проверкой survivor.log")
-		} else {
-			return fmt.Errorf("routes rollback: на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — битая/чужая форма: окно может владеть машиной, откат отказан (fail-closed); разбери и сними штамп осознанно (survivor.log)", d.reinstallWindowStampPath())
-		}
-	case os.IsNotExist(err):
+	v := readReinstallWindow(d.reinstallWindowStampPath())
+	switch v.State {
+	case winAbsent:
 		// окна нет — штатно
-	default:
-		return fmt.Errorf("routes rollback: штамп окна reinstall не прочитан (%v) — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed, форма purgeWindowRefusal); разбери права/ФС на %s", err, d.reinstallWindowStampPath())
+	case winBodyLive:
+		if v.Legacy {
+			return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (LEGACY-штамп без blue=, возраст %s из TTL %s) — откат tun data-path отказан ДО первой мутации", v.Age.Round(time.Second), reinstallSurvivorTTL)
+		}
+		return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm, откат tun data-path отказан ДО первой мутации: дождись закрытия окна или поглощения штампа сторожем", d.reinstallWindowStampPath(), v.Age.Round(time.Second), reinstallSurvivorTTL)
+	case winBodyStale:
+		if v.Legacy {
+			logger("routes: LEGACY-штамп окна reinstall протух (без пути материала) — окно не живое по часам тела; продолжаю с проверкой survivor.log")
+			break
+		}
+		// Доверенное протухшее strict-тело: зонд асайда с различением
+		// «нет»/«не прочитано» (колесо 6 design P3-2, паритет CLI-side
+		// windowGate 5A F2 / 5C security P3): stat-ошибка, не равная ENOENT
+		// (EACCES/ENOTDIR/IO), раньше сливалась в «членов нет» и давала
+		// WARN-pass поверх potentially живого материала отката.
+		// Примитив не хранит blue — перечитываем тело (ok-мгновенный снимок;
+		// гонка на перечитывании = fail-closed отказ в той же форме).
+		raw, rerr := os.ReadFile(d.reinstallWindowStampPath())
+		if rerr != nil {
+			return fmt.Errorf("routes rollback: тело reinstal.window перечитано с ошибкой (%v) после доверенного разбора — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed)", rerr)
+		}
+		st, perr := parseReinstallWindowStamp(raw)
+		if perr != nil {
+			return fmt.Errorf("routes rollback: тело reinstall.window сменилось на нечитаемое между сверткой и перечитыванием (%v) — материал отката не доказан, отказ (fail-closed)", perr)
+		}
+		members, merr := survivorAsideMembersProbe(st.blue)
+		if merr != nil {
+			return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, мутирующий откат отказан (fail-closed, форма нечитаемого штампа этой же функции; паритет CLI-side windowGate): разбери права/ФС на %s и повтори", st.blue, merr, st.blue)
+		}
+		if len(members) > 0 {
+			return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s ЖИВОЙ — своп начинался, материал отката на диске, сторож обязан его развернуть (ADR-0005 §3 «тайм-аут ВСЕГДА откат»): откат tun data-path отказан ДО первой мутации; дождись вердикта гарда (survivor.log)", st.blue)
+		}
+		logger("routes: штамп окна reinstall ПРОТУХШИЙ и blue-асайд пуст — окно не живое, материала отката нет; продолжаю (если reinstall всё ещё идёт — останови его руками)")
+	case winUntrustedLive:
+		// Классы недоверия — три отказных формулировки (пин-строки
+		// оператора сохранены: НЕПАРСИРУЕМЫЙ / не прочитан / ЖИВОЕ).
+		switch {
+		case strings.Contains(v.Why, "часами вперёд"):
+			return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (%s; mtime штампа живой < TTL %s) — откат tun data-path отказан ДО первой мутации (fail-closed)", v.Why, reinstallSurvivorTTL)
+		case strings.HasPrefix(v.Why, "штамп reinstall.window чужой/битой"):
+			return fmt.Errorf("routes rollback: на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — %s; mtime живой (< TTL %s): окно может владеть машиной, откат отказан (fail-closed); разбери и сними штамп осознанно (survivor.log)", d.reinstallWindowStampPath(), v.Why, reinstallSurvivorTTL)
+		default:
+			return fmt.Errorf("routes rollback: штамп окна reinstall не прочитан — %s; mtime живой (< TTL %s): отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed, форма purgeWindowRefusal); разбери права/ФС на %s", v.Why, reinstallSurvivorTTL, d.reinstallWindowStampPath())
+		}
+	case winUntrustedDead:
+		who, _ := v.owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))
+		logger("routes: " + who + "; окно reinstall не живое, продолжаю откат (паритет MtimeBounded читателей окна — если reinstall всё ещё идёт, штамп будет перезаписан им заново)")
 	}
 	if d.deployInFlight() {
 		return fmt.Errorf("routes rollback: на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, TTL ≤%s) — деплой владеет файлами стека и ndm, откат tun data-path отказан; дождись снятия маркера (clear-on-done) или истечения TTL", deployInFlightWindow)

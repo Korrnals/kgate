@@ -546,7 +546,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 	fo.clearWarn("degraded")
 	fo.clearWarn("cooldown")
 	d.entryPinCoverage(logger, next) // WARN если пина на новый вход нет (syncServerPin запинит на ближайшем тике)
-	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(entryProbeETASeconds()) + "s")
+	logger("entry-failover: переключено на " + next + " (server в конфиге, замен: " + fmt.Sprint(n) + "); движок перезапущен (recycle подтверждён), зелёная проба нового входа — ожидаемо через ~" + fmt.Sprint(d.entryProbeETASeconds()) + "s")
 	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go)
 }
 
@@ -1191,15 +1191,22 @@ func (d *Daemon) failoverStatusField() string {
 	if note := d.foNoteSnapshot(); note != "" {
 		return note
 	}
-	return "pending: резолвер туннельного outbound ещё не выполнялся (первый пробный тик ~" + fmt.Sprint(entryProbeETASeconds()) + "s)"
+	return "pending: резолвер туннельного outbound ещё не выполнялся (первый пробный тик ~" + fmt.Sprint(d.entryProbeETASeconds()) + "s)"
 }
 
 // entryProbeETASeconds — секунд до первой пробы entry-кольца: каждые
-// entryProbeEveryTicks супервизорных тиков по supervisorTickDefault (C1 F-3:
-// тик-база берётся из константы, литерал ×15 в тексте не дублируется —
-// правка периода не оставляет строку врать).
-func entryProbeETASeconds() int {
-	return entryProbeEveryTicks * int(supervisorTickDefault/time.Second)
+// entryProbeEveryTicks супервизорных тиков. C4 (security N5, design F-5):
+// метод демона, тик-база — ЭФФЕКТИВНЫЙ интервал cfg.Daemon.Interval (тот же
+// model.Dur с фолбэком supervisorTickDefault, что у Run-тиккера в daemon.go),
+// а не константное произведение ×15: правка интервала в конфиге оставляла
+// статусную строку врать (при interval=60s ETA печаталось 30s). Nil-safe cfg
+// (прямые сборки Daemon{cfg: nil} в тестах/статусе).
+func (d *Daemon) entryProbeETASeconds() int {
+	tick := supervisorTickDefault
+	if d != nil && d.cfg != nil {
+		tick = model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
+	}
+	return entryProbeEveryTicks * int(tick/time.Second)
 }
 
 // entryRewriteServer — точечная правка живого конфига: token "server": "<old>"

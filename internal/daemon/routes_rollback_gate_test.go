@@ -17,24 +17,34 @@ func TestRoutesRollbackGate_Table(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
 		name    string
-		window  string // "" = нет файла; "_dir" = каталог вместо файла
-		epoch   string // "" = нет
-		blue    bool   // живой материал в aside
+		window  string        // "" = нет файла; "_dir" = каталог вместо файла
+		epoch   string        // "" = нет
+		blue    bool          // живой материал в aside
+		mtAgo   time.Duration // C4 (security N4): форсированный возраст mtime window-слота
 		wantErr string
 		wantLog string
 	}{
-		{"чисто", "", "", false, "", ""},
-		{"живой strict", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-1\n", now.Add(-time.Minute).Unix()), "", false, "ЖИВОЕ окно reinstall", ""},
-		{"живой LEGACY", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix()), "", false, "ЖИВОЕ окно reinstall", ""},
-		{"протухший strict без материала", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-none\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, "", "ПРОТУХШИЙ"},
-		{"протухший LEGACY (parity-строка, колесо 6 QA-nit)", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, "", "LEGACY"},
-		{"протухший strict с материалом", "_material", "", false, "ЖИВОЙ", ""}, // окно строится ниже (нужен путь blue в t.TempDir)
-		{"битая форма", "opened=не-число\n", "", false, "НЕПАРСИРУЕМЫЙ", ""},
-		{"чужой op", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now.Add(-time.Hour).Unix()), "", false, "НЕПАРСИРУЕМЫЙ", ""},
-		{"нечитаемый штамп (fail-closed)", "_dir", "", false, "не прочитан", ""},
-		{"живой deploy.epoch", "", fmt.Sprintf("%d", now.Add(-60*time.Second).Unix()), false, "ЖИВОЙ штамп deploy.epoch", ""},
-		{"протухший deploy.epoch", "", fmt.Sprintf("%d", now.Add(-10*time.Minute).Unix()), false, "", ""},
-		{"мусорный deploy.epoch (не окно)", "", "junk", false, "", ""},
+		{"чисто", "", "", false, 0, "", ""},
+		{"живой strict", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-1\n", now.Add(-time.Minute).Unix()), "", false, 0, "ЖИВОЕ окно reinstall", ""},
+		{"живой LEGACY", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-time.Minute).Unix()), "", false, 0, "ЖИВОЕ окно reinstall", ""},
+		{"протухший strict без материала", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-none\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, 0, "", "ПРОТУХШИЙ"},
+		{"протухший LEGACY (parity-строка, колесо 6 QA-nit)", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(-2*reinstallSurvivorTTL).Unix()), "", false, 0, "", "LEGACY"},
+		{"протухший strict с материалом", "_material", "", false, 0, "ЖИВОЙ", ""}, // окно строится ниже (нужен путь blue в t.TempDir)
+		{"битая форма", "opened=не-число\n", "", false, 0, "НЕПАРСИРУЕМЫЙ", ""},
+		{"чужой op", fmt.Sprintf("opened=%d\nop=deploy\nblue=/x\n", now.Add(-time.Hour).Unix()), "", false, 0, "НЕПАРСИРУЕМЫЙ", ""},
+		{"нечитаемый штамп (fail-closed)", "_dir", "", false, 0, "не прочитан", ""},
+		{"живой deploy.epoch", "", fmt.Sprintf("%d", now.Add(-60*time.Second).Unix()), false, 0, "ЖИВОЙ штамп deploy.epoch", ""},
+		{"протухший deploy.epoch", "", fmt.Sprintf("%d", now.Add(-10*time.Minute).Unix()), false, 0, "", ""},
+		{"мусорный deploy.epoch (не окно)", "", "junk", false, 0, "", ""},
+		// C4 N4 (security): НЕпарсируемый/будущий штамп с ДРЕВНИМ mtime —
+		// вечный отказ rollback был (нарушение паритета MtimeBounded
+		// reinstall/self-stop): mtime-граница снимает окно, откат проходит
+		// ГРОМКО.
+		{"битая форма + mtime>TTL → паритет MtimeBounded", "opened=не-число\n", "", false, reinstallSurvivorTTL + 5*time.Minute, "", "ГРОМКО"},
+		{"будущий strict + mtime>TTL → паритет", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-none\n", now.Add(time.Hour).Unix()), "", false, reinstallSurvivorTTL + 5*time.Minute, "", "ГРОМКО"},
+		{"будущий LEGACY + mtime>TTL → паритет", fmt.Sprintf("opened=%d\nop=reinstall\n", now.Add(time.Hour).Unix()), "", false, reinstallSurvivorTTL + 5*time.Minute, "", "ГРОМКО"},
+		{"битая форма + mtime свежий → fail-closed отказ", "opened=не-число\n", "", false, time.Minute, "НЕПАРСИРУЕМЫЙ", ""},
+		{"будущий strict + mtime свежий → fail-closed отказ", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-rb-blue-none\n", now.Add(time.Hour).Unix()), "", false, time.Minute, "ЖИВОЕ окно", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -44,6 +54,12 @@ func TestRoutesRollbackGate_Table(t *testing.T) {
 			if tc.window == "_dir" {
 				if err := os.Mkdir(d.reinstallWindowStampPath(), 0o755); err != nil {
 					t.Fatal(err)
+				}
+				if tc.mtAgo > 0 {
+					ts := now.Add(-tc.mtAgo)
+					if err := os.Chtimes(d.reinstallWindowStampPath(), ts, ts); err != nil {
+						t.Fatal(err)
+					}
 				}
 			} else if tc.window != "" {
 				if tc.window == "_material" {
@@ -60,6 +76,12 @@ func TestRoutesRollbackGate_Table(t *testing.T) {
 				}
 				if err := os.WriteFile(d.reinstallWindowStampPath(), []byte(tc.window), 0o600); err != nil {
 					t.Fatal(err)
+				}
+				if tc.mtAgo > 0 {
+					ts := now.Add(-tc.mtAgo)
+					if err := os.Chtimes(d.reinstallWindowStampPath(), ts, ts); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if tc.name == "протухший strict с материалом" {

@@ -299,7 +299,7 @@ func (d *Daemon) applyKillChain(logger func(string), chain, script string) {
 func (d *Daemon) capHashlimit(logger func(string)) bool {
 	d.ksHLOnce.Do(func() {
 		probe := "/opt/sbin/iptables -t filter -N KGHLPROBE 2>/dev/null\n" +
-			"/opt/sbin/iptables -t filter -A KGHLPROBE -p tcp -m hashlimit --hashlimit-above 1/second --hashlimit-burst 1 --hashlimit-mode srcip --hashlimit-name kg_hl_probe -j ACCEPT || echo KGATE_FAIL:hl\n" +
+			"/opt/sbin/iptables -t filter -A KGHLPROBE -p tcp -m hashlimit --hashlimit-above 1/second --hashlimit-burst 1 --hashlimit-mode srcip --hashlimit-srcmask 32 --hashlimit-name kg_hl_probe -j ACCEPT || echo KGATE_FAIL:hl\n" +
 			"/opt/sbin/iptables -t filter -F KGHLPROBE 2>/dev/null\n" +
 			"/opt/sbin/iptables -t filter -X KGHLPROBE 2>/dev/null\n"
 		ok := !iptablesApplyFailed(d.shRun(probe))
@@ -369,10 +369,14 @@ func (d *Daemon) maintainKillChains(logger func(string), segs []tunSegmentInput,
 		// apply к steady — волна-Е E1 п.3); нечитаемые семьи — unknown-строка
 		d.ksClearWarn("sig")
 		d.ksClearWarn("sig2")
-		if !ok4 || !ok6 {
-			d.ksWarnOnce(logger, "sig-unknown", "tun: kill-проба не читается ("+ksUnknownFamilies(ok4, ok6)+
+		if unk := d.ksUnknownApplicable(ok4, ok6); unk != "" {
+			d.ksWarnOnce(logger, "sig-unknown", "tun: kill-проба не читается ("+unk+
 				") — unknown, мутирующих вербов по неизвестному нет; читаемые семьи сверены, steady read-only жив")
 		} else {
+			// KN-норма (design F-7): нечитаемая семья вне применимости
+			// (v6 без декларированного tunnel) — unknown-строка НЕ
+			// вооружается и снимается: гард зелёный в применимой области,
+			// warn-once на каждый бут — шум, не сигнал.
 			d.ksClearWarn("sig-unknown")
 		}
 		return
@@ -411,7 +415,7 @@ func (d *Daemon) maintainKillChains(logger func(string), segs []tunSegmentInput,
 		// v4 молчал бы (тот же класс no-silent-teardown, что лечила волна-Е)
 		d.ksClearWarn("sig")
 		d.ksClearWarn("sig2")
-		if ok4b && ok6b {
+		if d.ksUnknownApplicable(ok4b, ok6b) == "" {
 			d.ksClearWarn("sig-unknown")
 		}
 		return
@@ -428,13 +432,17 @@ func ksFamilyVerdict(b ksFamilyBits, ok bool, chain string, kill ksKill) string 
 	return b.verdict(chain, kill)
 }
 
-// ksUnknownFamilies — имена нечитаемых семей в unknown-строку.
-func ksUnknownFamilies(ok4, ok6 bool) string {
+// ksUnknownApplicable — имена нечитаемых семей, входящих в обязанности
+// гарда на этом хосте (design F-7): v4 всегда; v6 — только при
+// декларированном tunnel (см. v6KillApplicable). Пустая строка = весь
+// unknown лежит вне применимости (KN с IPv6-off при block/undeclared) —
+// sig-unknown-строка не вооружается, а снимается.
+func (d *Daemon) ksUnknownApplicable(ok4, ok6 bool) string {
 	var u []string
 	if !ok4 {
 		u = append(u, ksChain4)
 	}
-	if !ok6 {
+	if !ok6 && d.v6KillApplicable() {
 		u = append(u, ksChain6)
 	}
 	return strings.Join(u, ", ")
@@ -467,7 +475,20 @@ func (d *Daemon) maintainKillChainsStale(logger func(string)) {
 // обе семьи читаемы и зелёны; переход в ЧИТАЕМЫЙ bad запоминает badSince
 // (age сноса для статуса). F-3: нечитаемая проба — unknown: badSince НЕ
 // двигается ни вперёд, ни сбросом (неизвестное — не факт сноса и не факт
-// здоровья), возраст последнего ЧИТАЕМОГО факта помнится отдельно (factAt).
+// здоровья), возраст последнего ЧИТАЕМОГО факта помнится отдельно (factAt —
+// свёрка, давшая ХОТЬ ОДНУ читаемую семью, ok4||ok6; тексты статуса/снапа
+// приведены к коду, C4/W2-4).
+//
+// C4 (quality W2-5): эпизоды ВЕДУТСЯ ПО СЕМЬЯМ (ksBadSince4/6) вместо одного
+// поля: прежний scopeGood сбрасывал возраст на partially-unknown тике
+// (v4-bad → v4-нечитаема + v6-зелёная → эпизод v4 терялся, «снос Ns» врал).
+// Нечитаемый тик семьи её эпизод не трогает; сброс — только по ЧИТАЕМОЙ
+// зелёной семье; st.badSince — старейший из живых эпизодов.
+//
+// C4 (design F-7): scopeV4Only — KN-норма: v4 зелёная, v6 нечитаема И семья
+// не применима по декларации (policies.ipv6.mode ≠ tunnel) — статус подаёт
+// аддитивную present-форму со scope вместо вечного unknown (гард зелёный в
+// применимой области; см. killSwitchObservedField).
 // atomic.Value — читает status() без tickMu из HTTP-горутин (паттерн
 // routeGuard). Пишется только тиковой горутиной под tickMu.
 func (d *Daemon) storeKsObserved(b4, b6 ksFamilyBits, ok4, ok6 bool, kill ksKill) {
@@ -491,22 +512,49 @@ func (d *Daemon) storeKsObserved(b4, b6 ksFamilyBits, ok4, ok6 bool, kill ksKill
 	bad6 := ok6 && !b6.good(kill)
 	st.anyBad = bad4 || bad6
 	st.allGood = ok4 && ok6 && !bad4 && !bad6
-	// badSince живёт в границах ЧИТАЕМОГО: сброс — когда все читаемые семьи
-	// зелёны (на KN с IPv6-off v6 никогда не «зелена» — строгий allGood не
-	// сбрасывал бы возраст эпизода никогда), установка — только по реальному
-	// bad-факту; unknown без читаемого bad не двигает ни вперёд, ни назад (F-3).
-	scopeGood := (ok4 || ok6) && !bad4 && !bad6
+	// per-family эпизоды (W2-5): установка — только по читаемому bad этой
+	// семьи; сброс — только по читаемому зелёному этой семьи; нечитаемый
+	// тик — не трогает (F-3 по каждой семье отдельно).
 	switch {
-	case scopeGood:
-		d.ksBadSince = time.Time{}
-	case st.anyBad:
-		if d.ksBadSince.IsZero() {
-			d.ksBadSince = now
+	case ok4 && bad4:
+		if d.ksBadSince4.IsZero() {
+			d.ksBadSince4 = now
 		}
-		// иначе: unknown без читаемого bad — badSince не трогается
+	case ok4:
+		d.ksBadSince4 = time.Time{}
 	}
-	st.badSince = d.ksBadSince
+	switch {
+	case ok6 && bad6:
+		if d.ksBadSince6.IsZero() {
+			d.ksBadSince6 = now
+		}
+	case ok6:
+		d.ksBadSince6 = time.Time{}
+	}
+	st.badSince = oldestBadSince(d.ksBadSince4, d.ksBadSince6)
+	st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()
 	d.ksObs.Store(st)
+}
+
+// oldestBadSince — старейший из живых per-family эпизодов (zero, когда
+// эпизодов нет).
+func oldestBadSince(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// v6KillApplicable — обязан ли гард KILLSWITCH6 на этом хосте по декларации:
+// v6-ось tunnel (v6-трафик едет через tun — fail-fast/лимиты обязательны).
+// При block/undeclared v6 data-path спит, и нечитаемая из-за отсутствующих
+// ip6tables семья — НЕ unknown-дыра, а KN-норма (design F-7): observed
+// подаёт scope-форму, sig-unknown-строка не вооружается.
+func (d *Daemon) v6KillApplicable() bool {
+	return d.cfg != nil && d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel
 }
 
 // cloneTunSegs — копия снимка сегментов (slice-backed; тик переиспользует

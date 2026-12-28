@@ -84,6 +84,11 @@ type ksStateTables struct {
 	// spoofGhost — C1 S3 downgrade-вектор: ни цепочки, ни INPUT-accept нет,
 	// но текст класса призрака сидит в чужом `-m comment` (Contains-подделка).
 	spoofGhost bool
+	// printStyle — C4 N1: 0 = прежняя эхо-печать desired-литералов дословно
+	// (фейк был слеп к нормализации iptables -S), 1 = iptables-nft 1.8.11,
+	// 2 = legacy (`-m %s` безусловно для каждого match). Конвертер —
+	// ksRealPrint (c4_daemon_fix_test.go).
+	printStyle int
 }
 
 func (f *ksStateTables) listing(iptables bool) []string {
@@ -127,6 +132,13 @@ func (f *ksStateTables) listing(iptables bool) []string {
 		if f.in6 {
 			l = append(l, "-A INPUT -i utkg -j ACCEPT")
 		}
+	}
+	// C4 N1: эхо-печать desired (printStyle=0) vs РЕАЛЬНАЯ печать iptables -S
+	// (1=nft 1.8.11, 2=legacy). Конвертер нормализует протокольные модули,
+	// --icmp-type echo-request→8, rate-unit спеллинги — ровно то, что парсер
+	// обязан переживать без вечного missing[].
+	if f.printStyle != 0 {
+		l = ksRealPrint(l, f.printStyle)
 	}
 	// F-6 (каскад-Е): кросс-семейный инвариант самого фейка — строки одной
 	// семьи не попадают в листинг другой; иначе векторы «одна семья нечитаема/

@@ -447,12 +447,14 @@ func dnsHealthStateDir(cfg *model.Config) string {
 }
 
 // fileOperationWindowProbe — мониторный близнец Daemon.operationWindowOwns
-// (daemon.go:1843; файл вне этой ноги, поэтому зонд собран здесь по ТЕМ ЖЕ
-// штампам и ТЕМ ЖЕ константам TTL — deployInFlightWindow,
-// reinstallSurvivorTTL, parseReinstallWindowStamp/legacy-семья). Семантика
-// зеркальна, включая fail-closed для reinstall: живой deploy.epoch или
-// живой/битый/нечитаемый reinstall.window = окно владеет машиной. Дрейф
-// против оригинала закрывает пин TestDNSRemediation_WindowProbeMirrorsStamps.
+// (общий readWindowStamp-примитив, C4 / quality W2-2 + design F-2: прежде
+// здесь жила СВОЯ копия решения без mtime-границы — битый/будущий штамп
+// давал owns=true навсегда, и паритетный пин проходил только потому, что
+// фикстуры писались свежим mtime). Теперь близнец идёт тем же примитивом и
+// теми же texts, что reinstallWindowLive: паритет (TestWindowProbeParity…,
+// включая mtime-ряды) — по построению. deploy.epoch — зеркало
+// deployInFlight (fail-OPEN асимметрия запинена TestSelfStop_DeployInFlight_
+// FailOpenPinned, меняется не здесь).
 func fileOperationWindowProbe(stateDir string) func() (string, bool) {
 	return func() (string, bool) {
 		if b, err := os.ReadFile(filepath.Join(stateDir, "deploy.epoch")); err == nil {
@@ -461,28 +463,8 @@ func fileOperationWindowProbe(stateDir string) func() (string, bool) {
 				return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
 			}
 		}
-		raw, err := os.ReadFile(filepath.Join(stateDir, "reinstall.window"))
-		if err != nil {
-			if os.IsNotExist(err) {
-				return "", false
-			}
-			return "штамп reinstall.window не читается (" + err.Error() + ")", true
-		}
-		st, perr := parseReinstallWindowStamp(raw)
-		if perr != nil {
-			opened, legacy := legacyReinstallWindowStampBody(raw)
-			if !legacy {
-				return "штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()), true
-			}
-			if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
-				return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
-			}
-			return "", false
-		}
-		if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
-			return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
-		}
-		return "", false
+		return readReinstallWindow(filepath.Join(stateDir, "reinstall.window")).
+			owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))
 	}
 }
 

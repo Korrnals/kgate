@@ -1192,13 +1192,13 @@ func TestKillswitchScript4_TwoSubnets(t *testing.T) {
 
 func TestKillswitchScript6_PerSrcIPMask128(t *testing.T) {
 	script := killswitchScript6(ksSegs(), ksKillInput())
-	for _, frag := range []string{"--hashlimit-srcip-mask 128", "--connlimit-mask 128"} {
+	for _, frag := range []string{"--hashlimit-srcmask 128", "--connlimit-mask 128"} {
 		if !strings.Contains(script, frag) {
 			t.Errorf("KILLSWITCH6 без %q (маска 32 на v6 срезала адрес до /32 — весь сегмент один источник)", frag)
 		}
 	}
 	script4 := killswitchScript4(ksSegs(), ksKillInput(), true)
-	if !strings.Contains(script4, "--hashlimit-srcip-mask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
+	if !strings.Contains(script4, "--hashlimit-srcmask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
 		t.Error("KILLSWITCH4 потерял v4-маски 32")
 	}
 	if strings.Contains(script4, "--connlimit-mask 128") {
