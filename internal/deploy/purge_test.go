@@ -4305,24 +4305,30 @@ func TestPurge_NdmObjectsScriptDataDriven(t *testing.T) {
 	cases := []struct {
 		name     string
 		existing map[string]bool
+		rcOK     bool // running-config прочитан/валиден (F-9: Proxy0-верб data-driven, как в destroy)
+		rc       string
 		wantHave []string
 		wantNone []string
 	}{
 		{
 			name:     "чистый v2 (легаси нет) — легаси-вербов нет",
 			existing: map[string]bool{"VPN": true, "NO-VPN": true},
+			rcOK:     true,
+			rc:       rcWithProxy0(validRCSample("VPN", "NO-VPN")),
 			wantHave: []string{`ndmc -c "no ip policy VPN"`, `ndmc -c "no ip policy NO-VPN"`, `ndmc -c "no interface Proxy0"`},
 			wantNone: []string{"VPN-TV", "VPN-Laptops-Phones", "DIRECT-NOVPN"},
 		},
 		{
 			name:     "легаси живёт — верб на месте",
 			existing: map[string]bool{"VPN-TV": true},
+			rcOK:     false, // выборки нет — Proxy0 недоказуем, верб остаётся
 			wantHave: []string{`ndmc -c "no ip policy VPN-TV"`},
 			wantNone: []string{"no ip policy NO-VPN", "DIRECT-NOVPN"},
 		},
 		{
 			name:     "running-config нечитаем (nil) — полный доктринальный набор",
 			existing: nil,
+			rcOK:     false,
 			wantHave: []string{
 				`ndmc -c "no ip policy VPN"`, `ndmc -c "no ip policy NO-VPN"`,
 				`ndmc -c "no ip policy VPN-TV"`, `ndmc -c "no ip policy VPN-Laptops-Phones"`,
@@ -4331,14 +4337,16 @@ func TestPurge_NdmObjectsScriptDataDriven(t *testing.T) {
 			wantNone: nil,
 		},
 		{
-			name:     "пустое множество (прочитано — ни одной политики) — ни одного policy-верба",
+			name:     "пустое множество (прочитано — ни одной политики, ни Proxy0) — ни одного верба",
 			existing: map[string]bool{},
-			wantHave: []string{`ndmc -c "no interface Proxy0"`},
-			wantNone: []string{"no ip policy"},
+			rcOK:     true,
+			rc:       validRCSample(), // читаемый rc без Proxy0: недоудаливать нечего (паритет destroy, F-9)
+			wantHave: nil,
+			wantNone: []string{"no ip policy", "no interface Proxy0"},
 		},
 	}
 	for _, c := range cases {
-		s := purgeNdmObjectsScript(c.existing)
+		s := purgeNdmObjectsScript(c.existing, c.rcOK, c.rc)
 		for _, w := range c.wantHave {
 			if !strings.Contains(s, w) {
 				t.Errorf("%s: верб потерян %q:\n%s", c.name, w, s)
@@ -4348,6 +4356,11 @@ func TestPurge_NdmObjectsScriptDataDriven(t *testing.T) {
 			if strings.Contains(s, n) {
 				t.Errorf("%s: шумный верб на месте %q (поле 28.12 argument parse error):\n%s", c.name, n, s)
 			}
+		}
+		// F-9 (каскад-Е C4): эмитированный Proxy0-верб никогда не глушит
+		// stderr (реальный отказ сноса не должен становиться тихим).
+		if strings.Contains(s, "no interface Proxy0") && strings.Contains(s, `no interface Proxy0" 2>/dev/null`) {
+			t.Errorf("%s: Proxy0-верб с заглушённым stderr (паритет с destroy сломан):\n%s", c.name, s)
 		}
 	}
 }

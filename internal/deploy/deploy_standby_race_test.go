@@ -161,6 +161,39 @@ func TestNDMStandby_TransportErrorNoWindow(t *testing.T) {
 	}
 }
 
+// W2-7 (quality, каскад-Е C4): hang-ветка окна (ndmc молчит budget ×
+// ndmcAttempts) была без пина failures==1 — учёт отказа в ndmVerifyStandby
+// существует (F-5 док на методе: failures++ здесь, fatal у вызывающего без
+// инкремента — двойного счёта нет), но не спинен. Пин: ровно ОДИН
+// failures++, ошибка вызывающему (его fatal не удваивает), чтение на каждую
+// попытку, лестница материализации в hang-ветке не вводится (пауз ladder
+// нет — только watchdog).
+func TestNDMStandby_HangStaysSingleCount(t *testing.T) {
+	restore := zeroStandbyLadder(t, 3)
+	defer restore()
+	tr := &fakeTransport{blockRun: make(chan struct{})}
+	defer close(tr.blockRun) // прибрать зависшие горутины транспорта
+	r := standbyNDMRunner(t, tr)
+	var err error
+	out := captureStdout(t, func() {
+		err = r.ndmVerifyStandby("verify standby 0/0 via Proxy0 (пин hang-ветки)", standbyVerifyScript, 10*time.Millisecond)
+	})
+	if r.Failures() != 1 {
+		t.Fatalf("hang ×%d попыток обязан дать РОВНО один failures++ (двойной счёт fatal запрещён): %d", ndmcAttempts, r.Failures())
+	}
+	if err == nil {
+		t.Fatal("hang обязан вернуть ошибку вызывающему (NDM сделает fatal без инкремента)")
+	}
+	if n := countStandbyReads(tr); n != ndmcAttempts {
+		t.Fatalf("каждая попытка — одно чтение (%d), прочитано %d", ndmcAttempts, n)
+	}
+	for _, want := range []string{"не ответил за 10ms — ретрай 1/3", "не ответил за 10ms ×3 попыток"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("консоль hang-ветки без %q:\n%s", want, out)
+		}
+	}
+}
+
 // Бит-в-бит пин тела verify-скрипта (дооконная форма) и прод-лестницы:
 // изменение текста/ступеней требует осознанной правки пина, а не молча.
 func TestStandbyVerify_FixedShapes(t *testing.T) {

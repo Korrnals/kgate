@@ -58,8 +58,11 @@ func validRCSample(policies ...string) string {
 
 // rc-форма объекта Proxy0 (top-level голова блока) — детектор data-driven
 // верба разрушения (F7, каскад-Е): в running-config ndm интерфейс live
-// head'ом `interface Proxy0 ...` (тот же критерий, что скан остатков purge).
-// Вставляется ПЕРЕД маркером NDMC_RC — форма валидного снимка сохраняется.
+// head'ом `interface Proxy0 ...` (классификатор — общий rcHasNdmObject,
+// F-9; НЕ «скан остатков» LEFT в cleanlinessGateScript — тот остаётся
+// подстроковым grep по замыслу, и прежний комментарий «тот же критерий»
+// был ложью). Вставляется ПЕРЕД маркером NDMC_RC — форма валидного снимка
+// сохраняется.
 func rcWithProxy0(s string) string {
 	return strings.Replace(s, "NDMC_RC=0\n", "interface Proxy0 socks5 upstream 127.0.0.1:1090\n ip global 1200\n!\nNDMC_RC=0\n", 1)
 }
@@ -78,10 +81,12 @@ func TestDestroy_PolicyVerbs_DataDriven(t *testing.T) {
 	if obj == "" {
 		t.Fatal("destroy не выпустил шаг удаления объектов")
 	}
-	// Proxy0 ЖИВ в выборке — верб на месте, и уже с глушением stderr
-	// (паритет purge.go:1375): даже легитимный пропуск ndm не шумит в stdout.
-	if !strings.Contains(obj, `ndmc -c "no interface Proxy0" 2>/dev/null`) {
-		t.Fatalf("живой Proxy0 без верба снятия (или без 2>/dev/null):\n%s", obj)
+	// Proxy0 ЖИВ в выборке — верб на месте; F-9 (каскад-Е C4): при
+	// доказанном присутствии stderr НЕ заглушается (реальный отказ сноса —
+	// живые привязки/ndm-core — не имеет права становиться тихим; прежнее
+	// глушение «паритет purge.go:1375» прятал ровно его).
+	if !strings.Contains(obj, `ndmc -c "no interface Proxy0"`) || strings.Contains(obj, `no interface Proxy0" 2>/dev/null`) {
+		t.Fatalf("живой Proxy0: верб потерян или stderr заглушён (F-9):\n%s", obj)
 	}
 	for _, present := range []string{"VPN", "NO-VPN"} {
 		if !strings.Contains(obj, `no ip policy `+present) {
@@ -115,10 +120,12 @@ func TestDestroy_PolicyVerbs_UnreadableRcFullSet(t *testing.T) {
 			t.Fatalf("при нечитаемом rc нет верба доктринальной политики %s:\n%s", n, obj)
 		}
 	}
-	// Proxy0 при слепой выборке остаётся вербом (недоудаление хуже шума) —
-	// но с глушением stderr, паритет purge.go:1375.
-	if !strings.Contains(obj, `ndmc -c "no interface Proxy0" 2>/dev/null`) {
-		t.Fatalf("при нечитаемом rc нет зашумлённого-в-stderr верба Proxy0 (fail-safe выборка):\n%s", obj)
+	// Proxy0 при слепой выборке остаётся вербом (недоудаление хуже шума,
+	// архком E2); F-9: отсутствие НЕ доказано, значит и глушения stderr нет —
+	// если объект всё-таки жив, реальный отказ будет виден в эхе шага
+	// (parse-error-шум[7405602] при rc=0 — эхо, не провал).
+	if !strings.Contains(obj, `ndmc -c "no interface Proxy0"`) || strings.Contains(obj, `no interface Proxy0" 2>/dev/null`) {
+		t.Fatalf("при нечитаемом rc верб Proxy0 потерян или заглушён (F-9 fail-safe):\n%s", obj)
 	}
 }
 
@@ -129,7 +136,7 @@ func TestDestroy_PolicyVerbs_ParityWithPurge(t *testing.T) {
 	if !existing["VPN"] || !existing["VPN-TV"] || existing["NO-VPN"] {
 		t.Fatalf("existingKgatePolicyNames не harvestит блочную/однострочную голову: %v", existing)
 	}
-	purge := purgeNdmObjectsScript(existing)
+	purge := purgeNdmObjectsScript(existing, true, validRCSample("VPN", "VPN-TV"))
 	destroy := kgatePolicyRevertVerbs(existing)
 	for _, n := range []string{"VPN", "VPN-TV"} {
 		if !strings.Contains(purge, "no ip policy "+n) || !strings.Contains(destroy, "no ip policy "+n) {

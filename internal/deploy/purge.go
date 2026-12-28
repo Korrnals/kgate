@@ -1340,11 +1340,15 @@ func (st *purgeState) purgeDnsScript() string {
 func existingKgatePolicyNames(rc string) map[string]bool {
 	names := map[string]bool{}
 	for _, raw := range strings.Split(rc, "\n") {
-		l := strings.TrimRight(raw, "\r")
-		if l == "" || strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t") {
+		// F-9 (каскад-Е C4): общий вход классификаторов присутствия —
+		// rcTopLevelFields (deploy.go). Дельта к прежней локальной копии:
+		// '!' комментарийные строки рендера пропускаются (`! ip policy X`
+		// — не живой объект; извлечение имени из комментария эмитило бы
+		// верб в никуда).
+		f, ok := rcTopLevelFields(raw)
+		if !ok {
 			continue
 		}
-		f := strings.Fields(l)
 		if len(f) >= 3 && f[0] == "ip" && f[1] == "policy" {
 			names[f[2]] = true
 		}
@@ -1368,11 +1372,17 @@ func existingKgatePolicyNames(rc string) map[string]bool {
 // running-config не читался — полный доктринальный набор: лучше шум, чем
 // недоудаление. Идемпотность второго прогона: после save политик нет →
 // existing пусто → policy-вербов нет вообще.
-func purgeNdmObjectsScript(existing map[string]bool) string {
+// F-9 (design, каскад-Е C4): Proxy0-верб — тот же общий помощник destroy
+// (proxy0RevertVerb), а не локальная копия: эмитится только при присутствии
+// или недоказуемости выборки И НЕ заглушает stderr (прежний unconditional
+// `2>/dev/null` прятал реальный отказ сноса; паритет близнецов — канон
+// «близнецов чиним ОБА»). rcOK/rc — валидность и текст снятого ДО ревербов
+// running-config (тот же sample, что питает existing).
+func purgeNdmObjectsScript(existing map[string]bool, rcOK bool, rc string) string {
 	var b strings.Builder
 	b.WriteString("echo " + purgePhaseMarkerQuote("ndm-objects") + "\n")
 	b.WriteString(kgatePolicyRevertVerbs(existing))
-	b.WriteString("ndmc -c \"no interface Proxy0\" 2>/dev/null\n")
+	b.WriteString(proxy0RevertVerb(rcOK, rc))
 	b.WriteString("echo \"ndm objects reverted\"\n")
 	return b.String()
 }
@@ -1699,7 +1709,12 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 		t := strings.TrimSpace(l)
 		if !indented {
 			// top-level строка: kgate-блок (Proxy0, доктринальная политика
-			// или kgate-секция dns-proxy) начинается/заканчивается здесь
+			// или kgate-секция dns-proxy) начинается/заканчивается здесь.
+			// F-9 (каскад-Е C4): КАНДИДАТ на общий rcHasNdmObject — здесь
+			// нужен per-line block-tracking и trimmed-форма (head `interface
+			// Proxy0Extra` матчится префиксом; на живых рендерах такого
+			// имени нет, но кандидат помечен, чтобы следующий снос шёл в
+			// примитив, а не в четвёртую копию критерия).
 			if strings.HasPrefix(t, "interface Proxy0") || kgatePolicyBlockHead(t) || kgateDNSHeads[i] {
 				inRemovedKgateBlock = removed // блок уходит целиком
 			} else {
@@ -1962,7 +1977,7 @@ func (r *Runner) Purge() error {
 	if st.rcBefore != "" {
 		polExisting = existingKgatePolicyNames(st.rcBefore)
 	}
-	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript(polExisting))
+	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript(polExisting, st.rcBefore != "", st.rcBefore))
 	// verify: остатки считаются ТОЛЬКО по kgate-множеству
 	rcAfter, okRC := r.readStateValidated(`ndmc -c "show running-config"`)
 	rqAfter, okRQ := r.readStateValidated(`ndmc -c "show ip route"`)

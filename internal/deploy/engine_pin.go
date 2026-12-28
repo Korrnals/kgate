@@ -13,6 +13,17 @@
 // payload строго СТАРШЕ — пин смещается ВНИЗ ГРОМКО (deploy владеет стеком;
 // вечный mismatch «движок≠пин» с откатной подсказкой дороже шума); равная
 // версия/другие байты (tamper 25.12), sha-мусор, возраст не измерен — держим.
+// F-3 (design, каскад-Е C4): тот же вердикт живёт по ВЕРСИИ ЖИВОГО бинаря,
+// а между unpack и pin-step есть окно подмены (секунды — ровно threat-окно
+// гарда). Поэтому проба меряет и sha256 EnginePath: ДОКАЗАННАЯ подмена
+// (live sha ≠ payload sha) не смещает пин ни вверх, ни вниз и НЕ пишет
+// бэкап — pinKeep + сохранение чужого уликой в engine-backup/deploy-sing-box-*
+// (зеркало ipk-формы build-ipk.sh:134; на первой/идемпотентной записи пин-
+// декларация payload всё равно пишется — без неё гард демона слеп, но бэкап
+// чужими байтами не сеется). Неизмеренный sha (нет applet/таймаут) НЕ
+// блокирует вердикт: declared-sha в пине от этого не меняется, а тик
+// демона mismatch увидит. Легитимный downgrade перед refresh бэкапа
+// ротирует его в .prev — последний хороший материал не сжигается.
 // Расхождение с ipk (осознанное): ipk при отказе откатывает движок из бэкапа;
 // deploy только что сам выложил payload — откатывать «свои же руки» скриптом
 // нельзя, в keep-ветке mismatch видит демон на тике гарда (шум intended,
@@ -73,22 +84,40 @@ func payloadEngineSHA(payload []byte) (string, error) {
 }
 
 // enginePinProbeScript — ОДНА проба: живой пин (первая строка) + версия
-// движка. EGPIN-* деляют области; вывод движка best-effort (head -2) под
-// бюджетом timeout 5 (F5, каскад-Е: чужой/битый бинарь не вешает ssh-сессию
-// деплоя; busybox timeout есть — семья execEngineVersion ctx 5s).
-const enginePinProbeScript = `echo "EGPIN-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-END"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2`
+// движка + sha256 живого EnginePath (F-3, каскад-Е C4 — гейт подмены в
+// окне unpack→pin-step). EGPIN-* деляют области пина; вывод движка
+// best-effort (head -2) под бюджетом timeout 5 (F5, каскад-Е: чужой/битый
+// бинарь не вешает ssh-сессию деплоя; busybox timeout есть — семья
+// execEngineVersion ctx 5s). EGSHA-* — область sha: timeout 20 на само
+// измерение (sha256sum ~30MB на mipsel-классе железа не влезает в 5s-бюджет
+// версии; висячий /dev/zero-симлинг гасится тем же timeout; sha НЕ под
+// бюджетом версии — область пина и sha читаются всегда). head -1 —
+// однофайловая проба, хвост-шум (чужой вывод из PATH) не нужен.
+const enginePinProbeScript = `echo "EGPIN-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-END"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2; echo "EGSHA-BEGIN"; timeout 20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -1; echo "EGSHA-END"`
 
 // pinProbeRE — области пробы (DOTALL-режим не нужен: маркеры на своих
 // строках, флаг (?s) для тела пина, если cat вернёт несколько строк).
 var pinProbeRE = regexp.MustCompile(`(?s)EGPIN-BEGIN\n?(.*?)EGPIN-END`)
 
+// pinLiveSHA_RE / pinSHARegionRE — первое поле вывода sha256sum (ровно 64
+// hex, дальше разделитель или конец строки — хвост-мусор в форму не
+// проходит; busybox/coreutils печатают строчные hex) и область EGSHA пробы.
+// Go RE2 не несёт lookahead — разделитель захвачен группой 2, sha — группа 1.
+var (
+	pinLiveSHA_RE  = regexp.MustCompile(`(?m)^([0-9a-f]{64})([ \t]|$)`)
+	pinSHARegionRE = regexp.MustCompile(`(?s)EGSHA-BEGIN\n?(.*?)EGSHA-END`)
+)
+
 // parseEngineProbe — разбор вывода enginePinProbeScript: (строка пина,
-// пин есть, версия движка). Отсутствие маркеров = транспорт обрезал
-// вывод: пина нет, версия не измерена (дальше решит decide/step-гейт).
-func parseEngineProbe(out string) (string, bool, string) {
+// пин есть, версия движка, измеренный sha256 живого EnginePath).
+// Отсутствие маркеров = транспорт обрезал вывод: пина нет, версия не
+// измерена (дальше решит decide/step-гейт). Область EGSHA пуста/без
+// маркеров/вне формы = sha НЕ измерен ("" — не «подмена», а «не доказано»;
+// решит decideEnginePin).
+func parseEngineProbe(out string) (string, bool, string, string) {
 	m := pinProbeRE.FindStringSubmatch(out)
 	if m == nil {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	pin := ""
 	for _, l := range strings.Split(m[1], "\n") {
@@ -98,7 +127,13 @@ func parseEngineProbe(out string) (string, bool, string) {
 		}
 	}
 	ver := engineguard.EngineVersionFromOutput(out[strings.Index(out, "EGPIN-END")+len("EGPIN-END"):])
-	return pin, pin != "", ver
+	liveSHA := ""
+	if mm := pinSHARegionRE.FindStringSubmatch(out); mm != nil {
+		if s := pinLiveSHA_RE.FindStringSubmatch(mm[1]); s != nil {
+			liveSHA = s[1]
+		}
+	}
+	return pin, pin != "", ver, liveSHA
 }
 
 type enginePinAction int
@@ -107,16 +142,20 @@ const (
 	pinWriteFirst     enginePinAction = iota // пина нет/нечитается/без sha — пишем, бэкап write-once
 	pinWriteSame                             // sha payload == sha пина — та же декларация (идемпотентно)
 	pinWriteUpgrade                          // payload строго НОВЕЕ живого пина — принимаем, бэкап refresh
-	pinWriteDowngrade                        // payload строго СТАРШЕ — D-F3: пишем ГРОМКО (смещён вниз), бэкап refresh
-	pinKeep                                  // tamper (равная версия/другие байты) / sha-мусор / возраст не измерен
+	pinWriteDowngrade                        // payload строго СТАРШЕ — D-F3: пишем ГРОМКО (смещён вниз), бэкап refresh (+ .prev-ротация, F-3)
+	pinKeep                                  // tamper (равная версия/другие байты) / sha-мусор / возраст не измерен / доказанная подмена (F-3)
 )
 
 // enginePinDecision — вердикт писателя deploy-пути. Line — строка пина
 // (пусто для pinKeep), Reason — человекочитаемая причина (loud-строки).
+// Substitute — измеренный sha256 живого EnginePath, ДОКАЗАННО отличающийся
+// от payload (F-3, каскад-Е C4): подмена в окне unpack→pin-step. Пусто —
+// подмена не доказана (равенство или не измерено).
 type enginePinDecision struct {
-	Action enginePinAction
-	Line   string
-	Reason string
+	Action     enginePinAction
+	Line       string
+	Reason     string
+	Substitute string
 }
 
 // pinVerRE / pinSHA_RE — беллист подстановки в sh-скрипт
@@ -159,30 +198,60 @@ func pinVerParts(v string) [3]int {
 // decideEnginePin — чистое решение (табличные тесты): живой пин old
 // (oldOK=false — файла нет/нечитаем/без sha по вкусу вызывающего) против
 // payload-декларации (newVer — измеренная на роутере версия, может быть "";
-// newSHA — sha entry из payload). D-F3 (каскад-Е): смещение вниз на
+// newSHA — sha entry из payload) и liveSHA — измеренного sha256 живого
+// EnginePath ("" — не измерено). D-F3 (каскад-Е): смещение вниз на
 // deploy-пути — write loud; keep остаётся за tamper/sha-мусором/возрастом.
-func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA string) enginePinDecision {
+// F-3 (каскад-Е C4): liveSHA измерен и ≠ newSHA ⇒ подмена в окне
+// unpack→pin-step ДОКАЗАНА — версионный вердикт (upgrade/downgrade/
+// equal-tamper) посчитан по чужим байрам и недействителен: pinKeep +
+// Substitute (пин/бэкап не тронуты, чужой — улика). Первая запись и
+// та же декларация пин писать обязаны (без него гард слеп), но Substitute
+// запрещает сеять/refresh бэкап. Неизмеренный liveSHA не блокирует
+// вердикт (fail-open по записи — см. карту в шапке файла).
+func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA, liveSHA string) enginePinDecision {
 	oldVer := pinVerDisplay(old.Version) // S1: сырой old.Version в Reason не едет
 	if !pinSHA_RE.MatchString(newSHA) {
 		// sha из payloadEngineSHA всегда валидный hex64; ветка — страховка
 		// против вызова с пустой декларацией (мусор в пин не пишется).
 		return enginePinDecision{Action: pinKeep, Reason: "sha256 payload не вычислен — пин не пишется"}
 	}
+	substituted := pinSHA_RE.MatchString(liveSHA) && liveSHA != newSHA
 	if !oldOK {
-		return enginePinDecision{Action: pinWriteFirst, Line: engineguard.FormatPin(newVer, newSHA),
+		d := enginePinDecision{Action: pinWriteFirst, Line: engineguard.FormatPin(newVer, newSHA),
 			Reason: "пина поля нет/нечитаем — первая запись deploy-путём"}
+		if substituted {
+			d.Substitute = liveSHA
+			d.Reason += "; подмена в окне unpack→pin (live sha ≠ payload) — бэкап чужими байтами не сеется"
+		}
+		return d
 	}
 	if old.SHA256 == "" {
-		return enginePinDecision{Action: pinWriteFirst, Line: engineguard.FormatPin(newVer, newSHA),
+		d := enginePinDecision{Action: pinWriteFirst, Line: engineguard.FormatPin(newVer, newSHA),
 			Reason: "живой пин без sha256 (легаси/рука) — заменяется декларацией"}
+		if substituted {
+			d.Substitute = liveSHA
+			d.Reason += "; подмена в окне unpack→pin (live sha ≠ payload) — бэкап чужими байтами не сеется"
+		}
+		return d
 	}
 	if old.SHA256 == newSHA {
 		ver := newVer
 		if ver == "" {
 			ver = old.Version // sha тот же, версия не измерена — label не теряем
 		}
-		return enginePinDecision{Action: pinWriteSame, Line: engineguard.FormatPin(ver, newSHA),
+		d := enginePinDecision{Action: pinWriteSame, Line: engineguard.FormatPin(ver, newSHA),
 			Reason: "sha256 payload совпадает с пином — та же декларация"}
+		if substituted {
+			d.Substitute = liveSHA
+			d.Reason += "; подмена в окне unpack→pin (live sha ≠ payload) — бэкап не refresh"
+		}
+		return d
+	}
+	if substituted {
+		// ВЕРСИОННЫЙ вердикт по чужим байрам недействителен: не смещаем пин
+		// (вверх или вниз) и не пишем бэкап. Разбор — по улике.
+		return enginePinDecision{Action: pinKeep, Substitute: liveSHA,
+			Reason: fmt.Sprintf("доказанная подмена в окне unpack→pin: sha256 живого EnginePath (%s…) ≠ payload (%s…) — вердикт по версии чужого бинаря отменён, пин и бэкап не тронуты, чужой сохранён в engine-backup/deploy-sing-box-%s…", liveSHA[:12], newSHA[:12], liveSHA[:8])}
 	}
 	if newVer == "" {
 		return enginePinDecision{Action: pinKeep,
@@ -205,12 +274,29 @@ func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA string) eng
 // enginePinScript — sh-исполнение вердикта. Line валидируется беллистами
 // (splitValidPinLine); S1 (каскад-Е): Reason embed-ится ТОЛЬКО через shQuote —
 // квота гасит $()/backtick, двойных кавычек в скрипте не остаётся.
+// F-3 (каскад-Е C4): при Substitute (доказанная подмена) байты живого
+// EnginePath в backup НЕ едут ни на одной ветке; чужой сохраняется уликой
+// в engine-backup/deploy-sing-box-<liveSha8> — та же форма, что у ipk
+// (build-ipk.sh:134: ipk-sing-box-$(cut -c1-8 по sha чужого)). Суффикс —
+// срез pinSHA_RE-валидного hex (shell-мет там невозможны по построению).
+// pinWriteDowngrade (легитимный, live sha == payload): перед refresh —
+// mv backup→backup.prev, последний хороший restore-материал не сжигается.
 func enginePinScript(d enginePinDecision) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "mkdir -p /opt/etc/kgate/engine-backup 2>/dev/null\n")
+	// cp -f EnginePath ... 2>/dev/null || true — ipk-форма сохранения улики;
+	// суффикс валидирован (pinSHA_RE на входе вердикта), инъекции нет.
+	evidence := ""
+	if d.Substitute != "" && pinSHA_RE.MatchString(d.Substitute) {
+		evidence = fmt.Sprintf("cp -f %s /opt/etc/kgate/engine-backup/deploy-sing-box-%s 2>/dev/null || true\n", engineguard.EnginePath, d.Substitute[:8])
+	}
 	switch d.Action {
 	case pinKeep:
 		b.WriteString("echo " + shQuote("engine-guard: ГРОМКИЙ WARN: живой пин НЕ перезаписан (deploy-путь) — "+d.Reason) + "\n")
+		if evidence != "" {
+			b.WriteString(evidence)
+			b.WriteString("echo " + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — /opt/etc/kgate/engine-backup/deploy-sing-box-"+d.Substitute[:8]) + "\n")
+		}
 		b.WriteString("echo " + shQuote("engine-guard:   restore-подсказка: "+engineguard.RestoreHint) + "\n")
 		return b.String()
 	case pinWriteFirst, pinWriteSame, pinWriteUpgrade, pinWriteDowngrade:
@@ -219,9 +305,21 @@ func enginePinScript(d enginePinDecision) string {
 			return "echo " + shQuote("engine-guard: ГРОМКИЙ WARN: форма пина вне беллиста — пин НЕ записан ("+d.Reason+")") + "\n"
 		}
 		fmt.Fprintf(&b, "echo %s > %s\n", shQuote(engineguard.FormatPin(ver, sha)), engineguard.PinPath)
-		switch d.Action {
-		case pinWriteUpgrade, pinWriteDowngrade:
-			// бэкап = объявленный движок (ipk accept-ветка: безусловный refresh)
+		switch {
+		case d.Substitute != "":
+			// первая/та же декларация пишется (гард не должен остаться слепым),
+			// но бэкап чужими байтами не сеется и не refresh'ится; улика —
+			// в deploy-sing-box-* (версионные ветки сюда не доходят:
+			// decideEnginePin переводит их в pinKeep).
+			b.WriteString(evidence)
+			b.WriteString("echo " + shQuote("engine-guard: подмена в окне unpack→pin (live sha ≠ payload): пин-декларация payload записана, бэкап НЕ тронут, чужой бинарь сохранён в engine-backup/deploy-sing-box-"+d.Substitute[:8]) + "\n")
+		case d.Action == pinWriteUpgrade || d.Action == pinWriteDowngrade:
+			if d.Action == pinWriteDowngrade {
+				// F-3 «как минимум»: не сжигать последний хороший материал —
+				// ротация в .prev ДО перезаписи (отсутствующий backup — не ошибка).
+				fmt.Fprintf(&b, "mv -f %s %s.prev 2>/dev/null || true\n", engineguard.BackupPath, engineguard.BackupPath)
+			}
+			// бэкап = объявленный движок (ipk accept-ветка: refresh при принятом пине)
 			fmt.Fprintf(&b, "cp -f %s %s 2>/dev/null || true\n", engineguard.EnginePath, engineguard.BackupPath)
 		default:
 			// write-once (preinst-семантика ipk): существующий restore-исходник не сжигаем
@@ -284,7 +382,7 @@ func (r *Runner) enginePinStep() {
 		fmt.Printf("  %s engine-guard: проба пина обрезана (маркеры EGPIN-* не дочитаны) — состояние engine.pin неизвестно, запись пропущена (живой пин не регрессится)\n", r.warnMark())
 		return
 	}
-	pinStr, hasPin, ver := parseEngineProbe(out)
+	pinStr, hasPin, ver, liveSHA := parseEngineProbe(out)
 	var old engineguard.Pin
 	oldOK := false
 	if hasPin {
@@ -296,11 +394,18 @@ func (r *Runner) enginePinStep() {
 			oldOK = false
 		}
 	}
-	d := decideEnginePin(old, oldOK, ver, sha)
+	d := decideEnginePin(old, oldOK, ver, sha, liveSHA)
 	if hasPin && !oldOK && d.Action == pinWriteFirst {
 		d.Reason = "живой пин нечитаем — " + d.Reason
 	}
 	name := "engine-guard: engine.pin (version+sha256, формат ipk)"
+	if d.Substitute != "" && d.Action != pinKeep {
+		// F-3: подмена доказана, но декларация пишется (первая/та же) —
+		// оператор обязан видеть это ДО шага: бэкап не посеян/не refresh'нут,
+		// на поле живёт чужой бинарь (разбор — по улике deploy-sing-box-*).
+		fmt.Printf("  %s engine-guard: ГРОМКИЙ: подмена в окне unpack→pin — sha256 живого EnginePath ≠ payload; пин-декларация payload записана, бэкап НЕ тронут, чужой сохранён в engine-backup/deploy-sing-box-%s\n",
+			r.warnMark(), d.Substitute[:8])
+	}
 	if d.Action == pinKeep {
 		// ГРОМКАЯ консольная строка до шага: удержание пина видно в stdout
 		// независимо от того, что эхо живёт в скрипте роутера (шаг зелёный —

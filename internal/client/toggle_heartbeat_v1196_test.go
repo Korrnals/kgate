@@ -114,30 +114,43 @@ func TestToggle_Heartbeat_ApiSilent(t *testing.T) {
 
 	release := make(chan struct{})
 	var statusHits int32
+	var releaseOnce sync.Once
 	c := oscTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/toggle":
 			<-release
 			fmt.Fprint(w, `{"ndmc":"ok","proxy0":"up","osc":"green","osc_report":"✓ PV"}`)
 		case "/api/v1/status":
-			if atomic.AddInt32(&statusHits, 1) == 1 {
+			n := atomic.AddInt32(&statusHits, 1)
+			if n == 1 {
 				fmt.Fprint(w, `{}`) // бюджет не объявлен
 				return
 			}
 			// статус висит дольше бюджета пробы = «жду API»
+			// W2-6 (quality, каскад-Е C4): release по СЧЁТЧИКУ arrivals
+			// вместо time.Sleep(200ms) (тот же sleep-класс, что снят в
+			// RunningRound precedent QA-Q7: ratio beat/timeout сжимается под
+			// загрузкой CI/mipsel — heartbeat не успевал напечататься, тест
+			// флакал). heartbeat-петля синхронна: проба k тайматится, строка
+			// печатается, и только затем стартует проба k+1 ⇒arrival №4 =
+			// «жду API…» минимум двух beats уже в stdout (arrival 2 = beat1,
+			// arrival 3 = beat2).
+			if n >= 4 {
+				releaseOnce.Do(func() { close(release) })
+			}
 			<-release
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		close(release)
-	}()
 	out := captureStdoutClient(t, func() { Toggle(c, "on") })
 	if !strings.Contains(out, "жду API… проба") {
 		t.Fatalf("нет строки «жду API… проба k/N» при недоступном статусе:\n%s", out)
+	}
+	// вердикт — после heartbeats (иначе «буферизован до вердикта»)
+	if i := strings.Index(out, "✓ PV"); i >= 0 && strings.Contains(out[:i], "жду API… проба") == false {
+		t.Fatalf("вердикт доехал раньше первой heartbeat-строки:\n%s", out)
 	}
 }
 

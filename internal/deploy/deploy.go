@@ -167,12 +167,11 @@ func (r *Runner) step(name, script string) string {
 		fmt.Printf("  %s %s (%v)\n", r.mark(true), name, d)
 	}
 	// вывод скрипта виден и на успехе (с отступом): version-evidence,
-	// S99 status — зелёная галочка должна быть объяснима из консоли
-	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
-		if line != "" {
-			fmt.Println("      " + line)
-		}
-	}
+	// S99 status — зелёная галочка должна быть объяснима из консоли.
+	// N3 (security, каскад-Е C4): эх идёт через printStepEcho — control
+	// bytes роутера (ESC/OSC/BEL/CR из head -1 пина / head -2 чужого
+	// `sing-box version`, threat-класс S1) в терминал не печатаются.
+	printStepEcho(out)
 	return out
 }
 
@@ -336,14 +335,87 @@ func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err e
 	}
 }
 
-// printStepEcho — эх-страница вывода шага (общий рендер ndmStep/ndmVerifyStandby:
-// консоль стадии остаётся единой формы).
+// printStepEcho — эх-страница вывода шага (общий рендер r.step/ndmStep/
+// ndmVerifyStandby: консоль стадии остаётся единой формы). N3 (security,
+// каскад-Е C4): строки санитизируются stripRouterControl ПЕРЕД печатью —
+// ранее r.step печатал вывод роутера сырым, и врайтего файлы (head -1
+// живого engine.pin, head -2 чужого `sing-box version`) несли ESC/OSC,
+// которыми подменный бинарь затирает или подделывает громкие строки
+// оператора («пин смещён вниз», «держим»). F6sec-доктрина (control-символы
+// роутера в терминал не едут) была закрыта только для yaml-notice
+// (strconv.Quote в notice()); эх-шаг — тот же канал.
 func printStepEcho(out string) {
 	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
 		if line != "" {
-			fmt.Println("      " + line)
+			fmt.Println("      " + stripRouterControl(line))
 		}
 	}
+}
+
+// stripRouterControl — вычищает управляющие последовательности из вывода
+// роутера перед печатью в терминал оператора: CSI (ESC [ … final 0x40–0x7E),
+// OSC (ESC ] … BEL | ESC \), одиночный ESC, прочие C0 кроме \n/\t и DEL.
+// UTF-8 (>=0x80) не трогается: многобайтные коды — не control-канал.
+// Возвращаемый текст остаётся читаемым (посимвольный dropout, не drop-line):
+// evidence шага должна оставаться объяснимой, просто без способности
+// управлять терминалом.
+func stripRouterControl(s string) string {
+	// fast path: чистая строка (подавляющее большинство шагов)
+	needs := false
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 && c != '\n' && c != '\t' || c == 0x1b || c == 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == 0x1b: // ESC
+			i++
+			if i >= len(s) {
+				continue
+			}
+			switch s[i] {
+			case ']': // OSC … BEL | ST(ESC \)
+				i++
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+			case '[': // CSI … final byte 0x40–0x7E
+				i++
+				for i < len(s) && (s[i] < 0x40 || s[i] > 0x7e) {
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+			default:
+				// одиночный ESC перед не-последовательностью: ESC снят,
+				// байт решается своими правилами на следующей итерации
+			}
+		case c == '\n' || c == '\t':
+			out = append(out, c)
+			i++
+		case c < 0x20 || c == 0x7f:
+			i++ // C0 (\r в т.ч.) и DEL — в терминал не едут
+		default:
+			out = append(out, c)
+			i++
+		}
+	}
+	return string(out)
 }
 
 // standbyVerifyScript — verify дефолтного standby-маршрута 0/0 via Proxy0.
@@ -1661,34 +1733,67 @@ echo "pins removed"`
 
 // proxy0RevertVerb — F7 (design F7 + security open#2, каскад-Е): верб
 // разрушения Proxy0 эмитится только при фактическом head `interface Proxy0`
-// в валидном running-config (тот же критерий, что скан остатков purge).
+// в валидном running-config (классификатор — общий rcHasNdmObject, F-9).
 // ndmc при rc=0 на отсутствующем объекте печатает «argument parse
 // error»[7405602] в вывод шага — прежний unconditional-верб штормил на
-// каждом втором destroy. Нечитаемый выборка — верб остаётся (недоудаление
-// хуже шума, открытый выбор архкома E2) и уже с глушением stderr
-// (паритет purge.go:1375).
+// каждом втором destroy.
+// F-9 (design, каскад-Е C4): stderr верба заглушается ТОЛЬКО когда отсутствие
+// доказано, — а при доказанном отсутствии верб не эмитится вовсе; значит на
+// ЭМИТИРУЕМОМ вербе (присутствие или недоказуемая выборка) `2>/dev/null`
+// быть не должно: прежняя пара «верб + глушение» прятала ровно реальный
+// отказ сноса Proxy0 (живые привязки/ndm-core), превращая его в тихую
+// зелёную строку. Нечитаемая выборка — верб остаётся (недоудаление хуже
+// шума, открытый выбор архкома E2); parse-error-шум на отсутствующем
+// объекте при rc=0 — эхо, не провал шага.
 func proxy0RevertVerb(rcOK bool, rc string) string {
-	if rcOK && !rcHasNdmInterface(rc, "Proxy0") {
+	if rcOK && !rcHasNdmObject(rc, "interface", "Proxy0") {
 		return ""
 	}
-	return `ndmc -c "no interface Proxy0" 2>/dev/null` + "\n"
+	return `ndmc -c "no interface Proxy0"` + "\n"
 }
 
-// rcHasNdmInterface — top-level голова `interface <name>` (точно или с
-// параметрами, не `interface <name>Extra`) в нечитаемых-из-режима строках
-// running-config.
-func rcHasNdmInterface(rc, name string) bool {
-	head := "interface " + name
+// rcHasNdmObject — ОБЩИЙ примитив «объект с head-токенами присутствует в
+// running-config» (F-9, design, каскад-Е C4): top-level строка (без отступа,
+// не '!' коммент-строка рендера, CRLF-толерантная), ТОЧНОЕ совпадение
+// ведущих полей — `interface Proxy0Extra`/`Proxy00` head'ом `Proxy0` не
+// матчится. До этого классификация «жив ли объект в running-config» жила в
+// трёх рукописных копиях (rcHasNdmInterface в destroy,
+// existingKgatePolicyNames в purge, hasPrefix-скан attributeRemovedLines) —
+// следующий снос завёл бы четвёртую; теперь точка входа одна (скан
+// attributeRemovedLines помечен там же кандидатом: у него per-line
+// block-tracking, механический перенос в этом подсрезе не оправдан).
+func rcHasNdmObject(rc string, head ...string) bool {
+	if len(head) == 0 {
+		return false
+	}
 	for _, raw := range strings.Split(rc, "\n") {
-		l := strings.TrimRight(raw, "\r")
-		if l == "" || l[0] == ' ' || l[0] == '\t' || l[0] == '!' {
+		f, ok := rcTopLevelFields(raw)
+		if !ok || len(f) < len(head) {
 			continue
 		}
-		if rest, ok := strings.CutPrefix(l, head); ok && (rest == "" || rest[0] == ' ') {
+		match := true
+		for i, w := range head {
+			if f[i] != w {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}
 	return false
+}
+
+// rcTopLevelFields — поля top-level строки running-config; пустая/индент
+// (тело блока)/'!' комментарийная строка рендера → ok=false. Единый вход
+// всех классификаторов присутствия объектов (F-9).
+func rcTopLevelFields(raw string) ([]string, bool) {
+	l := strings.TrimRight(raw, "\r")
+	if l == "" || l[0] == ' ' || l[0] == '\t' || l[0] == '!' {
+		return nil, false
+	}
+	return strings.Fields(l), true
 }
 
 // cleanlinessGateScript рендерит cleanliness-гейт destroy по pty-fed
