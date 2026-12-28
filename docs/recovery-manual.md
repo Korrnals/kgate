@@ -32,11 +32,12 @@ ps w | grep -E 'kgate|sing-box' | grep -v grep
 ## 2. Сценарий A — sing-box побит (главный сценарий 17.12)
 
 **Причина:** неатомарная запись поверх живого бинаря оборвалась → усечённый файл.
-**Лечение — с ноутбука, из репо kgate (`/var/home/abyss/LABs/Projects/kgate`):**
+**Лечение — с ноутбука, из локального клона репо kgate (путь — `$KGATE_REPO`,
+прецедент 4B: машинный путь одной машины в доках не живёт):**
 
 ```bash
 cd /tmp && mkdir -p kgate-fix && cd kgate-fix
-REPO=/var/home/abyss/LABs/Projects/kgate
+REPO=$KGATE_REPO   # путь к своему клону репо kgate (экспортируй заранее)
 # Версию пакета сверь с тем, что задеплоено (kgate status / version на роутере)!
 IPK=$REPO/dist/kgate_1.15.0-1_aarch64-3.10.ipk
 # 1. Верификация пакета против опубликованного релиза (обязательно):
@@ -112,6 +113,6 @@ PID не сменился (проявление BUG-S99 до v1.16.0) → `kill 
 |---|---|
 | Логи роутера | `/opt/var/log/{kgate,kgate-boot,singbox,routerctl}.log` |
 | Конфиг ноутбука | `~/.kgate/{kgate.yaml,ca.crt,client.crt,client.key}` |
-| Репо + артефакты | `/var/home/abyss/LABs/Projects/kgate` (`dist/`) |
+| Репо + артефакты | `$KGATE_REPO` (локальный клон, артефакты — в `dist/`) |
 | Релизы | `github.com/Korrnals/kgate/releases` + `checksums-sha256.txt` |
 | Побитый бинарь 17.12 | `/opt/sbin/sing-box.corrupt-20261217` (для разбора, можно удалить) |
