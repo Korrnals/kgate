@@ -73,8 +73,8 @@ const (
 	// осознанно заменена на единую честную (алиас deployEpochStampScript):
 	// оборванная запись читалась потребителями как «не окно» (пустое тело).
 	// Пин остаётся байт-в-байт — не ослаблен, обновлён на канон-текст.
-	wantEpochScript   = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
-	wantGateRemedy    = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
+	wantEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+	wantGateRemedy  = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
 )
 
 // Байт-в-байт пин прод-констант против литералов: сдвиг скрипта отката,

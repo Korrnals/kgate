@@ -597,7 +597,7 @@ func TestFallback_Latch404_ReArms(t *testing.T) {
 
 // TestFallback_OffDesync_RepointsToRing — P2 ревью 17.12 (QA+Quality):
 // правила перепонтированы на reality-out, но outbound исчез (десинхрон:
-// subscribe apply заменил конфиг, упали рестарт+откат). Раньше — молча
+// subscribe update заменил конфиг, упали рестарт+откат). Раньше — молча
 // обнулялись счётчики (мёртвое зависание); теперь громкий WARN + репойнт
 // на hy2-кольцо. Репойнт стоит за cooldown-гейтом (защита от пинг-понга).
 func TestFallback_OffDesync_RepointsToRing(t *testing.T) {

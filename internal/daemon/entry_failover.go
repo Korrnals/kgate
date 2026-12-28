@@ -385,7 +385,7 @@ func (d *Daemon) entryFailoverTick(logger func(string)) {
 		case fallbackOff:
 			// P2 (ревью 17.12, QA+Quality независимо): правила перепонтированы
 			// на reality-out, но outbound из живого конфига исчез (десинхрон:
-			// упали рестарт+откат, либо subscribe apply заменил конфиг целиком).
+			// упали рестарт+откат, либо subscribe update заменил конфиг целиком).
 			// Молча обнулять счётчики = мёртвое зависание без единого WARN.
 			// Громко репортим и репоинтимся назад на hy2-кольцо.
 			fo.warnOnce(logger, "fb-off-desync", "entry-failover: правила указывают на reality-out, но reality-out в живом конфиге не найден (десинхрон) — возврат на hy2-кольцо")
