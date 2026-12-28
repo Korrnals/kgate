@@ -43,6 +43,24 @@ kgate: then: /opt/etc/init.d/S99kgate start
 internal-пакета он **не актуален**: реальные конфиги уже разложены (см. ниже).
 Строку можно игнорировать.
 
+**Заметка о переносе пакета (поле KN-1810, 28.12).** ipk на ~27 МБ через
+dropbear-ssh этого роутера обрывался посреди scp — канал рвёт длинную
+передачу. Если `scp` падает на середине, грузите чанками и собирайте на
+роутере с обязательной сверкой контрольной суммы до `opkg install`:
+
+```bash
+sha256sum dist/kgate_1.15.0-internal-1_mipsel-3.4.ipk          # база сверки
+split -b 8m dist/kgate_1.15.0-internal-1_mipsel-3.4.ipk /tmp/kg-chunk-
+for f in /tmp/kg-chunk-*; do scp "$f" root@192.168.1.1:/tmp/ || break; done
+ssh root@192.168.1.1 'cat /tmp/kg-chunk-* > /tmp/kgate.ipk && sha256sum /tmp/kgate.ipk'
+# sha256 на роутере == sha256 на ноутбука — только затем:
+ssh root@192.168.1.1 'opkg install /tmp/kgate.ipk'
+```
+
+Чанк 8 МБ — эмпирика полевого канала (dropbear на mipsel); если обрывы
+продолжаются — уменьшить чанк. Одиночный scp на стабильном канале остаётся
+штатным путём.
+
 ## Первый старт и post-install чеклист
 
 ```sh

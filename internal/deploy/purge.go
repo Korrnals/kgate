@@ -229,6 +229,21 @@ ndm-ревербы (каждый с verify; маршруты/записи — Т
 	for _, s := range purgeDoNotTouch() {
 		fmt.Fprintf(&b, "    - %s\n", s)
 	}
+	// E4-F6 (KN-1810 28.12): канал учётки :2222 — управляющая дверь, которую
+	// purge сносит вместе со стеком; раньше план об этом молчал (оператор
+	// узнавал об отсутствии канала post-factum). Формулировка честна по
+	// коду: хост-ключи /opt/etc/ssh/ssh_host_* НЕ удаляются (do-not-touch),
+	// сносится поверхность КАНАЛА; оба пути возврата — печатно.
+	b.WriteString(`
+ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222 (управление учёткой kgate): purge снимает всю
+поверхность канала — /opt/etc/init.d/S45sshd-kgate, sshd_config_kgate,
+kgate_authorized_keys и саму учётку (строки инвентаря выше). Хост-ключи
+/opt/etc/ssh/ssh_host_* НЕ удаляются (do-not-touch: общий namespace
+Entware), НО доступ по :2222 исчезает вместе с каналом — сохрани
+конфиг/ключи канала заранее, если полагался на него. Восстановление:
+kgate setup (bootstrap через :22/:222) либо restore из персистентного
+бэкап-тара (digest-чек backup.state обязателен).
+`)
 	fmt.Fprintf(&b, `
 После исполнения: отчёт «удалено / сохранено / НЕ тронуто (владельческое)» +
 бэкап /opt/etc/kgate-backup/kgate-backup-<ts>.tar.gz (ПЕРСИСТЕНТНЫЙ —
@@ -1338,6 +1353,8 @@ func existingKgatePolicyNames(rc string) map[string]bool {
 }
 
 // purgeNdmObjectsScript — политики (после снятия привязок) + Proxy0.
+// Вербы — общий помощник kgatePolicyRevertVerbs с destroy-стадией (E4-F2,
+// канон «близнецов чиним ОБА»; bad1b0a оставлял destroy с unconditional-пятью).
 // Привязки D∪B рендерит policiesUnbindScript (Вызывающий препровождает
 // baseline ДО удаления /opt/etc/kgate).
 // Поле 28.12: `no ip policy <NAME>` на отсутствующем объекте — не тихая
@@ -1354,14 +1371,27 @@ func existingKgatePolicyNames(rc string) map[string]bool {
 func purgeNdmObjectsScript(existing map[string]bool) string {
 	var b strings.Builder
 	b.WriteString("echo " + purgePhaseMarkerQuote("ndm-objects") + "\n")
+	b.WriteString(kgatePolicyRevertVerbs(existing))
+	b.WriteString("ndmc -c \"no interface Proxy0\" 2>/dev/null\n")
+	b.WriteString("echo \"ndm objects reverted\"\n")
+	return b.String()
+}
+
+// kgatePolicyRevertVerbs — доктринальные policy-revert-вербы, ОБЩИЙ помощник
+// purge (purgeNdmObjectsScript) и destroy (деплой-близнец, E4-F2 28.12):
+// existing != nil → вербы только по фактическим объектам running-config
+// (no-форма на отсутствующем имени = «argument parse error»[7405602] при
+// лживом rc=0 ndmc — поле 28.12); existing == nil (running-config не
+// прочитан/невалиден) → полный доктринальный набор: лучше шум, чем
+// недоудаление (открытый архком-выбор E2). Порядок — kgatePolicyNameOrder.
+func kgatePolicyRevertVerbs(existing map[string]bool) string {
+	var b strings.Builder
 	for _, n := range kgatePolicyNameOrder {
 		if existing != nil && !existing[n] {
 			continue
 		}
 		fmt.Fprintf(&b, "ndmc -c \"no ip policy %s\" 2>/dev/null\n", n)
 	}
-	b.WriteString("ndmc -c \"no interface Proxy0\" 2>/dev/null\n")
-	b.WriteString("echo \"ndm objects reverted\"\n")
 	return b.String()
 }
 
@@ -1500,6 +1530,25 @@ func kgatePolicyBlockHead(t string) bool {
 	return len(f) >= 3 && f[0] == "ip" && f[1] == "policy" && kgatePolicyNames[f[2]]
 }
 
+// dnsProxyFlatUpstream — ПЛОСКИЙ класс dns-proxy upstream-записи
+// («dns-proxy <tls|https> upstream <payload…>», старые прошивки/фикстуры):
+// единственный источник распознавания для обеих ветвей — сканера
+// dnsProxyUpstreamScan и безсекционного фолбэка isKgateRCLine.
+// Карточка-урок 48c03179 (близнецы flat-префиксов) закрыта СНАЧАЛА
+// доводом D7 F4 (коммит 0f56dae: недо-счёт остатков на блочном рендере
+// 5.01.C устранён сканером dnsProxyUpstreamScan; общий вход —
+// dnsfixture.Mixed, паритет-пины в dnsupstreams_ndm51c_test.go), а нога
+// E4-F3 (KN-1810, 28.12) сняла ПОСЛЕДНИЙ дрейф — третью копию inline
+// HasPrefix в фолбэке (расходилась со сканером на табулированной форме;
+// пин — purge_flat_prefix_test.go). Класс = Fields, не посимвольный
+// префикс: та же нормализация пробелов/табуляции, что у сканера.
+func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {
+	if len(f) >= 4 && f[0] == "dns-proxy" && (f[1] == "tls" || f[1] == "https") && f[2] == "upstream" {
+		return strings.Join(f[3:], " "), true
+	}
+	return "", false
+}
+
 // dnsProxyUpstreamScan — D7 F4: строк-за-строком состояние секции dns-proxy
 // для purge-сканеров. ndm 5.01.C (KN-1810) рендерит dns-proxy-апстримы
 // БЛОЧНОЙ секцией (top-level заголовок `dns-proxy`, индентированные члены
@@ -1543,8 +1592,8 @@ func (s *dnsProxyUpstreamScan) next(raw string) (payload string, member bool) {
 			return "", false
 		}
 	}
-	if len(f) >= 4 && f[0] == "dns-proxy" && (f[1] == "tls" || f[1] == "https") && f[2] == "upstream" {
-		return strings.Join(f[3:], " "), true
+	if rest, ok := dnsProxyFlatUpstream(f); ok {
+		return rest, true
 	}
 	if indented && s.inDNSProxy && len(f) >= 3 && (f[0] == "tls" || f[0] == "https") && f[1] == "upstream" {
 		return strings.Join(f[2:], " "), true
@@ -1676,8 +1725,10 @@ func attributeRemovedLines(before, after string, st *purgeState) []string {
 // ложным «владельческое исчезло», т.к. атрибуция знала только политики/пины).
 // dnsRest — payload члена dns-proxy от dnsProxyUpstreamScan (D7 F4): непустой
 // = строка уже классифицирована как upstream-запись (плоская ИЛИ блочная
-// форма 5.01.C); пустой = классификации нет, плоский HasPrefix остаётся для
-// прямых вызовов без контекста секции.
+// форма 5.01.C); пустой = классификации нет — для прямых вызовов без
+// контекста секции остаётся плоский класс через ОБЩИЙ классификатор
+// dnsProxyFlatUpstream (E4-F3: прежняя третья копия inline-префиксов
+// HasPrefix удалена, форма нормализуется как в сканере).
 func isKgateRCLine(t string, st *purgeState, dnsRest string) bool {
 	if strings.Contains(t, "Proxy0") ||
 		strings.Contains(t, "policy VPN") || strings.Contains(t, "policy NO-VPN") ||
@@ -1729,9 +1780,7 @@ func isKgateRCLine(t string, st *purgeState, dnsRest string) bool {
 	if dnsRest != "" {
 		return upstreamAttr(dnsRest, st)
 	}
-	if strings.HasPrefix(t, "dns-proxy tls upstream ") || strings.HasPrefix(t, "dns-proxy https upstream ") {
-		rest := strings.TrimPrefix(t, "dns-proxy tls upstream ")
-		rest = strings.TrimPrefix(rest, "dns-proxy https upstream ")
+	if rest, ok := dnsProxyFlatUpstream(strings.Fields(t)); ok {
 		return upstreamAttr(rest, st)
 	}
 	if strings.HasPrefix(t, "ip route ") {

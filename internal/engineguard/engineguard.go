@@ -174,6 +174,15 @@ func ClearState(statePath string) {
 	_ = os.Remove(statePath)
 }
 
+// FormatPin — каноническая строка пина («version=<v> sha256=<hex>»), тот же
+// шаблон, что пишет ipk postinst (scripts/build-ipk.sh: echo
+// "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > $EG_PIN). Оба поля могут быть
+// пустыми по отдельности (weak-пин читается ReadPin/ParsePin); паритет
+// двух писателей (ipk + deploy, E4-F1) пиннит тестами формат.
+func FormatPin(version, sha string) string {
+	return "version=" + version + " sha256=" + sha
+}
+
 // ReadPin parses the pin file: one line "version=<v> sha256=<hex>", both
 // tokens optional, at least one required. Extra whitespace tolerated; keys
 // are matched by prefix anywhere on the line (busybox-sh writers, future
@@ -187,6 +196,14 @@ func ReadPin(path string) (Pin, error) {
 	if i := strings.IndexByte(line, '\n'); i >= 0 {
 		line = strings.TrimSpace(line[:i]) // одна строка пина; хвост игнорируем
 	}
+	return ParsePin(line)
+}
+
+// ParsePin — разбор ОДНОЙ строки пина (та же семантика, что у файла в
+// ReadPin): второй писатель пина (deploy-путь) получает тот же парсер без
+// файловых сеамов.
+func ParsePin(line string) (Pin, error) {
+	line = strings.TrimSpace(line)
 	var p Pin
 	for _, tok := range strings.Fields(line) {
 		switch {
@@ -237,6 +254,19 @@ func engineVersion(bin string) (string, error) {
 	return execEngineVersion(bin)
 }
 
+// EngineVersionFromOutput — первый semver-токен в выводе `sing-box version`
+// (тот же скан, что у execEngineVersion: демоновская проба и deploy-проба
+// (E4-F1) парсят вывод ОДИНАКОВО — близнецы, чиним вместе). Пусто = токен
+// не найден (битый/чужой вывод — не ошибка, а «версия не измерена»).
+func EngineVersionFromOutput(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if m := engineVersionRE.FindString(line); m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
 // execEngineVersion — прод-получение версии: запуск движка с аргументом
 // version (read-only), бюджет 5с (чужой/битый бинарь может висеть — бюджет
 // не даёт старту демона застрять на гарде).
@@ -247,10 +277,8 @@ func execEngineVersion(bin string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if m := engineVersionRE.FindString(line); m != "" {
-			return m, nil
-		}
+	if m := EngineVersionFromOutput(string(out)); m != "" {
+		return m, nil
 	}
 	return "", fmt.Errorf("semver-токен не найден в выводе %q version", bin)
 }

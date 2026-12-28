@@ -82,6 +82,17 @@ const (
 	kgateProbePassword = "kgate-born-locked-probe"
 )
 
+// KgateChannelArtifacts — ФАКТИЧЕСКИЕ признаки эпохального канала учётки
+// (router-путь setup/deploy: выделенный sshd :2222 и его конфиг). doctor У9
+// различает по ним происхождение установки (E4-F5b, KN-1810 ipk-поле
+// 28.12): ipk-происхождение не создаёт ни одного артефакта, и отсутствие
+// учётки там — НЕ дефект; любой живой артефакт при пропавшей учётке —
+// эпоха с реальной потерей (FAIL с recovery-подсказкой). kgate_authorized_keys
+// — третий артефакт (kgateKeysFile ниже), включён в список.
+func KgateChannelArtifacts() []string {
+	return []string{kgateSSHDInitPath, kgateSSHDConfigPath, kgateKeysFile}
+}
+
 // kgateChannelPort — порт выделенного канала учётки (утверждён владельцем
 // 26.12). Переменная — шов тестов (прецедент firmwareSSHPort).
 var kgateChannelPort = 2222

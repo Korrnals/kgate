@@ -93,31 +93,30 @@ var changelogCitePin = map[string]map[int]string{
 	// диска текущего дерева (активный tun_apply.go:170 не сдвинут ногами
 	// К5/К6); переходы в historical — по факту дрейфа строк следующими
 	// ногами, как прежде (текст цитат в замороженной секции не чинится) ----
-	"config.go": {
-		341: "PrivateThrows []string `yaml:\"private_throws,omitempty\"`", // tun.private_throws — декларация throw-пулов [route-loop-v119x]
-		729: "не CIDR",                                                    // Validate: форма пула ловится на границе конфига [route-loop-v119x]
+	// ---- переход скана на [Unreleased] (нога E4 волны-Е, 28.12): первые
+	// цитаты цикла добавлены в [Unreleased], скан переключился с младшей
+	// цитатоносной секции [1.19.1] на [Unreleased]; прежний активный набор
+	// (route-loop/pty-robust/obs-cli) переведён в changelogHistoricalCites
+	// дрейф-нотами без правок замороженных секций (прецедент de17032;
+	// обратная нога иначе красит merger'у) ----
+	"deploy.go": {
+		588:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1]
+		724:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4]
+		1609: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2]
 	},
-	"tun_apply.go": {
-		170: "guard := tunGuardInput{PrivateThrows: d.cfg.Tun.PrivateThrows, UplinkIface: d.currentRUIface()}", // wiring тика: iface — тот же выбор ноги, что direct-ru [route-loop-v119x]
+	"engine_pin.go": {
+		266: "func (r *Runner) enginePinStep() {", // стадия пина: sha из payload + проба + решение [wave-e E4-F1]
 	},
-	"ndmread.go": {
-		85: "func (d *Daemon) ndmInterfaceRead", // bounded-ретрай свежей PTY, только read-only [pty-robust-v119x]
+	"purge.go": {
+		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
+		1387: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2]
+		1540: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3]
 	},
-	"quality.go": {
-		69: "func ClassifyInterfaceRender", // строгий класс ok/empty/garbage; переехал из daemon в общий лист policy [pty-robust-v119x; перенос волной C C1]
+	"client.go": {
+		523: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5]
 	},
-	"pty.go": {
-		31: "ptySessionsOpen  atomic.Int64", // open/total/peak gauge в Status.Debug [pty-robust-v119x]
-	},
-	"pty_test.go": {
-		209: "func TestPtyRunFdMonotonic", // fd-монотонность PTY-веток по /proc/self/fd [pty-robust-v119x]
-	},
-	"converge.go": {
-		172: `if i := strings.Index(user, ":"); i >= 0 {`, // pre-decode %3A userinfo перед split (board 25aba655 п.2) [obs-cli-v119x]
-	},
-	"relay.go": {
-		73:  `udpCloseIdle    = "idle"`,                                          // словарь причин закрытия UDP-ассоциаций [obs-cli-v119x]
-		203: "func udpCloseReason(err error, peerClosed, ctrlEOF bool) string {", // классификатор: дедлайн × ctrlEOF-матрица [obs-cli-v119x]
+	"doctor.go": {
+		492: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b]
 	},
 }
 
@@ -126,6 +125,18 @@ var changelogCitePin = map[string]map[int]string{
 // цикла v1.18.3, замороженные в релизной секции [1.18.3] (жизненный цикл
 // пин-таблицы — комментарий над changelogCitePin).
 var changelogHistoricalCites = map[string]string{
+	// ---- переход скана на [Unreleased] (нога E4, 28.12): прежний активный
+	// набор цикла v1.19.x-train заморожен в релизных секциях; токены живы на
+	// диске, номера информационные (резолв с текущего дерева не требуется) ----
+	"config.go:341":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; tun.private_throws — декларация throw-пулов)",
+	"config.go:729":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; Validate: форма пула на границе конфига)",
+	"tun_apply.go:170": "цитата цикла v1.19.x-train (frozen в [1.19.1]; wiring тика guard)",
+	"ndmread.go:85":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; bounded-ретрай PTY-чтения)",
+	"quality.go:69":    "цитата цикла v1.19.x-train (frozen в [1.19.1]; ClassifyInterfaceRender)",
+	"pty.go:31":        "цитата цикла v1.19.x-train (frozen в [1.19.1]; ptySessionsOpen gauge)",
+	"pty_test.go:209":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; TestPtyRunFdMonotonic)",
+	"converge.go:172":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; pre-decode %3A userinfo)",
+	"relay.go:203":     "цитата цикла v1.19.x-train (frozen в [1.19.1]; udpCloseReason-классификатор)",
 	// ---- переход цикла v1.19.x-train -> волна B (нога B1 wave-b-quiet 26.12,
 	// rebirth-гвард + тихое логирование relay): буллеты B1 в [Unreleased]
 	// БЕЗ цитат .go:N (по прецеденту К6 — без новых активных пинов), скан

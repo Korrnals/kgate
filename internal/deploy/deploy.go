@@ -86,6 +86,10 @@ type Runner struct {
 	routerCfg     *model.Config
 	routerCfgErr  error
 	routerCfgRead bool
+	// routerCfgRaw — сырой текст роутерного yaml из того же чтения (E4-F4:
+	// loud diff-at-apply сравнивает НЕ парсенную моделью, а БЛОК В БЛОК
+	// исходного файла — модель знает секции, владелец мог оставить и своё).
+	routerCfgRaw []byte
 
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
@@ -578,12 +582,18 @@ func (r *Runner) Files() {
 		r.fatal(fmt.Sprintf("распаковка/раскладка провалена (%v) — деплой прерван: стек недокомплектован, правила могли остаться без rule_sets (fail-loud)", err))
 	}
 	r.step("opkg-зависимости (iptables, openssh-server)", `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -2`)
+	// engine-guard (E4-F1, поле Netcraze 28.12): пин движка пишется и на
+	// deploy-пути — прежний ipk-only postinst оставлял деплой-установку без
+	// объявления, и чек подмены молчал «легаси-инсталляция» (engine_pin.go).
+	r.enginePinStep()
 }
 
 // filesUntarScript — распаковка payload и раскладка стека. Вынесена из Files()
-// (тело байт-в-байт, + ca-bundle-строка): Files() в тестах не исполняется
-// (payload-стаб роняет стадию через r.fatal/os.Exit), а ca-bundle-гард
-// пиннится структурой скрипта (паттерн условного backup 19.12).
+// (тело байт-в-байт, + ca-bundle-строка): в тестах на ЗАКОММИЧЕННОМ
+// payload-стабе Files() роняет стадию через r.fatal/os.Exit, а ca-bundle-гард
+// пиннится структурой скрипта (паттерн условного backup 19.12); пины E4-F1
+// исполняют Files() целиком на подменённом Payload (engine_pin_test.go) —
+// стаб-ветка остаётся проверенной fatal-тестами предыдущих волн.
 func filesUntarScript() string {
 	return `set -e
 mkdir -p /tmp/px && cd /tmp/px && rm -rf * && tar -xzf /tmp/payload.tgz
@@ -707,6 +717,13 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	// cfg, поэтому merge пишет в rc CLONE (ClonePolicies), а не общий map.
 	r.mergeRouterPolicies(&rc.Policies)
 	yml, _ := yamlMarshal(&rc)
+	// E4-F4 (KN-1810 28.12): громкий diff-at-apply — таблица блоков
+	// роутерного yaml, которые ЭТИМ выкатом удаляются/усыхают (ru_exit и
+	// policies уже смёржены выше; всё остальное — на совести клиента).
+	// Перезапись не отменяется (декларация = источник истины), она ГОВОРИТ:
+	// «yaml перезаписан, блок N→0» раньше не печаталось ни при каком
+	// размере потери (router_yaml_diff.go).
+	r.warnRouterYamlLosses(yml)
 	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
 	// кэш routerConfig обновлён содержимым выката: стадия Policies читает
 	// ТУ ЖЕ декларацию, что легла на роутер (v1.19.2 D1b; без этого кэш
@@ -800,6 +817,7 @@ func (r *Runner) routerConfig() (*model.Config, error) {
 		return nil, err
 	}
 	out = policy.StripANSI(out)
+	r.routerCfgRaw = []byte(out)
 	if strings.Contains(out, "KGATE_YAML_ABSENT") {
 		r.routerCfgErr = fmt.Errorf("роутерный yaml отсутствует (новая установка)")
 		return nil, r.routerCfgErr
@@ -1549,11 +1567,17 @@ echo "pins removed"`
 	// без строки о нессипанных; ветка красит failures симметрично blind-sweep
 	// (каскад волна-3 security: молча отчитаться «мостов нет» нельзя).
 	fmt.Println("→ destroy: структурный свип мостов dns-in")
-	if rc, ok := r.readStateValidated(`ndmc -c "show running-config"`); !ok {
+	// sample-переменные живут в скоупе функции: тот же валидированный
+	// running-config обслуживает и свип мостов, и data-driven policy-вербы
+	// ниже (E4-F2 — близнец purge, bad1b0a; второй cat не нужен, между
+	// стадиями destroy ndm-объекты только добавочно снимаются dns-вербами,
+	// множества политик это не касается)
+	rcSample, rcSampleOK := r.readStateValidated(`ndmc -c "show running-config"`)
+	if !rcSampleOK {
 		r.failures++
 		fmt.Printf("  %s running-config не читается/невалиден за 3 попытки (2 ретрая, бэкофф 2s/4s; контент-гвард: маркер NDMC_RC/rc/сигнатура ошибки/конфиг-форма) — слепой свип мостов запрещён; осиротевший мост мог остаться (проверь руками: ndmc -c \"show running-config\" | grep 5354)\n", r.mark(false))
 	} else {
-		hosts, skipped := scanBridgeHosts(policy.StripANSI(rc))
+		hosts, skipped := scanBridgeHosts(policy.StripANSI(rcSample))
 		if len(hosts) > 0 {
 			r.step(fmt.Sprintf("структурное снятие мостов dns-in: %s", strings.Join(hosts, ", ")), dnsBridgeSweepScript(hosts))
 		} else if skipped == 0 {
@@ -1573,13 +1597,18 @@ echo "pins removed"`
 		r.step("снятие policies-привязок kgate (декларация ∪ baseline)", policiesUnbindScript(r.c.Policies, r.fetchBaselineForDestroy()))
 	}
 	// policy-v2: VPN/NO-VPN + legacy-эскейпы v1 (установка до миграции ещё
-	// держит их; сносим в любом случае — destroy должен чистить обе эпохи)
-	r.step("удаление интерфейса Proxy0 и политик (v2 + legacy v1)", `ndmc -c "no ip policy VPN"
-ndmc -c "no ip policy NO-VPN"
-ndmc -c "no ip policy VPN-TV"
-ndmc -c "no ip policy VPN-Laptops-Phones"
-ndmc -c "no ip policy DIRECT-NOVPN"
-ndmc -c "no interface Proxy0"
+	// держит их; сносим в любом случае — destroy должен чистить обе эпохи).
+	// E4-F2 (канон «близнецов чиним ОБА», поле 28.12): вербы — общий
+	// помощник с purge (existing по тому же валидированному sample выше):
+	// нечитаемый rc → полный доктринальный набор (fail-loud шумом лучше
+	// недоудаления), читаемый → только фактические объекты; ndmc на
+	// отсутствующем имени отдаёт «argument parse error»[7405602] при rc=0 —
+	// прежние unconditional-пять шумели на каждом втором прогоне.
+	var polExisting map[string]bool
+	if rcSampleOK {
+		polExisting = existingKgatePolicyNames(policy.StripANSI(rcSample))
+	}
+	r.step("удаление интерфейса Proxy0 и политик (v2 + legacy v1)", kgatePolicyRevertVerbs(polExisting)+`ndmc -c "no interface Proxy0"
 echo "ndm objects removed"`)
 	// save после удаления: без него снятые ndm-объекты воскресают при ребуте
 	// (running-config не равен startup; объекты жили только в running)

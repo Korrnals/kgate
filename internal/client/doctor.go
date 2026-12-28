@@ -432,6 +432,18 @@ func kgateAccountChecks(deps doctorDeps) []checkResult {
 	var out []checkResult
 	// (1) учётка существует
 	if !hasAcct {
+		// E4-F5b (KN-1810, ipk-поле 28.12): происхождение — по ФАКТИЧЕСКИМ
+		// артефактам канала, не угадыванию. Ни одного артефакта эпохи
+		// (учётка, её ключи, выделенный sshd :2222 и конфиг) — стек приехал
+		// ipk-пакетом и `kgate setup` никогда не запускался: тройка У9 вне
+		// контракта такой установки. N/A (WARN, exit не валит) с
+		// примечанием; «повтори setup» как recovery-драйв здесь ложный
+		// совет (он заводил бы эпохальные артефакты на пакетном роутере).
+		if absent, _ := kgateChannelArtifactsAbsent(deps); absent {
+			return []checkResult{{"учётка kgate (У9)", false,
+				"учётки нет, но нет и ни одного артефакта канала (N/A: ipk-происхождение — kgate setup не запускался, :2222 вне контракта ipk)",
+				"роутерный канал :2222 по желанию: kgate setup (для ipk-пути это не дефект)", true}}
+		}
 		out = append(out, checkResult{"учётка kgate (У9)", false,
 			"строки kgate нет в " + optPasswd, recoveryHint, false})
 		return out
@@ -472,6 +484,22 @@ func kgateAccountChecks(deps doctorDeps) []checkResult {
 }
 
 // firstLine — первая строка вывода инструмента (однострочный стиль doctor).
+// kgateChannelArtifactsAbsent — N/A-зонд ipk-происхождения (E4-F5b): все
+// артефакты эпохального канала (deploy.KgateChannelArtifacts: init-скрипт
+// выделенного sshd, его конфиг, ключи учётки) отсутствуют по-настоящему
+// (ENOENT). Ошибка чтения ПРАВАМИ — не «отсутствие» (fail-safe к честному
+// FAIL): не-роутер/полуприменённая ревизия ловятся верхней веткой.
+func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {
+	for _, art := range deploy.KgateChannelArtifacts() {
+		if _, err := deps.fileRead(art); err == nil {
+			return false, nil // артефакт жив — происхождение эпохальное
+		} else if !isNotExist(err) {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]
