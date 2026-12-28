@@ -1083,11 +1083,13 @@ Read-only диагностика: показывает, что реально в
 	deployCmd.Flags().BoolVar(&dryRun, "dry-run", false, "показать план без изменений")
 	// policy-drift-diff: bulk-разрешение дрейфа policy-привязок (спека:
 	// флаги взаимоисключающие; без флагов в tty — построчные вопросы,
-	// вне tty или с --yes — keep-user + таблица в выводе).
-	deployCmd.Flags().BoolVar(&driftKeepUser, "keep-user", false, "дрейф policy: сохранить ручное состояние (все строки — keep)")
+	// вне tty или с --yes — keep-user + таблица в выводе; E3-A: свежий
+	// post-purge маркер меняет авто-дефолт на enforce декларации —
+	// bulk-флаги по-прежнему старше).
+	deployCmd.Flags().BoolVar(&driftKeepUser, "keep-user", false, "дрейф policy: сохранить ручное состояние (все строки — keep; перекрывает и post-purge маркер)")
 	deployCmd.Flags().BoolVar(&driftEnforceDeclaration, "enforce-declaration", false, "дрейф policy: вернуть декларацию (все строки — revert)")
 	deployCmd.Flags().BoolVar(&driftAdoptUser, "adopt-user", false, "дрейф policy: усыновить живое в декларацию (все строки — adopt, правка kgate.yaml)")
-	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "глушить вопросы дрейфа (дефолт вне tty — keep-user); bulk-флаг --keep-user/--enforce-declaration/--adopt-user при наличии побеждает")
+	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "глушить вопросы дрейфа (дефолт вне tty — keep-user; после свежего purge по маркеру — enforce декларации); bulk-флаг --keep-user/--enforce-declaration/--adopt-user при наличии побеждает")
 	root.AddCommand(deployCmd)
 
 	setupCmd := &cobra.Command{

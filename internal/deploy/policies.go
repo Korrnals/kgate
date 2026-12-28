@@ -332,6 +332,23 @@ func (r *Runner) Policies() {
 	adoptUpdates := map[bindings.Key]string{}
 	if len(drift) > 0 {
 		printDriftTable(drift)
+		// E3-A (волна E, поле 28.12): отличаем «baseline отсутствует/бит»
+		// от «живое пусто сразу после purge» по post-purge маркеру. Читаем
+		// ТОЛЬКО при неизвестном baseline: известный baseline сам различает
+		// руки и снос (U1/U4), маркер при нём — наследие прерванного
+		// цикла, трогать дефолт не должен. Read-once: маркер снят по
+		// успешному исходу стадии (новые отказы — маркер жив: следующий
+		// прогон обязан enforce-ить дальше; TTL гасит осиротевший).
+		if !baselineKnown && r.readPurgeMarker() {
+			r.purgeFresh = true
+			markerBefore := r.failures
+			defer func() {
+				if r.purgeFresh && r.failures == markerBefore {
+					r.deletePurgeMarker()
+				}
+				r.purgeFresh = false
+			}()
+		}
 		decisions = r.resolveDrift(drift)
 		updates, err := r.applyAdoptions(drift, decisions, live)
 		if err != nil {

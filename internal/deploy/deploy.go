@@ -64,6 +64,15 @@ type Runner struct {
 	stdinScanner *bufio.Scanner
 	cfgPath      string
 
+	// purgeFresh — E3-A (волна E, поле 28.12): post-purge маркер прочитан
+	// свежим при НЕизвестном baseline (стадия Policies). Дефолт авторазрешения
+	// дрейфа вне tty — не keep, а реставрация декларации (пустое живое после
+	// purge = разрушенное состояние, а не руки владельца); в tty — Enter =
+	// [r]евернуть с громким баннером. Bulk-флаги перекрывают маркер (воля
+	// оператора старше). Живёт одну стадию: Policies читает/снимает маркер
+	// read-once (см. purge.go).
+	purgeFresh bool
+
 	// deployEpochStamped — штамп deploy.epoch реально записан на роутере этим
 	// прогоном (Services полного деплоя или ApplyConfigWithGate subscribe):
 	// по нему ClearDeployEpoch снимает маркер FINALLY по любому вердикту
@@ -277,25 +286,10 @@ func (r *Runner) ndmStep(label, script string, budget time.Duration) (string, er
 		fmt.Printf("  %s %s (dry-run, скрипт пропущен)\n", r.mark(true), label)
 		return "", nil
 	}
-	type call struct {
-		out string
-		err error
-	}
 	for attempt := 1; attempt <= ndmcAttempts; attempt++ {
 		t0 := time.Now()
-		ch := make(chan call, 1)
-		go func() {
-			out, err := r.ssh.run(script)
-			ch <- call{out, err}
-		}()
-		var res call
-		timedOut := false
-		select {
-		case res = <-ch:
-		case <-time.After(budget):
-			timedOut = true
-		}
-		if timedOut {
+		out, err, hung := r.ndmOnce(script, budget)
+		if hung {
 			if attempt < ndmcAttempts {
 				fmt.Printf("  %s %s: ndmc не ответил за %v — ретрай %d/%d\n", r.warnMark(), label, budget, attempt, ndmcAttempts)
 				continue
@@ -305,18 +299,149 @@ func (r *Runner) ndmStep(label, script string, budget time.Duration) (string, er
 			return "", fmt.Errorf("ndmc не ответил за %v ×%d попыток (%s)", budget, ndmcAttempts, label)
 		}
 		d := time.Since(t0).Round(100 * time.Millisecond)
-		if res.err != nil {
+		if err != nil {
 			r.failures++
 		}
-		fmt.Printf("  %s %s (%v)\n", r.mark(res.err == nil), label, d)
-		for _, line := range strings.Split(strings.TrimRight(res.out, "\n"), "\n") {
-			if line != "" {
-				fmt.Println("      " + line)
-			}
-		}
-		return res.out, nil
+		fmt.Printf("  %s %s (%v)\n", r.mark(err == nil), label, d)
+		printStepEcho(out)
+		return out, nil
 	}
 	return "", nil // недостижимо: цикл всегда завершается return
+}
+
+// ndmOnce — одна попытка ndmc-скрипта под per-call watchdog (тело ndmStep,
+// тот же goroutine+select): возвращает вывод, транспортную/rc ошибку либо
+// hung-сигнал (бюджет истёк — горутина транспорта остаётся висеть, как и
+// прежде в ndmStep). failures/консоль НЕ трогает: вердикт рисует вызывающий
+// (ndmStep — step-семантика, ndmVerifyStandby — окно материализации E3-B).
+func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err error, hung bool) {
+	type call struct {
+		out string
+		err error
+	}
+	ch := make(chan call, 1)
+	go func() {
+		o, e := r.ssh.run(script)
+		ch <- call{o, e}
+	}()
+	select {
+	case res := <-ch:
+		return res.out, res.err, false
+	case <-time.After(budget):
+		return "", nil, true
+	}
+}
+
+// printStepEcho — эх-страница вывода шага (общий рендер ndmStep/ndmVerifyStandby:
+// консоль стадии остаётся единой формы).
+func printStepEcho(out string) {
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if line != "" {
+			fmt.Println("      " + line)
+		}
+	}
+}
+
+// standbyVerifyScript — verify дефолтного standby-маршрута 0/0 via Proxy0.
+// Тело байт-в-байт идентично скрипту до появления окна (E3-B): pin-подстрока
+// deploy_ndm_test `grep -c "0.0.0.0/0.*Proxy0"` и MISSING-маркер — контракт
+// вердикта.
+const standbyVerifyScript = `set -e
+ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
+echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`
+
+// standbyMissingVerdict — СОБСТВЕННЫЙ маркер отказа скрипта: rc=1 с этим
+// текстом = вердикт «маршрута ещё нет в таблице» — кандидат на гонку
+// материализации (E3-B); rc=1 БЕЗ него (или транспортная ошибка) = честный
+// сбой ndmc/ssh — НЕ гонка, fail-loud как прежде (окно для него не вводится:
+// подавлять честный FAIL нельзя).
+const standbyMissingVerdict = "0/0 via Proxy0 MISSING"
+
+// standbyRetryLadder — окно материализации маршрута после коммита
+// ndm-commands.sh (E3-B, поле 28.12 Netcraze: reinstall 13:17 и deploy
+// 12:52 — show ip route читается при route в ctrl: pending, верб закоммичен,
+// маршрут ещё не в таблице → «MISSING» → rc=1 при полностью здоровом
+// финале). Лестница 1/2/4/8 c потолком 8: 7 пауз = 39с, 8 чтений — семья
+// API-first waitDaemonBoot (коммит 1e2d35b волны C: «повтор через Ns»).
+// var — тестовый шов (паттерн gateProbePause): прод — секунды, тесты
+// обнуляют паузу, не трогая число чтений.
+var standbyRetryLadder = []time.Duration{
+	1 * time.Second, 2 * time.Second, 4 * time.Second,
+	8 * time.Second, 8 * time.Second, 8 * time.Second, 8 * time.Second,
+}
+
+// standbyWindowTotal — суммарная пауза окна (для финальной красной строки;
+// выводится как измеряемая величина, не хардкод).
+func standbyWindowTotal() time.Duration {
+	var t time.Duration
+	for _, p := range standbyRetryLadder {
+		t += p
+	}
+	return t
+}
+
+// ndmVerifyStandby — шаг NDM «verify standby 0/0 via Proxy0» с retry-окном
+// материализации (E3-B). Вердикты:
+//   - маршрут в таблице → [OK], failures НЕ растёт (консоль — зеркало
+//     ndmStep; при попадании не на первое чтение — честная приписка);
+//   - MISSING на всё окно → РОВНО ОДИН failures++ и красная строка: окно
+//     задерживает вердикт, но не отменяет — честный FAIL глушён не был
+//     (прежняя rc-семантика ndmStep: ошибки нет, стадия продолжает,
+//     итоговый rc деплоя краснеет по failures);
+//   - зависание ×ndmcAttempts → ошибка → вызывающий r.fatal (та же
+//     сигнатура, что ndmStep);
+//   - rc/транспортная ошибка БЕЗ MISSING-маркера → один failures++, окна
+//     нет (не гонка).
+func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) error {
+	if r.dry {
+		fmt.Printf("  %s %s (dry-run, скрипт пропущен)\n", r.mark(true), label)
+		return nil
+	}
+	hangs := 0
+	for attempt := 0; ; attempt++ {
+		t0 := time.Now()
+		out, err, hung := r.ndmOnce(script, budget)
+		if hung {
+			hangs++
+			if hangs < ndmcAttempts {
+				fmt.Printf("  %s %s: ndmc не ответил за %v — ретрай %d/%d\n", r.warnMark(), label, budget, hangs, ndmcAttempts)
+				continue
+			}
+			r.failures++
+			fmt.Printf("  %s %s: ndmc не ответил за %v ×%d попыток\n", r.mark(false), label, budget, ndmcAttempts)
+			return fmt.Errorf("ndmc не ответил за %v ×%d попыток (%s)", budget, ndmcAttempts, label)
+		}
+		hangs = 0
+		o := policy.StripANSI(out)
+		d := time.Since(t0).Round(100 * time.Millisecond)
+		switch {
+		case err == nil && !strings.Contains(o, standbyMissingVerdict):
+			if attempt == 0 {
+				fmt.Printf("  %s %s (%v)\n", r.mark(true), label, d)
+			} else {
+				fmt.Printf("  %s %s (маршрут материализовался в окне — чтение %d/%d)\n", r.mark(true), label, attempt+1, len(standbyRetryLadder)+1)
+			}
+			printStepEcho(out)
+			return nil
+		case !strings.Contains(o, standbyMissingVerdict):
+			// честная rc/транспортная ошибка — не гонка: красим как прежде
+			r.failures++
+			fmt.Printf("  %s %s (%v)\n", r.mark(false), label, d)
+			printStepEcho(out)
+			return nil
+		case attempt >= len(standbyRetryLadder):
+			r.failures++
+			fmt.Printf("  %s %s: за окно материализации (%d чтений, суммарный wait %v) маршрут 0/0 via Proxy0 не появился — таблица политики VPN без дефолта (не transient: переприми kgate deploy после разбора ndmc -c \"show ip route\")\n",
+				r.mark(false), label, attempt+1, standbyWindowTotal())
+			printStepEcho(out)
+			return nil
+		default:
+			pause := standbyRetryLadder[attempt]
+			fmt.Printf("  %s %s: маршрут ещё не материализован (ndm ctrl: pending — гонка после коммита, поле 28.12) — повтор через %v (чтение %d/%d)\n",
+				r.warnMark(), label, pause, attempt+2, len(standbyRetryLadder)+1)
+			time.Sleep(pause)
+		}
+	}
 }
 
 func (r *Runner) Preflight() {
@@ -806,10 +931,11 @@ func (r *Runner) NDM() {
 		// Verify только при существующем Proxy0; неубедительная проба
 		// (пустой вывод/мусор транспорта) НЕ считается отсутствием —
 		// verify остаётся (fail-closed как прежде).
-		// set -e (wave-2 F2)
-		if _, err := r.ndmStep("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", `set -e
-ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
-echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`, ndmVerifyBudget); err != nil {
+		// set -e (wave-2 F2); E3-B (волна E, поле 28.12): MISSING внутри
+		// окна материализации (лестница 1/2/4/8с, ~39с) — поле фиксило
+		// rc=1 на route в ctrl: pending при здоровом финале; финальный
+		// вердикт за окном — прежний честный красный.
+		if err := r.ndmVerifyStandby("verify standby 0/0 via Proxy0 (дефолт таблицы политики VPN)", standbyVerifyScript, ndmVerifyBudget); err != nil {
 			r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
 		}
 	}
