@@ -183,3 +183,52 @@ func TestSelfStop_DeployInFlight_FailOpenPinned(t *testing.T) {
 		t.Fatal("self-stop corrupt+fresh must be fail-CLOSED (window alive) — asymmetry pinned")
 	}
 }
+
+// TL-хвост каскада-Е (аудит C2 / quality F-4 частично): та же mtime-граница
+// перенесена на reinstall.window. Нечитаемый/битый штамп или будущий opened
+// НЕ дают вечной блокировки deploy/reinstall/purge: живой mtime (<TTL
+// survivor'а) — fail-closed окно, протухший — ГРОМКО снято.
+func TestReinstallWindow_CorruptAndFuture_MtimeBounded(t *testing.T) {
+	d, _, _ := flapAdoptionFixture(t)
+	write := func(body string, mtimeAge time.Duration) {
+		t.Helper()
+		p := d.reinstallWindowStampPath()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(-mtimeAge)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// (а) битое содержимое, mtime свежий — окно живо (fail-closed как прежде;
+	// формулировка владельца = base без суффикса, паритет с dns-health зондой);
+	write("не-штамп $(мусор)", time.Minute)
+	who, live := d.reinstallWindowMtimeBound("штамп reinstall.window чужой/битой формы — x")
+	if !live || who != "штамп reinstall.window чужой/битой формы — x" {
+		t.Fatalf("corrupt+fresh mtime must stay fail-CLOSED alive with base-only wording: %q live=%v", who, live)
+	}
+	// (б) то же содержимое, mtime старше TTL — окно ГРОМКО снято (было вечным).
+	write("не-штамп $(мусор)", reinstallSurvivorTTL+2*time.Minute)
+	if who, live := d.reinstallWindowLive(); live || !strings.Contains(who, "ГРОМКО снимаю невалидный штамп") {
+		t.Fatalf("corrupt+stale mtime must release loudly (S2-class eternal window): %q live=%v", who, live)
+	}
+	// (в) strict-форма с будущим opened (часы писателя впереди), mtime свежий —
+	// живое окно; тот же штамп с протухшим mtime — снятие (прежде: вечное).
+	future := time.Now().Add(time.Hour).Unix()
+	strict := fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-test\n", future)
+	write(strict, time.Minute)
+	if who, live := d.reinstallWindowLive(); !live || !strings.Contains(who, "часами вперёд") {
+		t.Fatalf("future-opened with fresh mtime must be alive (fail-closed): %q live=%v", who, live)
+	}
+	write(strict, reinstallSurvivorTTL+time.Minute)
+	if who, live := d.reinstallWindowLive(); live || !strings.Contains(who, "ГРОМКО снимаю невалидный штамп") {
+		t.Fatalf("future-opened with stale mtime must release loudly: %q live=%v", who, live)
+	}
+	// (г) обычный живой strict-штамп (прошлое, mtime свежий) — не затронут
+	// семантикой: окно живо по содержимому.
+	write(fmt.Sprintf("opened=%d\nop=reinstall\nblue=/tmp/kgate-reinstall-blue-test\n", time.Now().Add(-time.Minute).Unix()), time.Minute)
+	if who, live := d.reinstallWindowLive(); !live || !strings.Contains(who, "окно reinstall открыто") {
+		t.Fatalf("normal live window semantics changed: %q live=%v", who, live)
+	}
+}

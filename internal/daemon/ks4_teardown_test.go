@@ -110,9 +110,6 @@ func (f *ksStateTables) listing(iptables bool) []string {
 			l = append(l, "-N KILLSWITCH4")
 			l = append(l, f.rules4...)
 		}
-		if f.chain6 { // cross-family guard: v6 lines never in v4 listing
-			_ = f.chain6
-		}
 		for _, j := range f.fwd4 {
 			l = append(l, "-A FORWARD -j "+j)
 		}
@@ -129,6 +126,17 @@ func (f *ksStateTables) listing(iptables bool) []string {
 		}
 		if f.in6 {
 			l = append(l, "-A INPUT -i utkg -j ACCEPT")
+		}
+	}
+	// F-6 (каскад-Е): кросс-семейный инвариант самого фейка — строки одной
+	// семьи не попадают в листинг другой; иначе векторы «одна семья нечитаема/
+	// чиста» теряют смысл молча.
+	for _, s := range l {
+		if iptables && strings.Contains(s, "KILLSWITCH6") {
+			panic("ks4 fake: v6-строка в v4-листинге")
+		}
+		if !iptables && strings.Contains(s, "KILLSWITCH4") {
+			panic("ks4 fake: v4-строка в v6-листинге")
 		}
 	}
 	return l

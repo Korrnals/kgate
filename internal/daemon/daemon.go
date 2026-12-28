@@ -2123,7 +2123,7 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 		if os.IsNotExist(err) {
 			return "", false
 		}
-		return "штамп reinstall.window не читается (" + err.Error() + ")", true
+		return d.reinstallWindowMtimeBound("штамп reinstall.window не читается (" + err.Error() + ")")
 	}
 	st, perr := parseReinstallWindowStamp(raw)
 	if perr != nil {
@@ -2132,17 +2132,45 @@ func (d *Daemon) reinstallWindowLive() (who string, owns bool) {
 		// legacy закрыт.
 		opened, legacy := legacyReinstallWindowStampBody(raw)
 		if !legacy {
-			return "штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()), true
+			return d.reinstallWindowMtimeBound("штамп reinstall.window чужой/битой формы — " + firstLine(perr.Error()))
 		}
-		if age := time.Since(time.Unix(opened, 0)); age < reinstallSurvivorTTL {
+		if age := time.Since(time.Unix(opened, 0)); age < 0 {
+			// Часы писателя впереди: доверие к содержимому legacy-формы та же
+			// категория, что у битой — граница по mtime ядра (TL-хвост C2,
+			// класс S2/F6; без неё будущий штамп = вечное окно).
+			return d.reinstallWindowMtimeBound("LEGACY-штамп reinstall записан часами вперёд")
+		} else if age < reinstallSurvivorTTL {
 			return fmt.Sprintf("LEGACY-окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
 		}
 		return "", false
 	}
-	if age := time.Since(time.Unix(st.opened, 0)); age < reinstallSurvivorTTL {
+	if age := time.Since(time.Unix(st.opened, 0)); age < 0 {
+		return d.reinstallWindowMtimeBound("штамп reinstall.window записан часами вперёд")
+	} else if age < reinstallSurvivorTTL {
 		return fmt.Sprintf("окно reinstall открыто %v назад (TTL %v)", age.Round(time.Second), reinstallSurvivorTTL), true
 	}
 	return "", false
+}
+
+// reinstallWindowMtimeBound — та же граница доверия, что C2 построил для
+// self-stop (S2/F6), перенесённая на reinstall.window (TL-хвост каскада-Е,
+// аудит C2 / quality F-4 частично): невалидный/нечитаемый штамп или часы
+// вперёд не дают ВЕЧНОЙ блокировки deploy/reinstall/purge. mtime ставит
+// ядро при записи; живой mtime (<reinstallSurvivorTTL) — fail-closed окно,
+// протухший — ГРОМКО снято (файл переживёт снятие вердиктом, следующий
+// штамп перезапишет его атомарно).
+func (d *Daemon) reinstallWindowMtimeBound(why string) (string, bool) {
+	st, err := os.Stat(d.reinstallWindowStampPath())
+	if err != nil {
+		return why + ", mtime не читается (" + err.Error() + ") — окно снято", false
+	}
+	// Живое окно: владельца-формулируем ТОЛЬКО base — паритет с dns-health
+	// зондой (TestWindowProbeParityWithOperationWindowOwns), суффикс только
+	// на новом снятии-вердикте.
+	if age := time.Since(st.ModTime()); (age >= 0 && age < reinstallSurvivorTTL) || (age < 0 && -age < reinstallSurvivorTTL) {
+		return why, true
+	}
+	return why + ", mtime старше TTL " + reinstallSurvivorTTL.String() + " — ГРОМКО снимаю невалидный штамп reinstall (вечная блокировка запрещена)", false
 }
 
 // reraiseWindowChoke — перепроверка живого окна перед КАЖДЫМ вербом
