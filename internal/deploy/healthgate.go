@@ -134,15 +134,20 @@ const s99RestartChain = `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/in
 // НЕ успех, fail-loud.
 const configBackupRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; then cp -f /opt/etc/sing-box/config.json.bak /opt/etc/sing-box/config.json.rollback && mv -f /opt/etc/sing-box/config.json.rollback /opt/etc/sing-box/config.json && echo restored; else echo NO-BACKUP; fi`
 
-// deployEpochScript — CLI-путь apply тоже рестартует движок, но штамп
-// deploy.epoch писала только Services() полного деплоя (P1 ре-ревью
-// d28ee5d2): демон с enabled auto_refresh мог фетчить+свапнуть конфиг ПОСРЕДИ
-// CLI-apply/гейта (fast-path деградации стреляет на том же событии ротации) —
-// ложные вердикты гейта в обе стороны; ложный зелёный записал бы state с
-// FeedHash при чужом running-конфиге → no-change навсегда (тихая нулевая
-// ротация). mkdir — порядок «subscribe до deploy»: на чистом роутере
-// /opt/etc/kgate ещё нет.
-const deployEpochScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch`
+// deployEpochScript — ВТОРОЙ КЛИЕНТСКИЙ ПИСАТЕЛЬ штампа: CLI-путь apply тоже
+// рестартует движок, но штамп deploy.epoch писала только Services() полного
+// деплоя (P1 ре-ревью d28ee5d2): демон с enabled auto_refresh мог
+// фетчить+свапнуть конфиг ПОСРЕДИ CLI-apply/гейта (fast-path деградации
+// стреляет на том же событии ротации) — ложные вердикты гейта в обе стороны;
+// ложный зелёный записал бы state с FeedHash при чужом running-конфиге →
+// no-change навсегда (тихая нулевая ротация). С колеса 6 (security P3-1)
+// это алиас ЕДИНОЙ честной формы deployEpochStampScript (deploy.go): у
+// apply/второго круга (restampDeployEpoch)/rollback/reinstall-круга тот же
+// rc+read-back строгим числом и тот же mkdir-этап, что у полного деплоя —
+// прежде эти писатели клали голую date-строку, и оборванная запись читалась
+// потребителями как «не окно» (пустое тело). Байт-парити пин:
+// TestDeployEpoch_SingleHonestFormatAcrossWriters.
+const deployEpochScript = deployEpochStampScript
 
 // gateRemedy — remedy-строка в текстах GateFailure (P2 ре-ревью d28ee5d2):
 // в красном окне супервизор мог adopt intent=down (stale startedAt — CLI

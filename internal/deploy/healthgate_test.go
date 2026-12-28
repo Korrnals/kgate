@@ -17,6 +17,8 @@ package deploy
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +69,11 @@ func countScripts(tr *fakeTransport, sub string) int {
 const (
 	wantRestoreScript = `if [ -f /opt/etc/sing-box/config.json.bak ]; then cp -f /opt/etc/sing-box/config.json.bak /opt/etc/sing-box/config.json.rollback && mv -f /opt/etc/sing-box/config.json.rollback /opt/etc/sing-box/config.json && echo restored; else echo NO-BACKUP; fi`
 	wantRestartChain  = `/opt/etc/init.d/S99kgate stop && { sleep 1; /opt/etc/init.d/S99kgate start; } && /opt/etc/init.d/S99kgate status`
-	wantEpochScript   = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch`
+	// Колесо 6 security P3-1: прежняя форма (голые mkdir+date без rc/read-back)
+	// осознанно заменена на единую честную (алиас deployEpochStampScript):
+	// оборванная запись читалась потребителями как «не окно» (пустое тело).
+	// Пин остаётся байт-в-байт — не ослаблен, обновлён на канон-текст.
+	wantEpochScript   = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
 	wantGateRemedy    = "если туннель не поднялся — kgate toggle on (супервизор уважает intent=down)"
 )
 
@@ -82,10 +88,50 @@ func TestHealthGate_ScriptsByteExact(t *testing.T) {
 		t.Fatalf("рестарт-цепочка изменилась против пина (верифицирующий recycle S99):\n%s", s99RestartChain)
 	}
 	if deployEpochScript != wantEpochScript {
-		t.Fatalf("epoch-штамп изменился против пина (mkdir для subscribe-до-deploy + date > deploy.epoch):\n%s", deployEpochScript)
+		t.Fatalf("epoch-штамп изменился против пина (единая честная форма: mkdir-этап + date + read-back числом + FAILED/exit 1):\n%s", deployEpochScript)
 	}
 	if gateRemedy != wantGateRemedy {
 		t.Fatalf("remedy-строка изменилась против пина (операторский рецепт подъёма туннеля при принятом intent=down):\n%s", gateRemedy)
+	}
+}
+
+// TestDeployEpoch_SingleHonestFormatAcrossWriters — колесо 6 security P3-1:
+// у ВСЕХ CLI-писателей deploy.epoch один байт честной формы. apply
+// (healthgate.go), второй круг/пере-штамп (osc_deploy.go restampDeployEpoch),
+// rollback (rollback.go), reinstall-круг (reinstall.go) пишут через общий
+// алиас deployEpochScript; полный деплой — через сам deployEpochStampScript.
+// (а) алиас байт-равен канону (константная тождественность — пин против
+// будущего «своей» формы у отдельного писателя);
+// (б) общий байт несёт все элементы честности: mkdir-этап (голый деплой без
+// kit-каталога), read-back строгим числом (рваное/пустое тело не рождается),
+// FAILED-маркер и exit 1 (провал — отказ, не «успех с тихой дыркой»);
+// (в) source-пин: в файлах-писателях нет голого date-литерала — новый
+// писатель обязан взять константу, а не скопировать строку (прецедент
+// копирования в Services до 5C closed by design P2-1).
+func TestDeployEpoch_SingleHonestFormatAcrossWriters(t *testing.T) {
+	if deployEpochScript != deployEpochStampScript {
+		t.Fatalf("писатели разошлись по форме epoch (алиас ≠ канон):\nalias: %s\ncanon: %s", deployEpochScript, deployEpochStampScript)
+	}
+	for _, want := range []string{
+		"mkdir -p /opt/etc/kgate && ",
+		"date +%s > /opt/etc/kgate/deploy.epoch",
+		"grep -q '[0-9]' /opt/etc/kgate/deploy.epoch",
+		`echo "deploy epoch stamped"`,
+		`echo "deploy epoch stamp FAILED"`,
+		"exit 1",
+	} {
+		if !strings.Contains(deployEpochStampScript, want) {
+			t.Errorf("в единой форме epoch нет %q:\n%s", want, deployEpochStampScript)
+		}
+	}
+	for _, file := range []string{"healthgate.go", "rollback.go", "reinstall.go", "osc_deploy.go"} {
+		raw, err := os.ReadFile(filepath.Join(".", file))
+		if err != nil {
+			t.Fatalf("писатель %s не читается: %v", file, err)
+		}
+		if strings.Contains(string(raw), "date +%s > /opt/etc/kgate/deploy.epoch") {
+			t.Errorf("%s: голый date-литерал epoch вне константы — писатель обязан использовать единый алиас (колесо 6 security P3-1)", file)
+		}
 	}
 }
 

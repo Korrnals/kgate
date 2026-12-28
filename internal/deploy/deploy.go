@@ -906,13 +906,20 @@ done
 // роутер/снятый TTL — не ошибка.
 const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 
-// deployEpochStampScript — взвод штампа деплоя (фикс-волна 5C design P2-1):
+// deployEpochStampScript — ЕДИНСТВЕННАЯ форма взвода штампа деплоя для всех
+// писателей (фикс-волна 5C design P2-1 + колесо 6 design P3-1/security P3-1):
 // honest-форма, как arm-скрипт окна reinstall (5A design F1 / 5C security
 // P2): провал записи/подтверждения — rm + FAILED + rc=1, «успех» печатается
 // только после видимого числа в файле. Прежний вход деплоя штампа НЕ имел
-// (строка `date +%s > …` жила только в Services) — стадии files/config/ndm
+// (голая date-строка жила только в Services) — стадии files/config/ndm
 // шли минуты с пустым g1/g2, и reinstall входил параллельно.
-const deployEpochStampScript = `date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
+// mkdir — ЭТАП взвода, а не опциональный хвост (колесо 6 design P3-1): без
+// него голый деплой на роутере без каталога kit умирал «stamp FAILED» ещё до
+// стадий; предки (бывший CLI-штамп apply и arm-скрипт окна reinstall) его
+// имели всегда. Read-back strict-числом закрывает и «рваное тело»: пустое
+// после оборванной записи — не «не окно», а отказ взвода (5C security P2
+// дисциплина, применённая теперь ко всем писателям одним байтом).
+const deployEpochStampScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch; echo "deploy epoch stamp FAILED"; exit 1; }`
 
 // StampDeployEpoch — взвод deploy.epoch на ВХОДЕ деплоя, сразу за
 // window/lease choke'ом и до первой мутации (фикс-волна 5C design P2-1;
