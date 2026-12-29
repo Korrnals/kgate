@@ -616,19 +616,39 @@ func (d *Daemon) reinstallSurvivorTick(logger func(string)) {
 			return
 		}
 		mtAge := reinstallSurvivorNowFn().Sub(mt.ModTime())
-		if mtAge < reinstallSurvivorTTL {
-			// mtime свежий: операция могла идти по ЧАСАМ ФАЙЛА — ждём
-			// (заведомо дольше opened+TTL при скачке вперёд: честная цена
-			// недоверия часам тела).
+		switch {
+		case windowMTLive(mtAge, reinstallSurvivorTTL):
+			// mtime живой по СИММЕТРИЧНОЙ границе (|mtAge| < TTL): операция
+			// могла идти по ЧАСАМ ФАЙЛА — ждём (при mtAge ∈ (−TTL, 0) —
+			// заведомо дольше opened+TTL при скачке вперёд: честная цена
+			// недоверия часам тела; та же ветка winUntrustedLive у
+			// читателей, общий seam windowMTLive — C8 design F-1).
+			return
+		case mtAge >= reinstallSurvivorTTL:
+			// mtime старше TTL: штамп не трогали минимум TTL — окно закрыто,
+			// чем бы ни врал opened. Выстрел по mtime-возрасту; причина
+			// недоверия часам тела называется ГРОМКО (KGATE-дух: вердикт без
+			// «почему» — не вердикт).
+			logger(fmt.Sprintf("survivor: strict-штамп %s записан часами вперёд (opened впереди на %s), но mtime старше TTL %s (возраст файла %s): окно закрыто по границе файла, содержимому часовой метки не доверяю — выстреливаю (readWindowStamp-семантика winUntrusted/mtime-cap, C5 design-2)", path, (-age).Round(time.Second), reinstallSurvivorTTL, mtAge.Round(time.Second)))
+			d.reinstallSurvivorFire(path, raw, st, mtAge, logger)
+			return
+		default:
+			// C8 (design F-1): mtime ВПЕРЕДИ часов на ≥ TTL (часы ушли назад
+			// после записи). Прежняя ветка (`mtAge < TTL`) ждала здесь до
+			// wall=mtime+TTL, тогда как общий примитив на том же входе
+			// объявляет окно ЗАКРЫТЫМ (winUntrustedDead): читатели уже
+			// отпустили машину — она могла быть перенята другой рукой, и
+			// auto-rollback по ней был бы «двойными руками» (ADR-0005
+			// zero-outage). Поэтому именно НЕ выстрел с откатом, а ГРОМКОЕ
+			// снятие владения: штамп потребляется rename-claim'ом без
+			// исполнения restore, причина называется отдельной строкой.
+			// Расходиться с читателем здесь гард не имеет права: граница —
+			// тот же seam windowMTLive.
+			if d.reinstallSurvivorConsumeStamp(path, raw, logger) {
+				logger(fmt.Sprintf("survivor: strict-штамп %s записан часами вперёд (opened впереди на %s), а mtime впереди часов на %s ≥ TTL %s: окно признано мёртвым по симметричной mtime-границе (readWindowStamp winUntrustedDead, общий seam) — ОТКАТ НЕ ИСПОЛНЯЕТСЯ: часовая граница недоверена, машина после снятия окна читателями могла быть перенята (ADR-0005 zero-outage, «двойные руки»); штамп снят, исход операции разбери сам (kgate status/kgate verify; супервизор под присмотром), C8 design F-1", path, (-age).Round(time.Second), (-mtAge).Round(time.Second), reinstallSurvivorTTL))
+			}
 			return
 		}
-		// mtime старше TTL: штамп не трогали минимум TTL — окно закрыто,
-		// чем бы ни врал opened. Выстрел по mtime-возрасту; причина
-		// недоверия часам тела называется ГРОМКО (KGATE-дух: вердикт без
-		// «почему» — не вердикт).
-		logger(fmt.Sprintf("survivor: strict-штамп %s записан часами вперёд (opened впереди на %s), но mtime старше TTL %s (возраст файла %s): окно закрыто по границе файла, содержимому часовой метки не доверяю — выстреливаю (readWindowStamp-семантика winUntrusted/mtime-cap, C5 design-2)", path, (-age).Round(time.Second), reinstallSurvivorTTL, mtAge.Round(time.Second)))
-		d.reinstallSurvivorFire(path, raw, st, mtAge, logger)
-		return
 	}
 	if age < reinstallSurvivorTTL {
 		return // окно молодо: вердикт гейта обязан успеть, clear-on-done снимет штамп раньше TTL

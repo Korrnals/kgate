@@ -2135,10 +2135,25 @@ func readWindowStamp(path string, ttl time.Duration, body windowBody,
 		return v
 	}
 	v.MTAge = time.Since(st.ModTime())
-	if (v.MTAge >= 0 && v.MTAge < ttl) || (v.MTAge < 0 && -v.MTAge < ttl) {
+	if windowMTLive(v.MTAge, ttl) {
 		v.State = winUntrustedLive
 	}
 	return v
+}
+
+// windowMTLive — C8 (design F-1, колесо-4): СИММЕТРИЧНАЯ mtime-граница
+// недоверенного окна: живо только при −ttl < mtAge < ttl. Отрицательный
+// mtAge (mtime впереди часов — «часы вперёд на записи, потом назад»)
+// judged по |mtAge|: та же цена недоверия часам с обеих сторон шкалы.
+// Прежняя формулировка была эквивалентна, но жила текстом в двух местах:
+// примитив уже закрывал окно при |MTAge|≥ttl («ГРОМКО снимаю»), а survivor
+// в future-ветке трактовал своё `mtAge < ttl` как «ждать до wall=mtime+ttl»
+// — при скачке часов вперёд-назад гард досиживал до мнимого дедлайна и
+// выстреливал auto-rollback по машине, которую читатели уже отпустили
+// (двойные руки, ADR-0005 zero-outage). Граница — один шов, на него смотрят
+// обе стороны (readWindowStamp и reinstallSurvivorTick).
+func windowMTLive(mtAge, ttl time.Duration) bool {
+	return mtAge > -ttl && mtAge < ttl
 }
 
 // owns формулирует вердикт (who, live) texts-читателя.
@@ -2200,7 +2215,10 @@ func windowTextsReinstall(ttl time.Duration) windowTexts {
 // fire-решению нужно значение opened для конверта (шапка
 // reinstall_survivor.go), — а age-решение future-opened ветки приведено к
 // той же mtime-границе, что и здесь: нечитаемое/чужое тело у гарда имеет
-// собственные first-seen/grace-щеколды, не owns/dead).
+// собственные first-seen/grace-щеколды, не owns/dead. С C8 (design F-1)
+// граница future-ветки — тот же seam windowMTLive, что и здесь, а не
+// текстовая копия условия: при mtAge≤−TTL гард объявляет окно мёртвым и
+// снимает владение БЕЗ откатa (перенятая читателями машина — не его рука).
 func readReinstallWindow(path string) windowStampRead {
 	return readWindowStamp(path, reinstallSurvivorTTL, windowBodyReinstall,
 		func(err error) string {
@@ -2227,7 +2245,12 @@ func windowBodySelfStop(raw []byte) (int64, bool, string) {
 // C2 (S2/F6): живой mtime именуется, снятие громкое.
 func readSelfStopWindow(path string) windowStampRead {
 	return readWindowStamp(path, selfStopWindow, windowBodySelfStop,
-		func(error) string { return "штамп self-stop не читается" },
+		// C8 (design F-3, daemon-часть): класс отказа называется — EISDIR и
+		// EACCES раньше печатались одной строкой («не читается» без err),
+		// оператор различал их только через ls. Паритет с reinstall-текстом
+		// (там err.Error() включён); log-once не ломается: текст стабилен на
+		// состояние (ошибка FS не меняется между тиками).
+		func(err error) string { return "штамп self-stop не читается (" + err.Error() + ")" },
 		func(bool) string { return "штамп self-stop записан часами вперёд" })
 }
 
@@ -2420,11 +2443,31 @@ const (
 	recheckRearmUnknown                            // Proxy0 unknown — дыра недоказуема и неопровержима — перевзвод
 )
 
+// quietRecheckHalt — C8 (W4q-2): явное снятие таймера отложенной сверки на
+// пути останова (gracefulRestore — единый funnel SIGTERM/SIGINT). Без этого
+// выстрел в зазоре «сигнал → os.Exit» печатал E6-remedy строку ПОСЛЕ
+// shutdown-вербов (гарантией был побочный эффект os.Exit, а не код —
+// находка quality-ноги колеса-4). Возврат = был ли pending-таймер.
+func (d *Daemon) quietRecheckHalt() bool {
+	d.quietRecheckMu.Lock()
+	defer d.quietRecheckMu.Unlock()
+	if d.quietRecheck == nil {
+		return false
+	}
+	return d.quietRecheck.Stop()
+}
+
 // quietRecheckFire — один выстрел отложенной сверки (вынесен из замыкания
 // AfterFunc ради поведенческих тестов без TTL-масштабных sleeps). Логирует
 // remedy ровно при подтверждённой дыре (окно мертво + intent=down +
 // Proxy0 down); в остальных случаях возвращает исход.
+// C8 (W4q-2, второй рубеж): после stopping демон машиной не владеет —
+// вердикт не выносится и перевзвод не вооружается (закрывающий Stop в
+// gracefulRestore снимает pending, инвэйл-выстрел гасит этот гейт).
 func (d *Daemon) quietRecheckFire(logger func(string)) quietRecheckOutcome {
+	if d.stopping.Load() {
+		return recheckSettled
+	}
 	if _, owns := d.operationWindowOwns(); owns {
 		return recheckRearmWindow // окно живо/перезаряжено — операция поднимает своим порядком
 	}
@@ -4736,6 +4779,11 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	d.stopping.Store(true)
 	d.tickMu.Lock() // дождаться завершения текущего тика; новые тики выходят по stopping
 	d.tickMu.Unlock()
+	// C8 (W4q-2): таймер отложенной сверки quiet-skip снимается ЯВНО (тот же
+	// шов, что у вооружения — под quietRecheckMu): выстрел в зазоре сигнала и
+	// os.Exit печатал remedy-строку внутри gracefulRestore; инвэйл-выстрел
+	// гасит stopping-гейт quietRecheckFire.
+	d.quietRecheckHalt()
 	// route-engine: stopping-гейт + mu-wait (волна 2 P3) — in-flight rebuild
 	// отменяется/завершается ДО restore; после Stop новые apply невозможны,
 	// SIGTERM посреди rebuild не укладывает правила 7850/7900/8000 после

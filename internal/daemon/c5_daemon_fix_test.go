@@ -281,8 +281,21 @@ func TestC5_QuietSkip_UnknownSeries_BecomesLoud(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	// повторного inconclusive-шума нет (серия завершена).
-	time.Sleep(3 * time.Second)
+	// W4-3 (колесо-4 QA): прежний негативный ассерт спал time.Sleep(3s) и
+	// считал один раз — на перегруженной машине поздний повтор мог не попасть
+	// в окно (ложная зелёность). Механика повтора детерминирована: повтор —
+	// это заново вооружённый таймер (terminal-ветка обязана НЕ перевзводиться).
+	// Снимаем его под мьютой и требуем обоих наблюдаемых фактов: (1) после
+	// ГРОМКОЙ строки pending-таймера нет (Stop()==true означал бы, что второй
+	// выстрел уже вооружён и неизбежен), (2) счётчик строк = 1. Wall-sleep
+	// для негативной половины больше не нужен: обе проверки — по состоянию
+	// события/таймера, а не по часам.
+	d.quietRecheckMu.Lock()
+	pendingRecheck := d.quietRecheck != nil && d.quietRecheck.Stop()
+	d.quietRecheckMu.Unlock()
+	if pendingRecheck {
+		t.Fatal("inconclusive одноразов нарушен конструктивно: после terminal-строки висит вооружённый recheck-таймер (повтор неизбежен)")
+	}
 	mu.Lock()
 	n := strings.Count(strings.Join(lines, "\n"), "не прочиталось")
 	mu.Unlock()

@@ -560,13 +560,33 @@ func oldestBadSince(a, b time.Time) time.Time {
 // прежний глобальный предикат молча подавал scope-форму («v6 off/undeclared»)
 // вместо честного unknown — обязательный v6-гард отсутствовал необнаружимо
 // (пятая форма observed врёт). Источник сегментов — снимок тика d.tunKsSegs
-// (пишется тиковой горутиной до свёрки; nil = снимка ещё нет → только
-// глобальная декларация, как прежде).
+// (пишется тиковой горутиной до свёрки). C8 (quality W4q-1): пустой/nil
+// снимок — НЕ «только глобальная декларация», а cfg-фолбэк по EffectiveIPv6
+// сегментных биндингов (boot-race до первого успешного резолва).
 func (d *Daemon) v6KillApplicable() bool {
 	if d.cfg != nil && d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel {
 		return true
 	}
-	for _, s := range d.tunKsSegs {
+	segs := d.tunKsSegs
+	if len(segs) == 0 && d.cfg != nil && len(d.cfg.Policies.SegmentBindings) > 0 {
+		// C8 (quality W4q-1): boot-race — снимка ещё нет (первые тики при
+		// мёртвом ndm / до успешного резолва). Прежний nil-путь решал только
+		// по глобальной оси: сегментный tunnel из конфига был декларирован, а
+		// observed подавал 5-ю scope-форму («v6 off/undeclared») и
+		// sig-unknown молчал — обязательный гард отсутствовал необнаружимо
+		// ровно в момент флапа (тот же W3q-1-класс, но ДО первого снимка).
+		// Фолбэк — чистая конфиг-деривация через тот же seam
+		// Policies.EffectiveIPv6 (model/config.go): живая валидация
+		// inherit-цепочки, хост-таблица не нужна. Непустой снимок решает
+		// снимок (cfg его не перекрывает — факт последнего резолва).
+		for name := range d.cfg.Policies.SegmentBindings {
+			if d.cfg.Policies.EffectiveIPv6(name) == model.IPv6Tunnel {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range segs {
 		if s.IPv6 == model.IPv6Tunnel {
 			return true
 		}
