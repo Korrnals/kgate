@@ -614,13 +614,29 @@ func (s *setupRun) stepRevision() error {
 	return nil
 }
 
+// channelPrereqStep — фаза A канала под СВОИМ бюджетом (фикс-волна W10
+// design F-1, зеркало opkgDepsStep/Files()): ветка `test -x sshd || opkg
+// update && opkg install openssh-server` WAN-зависима — второй легитимно
+// долгоживущий не-PTY шаг (первый — opkg-стадия деплоя, см. opkgStepBudget
+// в deploy.go); на floor stepExecBudget (300s) медленный 3G/satellite линк
+// краснел ложно, а семантика шага канала — hard-abort ревизии (ошибка
+// прерывает setup). Путь бюджета — общий seam runBudgetSeam: транспорт,
+// знающий runWithBudget (прод — sshRunner), гонит под opkgStepBudget; фик
+// без шва легально падает на plain run (тот же контракт, что stepBudget).
+func (s *setupRun) channelPrereqStep() error {
+	out, err := runBudgetSeam(s.runner, kgateChannelPrereqScript(), opkgStepBudget)
+	if err != nil || !strings.Contains(out, "chan:prereq-ok") {
+		return fmt.Errorf("prereq канала не выполнен (%v): %s", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
 // stepRevisionChannel — фазы канала: prereq → LAN-резолв → рендер → запись
 // .new (heredoc) → commit (бэкап перед записью, md5-сравнение) → рестарт
 // только при изменении/не-слушает.
 func (s *setupRun) stepRevisionChannel() error {
-	out, err := s.runner.run(kgateChannelPrereqScript())
-	if err != nil || !strings.Contains(out, "chan:prereq-ok") {
-		return fmt.Errorf("prereq канала не выполнен (%v): %s", err, strings.TrimSpace(out))
+	if err := s.channelPrereqStep(); err != nil {
+		return err
 	}
 	lan, lerr := resolveLanAddress(func(script string) (string, error) { return s.runner.run(script) })
 	if lerr != nil {
@@ -628,10 +644,10 @@ func (s *setupRun) stepRevisionChannel() error {
 	}
 	cfgText := renderKgateSSHDConfig(lan)
 	initText := renderKgateInitScript()
-	if out, err = s.runner.run(kgateChannelWriteScript(cfgText, initText)); err != nil || !strings.Contains(out, "chan:written") {
+	if out, err := s.runner.run(kgateChannelWriteScript(cfgText, initText)); err != nil || !strings.Contains(out, "chan:written") {
 		return fmt.Errorf("запись .new канала не удалась (%v): %s", err, strings.TrimSpace(out))
 	}
-	out, err = s.runner.run(kgateChannelCommitScript())
+	out, err := s.runner.run(kgateChannelCommitScript())
 	if err != nil {
 		return fmt.Errorf("commit канала: %v (%s)", err, strings.TrimSpace(out))
 	}

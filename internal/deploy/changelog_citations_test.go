@@ -106,10 +106,10 @@ var changelogCitePin = map[string]map[int]string{
 	// стадии; purge.go 1387->1397 (+10), 1545->1555 (+10); purge.go:238,
 	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
 	"deploy.go": {
-		464:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		812:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		950:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1835: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+	498:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
+		846:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
+		984:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
+		1881: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -151,6 +151,126 @@ var changelogCitePin = map[string]map[int]string{
 	"doctor.go": {
 		492: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b]
 	},
+}
+
+// proposalsCitePin — ВТОРАЯ таблица того же гейта (фикс-волна W10 design
+// F-4, системное закрытие класса «реестр отстаёт от кода»): координаты
+// file:line внутри строк KGATE/P15–P18 реестра docs/proposals-kgate.md.
+// Прежняя дыра: CHANGELOG-скан резолвит только [Unreleased]-цитаты, а
+// предложения (долги с условиями возврата) цитируют код свободно и молча
+// устаревали уже на круге 10 (P17 drift +66 — находка quality/docs ног).
+// Ключ — путь ЦИТАТОЙ как в документе (basename или internal/.../file.go);
+// значение — строка → обязательный токен строки на ФИНАЛЬНОМ дереве.
+// Репин таблицы — только вместе с репином документа (docs-хвост после
+// кода, финальный акт: координаты пинуются фактом пост-код-дерева).
+// Номера вписаны ФАКТИЧЕСКИЕ под финальное дерево C14 (бриф п.8): P17
+// цитирует deploy.go:758–761/1428/1512/1561 — устарели дважды: +66 мержем
+// C13 (на 5aa8d5e это 824–827/1494/1578/1627 — находка quality/docs ног) и
+// +34/+46 волной C14 (швы бюджета/гейты выше якорей) → факт финального
+// дерева: deploy.go:858–861/1528/1612/1661; routes.go/backup.go не
+// затронуты (1323/160/511/530 с диска). docs-хвост ре-пинит реестр по
+// таблице одним финальным актом ПОСЛЕ кода — порядок (не как в круге 10,
+// где ре-пин сделался до кода и снова устарел).
+var proposalsCitePin = map[string]map[int]string{
+	"deploy.go": {
+	858:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
+		1528: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
+		1612: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
+		1661: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+	},
+	"internal/daemon/routes.go": {
+		1323: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон)
+	},
+	"backup.go": {
+		160: "backupStatePath",    // P17: digest-state .new публикация
+		511: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир)
+		530: `mv -f "$g.restore"`, // P17: .restore публикация (группы)
+	},
+}
+
+// TestProposalsGoLineCitationsResolve_C14 — механический гейт координат
+// реестра предложений (W10 design F-4): краснеет на ЛЮБОМ дрейфе —
+// цитата документа не в таблице / таблица не резолвится с диска /
+// таблица ждёт цитату, которой в документе нет (молча исчезла). Legs:
+//  1. таблица→диск (самовалидация таблицы — работает всегда, независимо
+//     от свежести документа);
+//  2. документ→таблица (каждая file:line-цитата строк P15–P18 обязана
+//     стоять в таблице и резолвиться);
+//  3. обратная (каждая запись таблицы обязана цитироваться — класс
+//     «ре-пиннули документ, забыли таблицу»).
+func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	if err != nil {
+		t.Fatalf("docs/proposals-kgate.md не читается: %v", err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(raw), "\n") {
+		if strings.Contains(l, "| KGATE/P15 |") || strings.Contains(l, "| KGATE/P16 |") ||
+			strings.Contains(l, "| KGATE/P17 |") || strings.Contains(l, "| KGATE/P18 |") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatal("ни одной строки KGATE/P15–P18 в реестре — гейт ослеп (формат реестра изменился, обнови скан)")
+	}
+	// «deploy.go:758–761/1428/1512/1561» — хвост диапазона (–NNNN) снимается
+	// до скана (резолвится якорь начала — прецедент ranged-цитаты
+	// changelog-гейта), продолжения «/NNNN» цитируют тот же файл и разбираются
+	// из той же группы.
+	dashRange := regexp.MustCompile(`[–—-]\d+`)
+	citeRE := regexp.MustCompile(`((?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.(?:go|sh)):(\d+(?:/\d+)*)`)
+	seen := map[string]int{}
+	for _, l := range lines {
+		n := dashRange.ReplaceAllString(l, "")
+		for _, m := range citeRE.FindAllStringSubmatch(n, -1) {
+			for _, num := range strings.Split(m[2], "/") {
+				key := m[1] + ":" + num
+				seen[key]++
+				want, ok := proposalsCitePin[m[1]][atoi(num)]
+				if !ok {
+					t.Errorf("цитата %s в P15–P18 не запинена в proposalsCitePin — проверь диск: документ опередил таблицу или устарел (класс P17 +66); ре-пинь документ/таблицу ОДНИМ финальным актом", key)
+					continue
+				}
+				if !proposalsLineCarries(t, m[1], atoi(num), want) {
+					t.Errorf("цитата %s не резолвится: строка не несёт %q — документ отстаёт от кода, ре-пинь docs-хвостом", key, want)
+				}
+			}
+		}
+	}
+	// leg 1: таблица→диск — самовалидация, независима от документа.
+	for base, ls := range proposalsCitePin {
+		for n, want := range ls {
+			if !proposalsLineCarries(t, base, n, want) {
+				t.Errorf("proposalsCitePin: %s:%d не несёт %q — код сдвинулся ПОСЛЕ репина таблицы, обнови таблицу и docs-хвост", base, n, want)
+			}
+		}
+	}
+	// leg 3: каждая запись таблицы обязана цитироваться документом.
+	for base, ls := range proposalsCitePin {
+		for n := range ls {
+			key := base + ":" + strconv.Itoa(n)
+			if seen[key] == 0 {
+				t.Errorf("proposalsCitePin ждёт цитату %s — в строках P15–P18 реестра её нет (молча исчезла?)", key)
+			}
+		}
+	}
+}
+
+// proposalsLineCarries — резолв координаты предложения: ключ с "/" — путь от
+// корня репо (цитата «internal/daemon/routes.go:1323»); basename — тот же
+// обход, что changelogLineCarries (прецедент).
+func proposalsLineCarries(t *testing.T, base string, n int, want string) bool {
+	t.Helper()
+	if !strings.Contains(base, "/") {
+		return changelogLineCarries(t, base, n, want)
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", base))
+	if err != nil {
+		t.Errorf("%s не читается: %v", base, err)
+		return false
+	}
+	ls := strings.Split(string(raw), "\n")
+	return n >= 1 && n <= len(ls) && strings.Contains(ls[n-1], want)
 }
 
 // changelogHistoricalCites — исторические значения, намеренно не с

@@ -297,8 +297,12 @@ const (
 	ndmSaveBudget   = 90 * time.Second  // system configuration save (1 вызов)
 )
 
-// opkgStepBudget — собственный бюджет opkg-шага Files() (W9 design P2-3):
-// единственный легитимно долгоживущий НЕ-PTY шаг вне ndm-контура —
+// opkgStepBudget — собственный бюджет opkg-шагов (W9 design P2-3, сайт
+// второй добавлен W10 design F-1): легитимно долгоживущих НЕ-PTY шагов вне
+// ndm-контура ДВА — opkg-зависимости стадии Files() (opkgDepsStep) и prereq
+// канала setup-ревизии (channelPrereqStep → kgateChannelPrereqScript,
+// `test -x sshd || opkg update && opkg install openssh-server`), оба идут под
+// этим же бюджетом через один seam (runBudgetSeam/stepBudget) —
 // `opkg update` + установка iptables/openssh-server зависят от WAN: на
 // 3G/satellite-линках (полевой класс подключений kgate, preparation.md)
 // докачка списков пакетов и тел — штатные десятки минут, на ethernet —
@@ -409,45 +413,75 @@ func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err e
 // Статический инвариант пинов TestStepBudgetInvariant_C12: ndm-путь не
 // ходит в r.ssh.run напрямую.
 func (r *Runner) ndmCall(script string, execBudget time.Duration) (string, error) {
-	if bt, ok := r.ssh.(interface {
-		runWithBudget(script string, budget time.Duration) (string, error)
-	}); ok {
+	if bt, ok := r.ssh.(budgetRun); ok {
 		return bt.runWithBudget(script, execBudget)
 	}
 	return r.ssh.run(script)
 }
 
+// ---- именованные optional-швы бюджетного контура (фикс-волна W10 quality
+// П2-2/П3: вместо четырёх анонимных литералов в ndmCall/runTransport/
+// ndmDiscardTransport/assert — контракт шва в одном месте, компилятор
+// сверяет) ----
+
+// budgetRun — половина шва per-call бюджета (transport-носители, знающие
+// runWithBudget); фоллбек на plain run для фиков без неё — легален (см.
+// контракт C12 в ssh.go).
+type budgetRun interface {
+	runWithBudget(script string, budget time.Duration) (string, error)
+}
+
+// budgetDiscard — половина шва смены транспорта (ndm-лестница W8 design D1).
+type budgetDiscard interface {
+	discardTransport()
+}
+
+// budgetTransport — ПОЛНЫЙ бюджетный контур прод-транспорта; компиляционный
+// assert ниже держит обе половины на sshRunner. Рефакторинг ssh.go
+// (переименование/смена сигнатуры runWithBudget или discardTransport) без
+// assert'а молча превращает type-assert'ы ndmCall/ndmDiscardTransport/
+// runTransport в вечный no-op — лестница C12 деградирует до «r.ssh.run +
+// floor» (hung недостижим, kill-таймер прошлой попытки задалбливает
+// следующую), и ловить это пришлось бы полевой регрессией вместо сборки
+// (W9 security P3-2; именование — W10 quality П2-2, семантика сайтов
+// сохранена по-половинно: называемые assertion'ами половины НЕ сливаются в
+// одну, иначе фики вроде c13BudgetProbe (runWithBudget без discardTransport)
+// легально деградировали бы в plain run — пины C13 краснели бы не за дефект).
+type budgetTransport interface {
+	budgetRun
+	budgetDiscard
+}
+
+// Компиляционный assert (W9 security P3-2; имя-шов — W10 quality П2-2):
+// прод-транспорт ОБЯЗАН нести оба optional-шва бюджетного контура.
+var _ budgetTransport = (*sshRunner)(nil)
+
 // runTransport — вызов не-PTY транспорта с опциональным per-call бюджетом
 // (шов stepBudget; W9 design P2-3). budget<=0 или фик без runWithBudget —
 // plain run (floor stepExecBudget внутри exec; см. контракт C12, ssh.go).
 func (r *Runner) runTransport(script string, budget time.Duration) (string, error) {
+	return runBudgetSeam(r.ssh, script, budget)
+}
+
+// runBudgetSeam — общая фоллбек-логика бюджетного шва (фикс-волна W10
+// design F-1): Runner.runTransport (путь stepBudget, Files() и пр.) и путь
+// setup-ревизии (channelPrereqStep — Runner там нет, есть setupRun.runner)
+// гоняют через неё, чтобы «бюджет vs floor» был одним кодом, а не второй
+// копией. budget<=0 или tr без budgetRun — plain run (floor внутри exec).
+func runBudgetSeam(tr transport, script string, budget time.Duration) (string, error) {
 	if budget > 0 {
-		if bt, ok := r.ssh.(interface {
-			runWithBudget(script string, budget time.Duration) (string, error)
-		}); ok {
+		if bt, ok := tr.(budgetRun); ok {
 			return bt.runWithBudget(script, budget)
 		}
 	}
-	return r.ssh.run(script)
+	return tr.run(script)
 }
-
-// Компиляционный assert (W9 security P3-2): прод-транспорт ОБЯЗАН нести оба
-// optional-шва бюджетного контура. Без него рефакторинг ssh.go (переименование/
-// смена сигнатуры runWithBudget или discardTransport) молча превращает
-// type-assert'ы ndmCall/ndmDiscardTransport/runTransport в вечный no-op —
-// лестница C12 деградирует до «r.ssh.run + floor» (hung недостижим, kill-таймер
-// прошлой попытки задалбливает следующую), и ловить это придётся полевой
-// регрессией вместо сборки.
-var _ interface {
-	runWithBudget(script string, budget time.Duration) (string, error)
-	discardTransport()
-} = (*sshRunner)(nil)
 
 // ndmDiscardTransport — смена транспорта между попытками ndm-лестницы
 // (W8 design D1, см. ndmStep/ndmVerifyStandby): sshRunner реализует
 // discardTransport; фикы — нет, тогда no-op.
 func (r *Runner) ndmDiscardTransport() {
-	if d, ok := r.ssh.(interface{ discardTransport() }); ok {
+	if d, ok := r.ssh.(budgetDiscard); ok {
 		d.discardTransport()
 	}
 }
@@ -1707,6 +1741,18 @@ func (r *Runner) Destroy() {
 	// нечитаемый штамп = отказ до первой мутации (первый мутирующий шаг —
 	// S99kgate stop, ниже).
 	if err := r.purgeWindowRefusal(); err != nil {
+		r.fatal(err.Error())
+	}
+	// фикс-волна W10 design F-2: третий самогейт destroy — живой штамп
+	// деплоя (deploy.epoch), зеркало входа Purge (purgeDeployEpochRefusal).
+	// Reinstall гейтил его с 4A, purge — с W9, а destroy (тот же
+	// rm -rf /opt/etc/kgate + ndm-снос) живого деплоя НЕ видел: сносил
+	// маркер чужого мутирующего круга посреди прогона — две пары рук на
+	// файлах стека/ndm. Форма fail-closed (transport-ошибка = отказ),
+	// обрыв деплоера не кирпичит снос: протухший/мусорный штамп проходит
+	// (паритет daemon.deployInFlight). Первый мутирующий шаг — ниже
+	// (S99kgate stop), отказ обязан стоять ДО него (пин TestDestroy...).
+	if err := r.destroyDeployEpochRefusal(); err != nil {
 		r.fatal(err.Error())
 	}
 	serverIP := ""

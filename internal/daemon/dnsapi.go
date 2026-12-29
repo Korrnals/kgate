@@ -31,7 +31,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -185,15 +185,34 @@ func legOf(ms time.Duration, ips []string, err error) dnsProbeLeg {
 	return leg
 }
 
-// dnsHostRecordRE — статические host-записи в running-config (зеркало
-// decl.hostRecordRE — источник уехал в internal/decl швом F1, ADR-0006
-// Phase 1; ранее deploy.hostRecordRE: top-level `ip host <fqdn> <ip4>`;
-// indented `host <mac> policy` внутри ip hotspot сюда не попадает по якорю ^
-// без отступа). Локальная
-// копия вместо import deploy: deploy тянет клиентскую поверхность, демону нужна
-// только грамматика — дрейф копий ловит пин-тест (обе стороны одного truth
-// table 12.11).
-var dnsHostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
+// dnsHostCurrent — живое значение статической host-записи из running-config.
+// Грамматика — единый дом decl.ParseHostRecords (шов F1, ADR-0006 Phase 1):
+// локальная копия regex здесь была третьей в репо (после deploy-алиаса и
+// decl-источника) и называла пин-тест против дрейфа, которого не
+// существовало — убрана фиксом W10 quality П2-1; decl уже в графе импортов
+// демона (policy_persist/policy_osc), нулевой рост зависимостей. Топ-level
+// `ip host <fqdn> <ip4>`; indented `host <mac> policy` внутри ip hotspot —
+// ДРУГОЙ парсер (policy.ParseHotspotBindings), якорь ^ его не берёт.
+func dnsHostCurrent(runCfg, host string) string {
+	records := decl.ParseHostRecords(runCfg)
+	if ip, ok := records[host]; ok {
+		return ip
+	}
+	// case-fold-ветка — поведение прежнего EqualFold-цикла по regex-матчам;
+	// обход по отсортированным ключам — детерминизм (map-порядок в
+	// потенциально дупличном по регистру конфиге не рондерит вердикт).
+	names := make([]string, 0, len(records))
+	for fqdn := range records {
+		names = append(names, fqdn)
+	}
+	sort.Strings(names)
+	for _, fqdn := range names {
+		if strings.EqualFold(fqdn, host) {
+			return records[fqdn]
+		}
+	}
+	return ""
+}
 
 // dnsHostsSet — pin/unpin статической A-записи. Порядок: live-чтение
 // running-config (ndm-seam: PTY-класс + breaker — операторский verb, живой
@@ -223,13 +242,7 @@ func (d *Daemon) dnsHostsSet(logger func(string), host, ip string, remove bool) 
 	if ndmExecFailed(runCfg) {
 		return nil, fmt.Errorf("ndmc не ответил на show running-config — живое состояние записи не проверить, verb не посылается (breaker/budget): %s", firstLine(runCfg))
 	}
-	cur := ""
-	for _, m := range dnsHostRecordRE.FindAllStringSubmatch(runCfg, -1) {
-		if strings.EqualFold(m[1], host) {
-			cur = m[2]
-			break
-		}
-	}
+	cur := dnsHostCurrent(runCfg, host)
 	if remove && cur == "" {
 		out["ndmc"] = "(записи нет — ndmc-вербов не было)"
 		out["already"] = true

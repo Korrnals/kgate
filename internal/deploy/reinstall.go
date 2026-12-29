@@ -807,45 +807,122 @@ func (r *Runner) readDeployEpochGate() deployEpochFacts {
 	return deployEpochFacts{age: age, live: age < DeployInFlightTTL}
 }
 
-// purgeDeployEpochRefusal — взаимный гейт деструктивного purge по штампу
-// деплоя (фикс-волна W9 security P3-5): живой deploy.epoch = деплой/
-// мутирующий круг владеет файлами стека и ndm, а purge сносит /opt/etc/kgate
-// вместе с маркером чужого окна — «идёт deploy — purge отложен» ДО фаз.
-// Закрывает пару purge↔живой деплой: живое reinstall-окно и purge-lease
-// мутирующие входы уже гейтят (main.go runDeployStages/deployLeaseBusy,
-// самогейты Purge/Reinstall), а живой deploy.epoch purge раньше НЕ видел.
-// Форма —
-// зеркало DeployEpochRefusal, ПОЛИТИКА транспорта — purgeWindowRefusal (тот
-// же danger-класс, прецедент волны 3B security P3-2):
+// deployEpochGateOp — слоты текста гейта деструктивной семьи по штампу
+// деплоя (фикс-волна W10 design F-2): вход Destroy зеркалит вход Purge —
+// тот же danger-класс (rm -rf /opt/etc/kgate сносит и чужие маркеры), та же
+// политика вердиктов, различаются только название операции, хинт повтора и
+// имя инварианта исключения (прецедент windowGateOp для reinstall.window).
+type deployEpochGateOp struct {
+	noun string
+	cmd  string
+	pair string
+}
+
+var (
+	purgeDeployEpochOp   = deployEpochGateOp{noun: "purge", cmd: "kgate purge", pair: "purge↔deploy"}
+	destroyDeployEpochOp = deployEpochGateOp{noun: "destroy", cmd: "kgate destroy", pair: "destroy↔deploy"}
+)
+
+// destructiveDeployEpochRefusal — общее ядро деструктивной пары гейтов
+// (purgeDeployEpochRefusal / destroyDeployEpochRefusal): живой deploy.epoch =
+// деплой/мутирующий круг владеет файлами стека и ndm, а снос сносит и маркер
+// чужого окна — «идёт deploy — <op> отложен» ДО фаз/мутаций. Форма — зеркало
+// DeployEpochRefusal, ПОЛИТИКА транспорта — purgeWindowRefusal (тот же
+// danger-класс, прецедент волны 3B security P3-2):
 //   - ошибка транспорта — ОТКАЗ (fail-closed): «отсутствие окна деплоя не
 //     доказано» при битом транспорте не даёт зелёного сноса; reinstall как
 //     recovery-операция остаётся на fail-open — асимметрия по опасности
 //     операции, не по месту вызова;
 //   - протухший/мусорный штамп — НЕ отказ: паритет daemon.deployInFlight,
-//     иначе обрыв деплоера кирпичил бы purge до ручного rm штампа;
-//   - purge после УСПЕШНОГО deploy не блокируется ложно: штамп снимается
+//     иначе обрыв деплоера кирпичил бы снос до ручного rm штампа;
+//   - снос после УСПЕШНОГО deploy не блокируется ложно: штамп снимается
 //     clear-on-done по любому вердикту (healthgate defer / main.go finally,
 //     v1.19.0 leg-1) — при живом завершённом круге проба видит ABSENT.
 //
-// --force у purge НЕТ (CLI-семантика проверена на дереве: флаги — только
-// --yes/--dry-run); --yes — подавление ПОДТВЕРЖДЕНИЯ, не оверрайд инварианта
-// взаимного исключения (тот же класс, что reinstall.window-гейт под --yes):
-// обход открыл бы ровно «две пары рук», ради закрытия которых гейт введён,
-// а окно короткое (≤TTL 270 с) — ложного ожидания от гейта нет.
-func (r *Runner) purgeDeployEpochRefusal() error {
+// Оговорка будущего штампа (фикс-волна W10 security П3-1, честно про
+// clock-skew): «окно ≤TTL» верно для штампа из прошлого; штамп ПЕРЕД собой
+// (часы писателя впереди) держит блок до stamp+TTL — писатель штампа живёт в
+// root-owned /opt/etc/kgate (угроза ниже границы KGATE/P11 не падает), но
+// ожидание может быть длиннее TTL, и текст говорит это прямо.
+//
+// --force у purge/destroy НЕТ (CLI-семантика проверена на дереве: флаги —
+// только --yes/--dry-run); --yes — подавление ПОДТВЕРЖДЕНИЯ, не оверрайд
+// инварианта взаимного исключения (тот же класс, что reinstall.window-гейт
+// под --yes): обход открыл бы ровно «две пары рук», ради закрытия которых
+// гейт введён.
+func (r *Runner) destructiveDeployEpochRefusal(op deployEpochGateOp) error {
 	if r.dry {
 		return nil
 	}
 	f := r.readDeployEpochGate()
 	if f.transportErr != nil {
 		r.failures++
-		return fmt.Errorf("штамп деплоя deploy.epoch на роутере не прочитан (%v) — отсутствие окна деплоя НЕ доказано, деструктивный purge отказан (fail-closed, форма purgeWindowRefusal: роутер нужен purge-фазам в любом случае — ложного кирпича не будет): повтори kgate purge после восстановления транспорта", f.transportErr)
+		return fmt.Errorf("штамп деплоя deploy.epoch на роутере не прочитан (%v) — отсутствие окна деплоя НЕ доказано, деструктивный %s отказан (fail-closed, форма purgeWindowRefusal: роутер нужен %s-фазам в любом случае — ложного кирпича не будет): повтори %s после восстановления транспорта", f.transportErr, op.noun, op.noun, op.cmd)
 	}
 	if f.live {
 		r.failures++
-		return fmt.Errorf("идёт deploy — purge отложен (окно ≤TTL): на роутере ЖИВОЙ штамп deploy.epoch (возраст %s из TTL %s) — деплой/мутирующий круг владеет файлами стека и ndm (взаимное исключение purge↔deploy, зеркало гейта reinstall): дождись снятия маркера (clear-on-done по вердикту) или истечения TTL",
-			f.age.Round(time.Second), DeployInFlightTTL)
+		return fmt.Errorf("идёт deploy — %s отложен (окно ≤TTL, для штампа из будущего блок тянется до stamp+TTL): на роутере ЖИВОЙ штамп deploy.epoch (возраст %s из TTL %s) — деплой/мутирующий круг владеет файлами стека и ndm (взаимное исключение %s, зеркало гейта reinstall): дождись снятия маркера (clear-on-done по вердикту) или истечения TTL",
+			op.noun, f.age.Round(time.Second), DeployInFlightTTL, op.pair)
 	}
+	return nil
+}
+
+// purgeDeployEpochRefusal — взаимный гейт деструктивного purge по штампу
+// деплоя (фикс-волна W9 security P3-5): закрывает пару purge↔живой деплой —
+// живое reinstall-окно и purge-lease мутирующие входы уже гейтят (main.go
+// runDeployStages/deployLeaseBusy, самогейты Purge/Reinstall), а живой
+// deploy.epoch purge раньше НЕ видел. Политика и тексты — общее ядро
+// destructiveDeployEpochRefusal (W10 design F-2, пины C13 байтово живы).
+func (r *Runner) purgeDeployEpochRefusal() error {
+	return r.destructiveDeployEpochRefusal(purgeDeployEpochOp)
+}
+
+// destroyDeployEpochRefusal — тот же гейт на входе Destroy (фикс-волна W10
+// design F-2): destroy ровно с тем же danger-классом (rm -rf /opt/etc/kgate
+// + ndm-снос) жил без зеркала — живой deploy.epoch отказывал purge, но не
+// destroy. Сухой остаток пары: destroy сносил деплою маркер чужого круга
+// (deploy.epoch/intent) посреди мутирующего прогона — те же «две пары рук».
+func (r *Runner) destroyDeployEpochRefusal() error {
+	return r.destructiveDeployEpochRefusal(destroyDeployEpochOp)
+}
+
+// setupCoordinationRefusal — координация ВХОДА setup (фикс-волна W10 design
+// F-3): bootstrap и ревизия (учётка/канал/ключ) мутируют роутер ДО choke'а
+// runDeployStages — на setup-пути общего гейта не было вовсе. Дешёвые
+// read-only пробы, вердикт ГРОМКИЙ только на ДОКАЗАННЫХ параллелях: живой
+// reinstall.window и доказанный BUSY purge-lease. Политика транспорта —
+// fail-open (асимметрия с purge/destroy сознательная, по опасности
+// операции): setup — recovery-путь, он не сносит состояние, и кирпичить
+// его flaky-чтением или мусорным штампом нельзя; протухший/битый штамп =
+// громкий WARN-проход (окно не живое). PurgeLeaseBusy сам fail-open
+// (прецедент там же).
+func (r *Runner) setupCoordinationRefusal() error {
+	if r.dry {
+		return nil
+	}
+	if r.PurgeLeaseBusy() {
+		r.failures++
+		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — setup отказан ДО bootstrap (две пары рук на одни файлы/ndm/passwd, зеркало гейтов purge/destroy-входов): дождись окончания purge")
+	}
+	f := r.readReinstallWindowGate()
+	if f.transportErr != nil {
+		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open: setup — recovery-путь и состояние не сносит, в отличие от fail-closed формы purgeWindowRefusal); параллельная операция недоказуема\n", r.warnMark(), f.transportErr)
+		return nil
+	}
+	if f.absent {
+		return nil
+	}
+	if f.class == WindowClassBroken {
+		fmt.Printf("  %s на роутере НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — трактуется как не-окно (setup — recovery-путь, fail-open; разбери штамп осознанно, журнал сторожа /opt/etc/kgate/survivor.log)\n", r.warnMark(), reinstallWindowStampPath)
+		return nil
+	}
+	if f.age < ReinstallWindowTTL {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm, setup отказан ДО bootstrap/ревизии (взаимное исключение setup↔reinstall, фикс-волна W10 design F-3, зеркало гейтов purge/destroy): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
+	}
+	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, setup продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
+		r.warnMark(), f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
 	return nil
 }
 

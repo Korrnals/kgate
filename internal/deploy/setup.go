@@ -174,7 +174,12 @@ type setupRun struct {
 	verified  bool     // анти-lockout: любые мутации стека — только после verify key-auth
 	ownedCfg  bool     // конфиг создан/вытянут этим запуском (client-kit может его перезаписать)
 	passwords [][]byte // все секреты запуска — wipe на выходе (best-effort, честно про GC)
-	runner    *sshRunner
+	// runner — транспорт шагов setup/ревизии. Тип — интерфейс transport (фикс-волна
+	// W10 design F-1): prereq-шаг канала гонит opkg-ветку под своим
+	// бюджетом через runBudgetSeam, которому для наблюдения из тестов
+	// довольно transport+optional-шва budgetRun (прод — *sshRunner, тот же
+	// паттерн, что Runner.ssh).
+	runner    transport
 	adminUser string
 	path      string        // "router" | "client"
 	guardPsFn func() string // тест-сеам: живой ps w подменяется canned-выводом
@@ -283,6 +288,18 @@ func RunSetup(o SetupOptions) error {
 	}
 
 	s.j.done("цель: адрес роутера / локальный конфиг", fmt.Sprintf("%s:%d (%s путь)", s.cfg.Host, s.cfg.SSHPort, s.path))
+
+	// 2.5. фикс-волна W10 design F-3: координация входа setup — bootstrap и
+	// ревизия мутируют роутер ДО choke'а runDeployStages (main.go), на
+	// setup-пути общего гейта не было. Дешёвые read-only пробы: живой
+	// reinstall.window или доказанный BUSY purge-lease = ГРОМКИЙ отказ до
+	// первой мутации; ошибка транспорта/протухший/битый штамп = проход
+	// (fail-open: setup — recovery-путь, состояние не сносит — см.
+	// setupCoordinationRefusal, reinstall.go).
+	if cerr := s.stepCoordination(); cerr != nil {
+		s.j.summary()
+		return cerr
+	}
 
 	// 3. preflight транспорта
 	if err := s.stepPreflight(); err != nil {
@@ -587,6 +604,29 @@ func (s *setupRun) normalizeTarget() {
 }
 
 // ---- preflight транспорта (ADR-0004: живой транспорт, инструкция вместо тихого фейла) ----
+
+// setupCoordinationFn — шов гейта координации входа setup (фикс-волна W10
+// design F-3; паттерн сеамов main.go deployLeaseBusyFn/deployWindowRefusalFn
+// и deployExitFn): прод — read-only пробы на живом транспорте через
+// Runner.setupCoordinationRefusal, тесты подменяют целиком.
+var setupCoordinationFn = func(c *model.Config) error {
+	return New(c, false).setupCoordinationRefusal()
+}
+
+// stepCoordination — регистрация отказа в журнале setup; возврат ошибки —
+// обязан быть ДО любой мутации (bootstrap/ревизия/preferred-порядок ADR-0004
+// не затронут: шаг стоит между «целью» и preflight транспорта).
+func (s *setupRun) stepCoordination() error {
+	name := "координация входа: нет живого окна reinstall / чужого purge-lease"
+	s.j.start(name)
+	if err := setupCoordinationFn(s.cfg); err != nil {
+		s.j.fail(name, err.Error())
+		s.j.line("setup остановлен ДО bootstrap/ревизии (взаимное исключение операций на роутере, W10 design F-3) — никакой мутации не выпущено")
+		return err
+	}
+	s.j.done(name, "живое reinstall-окно и BUSY purge-lease не доказаны")
+	return nil
+}
 
 func (s *setupRun) stepPreflight() error {
 	name := "preflight транспорта (:22 firmware / :222 Entware)"

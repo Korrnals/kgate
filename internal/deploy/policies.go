@@ -238,7 +238,7 @@ func policyStateScript() string {
 	return `ndmc -c "show running-config"; printf '%s\n' "` + showSeparator + `"; ndmc -c "show ip policy"; printf '%s\n' "` + baselineSeparator + `"; cat ` + baselinePath + ` 2>/dev/null || true; printf '%s\n' "` + resultSeparator + `"; cat ` + resultPath + ` 2>/dev/null || true`
 }
 
-// splitPolicyState режет вывод на четыре секции. ANSI-муусор вычищается
+// splitPolicyState режет вывод на четыре секции. ANSI-мусор вычищается
 // первым: ndmc рендерит \x1b[K-префиксы на строках — без strip оба парсера
 // слепы и план считает ВСЁ расходящимся (пере-apply + лишний save).
 func splitPolicyState(out string) (runCfg, ipPolicy, baselineRaw, resultRaw string, err error) {

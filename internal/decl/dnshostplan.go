@@ -29,7 +29,7 @@ import (
 var hostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
 
 // ParseHostRecords парсит running-config в map(fqdn → ip). Вызывается
-// ТОЛЬКО на вычищенном (policy.StripANSI) тексте — ANSI-муусор ломает regex.
+// ТОЛЬКО на вычищенном (policy.StripANSI) тексте — ANSI-мусор ломает regex.
 func ParseHostRecords(runCfg string) map[string]string {
 	out := map[string]string{}
 	for _, m := range hostRecordRE.FindAllStringSubmatch(runCfg, -1) {

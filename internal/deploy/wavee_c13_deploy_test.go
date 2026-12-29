@@ -142,6 +142,10 @@ func TestStepBudgetFallbackFake_C13(t *testing.T) {
 // compile-time пин optional-швов обязан стоять в deploy.go рядом с ndmCall
 // (сам факт соответствия проверяет компилятор; здесь — факт наличия
 // строки-гейда, чтобы «оптимизатор» не снял его как «мёртвый код»).
+// Форма правлена волной C14 (W10 quality П2-2): анонимный литерал заменён
+// именованным budgetTransport — ассерт обязан ссылаться на НЁГО (полный
+// контур), иначе молча вернутся «половинчатые» type-assert'ы; факт
+// наличия строки-гейда пинится как прежде.
 func TestSshRunnerSeamAssertPresent_C13(t *testing.T) {
 	src, err := os.ReadFile("deploy.go")
 	if err != nil {
@@ -149,14 +153,17 @@ func TestSshRunnerSeamAssertPresent_C13(t *testing.T) {
 	}
 	s := string(src)
 	for _, want := range []string{
-		"var _ interface {",
+		"type budgetTransport interface {",
 		"runWithBudget(script string, budget time.Duration) (string, error)",
 		"discardTransport()",
-		"} = (*sshRunner)(nil)",
+		"var _ budgetTransport = (*sshRunner)(nil)",
 	} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("deploy.go потеряла фрагмент compile-time assert (%q) — W9 security P3-2", want)
+			t.Fatalf("deploy.go потеряла фрагмент compile-time assert (%q) — W9 security P3-2 / W10 П2-2", want)
 		}
+	}
+	if strings.Contains(s, "} = (*sshRunner)(nil)") {
+		t.Fatal("deploy.go вернулась к анонимному литералу assert'а — именованный шов budgetTransport (W10 П2-2) обойдён")
 	}
 }
 

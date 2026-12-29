@@ -91,7 +91,7 @@ func TestParseHostRecordsANSICRLF(t *testing.T) {
 	// а без strip парсер слеп (ANSI ломает строки) — документируем инвариант
 	if got := parseHostRecords(raw); len(got) == len(recs) && len(recs) == 2 {
 		if _, ok := got["vpn.abyss.lab"]; ok {
-			t.Fatalf("strip-инвариант нарушился: ANSI-муусор распарсился")
+			t.Fatalf("strip-инвариант нарушился: ANSI-мусор распарсился")
 		}
 	}
 	// sanity: indented host-строка не матчится и на чистом тексте
