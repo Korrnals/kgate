@@ -99,15 +99,16 @@ func TestPayloadEngineSHA(t *testing.T) {
 func TestParseEngineProbe(t *testing.T) {
 	// C5 (S1): области nonce-маркированы; статические маркеры из врайтего
 	// вывода парсером не читаются (форж-кейсы — TestParseEngineProbe_C5NonceOnly).
+	// C8 (F-3): области несут trailing-сентинелы EGPOK/EGSOK (форма пробы C6).
 	const n = "aabbccdd"
 	pinned := func(body string) string {
-		return "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + body + "EGPIN-" + n + "-END\n"
+		return "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + body + "EGPIN-" + n + "-END\nEGPOK-" + n + "\n"
 	}
 	shad := func(body string) string {
 		if body == "" {
-			return "EGSHA-" + n + "-BEGIN\nEGSHA-" + n + "-END\n"
+			return "EGSHA-" + n + "-BEGIN\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		}
-		return "EGSHA-" + n + "-BEGIN\n" + body + "\nEGSHA-" + n + "-END\n"
+		return "EGSHA-" + n + "-BEGIN\n" + body + "\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 	}
 	cases := []struct {
 		name       string

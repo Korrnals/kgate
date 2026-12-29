@@ -107,14 +107,14 @@ var changelogCitePin = map[string]map[int]string{
 	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
 	"deploy.go": {
 		348:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		695:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660, C5b (мерж 273094f) 660->695]
-		833:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798, C5b (мерж 273094f) 798->833]
-		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683, C5b (мерж 273094f) 1683->1718]
+		695:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
+		833:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
+		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
-		147: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func, сдвиг 96->147]
-		510: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b сдвинул 266->364, C5b (мерж 273094f) 364->510]
-		585: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C5b (мерж 273094f) 435->585]
+		160: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
+		578: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b 266->364; C6 F-3 364->510->578]
+		657: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
@@ -122,8 +122,8 @@ var changelogCitePin = map[string]map[int]string{
 		1555: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555]
 	},
 	"daemon.go": {
-		2155: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1]
 		2451: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
+		2155: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1]
 		2388: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1]
 		818:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка]
 		2103: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2]

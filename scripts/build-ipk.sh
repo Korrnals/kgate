@@ -131,7 +131,9 @@ if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; t
     echo "engine-guard: ГРОМКИЙ WARN: ipk несёт движок sing-box ${EG_DECL_VER:-unknown} (sha $(eg_p12 "$EG_DECL_SHA")), объявленный пин поля — ${EG_OLD_VER:-unknown} (sha $(eg_p12 "$EG_OLD_SHA"))"
     EG_BAK_SHA=$(sha256sum "$EG_BAK" 2>/dev/null | awk '{print $1}')
     if [ -n "$EG_BAK_SHA" ] && [ "$EG_BAK_SHA" = "$EG_OLD_SHA" ]; then
-      cp -f /opt/sbin/sing-box "/opt/etc/kgate/engine-backup/ipk-sing-box-$(echo "$EG_SHA" | cut -c1-8)" 2>/dev/null
+      # F-7 (design, каскад-Е C6): sha8 сталкивался у двух чужих (улики
+      # затирали друг друга) — суффикс 12, паритет с deploy-путём (C5 S8)
+      cp -f /opt/sbin/sing-box "/opt/etc/kgate/engine-backup/ipk-sing-box-$(echo "$EG_SHA" | cut -c1-12)" 2>/dev/null
       if cp -f "$EG_BAK" /opt/sbin/sing-box; then
         echo "engine-guard: полевой движок ВОССТАНОВЛЕН из бэкапа kgate (движок цел; пин остался на ${EG_OLD_VER:-unknown}; чужой бинарь сохранён в engine-backup/ipk-sing-box-*)"
       else

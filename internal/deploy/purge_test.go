@@ -67,6 +67,8 @@ type purgeRouter struct {
 	failBackupIntegrity bool            // tar -tzf провален (каскад P2-6)
 	failStack           bool            // процессы пережили killall (каскад P2-17)
 	failChanStop        bool            // :2222 продолжает слушать (каскад P2-17)
+	chanStopRaw         string          // C8 F-2: сырое эхо стоп-фазы с control bytes (FAIL-ветка)
+	acctErrRaw          string          // C8 F-2: сырое эхо acct-фазы с passwd-мусором (ERR-ветка)
 	failOpkgRemove      bool            // opkg remove openssh-server провален (каскад P2-13)
 	failKgateRemove     bool            // opkg remove kgate провален (волна-2 P2-4)
 	failPurgeMarker     bool            // E3-A: запись post-purge маркера отказала (громкий warn, purge НЕ краснеет)
@@ -736,6 +738,12 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return "kernel cleanup issued", nil
 
 	case strings.Contains(script, purgePhaseMarker+"chan"):
+		if rr.chanStopRaw != "" {
+			// C8 F-2: стоп не верифицирован, эх-строка идёт в терминал через
+			// raw-echo ветку purge.go (sanitizer-пин F-2)
+			rr.event("chan-stop-failed")
+			return rr.chanStopRaw, fmt.Errorf("chan stop unverified")
+		}
 		if rr.noNetstat {
 			// netstat-гвард (волна-2 P3-11): верификация нечитаема = громкий отказ
 			rr.event("chan-no-netstat")
@@ -824,6 +832,12 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return line, nil
 
 	case strings.Contains(script, purgePhaseMarker+"account"):
+		if rr.acctErrRaw != "" {
+			// C8 F-2: ERR-ветка с passwd-содержимым — эх идёт в терминал
+			// через raw-echo ветку purge.go (sanitizer-пин F-2)
+			rr.event("acct:ERR-injected")
+			return rr.acctErrRaw, nil
+		}
 		// волна-2 P3-13: обрыв посреди атомарной записи — filter выполнен
 		// (passwd.purge на диске), mv порван; скрипт отвечает ERR-mv, purge
 		// абортит, транзит остаётся видимым probe/свипу

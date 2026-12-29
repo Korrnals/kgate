@@ -291,7 +291,18 @@ case "$1" in
     # (та же дисциплина, что у deploy.epoch). Форма tmp (`$$`-уникальность)
     # намеренно НЕ менялась: литералы tmp+пинуются parity-тестом
     # selfstop_v1196_test.go (C4a), перепин — его surface.
-    date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -Eq "[0-9]{6,}" "$STOPSTAMP" 2>/dev/null || { rm -f "$STOPSTAMP.tmp" 2>/dev/null; echo "kgate: WARNING: self-stop штамп не записан/не подтверждён ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2; }
+    # design F-2 (каскад-Е C6): read-back без ERE-интервала {6,} — minimal
+    # busybox grep может не иметь интервалов (шапка скрипта обещает
+    # POSIX-узкий набор; deploy.epoch-прецедент в deploy.go — чистый BRE без
+    # интервалов). Эквивалент: повтор класса шесть раз.
+    # design F-3 (каскад-Е C6): c4d-вектор травил механизм — mv-в-каталог
+    # клал tmp ВНУТРИ мишени, прежний WARN-rm его не доставал, демона Remove
+    # каталог с содержимым не брал: каждый stop WARN'ил, штамп не
+    # публиковался никогда. Cleanup в отказной ветке: точные tmp-имена
+    # (внешние + тот, что уехал внутрь каталога) и rmdir пустого пути-мишени
+    # (непустой законный каталог не сносится — остаётся подсказка ls -ld;
+    # следующий stop после освобождения публикует штамп сам — self-heal).
+    date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null || { rm -f "$STOPSTAMP.tmp" "$STOPSTAMP.tmp.$$" 2>/dev/null; [ -d "$STOPSTAMP" ] && rm -rf "$STOPSTAMP/self-stop.tmp"; [ -d "$STOPSTAMP" ] && rmdir "$STOPSTAMP" 2>/dev/null; [ -d "$STOPSTAMP" ] && echo "kgate: WARNING: путь $STOPSTAMP занят каталогом: ls -ld $STOPSTAMP — уберите лишний каталог (self-stop — файл)" >&2; echo "kgate: WARNING: self-stop штамп не записан/не подтверждён ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2; }
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1
