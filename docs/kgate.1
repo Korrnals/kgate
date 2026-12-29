@@ -43,7 +43,10 @@ show\-верб, ANSI/CR вычищены (kgate\-002: без tty ndmc клипу
 per\-port) → одноразовый админ\-пароль (\fI/dev/tty\fR no\-echo;
 \fB\-\-password\-stdin\fR для скриптов; \fB\-\-password\fR ЗАПРЕЩЁН —
 секрет в argv светится в /proc/*/cmdline всем локальным процессам;
-\fIKGATE_SSH_PASSWORD\fR — repair\-only, вычищается из env) → установка
+\fIKGATE_SSH_PASSWORD\fR — repair\-only, вычищается из env;
+\fIKGATE_SSH_STEP_BUDGET\fR — бюджет не\-интерактивного удалённого шага,
+секунд (по умолчанию 300, потолок 86400; превышение — разрыв транспорта
+с ГРОМКОЙ «step budget exceeded», без ретрая на месте) → установка
 ssh\-ключа (append\-only, маркер «kgate\-managed», опции
 no\-port\-forwarding,no\-agent\-forwarding) → verify key\-auth свежим
 соединением ДО любых мутаций → базовый конфиг из ndm\-реалий → вызов
