@@ -106,7 +106,7 @@ var changelogCitePin = map[string]map[int]string{
 	// стадии; purge.go 1387->1397 (+10), 1545->1555 (+10); purge.go:238,
 	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
 	"deploy.go": {
-	498:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
+		498:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
 		846:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
 		984:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
 		1881: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
@@ -173,7 +173,7 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-	858:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
+		858:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
 		1528: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
 		1612: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
 		1661: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
