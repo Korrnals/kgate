@@ -175,7 +175,7 @@ grep -q 'КАТАЛОГ (mv temp-пина положил tmp внутрь' "$T/e
 if [ -n "$(ls -A "$T/sbx/engine.pin" 2>/dev/null)" ]; then
   fail "W7 F-3: осколок tmp остался внутри каталога-цели: $(ls -A "$T/sbx/engine.pin")"
 fi
-ok "W7 F-3: каталог-ловушка pin-цели поймана, осколок снят"
+ok "W7 F-3: каталог-ловушка pin-цели поймана, осколок в песочнице снесён (операторская строка с C12 — «снятие запрошено»)"
 
 # сценарий 5 — движок НЕ regular (каталог-ловушка FIFO-класса; [ -f ] stat
 # одинаково отсекает и FIFO, и chardev, и каталог) + живой пин с sha:
@@ -195,16 +195,50 @@ grep -q 'пин поля НЕ перезаписан декларацией ipk 
 [ "$(cat "$T/sbx/engine.pin")" = "$KEEP_PIN" ] || fail "W7 F-6: пин перезаписан при НЕзамеренной sha (слепой регресс защиты)"
 ok "W7 F-6: неизмеренная sha + живой пин — keep громко"
 
+# сценарий 5b — W8 (security P3-4 + W8-D4, п.5б): идемпотентный reinstall на
+# НЕмеряемом роутере: декларация ipk == живой пин, sha256sum мёртв (шим
+# печатает пусто — класс «нет applet/rc127→пусто», движок при этом regular).
+# decideEnginePin-порядок (pinWriteSame РАНЬШЕ unmeasured-keep): пин не
+# меняется → ни keep-warn, ни loud-причина на write-ветке — тишина +
+# write-once seed бэкапа. Пре-C12 форма на немереной sha орала «пин поля НЕ
+# перезаписан» даже когда объявление УЖЕ стояло в пине (ложно-страшно).
+rm -rf "$T/sbx/engine.pin"
+rm -rf "$T/sbx/sing-box"                        # снять каталог-ловушку сценария 5
+mkengine "$T/sbx/sing-box" "engine 5b bytes"   # regular — [ -f ] гейт проходит
+printf 'version=1.14.11 sha256=%s\n' "$(sha256sum "$T/sb-bin" | awk '{print $1}')" > "$T/sbx/engine.pin"
+rm -f "$T/sbx/engine-backup/sing-box"          # seed-ветка обязана сработать
+mkdir -p "$T/shim5b"
+printf '#!/bin/sh\nexit 0\n' > "$T/shim5b/sha256sum"
+chmod +x "$T/shim5b/sha256sum"
+PATH="$T/shim5b:$PATH" sh "$T/eg-postinst.sh" > "$T/eg5b.log" 2>&1 \
+  || fail "unmeasured-same-decl: rc!=0"
+if grep -q 'НЕ перезаписан декларацией ipk' "$T/eg5b.log"; then
+  fail "W8 п.5б: keep-warn на идемпотентном reinstall (декларация==пин, немерено) — порядок decideEnginePin нарушен: $(cat "$T/eg5b.log")"
+fi
+if grep -q 'детект чужого не работоспособен' "$T/eg5b.log"; then
+  fail "W8 п.5б: ложно-страшный loud причины на no-op ветке (same-decl): $(cat "$T/eg5b.log")"
+fi
+if grep -q 'принят как новый объявленный пин' "$T/eg5b.log"; then
+  fail "W8 п.5б: фальш-accept на неизмеренной sha: $(cat "$T/eg5b.log")"
+fi
+[ "$(cat "$T/sbx/engine.pin")" = "version=1.14.11 sha256=$(sha256sum "$T/sb-bin" | awk '{print $1}')" ] \
+  || fail "W8 п.5б: пин изменился при no-op перезаписи: $(cat "$T/sbx/engine.pin")"
+[ -f "$T/sbx/engine-backup/sing-box" ] || fail "W8 п.5б: write-once seed не сработал на same-decl"
+[ "$(cat "$T/sbx/engine-backup/sing-box")" = "engine 5b bytes" ] || fail "W8 п.5б: seed не равен движку"
+ok "W8 п.5б: немерено + декларация==пин — тишина/seed, НЕ keep-warn"
+rm -f "$T/sbx/sing-box"
+mkdir "$T/sbx/sing-box"   # состояние сценария 6: не-regular по пути движка
+
 # сценарий 6 — tmp-семейный свип (W7 design F-7): осколки прошлых прогонов
 # сносятся над ветвлениями; первая установка при НЕ regular-движке — seed
 # ГРОМКО скипается (cp на такой источник виснет на open — opkg без ctx).
 rm -rf "$T/sbx/engine.pin"
 rm -f "$T/sbx/engine-backup/sing-box"   # seed-ветка обязана сработать заново
 touch "$T/sbx/engine.pin.tmp.666" "$T/sbx/engine-backup/sing-box.tmp.666"
-sh "$T/eg-postinst.sh" > "$T/sbx/eg6.log" 2>&1 || fail "tmp-sweep: rc!=0"
+sh "$T/eg-postinst.sh" > "$T/eg6.log" 2>&1 || fail "tmp-sweep: rc!=0"
 [ ! -e "$T/sbx/engine.pin.tmp.666" ] || fail "W7 F-7: осколок engine.pin.tmp.* не снесён свипом"
 [ ! -e "$T/sbx/engine-backup/sing-box.tmp.666" ] || fail "W7 F-7: осколок sing-box.tmp.* не снесён свипом"
-grep -q 'НЕ посеян (cp на' "$T/sbx/eg6.log" || fail "W7 F-1: seed-cp на не-regular источник не скипнут ГРОМКО: $(cat "$T/sbx/eg6.log")"
+grep -q 'НЕ посеян (cp на' "$T/eg6.log" || fail "W7 F-1: seed-cp на не-regular источник не скипнут ГРОМКО: $(cat "$T/eg6.log")"
 rm -rf "$T/sbx/sing-box"   # cleanup: следующие сценарии строят движок заново
 ok "W7 F-7/F-1: tmp-свип над ветвлениями + loud-skip seed на не-regular источник"
 

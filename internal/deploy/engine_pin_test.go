@@ -373,8 +373,9 @@ func TestEnginePinScript_LiveShaGateOnDowngrade(t *testing.T) {
 	if d.Action != pinKeep || d.Substitute != alien {
 		t.Fatalf("ожидался pinKeep+Substitute, получено %v/%q", d.Action, d.Substitute)
 	}
-	// маркер «пин пишется» — PIN_MV=0 (инициализация write-ветки): C11
-	// evidence-свип (W7 design F-7) тоже упоминает engine.pin.tmp.* в
+	// маркер «пин пишется» — PIN_MV=0 (инициализация write-ветки): свип
+	// tmp-семей (W7 design F-7; с W8-D5 — tmpSweepLines на вершине скрипта,
+	// до C11 он жил в evidence-блоке) тоже упоминает engine.pin.tmp.* в
 	// rm-глобах, «.tmp» как подстрока больше не различает ветки.
 	scr := enginePinScript(d)
 	if strings.Contains(scr, "PIN_MV=0") {
@@ -420,13 +421,29 @@ func TestEnginePinScript_KeepReasonInjection(t *testing.T) {
 	paySHA := strings.Repeat("bb", 32)
 
 	check := func(name, scr string) {
+		// W8 design D5: скрипт начинается с mkdir evDir + константного
+		// tmp-свипа (tmpSweepLines). Свип законно несёт двойные кавычки
+		// при-loop-дисциплины («rm без word-splitting», тот же класс F-4) и
+		// литералы $p/$$ — данных в нём нет. Снимаем mkdir-строку и свип
+		// перед кавычечными проверками; если свип перестал стоять сразу за
+		// mkdir (или исчез) — это дрейф формы C12, тест краснеет здесь.
+		if i := strings.Index(scr, "\n"); i < 0 || !strings.HasPrefix(scr, "mkdir -p ") {
+			t.Fatalf("%s: скрипт потерял mkdir-префикс (форма enginePinScript):\n%s", name, scr)
+		} else {
+			scr = scr[i+1:]
+		}
+		if !strings.HasPrefix(scr, tmpSweepLines()) {
+			t.Fatalf("%s: tmp-свип не на позиции НАЧАЛА (после mkdir) скрипта (W8-D5):\n%s", name, scr)
+		}
+		scr = scr[len(tmpSweepLines()):]
 		for _, meta := range []string{"$(id", "`", `"; `, "$(("} {
 			if strings.Contains(scr, meta) {
 				t.Fatalf("%s: shell-мета %q протекла в скрипт:\n%s", name, meta, scr)
 			}
 		}
-		// кавычки: после shQuote скрипт не содержит ДВОЙНЫХ кавычек вообще, а
-		// одинарные сбалансированы (последовательность '\'' — экранирование)
+		// кавычки: после shQuote и снятия свипа скрипт не содержит ДВОЙНЫХ
+		// кавычек вообще, а одинарные сбалансированы (последовательность
+		// '\'' — экранирование)
 		if strings.Contains(scr, `"`) {
 			t.Fatalf("%s: echo-embed в двойных кавычках остался (канал $()/backtick):\n%s", name, scr)
 		}

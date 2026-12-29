@@ -27,8 +27,14 @@ import (
 	"kgate/internal/model"
 )
 
+// sshRunner — транспорт деплоера. mu защищает поле client: с W8 design D1
+// горутины транспорта ndm-лестницы (ndmOnce) живут параллельно следующей
+// попытке и discardTransport — kill-ветка exec и connect пишут client из
+// разных горутин (ловится -race на wavee_c12).
 type sshRunner struct {
-	cfg    *model.Config
+	cfg *model.Config
+
+	mu     sync.Mutex // защитник поля client
 	client *ssh.Client
 }
 
@@ -144,6 +150,8 @@ func fingerprint(key ssh.PublicKey) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
+// connect — dial + (при необходимости) bootstrap. Вызывающий ДЕРЖИТ s.mu:
+// функция пишет s.client (W8 D1 — поле под мьютексом).
 func (s *sshRunner) connect() error {
 	keyPath := transportKeyPath(s.cfg.SSHKey)
 	// self-managed keys: the pair is generated on demand (the public half is
@@ -234,33 +242,70 @@ func readTTYPassword(prompt string) ([]byte, error) {
 	return b, nil
 }
 
-// stepExecBudget — per-call бюджет не-PTY ветки exec (W7 design F-1 +
-// W7 security P3-1). Прежняя атрибуция «висячий вызов рвёт Go-ctx транспорта»
-// была ложью: у exec нет ни ctx, ни дедлайна (Timeout есть только dial,
-// ssh.go connect), и зависшая удалённая команда (FIFO в EnginePath при
-// sha256sum/cp без timeout-applet, заблокированный cat>-upload-шейл) вешала
-// деплоер навсегда. Форма: горутина-таймер, по истечении — sess.Close
-// (размораживает Run, как в PTY-watchdog), страховочный client.Close если
-// горутина не финишировала, транспорт помечается ядовитым (s.client=nil —
-// следующий шаг переподключается), шаг отдаёт ГРОМКУЮ ошибку и НЕ ретраится
-// в недрах сеама (семантика step: красная строка; ретрай — решение
-// вызывающего). Дефолт щедрый (5 мин на шаг): штатная полная раскладка/
-// рестарт-вербы ходят минутами, а probe/evidence-шаги без timeout-applet
-// легально делают прямые замеры sha256sum/cp ~30MB на медленной mipsel-флешь
-// — тесный внешний бюджет снова превратил бы C10 P1 (замер без applet) в
-// ложный отказ; их внутренние T5/T20 остаются более тесными, когда applet
-// есть. Конфигурируется окружением KGATE_SSH_STEP_BUDGET (секунды; операционная
+// stepExecBudget — floor-бюджет не-PTY ветки exec для вызовов БЕЗ своего
+// бюджета (W7 design F-1 + security P3-1; контракт C12 — ниже). Прежняя
+// атрибуция «висячий вызов рвёт Go-ctx транспорта» была ложью: у exec нет ни
+// ctx, ни дедлайна (Timeout есть только dial, ssh.go connect), и зависшая
+// удалённая команда (FIFO в EnginePath при sha256sum/cp без timeout-applet)
+// вешала деплоер навсегда. Форма: горутина-таймер, по истечении — sess.Close
+// (размораживает Run, как в PTY-watchdog) + безусловный client.Close на
+// kill-пути (W8 security P3: Close идемпотентен; прежняя страховка «только
+// при 5s-таймауте джойна» текла живое соединение на fast-пути, когда Run
+// возвращался сразу после sess.Close), транспорт помечается ядовитым
+// (s.client=nil — следующий шаг переподключается), шаг отдаёт ГРОМКУЮ ошибку
+// и НЕ ретраится в недрах шва (семантика step: красная строка; ретрай —
+// решение вызывающего).
+//
+// БЮДЖЕТ-РУКОПОЖАТИЕ (W8 design D1 + security P2, нога C12): шагам со СВОИМ
+// таймером (ndmOnce-контур: ndmScriptBudget 600s, ndmCompBudget 300s) exec
+// передаёт caller-бюджет + execBudgetGrace через runWithBudget — watchdog
+// транспорта = caller budget + grace, а НЕ глобальный stepExecBudget.
+// Прямое следствие: вердикт hung на ndm-пути достижим (прежде stepExecBudget
+// 300s < ndmScriptBudget 600s рубил живую ndm-команду раньше caller-таймера,
+// ndmOnce получал ОШИБКУ вместо hung, ndmStep глотал её (failures++, nil),
+// и фатал-лестница 3×budget была мертва). stepExecBudget остаётся floor'ом
+// для вызовов без бюджета (r.step/probe/evidence — штатные минуты работы).
+// upload (`cat > file`) под бюджет НЕ подведён НАМЕРЕННО: сотни МБ на слабой
+// флешь — легитимные минуты, а не клин; класс «заблокированный cat>-upload-
+// шейл» — кандидат activity-deadline KGATE/P16 (волна F), сейчас рвётся
+// только Ctrl-C оператора (убийство процесса, не транспортная отмена).
+// Дефолт floor'а щедрый (5 мин на шаг): штатная полная раскладка/рестарт-
+// вербы ходят минутами, а probe/evidence-шаги без timeout-applet легально
+// делают прямые замеры sha256sum/cp ~30MB на медленной mipsel-флешь — тесный
+// внешний бюджет снова превратил бы C10 P1 (замер без applet) в ложный
+// отказ; их внутренние T5/T20 остаются более тесными, когда applet есть.
+// Конфигурируется окружением KGATE_SSH_STEP_BUDGET (секунды; операционная
 // ручка, тот же класс что KGATE_SSH_PASSWORD bootstrap-контур) и var-seam'ом
 // пакета (тесты ставят малый бюджет).
-var stepExecBudget = func() time.Duration {
+var stepExecBudget = stepBudgetFromEnv()
+
+// stepBudgetFromEnv — разбор KGATE_SSH_STEP_BUDGET (W8 quality P3-3 —
+// факторинг для покрытия t.Setenv-тестом обеих веток). Валидация: целое
+// число секунд в (0, 86400]; всё остальное (нечисло, ноль/отрицательное,
+// переполнение int64 у n*time.Second — при n>~9.23e9 Duration оборачивается
+// в отрицательный и убивал бы КАЖДЫЙ шаг мгновенно, W8 security P3) — ГРОМКИЙ
+// warn + дефолт 300s. Верхняя граница 86400 = сутки: осмысленный максимум
+// одного шага деплоера; дальше ручка явно применена вне смысла.
+func stepBudgetFromEnv() time.Duration {
+	const def = 5 * time.Minute
+	const maxS = 86400 // сутки, сек
 	if v := strings.TrimSpace(os.Getenv("KGATE_SSH_STEP_BUDGET")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxS {
 			return time.Duration(n) * time.Second
 		}
-		fmt.Fprintf(os.Stderr, "kgate: KGATE_SSH_STEP_BUDGET=%q — не положительное число секунд, используется дефолт 300\n", v)
+		fmt.Fprintf(os.Stderr, "kgate: KGATE_SSH_STEP_BUDGET=%q — не число секунд в (0, %d], используется дефолт 300\n", v, maxS)
 	}
-	return 5 * time.Minute
-}()
+	return def
+}
+
+// execBudgetGrace — страховочная надбавка транспорта к caller-бюджету
+// (W8 design D1): exec-таймер = budget+grace, чтобы СВОЙ таймер вызывающего
+// (ndmOnce select) выигрывал гонку и вердикт был hung, а не транспортная
+// ошибка — детерминизм против «гонки двух 300s таймеров» (ndmCompBudget ==
+// прежний stepExecBudget). 30s: заметно меньше любого ndm-бюджета (90–600s),
+// но с запасом покрывает рывок TCP-разрыва после sess.Close на слабом роутере.
+// var — тестовый шов (паттерн stepExecBudget).
+var execBudgetGrace = 30 * time.Second
 
 // run executes a shell script and returns combined output; a dropped
 // connection is re-established once before giving up.
@@ -270,27 +315,65 @@ var stepExecBudget = func() time.Duration {
 // ndmc (ptyRun — усечённый non-tty вывод ndmc ломает парсинг) — и они не
 // должны стартовать демонов.
 func (s *sshRunner) run(script string) (string, error) {
-	return s.exec(script, false)
+	return s.exec(script, false, 0)
 }
 
 // ptyRun — как run, но с PTY: только для чтений состояния (show), никогда
 // для скриптов, поднимающих процессы.
 func (s *sshRunner) ptyRun(script string) (string, error) {
-	return s.exec(script, true)
+	return s.exec(script, true, 0)
 }
 
-func (s *sshRunner) exec(script string, pty bool) (string, error) {
+// runWithBudget — не-PTY exec под СВОИМ watchdog-бюджетом вызова
+// (W8 design D1, бюджет-рукопожатие). Вызывающий с собственным таймером
+// (ndmOnce) обязан передавать budget+execBudgetGrace, чтобы его таймер
+// выигрывал гонку и вердикт был hung, а не транспортная ошибка. budget<=0 —
+// шаг на floor stepExecBudget (как run).
+func (s *sshRunner) runWithBudget(script string, budget time.Duration) (string, error) {
+	return s.exec(script, false, budget)
+}
+
+// discardTransport — забыть текущий транспорт (следующий exec переподключится).
+// Носителю ndm-лестницы (ndmStep/ndmVerifyStandby) между попытками после hung:
+// kill-таймер предыдущей попытки сработает на budget+grace ПОСЕРЕДИНЕ
+// следующей; на общем клиенте это убило бы её транспортной ошибкой, которую
+// step-семантика проглотила бы (failures++, nil) — лестница снова мертва.
+// Закрыть здесь раньше таймера — значит разморозить залипшую горутину
+// предыдущей попытки немедленно.
+func (s *sshRunner) discardTransport() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		s.client.Close()
+		s.client = nil
+	}
+}
+
+func (s *sshRunner) exec(script string, pty bool, budget time.Duration) (string, error) {
+	// Бюджет-рукопожатие (W8 D1): явный бюджет вызова старше глобального
+	// floor; stepExecBudget — только для вызовов без бюджета.
+	if budget <= 0 {
+		budget = stepExecBudget
+	}
 	var sess *ssh.Session
 	var runErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		s.mu.Lock()
 		if s.client == nil {
 			if err := s.connect(); err != nil {
+				s.mu.Unlock()
 				return "", err
 			}
 		}
-		sess, runErr = s.client.NewSession()
+		cli := s.client // идентичность транспорта этого вызова (W8 D1, см. kill-ветку)
+		s.mu.Unlock()
+		sess, runErr = cli.NewSession()
 		if runErr != nil {
-			s.client = nil // stale connection — reconnect and retry once
+			s.mu.Lock()
+			if s.client == cli {
+				s.client = nil // stale connection — reconnect and retry once
+			}
+			s.mu.Unlock()
 			continue
 		}
 		defer sess.Close()
@@ -327,26 +410,39 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 				return "", fmt.Errorf("ndmc не ответил за %v (pty-чтение; D-state/клин ndm-core) — попытка прервана watchdog", ndmcPtyCallTimeout)
 			}
 		}
-		// W7 design F-1 (security P3-1): не-PTY ветка — под тем же классом
-		// per-call watchdog, что PTY-чтения выше: горутина + таймер
-		// stepExecBudget; по истечении sess.Close размораживает Run,
-		// страховка client.Close, транспорт ядовит (следующий шаг
-		// переподключится), вердикт — ГРОМКАЯ ошибка без retry внутри шва.
+		// W7 design F-1 (security P3-1) + бюджет-рукопожатие C12 (W8 design
+		// D1): не-PTY ветка — под тем же классом per-call watchdog, что
+		// PTY-чтения выше: горутина + таймер; по истечении sess.Close
+		// размораживает Run, транспорт этого вызова закрывается безусловно,
+		// вердикт — ГРОМКАЯ ошибка без retry внутри шва. Таймер = бюджет
+		// вызова (runWithBudget прокидывает caller budget+execBudgetGrace),
+		// stepExecBudget — только для вызовов без своего бюджета.
 		doneNonPTY := make(chan error, 1)
 		go func() { doneNonPTY <- sess.Run(script) }()
 		select {
 		case runErr = <-doneNonPTY:
-		case <-time.After(stepExecBudget):
+		case <-time.After(budget):
 			sess.Close()
-			select {
-			case <-doneNonPTY: // Run вернулся после разрыва — горутина прибрана
-			case <-time.After(5 * time.Second): // страховка от вечного канала
-				if s.client != nil {
-					s.client.Close()
-				}
+			// W8 (security P3): на kill-пути client.Close — БЕЗУСЛОВНО и без
+			// ожидания doneNonPTY: Close идемпотентен и, в отличие от
+			// sess.Close, размораживает даже залипший Run (разрыв TCP).
+			// Прежняя страховка C11 (Close только по 5s-таймауту джойна)
+			// текла на fast-пути: Run возвращался сразу после sess.Close,
+			// страховка пропускалась, а s.client=nil бросал живой *ssh.Client
+			// (leaked TCP-соединение). Джойн горутине не нужен: канал
+			// буферизован (1) и единственная запись в него завершается без
+			// читателя.
+			_ = cli.Close()
+			s.mu.Lock()
+			if s.client == cli {
+				// Идентичностный гейд (W8 D1): если лестница вызывающего уже
+				// сменила транспорт (discardTransport между ndm-попытками),
+				// s.client — свежая линия, и её трогать нельзя: старая cli
+				// закрыта выше, ядовитость на неё не распространяется.
+				s.client = nil // транспорт ядовит: следующий шаг переподключится
 			}
-			s.client = nil
-			return "", fmt.Errorf("step budget exceeded (%v) — удалённая команда не вернулась (не-PTY exec; транспорт закрыт watchdog-таймером, шаг не ретраен)", stepExecBudget)
+			s.mu.Unlock()
+			return "", fmt.Errorf("step budget exceeded (%v) — удалённая команда не вернулась (не-PTY exec; транспорт закрыт watchdog-таймером, шаг не ретраен)", budget)
 		}
 		// P2-1 (design, каскад-Е колесо-5; комментарий шва переписан C10 P2
 		// честно). Терминальная гигиена ПО ШВУ, а не по call-site'ам.
@@ -432,16 +528,24 @@ func (s *sshRunner) upload(data []byte, remoteCmd string) error {
 	var sess *ssh.Session
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
+		s.mu.Lock()
 		if s.client == nil {
-			if err = s.connect(); err != nil {
-				return err
-			}
+			err = s.connect()
 		}
-		sess, err = s.client.NewSession()
+		cli := s.client
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		sess, err = cli.NewSession()
 		if err == nil {
 			break
 		}
-		s.client = nil // stale connection — reconnect and retry once
+		s.mu.Lock()
+		if s.client == cli {
+			s.client = nil // stale connection — reconnect and retry once
+		}
+		s.mu.Unlock()
 	}
 	if sess == nil || err != nil {
 		return err

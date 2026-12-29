@@ -1,12 +1,28 @@
 package deploy
 
 // wavee_c11_deploy_test.go — каскад-Е фикс-волна колесо-7 (нога C11-code):
+//
+// Карта id брифа колеса-7 ↔ теги комментариев (W8 quality P3-1; дальше
+// маппинг фиксирует TL в брифе — будущие волны сверяются сюда):
+//   F-1 — не-PTY step-бюджет/watchdog (п.1)
+//   F-2 — cappedStderr/join (п.2)
+//   F-3 — публикация mv: [ -f ЦЕЛЬ ] + снятие осколка (п.3; в комментариях
+//         ошибочно значился F-7 — исправлено в C12)
+//   F-4 — 4-исходная pin-форма + parity Go↔ipk (п.4)
+//   F-5 — единый учёт hang в ndmVerifyStandby (ссылка в deploy.go)
+//   F-6 — EG_MEASURED keep (п.5)
+//   F-7 — tmp-семейный свип (п.6)
+//   F-8 — портативность генерируемого shell + снятие c5-skip по applet
+//         (п.7-8; в wavee_c5 ошибочно значился F-2 — исправлено в C12)
+//
 //   п.1 [design F-1 + security P3-1]: не-PTY ветка exec — под per-call
 //     бюджетом транспорта (горутина-таймер stepExecBudget, закрытие
 //     сессии/клиента, ГРОМКАЯ «step budget exceeded»); прежняя атрибуция
 //     «Go-ctx отменяет ssh» была ложью (у exec ctx нет). Плюс [ -f ]-гейты
 //     EnginePath в пробе/evidence/seed-местах (фикстура FIFO: cp не
-//     исполняется — висячего open нет).
+//     исполняется — висячего open нет). C12 (W8 design D1) уточнил форму:
+//     вызовы со СВОИМ таймером передают budget+grace (runWithBudget) —
+//     см. wavee_c12_deploy_test.go.
 //   п.2 [design F-2 + security P3-2]: cappedStderr — mutex (Write из
 //     горутин копирования x/crypto против ранних return'ов upload);
 //     upload на ошибках stdin.Write/Close джойнит sess.Wait() до сборки
@@ -14,8 +30,9 @@ package deploy
 //   п.3 [design F-3]: публикация mv — [ -f ЦЕЛЬ ]-подтверждение на всех
 //     mv-ветках Go-скриптов (пин/бэкап/улика); mv-в-каталог (rc0, файл
 //     внутри) — ГРОМКАЯ строка + снятие осколка (форма S99-cleanup).
-//   п.6 [design F-7]: tmp-семейный свип в evidenceRetentionLines
-//     (engine.pin.tmp.*, sing-box.seed/refresh.*) под [ -e ]-гейтом.
+//   п.6 [design F-7]: tmp-семейный свип (engine.pin.tmp.*, sing-box.tmp/
+//     seed/refresh.*) под [ -e ]-гейтом; с W8 design D5 живёт НАЧАЛОМ
+//     enginePinScript (tmpSweepLines), не в evidence-блоке.
 
 import (
 	"crypto/ed25519"
@@ -485,7 +502,8 @@ func TestEnginePinScript_PinDirTrap_C11(t *testing.T) {
 func TestBackupSeed_FifoGate_C11(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "sing-box")
-	// mkfifo — linux-seam (wavee_c11_mkfifo_linux.go); на других GOOS/FS
+	// mkfifo — linux-seam (wavee_c11_mkfifo_linux_test.go; имя файла
+	// поправлено W8 quality P3-4); на других GOOS/FS
 	// тест скипается честным skip
 	if err := mkFifo(fifo); err != nil {
 		t.Skipf("mkfifo недоступна в этой файловой системе/OS: %v", err)
@@ -504,7 +522,8 @@ func TestBackupSeed_FifoGate_C11(t *testing.T) {
 
 // TestBackupSeedDirTrap_C11 — цель бэкапа — КАТАЛОГ: mv rc0 кладёт seed.tmp
 // внутрь; прежняя форма заявляла «посеян» ложно. Теперь ГРОМКИЙ КАТАЛОГ +
-// осколок снят.
+// снятие осколка запрошено (формулировка W8 — на read-only флешь rm может не
+// пройти, строка это честно допускает; в песочнице ассерт проверяет факт).
 func TestBackupSeedDirTrap_C11(t *testing.T) {
 	dir := t.TempDir()
 	eng := filepath.Join(dir, "sing-box")
@@ -557,10 +576,13 @@ func TestEvidenceScript_TargetDirTrap_C11(t *testing.T) {
 	}
 }
 
-// TestEvidenceRetention_TmpSweep_C11 — свип tmp-семей (W7 design F-7):
-// осколки чужих прогонов (pin tmp, seed/refresh) сносятся; пустой glob
-// ([ -e ]-гейт) не печатает НИЧЕГО (busybox-неexpand литерал — ложных
-// срабатываний нет).
+// TestEvidenceRetention_TmpSweep_C11 — свип tmp-семей (W7 design F-7; с
+// W8 design D5 блок переехал в tmpSweepLines и НАЧАЛО enginePinScript — здесь
+// проверяется сам генератор): осколки чужих прогонов (pin tmp, семейства
+// sing-box tmp/seed/refresh — sing-box.tmp.* добавлена W8-D5) сносятся;
+// пустой glob ([ -e ]-гейт) не печатает НИЧЕГО (busybox-неexpand литерал —
+// ложных срабатываний нет). Размещение свипа над ветвями вердикта и исключение
+// своего $$ — TestEnginePinScript_TmpSweepTop_C12 (wavee_c12).
 func TestEvidenceRetention_TmpSweep_C11(t *testing.T) {
 	dir := t.TempDir()
 	evDir := filepath.Join(dir, "engine-backup")
@@ -568,9 +590,18 @@ func TestEvidenceRetention_TmpSweep_C11(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinFile := filepath.Join(dir, "engine.pin")
-	sweep := strings.NewReplacer(engineguard.PinPath, pinFile).Replace(evidenceRetentionLines(evDir))
+	sweep := strings.NewReplacer(
+		engineguard.PinPath, pinFile,
+		filepath.Dir(engineguard.BackupPath), evDir,
+	).Replace(tmpSweepLines())
 	// позитив: мусор есть — снесён, тишина по ложным строкам нет
-	for _, name := range []string{pinFile + ".tmp.999", filepath.Join(evDir, "sing-box.seed.999"), filepath.Join(evDir, "sing-box.refresh.998")} {
+	names := []string{
+		pinFile + ".tmp.999",
+		filepath.Join(evDir, "sing-box.tmp.997"),
+		filepath.Join(evDir, "sing-box.seed.999"),
+		filepath.Join(evDir, "sing-box.refresh.998"),
+	}
+	for _, name := range names {
 		if err := os.WriteFile(name, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -579,7 +610,7 @@ func TestEvidenceRetention_TmpSweep_C11(t *testing.T) {
 	if strings.Contains(out, "ГРОМКИЙ") {
 		t.Fatalf("tmp-свип обязан быть тихим (это мусор, не улика):\n%s", out)
 	}
-	for _, name := range []string{pinFile + ".tmp.999", filepath.Join(evDir, "sing-box.seed.999"), filepath.Join(evDir, "sing-box.refresh.998")} {
+	for _, name := range names {
 		if _, err := os.Stat(name); err == nil {
 			t.Fatalf("осколок не снесён свипом: %s", name)
 		}

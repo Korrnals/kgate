@@ -170,7 +170,7 @@ func (r *Runner) step(name, script string) string {
 	// вывод скрипта виден и на успехе (с отступом): version-evidence,
 	// S99 status — зелёная галочка должна быть объяснима из консоли.
 	// N3 (security, каскад-Е C4): эх идёт через printStepEcho — control
-	// bytes роутера (ESC/OSC/BEL/CR из head -1 пина / head -2 чужого
+	// bytes роутера (ESC/OSC/BEL/CR из head -n 1 пина / head -n 2 чужого
 	// `sing-box version`, threat-класс S1) в терминал не печатаются.
 	printStepEcho(out)
 	return out
@@ -256,13 +256,19 @@ func (r *Runner) serverIPOrFatal() string {
 // ndm-commands.sh — агрегат (сотни ndmc-вызовов; шторм замедляет каждый):
 // 600s хватает живому, клин-скрипт никогда не финиширует — отсечётся.
 // Обновлено W7 design F-1: зависший не-PTY вызов больше НЕ вечен — exec-шов
-// транспорта сам рвёт его по stepExecBudget (сессия+клиент закрываются,
-// транспорт помечается ядовитым, следующий шаг переподключается). Лик
-// ndmOnce-контуров ограничен min(budget, stepExecBudget). Остаточное
-// ограничение (осознано): удалённый sh может доживать параллельно ретраю на
-// роутере (клиентский close не убивает процесс-потомок гарантированно);
-// ndm-verbs идемпотентны и ndm-core сериализует запись конфига — параллельный
-// прогон безопасен по контракту скрипта («идемпоттным прогоном»).
+// транспорта сам рвёт его по бюджету (сессия+клиент закрываются, транспорт
+// помечается ядовитым, следующий шаг переподключается). Обновлено W8 design
+// D1 (C12, бюджет-рукопожатие): лик ndmOnce-контуров ограничен НЕ
+// min(budget, stepExecBudget), а СВОИМ бюджетом вызова: exec получает
+// budget+execBudgetGrace (runWithBudget), caller-таймер ndmOnce выигрывает
+// гонку, вердикт hung достижим, и фатал-лестница 3×budget жива (прежде при
+// stepExecBudget 300s < ndmScriptBudget 600s транспорт возвращал ошибку на
+// 300s, ndmOnce видел не hung, ndmStep глотал ошибку (failures++, nil), и
+// полураспаренный NDM проезжал дальше). Остаточное ограничение (осознано):
+// удалённый sh может доживать параллельно ретраю на роутере (клиентский close
+// не убивает процесс-потомок гарантированно); ndm-verbs идемпотентны и
+// ndm-core сериализует запись конфига — параллельный прогон безопасен по
+// контракту скрипта («идемпотентным прогоном»).
 const (
 	ndmcAttempts = 3
 	// ndmStageFailMsg — финальная fail-loud строка NDM-стадии (пин тестом).
@@ -297,6 +303,13 @@ func (r *Runner) ndmStep(label, script string, budget time.Duration) (string, er
 		if hung {
 			if attempt < ndmcAttempts {
 				fmt.Printf("  %s %s: ndmc не ответил за %v — ретрай %d/%d\n", r.warnMark(), label, budget, attempt, ndmcAttempts)
+				// W8 design D1: между попытками лестницы — свежий транспорт.
+				// kill-таймер предыдущей попытки (budget+grace) стреляет
+				// посредине следующей; на общем клиенте он убил бы её
+				// транспортной ошибкой, которую step-семантика проглотила бы
+				// — лестница снова мертва. На разрыве висящая горутина
+				// разморажается немедленно.
+				r.ndmDiscardTransport()
 				continue
 			}
 			r.failures++
@@ -316,17 +329,27 @@ func (r *Runner) ndmStep(label, script string, budget time.Duration) (string, er
 
 // ndmOnce — одна попытка ndmc-скрипта под per-call watchdog (тело ndmStep,
 // тот же goroutine+select): возвращает вывод, транспортную/rc ошибку либо
-// hung-сигнал (бюджет истёк — горутина транспорта остаётся висеть, как и
-// прежде в ndmStep). failures/консоль НЕ трогает: вердикт рисует вызывающий
-// (ndmStep — step-семантика, ndmVerifyStandby — окно материализации E3-B).
+// hung-сигнал (бюджет истёк). failures/консоль НЕ трогает: вердикт рисует
+// вызывающий (ndmStep — step-семантика, ndmVerifyStandby — окно материализации
+// E3-B). W8 design D1: горутина транспорта ЕДИНСТВЕННАЯ (нижний ndmCall), а
+// её exec-таймер = budget+execBudgetGrace — caller-таймер здесь выигрывает
+// гонку, и зависание даёт hung, а не проглоченную step-семантикой ошибку
+// (бюджет-рукопожатие; прежде при stepExecBudget < budget hung был недостижим).
 func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err error, hung bool) {
 	type call struct {
 		out string
 		err error
 	}
+	// Seam-чтение — на ГОРУТИНЕ ВЫЗЫВАЮЩЕГО (W8, -race поймал wavee_c12):
+	// горутина транспорта переживает hung-вердикт, и глобалы (execBudgetGrace)
+	// после её запуска читаться не должны — иначе восстановление шва в
+	// t.Cleanup конкурентно с ней. Внутри горутины — только локалы.
+	// Фоллбэк для фиков без per-call бюджета: r.ssh.run; execBudget —
+	// локальная константа вызова (seam читается ДО спавна горуты).
+	execBudget := budget + execBudgetGrace
 	ch := make(chan call, 1)
 	go func() {
-		o, e := r.ssh.run(script)
+		o, e := r.ndmCall(script, execBudget)
 		ch <- call{o, e}
 	}()
 	select {
@@ -337,11 +360,37 @@ func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err e
 	}
 }
 
+// ndmCall — транспортный вызов ndm-пути с бюджетом шага (W8 design D1):
+// ssh-транспорт гонит не-PTY exec под execBudget (= caller budget +
+// execBudgetGrace, сумма считается в ndmOnce); глобальный stepExecBudget для
+// него — только floor безбюджетных вызовов. Фолбэк на plain run — для
+// тестовых фиков транспорта, не знающих про per-call бюджет (их blockRun и
+// так висит до конца теста, hung-семантика проверяется именно на них).
+// Статический инвариант пинов TestStepBudgetInvariant_C12: ndm-путь не
+// ходит в r.ssh.run напрямую.
+func (r *Runner) ndmCall(script string, execBudget time.Duration) (string, error) {
+	if bt, ok := r.ssh.(interface {
+		runWithBudget(script string, budget time.Duration) (string, error)
+	}); ok {
+		return bt.runWithBudget(script, execBudget)
+	}
+	return r.ssh.run(script)
+}
+
+// ndmDiscardTransport — смена транспорта между попытками ndm-лестницы
+// (W8 design D1, см. ndmStep/ndmVerifyStandby): sshRunner реализует
+// discardTransport; фикы — нет, тогда no-op.
+func (r *Runner) ndmDiscardTransport() {
+	if d, ok := r.ssh.(interface{ discardTransport() }); ok {
+		d.discardTransport()
+	}
+}
+
 // printStepEcho — эх-страница вывода шага (общий рендер r.step/ndmStep/
 // ndmVerifyStandby: консоль стадии остаётся единой формы). N3 (security,
 // каскад-Е C4): строки санитизируются stripRouterControl ПЕРЕД печатью —
-// ранее r.step печатал вывод роутера сырым, и атакерские файлы (head -1
-// живого engine.pin, head -2 чужого `sing-box version`) несли ESC/OSC,
+// ранее r.step печатал вывод роутера сырым, и атакерские файлы (head -n 1
+// живого engine.pin, head -n 2 чужого `sing-box version`) несли ESC/OSC,
 // которыми подменный бинарь затирает или подделывает громкие строки
 // оператора («пин смещён вниз», «держим»). F6sec-доктрина (control-символы
 // роутера в терминал не едут) была закрыта только для yaml-notice
@@ -517,6 +566,7 @@ func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) er
 			hangs++
 			if hangs < ndmcAttempts {
 				fmt.Printf("  %s %s: ndmc не ответил за %v — ретрай %d/%d\n", r.warnMark(), label, budget, hangs, ndmcAttempts)
+				r.ndmDiscardTransport() // та же дисциплина, что в ndmStep (W8 D1)
 				continue
 			}
 			r.failures++

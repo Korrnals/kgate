@@ -37,7 +37,7 @@
 // видит argv `sh -c` с nonce — но это уже за границей доверия пина (тот же
 // root пишет pin-файл 0600); класс «заранее сочинённый фикстурой форж»,
 // который и открывался зондом,nonce убивает целиком. Тот же механизм
-// закрывает EGPIN (head -1 пина): строка пина не может содержать
+// закрывает EGPIN (head -n 1 пина): строка пина не может содержать
 // runtime-маркер закрытия области.
 // F-3-продолжение (C5, security S2): НЕИЗМЕРЕННЫЙ live sha (подавленная
 // ветка: FIFO/нет applet/таймаут) больше НЕ fail-open на ветках, меняющих
@@ -157,14 +157,14 @@ var engineProbeNonce = func() string {
 // F-3 (C6, security S1-продолжение, колесо-4): C5 закрыл СТАТИЧЕСКИЕ форжи,
 // но подменный бинарь того же прогона читает nonce из argv shell'а
 // (/proc/*/cmdline world-readable на стоковых ядрах) и печатает СВОЮ
-// nonce-область РАНЬШЕ легитимной: в бюджете head -2 хватает двух строк
+// nonce-область РАНЬШЕ легитимной: в бюджете head -n 2 хватает двух строк
 // («BEGIN» + «sha …»), а ленивый first-match дотягивается до легитимного
 // END — ворует закрытие области (зонд probe2new live-nonce forge=pass на
 // 5ceb2e3). Фикс: trailing-сентинелы — скрипт после каждого легитимного
 // закрытия печатает EGPOK-$N / EGSOK-$N, и парсер заслуживает доверия
 // только ПОСЛЕДНЮЮ nonce-область, чьё закрытие стоит перед её сентинелом
 // (маркеры — целые строки, тело — не более одной строки: оба источника
-// head -1). Форж без будущего (скриптного) сентинела не проходит вовсе —
+// head -n 1). Форж без будущего (скриптного) сентинела не проходит вовсе —
 // состояние «не измерено», fail-closed.
 //
 // C10 P1 (поле 29.12, Netcraze): applet `timeout` ОТСУТСТВУЕТ в PATH
@@ -181,13 +181,16 @@ var engineProbeNonce = func() string {
 // бюджетом шага транспорта ssh.exec, не ctx).
 // W7 design F-8 (портативность генерируемого shell): `head -N` —
 // obsolescent-форма (POSIX снимает с поддержки; старые busybox/dash
-// вариативны), везде `head -n N`.
+// вариативны), `head -n N` — в генераторах engine-семьи (проба/пин/evidence,
+// postinst/preinst). Голые `head -1/-2` вне engine-семьи (opkg-зависимости,
+// sing-box version в reinstall/setup-комплекте, examples/ndm-commands.sh) —
+// класс-долг KGATE/P15, скоуп утверждения сужен W8 quality P3-4.
 func enginePinProbeScript() string {
 	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -n 1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; echo "EGPOK-$N"; T5=""; T20=""; command -v timeout >/dev/null 2>&1 && { T5="timeout 5"; T20="timeout 20"; }; [ -f ` + engineguard.EnginePath + ` ] && $T5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -n 2; echo "EGSHA-$N-BEGIN"; [ -f ` + engineguard.EnginePath + ` ] && $T20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -n 1; echo "EGSHA-$N-END"; echo "EGSOK-$N"`
 }
 
 // probeNonceRE — строка nonce пробы (первая команда скрипта). Первый
-// совпавший EGN — легитимный: атакерское содержимое (head -1 пина, вывод
+// совпавший EGN — легитимный: атакерское содержимое (head -n 1 пина, вывод
 // бинаря) появляется в потоке позже и не может встать перед ней;
 // 8 hex = ровно то, что генерирует engineProbeNonce.
 var probeNonceRE = regexp.MustCompile(`(?m)^EGN-([0-9a-f]{8})$`)
@@ -209,7 +212,7 @@ var pinLiveSHA_RE = regexp.MustCompile(`(?m)^([0-9a-f]{64})([ \t]|$)`)
 
 // probeRegion — заслуживающая доверия nonce-область пробы (kind = "PIN" |
 // "SHA") с trailing-сентинелом (F-3, C6). Форма: маркеры BEGIN/END — целые
-// строки, тело — ровно одна строка (оба источника head -1), закрытие
+// строки, тело — ровно одна строка (оба источника head -n 1), закрытие
 // строго перед сентинелом EGPOK-$N / EGSOK-$N; среди кандидатов берётся
 // ПОСЛЕДНИЙ. Сентинел для пина — ПЕРВЫЙ EGPOK (легитимный EGPOK печатается
 // скриптом до вызова бинаря, любой форж — только позже него); для sha —
@@ -461,16 +464,34 @@ func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA, liveSHA st
 // печатается как есть; attackerские control-байты из него не едут — шов
 // sshRunner.exec, P2-1), затем снятие. if-[ -e ]-страховка: не-expand
 // глоба оставляет литерал, ложной пометки нет.
-// W7 design F-7 (tmp-семейный свип): осколки служебных tmp прошлого
-// оборванного/зависшего прогона — engine.pin.tmp.* (пинователь),
-// sing-box.seed.* / sing-box.refresh.* (бэкап-семья). Сносятся тихо (это
-// мусор, не улика), но под [ -e ]-гейтом: busybox-глоб без совпадения
-// остаётся литералом — rm по нему ошибки не печатает и ложной строки нет.
+// W8 design D5 (W8-D5): tmp-семейный свип переехал отсюда в tmpSweepLines —
+// НАЧАЛО enginePinScript, до ветвей вердикта (прежняя позиция внутри
+// evidence-блока означала «keep без улики не свипит»); здесь остались только
+// уликовые очереди (.part-пометка+снятие, keep-1 ротация семейства
+// deploy-sing-box-*).
 func evidenceRetentionLines(evDir string) string {
 	return `for p in ` + evDir + `/.deploy-sing-box-*.part; do if [ -e "$p" ]; then echo "engine-guard:   ГРОМКИЙ: предыдущая улика не опубликована до конца (остался .part): $p — снимается ротацией"; fi; done` + "\n" +
 		"rm -f " + evDir + "/.deploy-sing-box-*.part 2>/dev/null\n" +
-		`for p in ` + engineguard.PinPath + `.tmp.* ` + evDir + `/sing-box.seed.* ` + evDir + `/sing-box.refresh.*; do if [ -e "$p" ]; then rm -rf "$p" 2>/dev/null; fi; done` + "\n" +
 		"ls -t " + evDir + `/deploy-sing-box-* 2>/dev/null | tail -n +2 | while IFS= read -r f; do rm -f "$f" 2>/dev/null; done` + "\n"
+}
+
+// tmpSweepLines — tmp-семейный свип (W7 design F-7, позиция над ветвями —
+// W8 design D5, паритет с postinst build-ipk.sh): осколки служебных tmp
+// прошлого оборванного/зависшего прогона — engine.pin.tmp.* (пинователь),
+// sing-box.tmp.* (preinst/ipk бэкап-семья — добавлена W8-D5: раньше на
+// Go-стороне не мелась), sing-box.seed.* / sing-box.refresh.* (deploy
+// бэкап-семья). Сносятся тихо (это мусор, не улика) под [ -e ]-гейтом:
+// busybox-глоб без совпадения остаётся литералом — rm по нему ошибки не
+// печатает и ложной строки нет.
+// Текущий прогон исключён: `case "$p" in *.$$) continue;; esac` — инвариант
+// tmp.$$ («имя unique на вызов, две гонки не затирают друг друга», см.
+// enginePinScript write-ветку) не должен означать, что любой свип того же sh
+// стирает ЖИВОЙ tmp своей же записи при перестановке блоков; для чужого pid
+// свип best-effort: потеря tmp в полёте публикации покрыта PIN_MV/PIN_OK
+// ветками (ГРОМКО, дисковое значение цело).
+func tmpSweepLines() string {
+	ev := path.Dir(engineguard.BackupPath)
+	return `for p in ` + engineguard.PinPath + `.tmp.* ` + ev + `/sing-box.tmp.* ` + ev + `/sing-box.seed.* ` + ev + `/sing-box.refresh.*; do case "$p" in *.$$) continue;; esac; if [ -e "$p" ]; then rm -rf "$p" 2>/dev/null; fi; done` + "\n"
 }
 
 // evidenceScript — сохранение чужого уликой (pinKeep/Substitute и
@@ -503,7 +524,8 @@ func evidenceScript(evDir, liveSHA string) string {
 	// stat не открывает файл — FIFO/chardev отсекаются до висячего open cp;
 	// TOCTOU-резидуум ограничен бюджетом шага транспорта ssh.exec, не ctx —
 	// прежняя атрибуция «Go-ctx отменяет зависание» была ложью).
-	// W7 design F-7 (публикация): после КАЖДОЙ mv-ветки — [ -f ЦЕЛЬ ]
+	// W7 design F-3 (публикация; тег исправлен W8 quality P3-1 — прежде
+	// ошибочно подписывалось F-7): после КАЖДОЙ mv-ветки — [ -f ЦЕЛЬ ]
 	// подтверждение: mv на существующий КАТАЛОГ даёт rc0 и кладёт tmp
 	// ВНУТРЬ (ложный успех «опубликовано» при отсутствующей цели) —
 	// отдельная ГРОМКАЯ строка + снятие осколка из каталога (форма
@@ -516,9 +538,9 @@ func evidenceScript(evDir, liveSHA string) string {
 		`if [ ! -f ` + engineguard.EnginePath + ` ]; then echo ` + shQuote("engine-guard:   ГРОМКИЙ: cp живого EnginePath не прошёл ([ -f ] гейт — НЕ regular-файл: FIFO/устройство/каталог? — cp завис бы на open) — разбор подмены по файлу не выйдет") + `; elif cp -f ` + engineguard.EnginePath + ` "` + part + `" 2>/dev/null; then ` +
 		`E=$($T20 sha256sum "` + part + `" 2>/dev/null | cut -d' ' -f1 | tr -cd 0-9a-f); ` +
 		`if [ "$E" = "` + liveSHA + `" ]; then ` +
-		`if mv -f "` + part + `" "` + ev + `" 2>/dev/null; then if [ -f "` + ev + `" ]; then echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else rm -rf "` + ev + `/` + partBase + `" 2>/dev/null; echo ` + shQuote("engine-guard:   ГРОМКИЙ: цель улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, улика НЕ опубликована по пути "+ev) + `; fi; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; else ` +
+		`if mv -f "` + part + `" "` + ev + `" 2>/dev/null; then if [ -f "` + ev + `" ]; then echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else rm -rf "` + ev + `/` + partBase + `" 2>/dev/null; echo ` + shQuote("engine-guard:   ГРОМКИЙ: цель улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): снятие осколка запрошено (при read-only флешь проверь ls), улика НЕ опубликована по пути "+ev) + `; fi; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; else ` +
 		`EVN="` + evDir + `/deploy-sing-box-$(printf %s "$E" | cut -c1-12)-$(date +%s)-$$-unverified"; ` +
-		`if mv -f "` + part + `" "$EVN" 2>/dev/null; then if [ -f "$EVN" ]; then echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с sha пробы — живой движок менялся во время cp (улика помечена, sha копии в имени): $EVN"; else rm -rf "$EVN/` + partBase + `" 2>/dev/null; echo ` + shQuote("engine-guard:   ГРОМКИЙ: цель unverified-улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, улика НЕ опубликована") + `; fi; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; fi; ` +
+		`if mv -f "` + part + `" "$EVN" 2>/dev/null; then if [ -f "$EVN" ]; then echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с sha пробы — живой движок менялся во время cp (улика помечена, sha копии в имени): $EVN"; else rm -rf "$EVN/` + partBase + `" 2>/dev/null; echo ` + shQuote("engine-guard:   ГРОМКИЙ: цель unverified-улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): снятие осколка запрошено (при read-only флешь проверь ls), улика НЕ опубликована") + `; fi; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; fi; ` +
 		`else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика НЕ сохранена (cp живого EnginePath не прошёл — пустой/ENOSPC?) — разбор подмены по файлу не выйдет") + `; fi` + "\n"
 }
 
@@ -527,7 +549,7 @@ func evidenceScript(evDir, liveSHA string) string {
 // хороший материал на upgrade), публикация — cp в tmp + mv: прямой
 // cp -f на ENOSPC оставлял обрезанный (truncated) engine-backup как «хороший»
 // restore-источник; при отказе — tmp снесён, ГРОМКАЯ строка ведёт на .prev.
-// W7 design F-1/F-7 (обе backup-функции): [ -f ]-гейт источника cp (stat не
+// W7 design F-1/F-3 (обе backup-функции; F-7→F-3 — W8 quality P3-1): [ -f ]-гейт источника cp (stat не
 // открывает — FIFO/chardev-ловушка EnginePath отсекается ГРОМКОЙ skip-строкой,
 // иначе opkg/шаг виснет на open; симметрия с postinst build-ipk.sh); после
 // mv — [ -f ЦЕЛЬ ]-подтверждение публикации: mv на КАТАЛОГ даёт rc0 и
@@ -536,13 +558,18 @@ func evidenceScript(evDir, liveSHA string) string {
 // S99-cleanup: ЦЕЛЬ/$(basename tmp)); честный cp/mv-отказ — прежняя строка.
 // Размер-сверка бэкапа намерено НЕ добавлена: wc -c читает файл целиком
 // (это не stat), двойной проход 30MB на флеш postinst/шага не бесплатен, а
-// rename после успешного cp байт не меняет — усечение ловится rc cp, а
-// каталог-ловушка — [ -f ].
+// rename после успешного cp байт не меняет. Честная граница аргумента
+// (W8 design D6): «усечение ловится rc cp» верно для полного заполнения
+// (ENOSPC посреди записи — cp вернёт ненулевой rc); класс delayed-alloc
+// (fs откладывает аллокацию, rc=0 при недостижимых блоках — XFS/overlay/
+// NFS-подобные fs) НЕ ловится ни rc, ни размером без повторного чтения —
+// принятый риск KGATE/P17 (реестрную строку ведёт TL). Каталог-ловушку
+// цели ловит [ -f ЦЕЛЬ ] (W7 design F-3).
 func backupRefreshLines() string {
 	b := engineguard.BackupPath
 	return "mv -f " + b + " " + b + ".prev 2>/dev/null || true\n" +
 		`if [ ! -f ` + engineguard.EnginePath + ` ]; then echo ` + shQuote("engine-guard: ГРОМКИЙ: EnginePath НЕ regular-файл ([ -f ] гейт) — engine-backup НЕ обновлён (cp на FIFO/устройство завис бы на open) — restore-источник: "+b+".prev (если был)") + `; elif cp -f ` + engineguard.EnginePath + ` ` + b + `.refresh.$$ 2>/dev/null && mv -f ` + b + `.refresh.$$ ` + b + ` 2>/dev/null && [ -f ` + b + ` ]; then :; else ` +
-		`rm -f ` + b + `.refresh.$$ 2>/dev/null; if [ -d ` + b + ` ]; then rm -rf ` + b + `/` + path.Base(b) + `.refresh.$$; echo ` + shQuote("engine-guard: ГРОМКИЙ: путь "+b+" — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, бэкап НЕ обновлён") + `; else echo ` + shQuote("engine-guard: ГРОМКИЙ: engine-backup НЕ обновлён (cp/mv не прошли — ENOSPC/чтение EnginePath?) — restore-источник: "+b+".prev (если был)") + "; fi; fi\n"
+		`rm -f ` + b + `.refresh.$$ 2>/dev/null; if [ -d ` + b + ` ]; then rm -rf ` + b + `/` + path.Base(b) + `.refresh.$$; echo ` + shQuote("engine-guard: ГРОМКИЙ: путь "+b+" — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): снятие осколка запрошено (при read-only флешь проверь ls), бэкап НЕ обновлён") + `; else echo ` + shQuote("engine-guard: ГРОМКИЙ: engine-backup НЕ обновлён (cp/mv не прошли — ENOSPC/чтение EnginePath?) — restore-источник: "+b+".prev (если был)") + "; fi; fi\n"
 }
 
 // backupSeedLines — write-once первой/идемпотентной записи; та же
@@ -552,7 +579,7 @@ func backupRefreshLines() string {
 func backupSeedLines() string {
 	b := engineguard.BackupPath
 	return "[ -f " + b + ` ] || { if [ ! -f ` + engineguard.EnginePath + ` ]; then echo ` + shQuote("engine-guard: ГРОМКИЙ: EnginePath НЕ regular-файл ([ -f ] гейт) — engine-backup НЕ посеян (cp на FIFO/устройство завис бы на open) — у гарда нет restore-источника") + `; elif cp -f ` + engineguard.EnginePath + ` ` + b + `.seed.$$ 2>/dev/null && mv -f ` + b + `.seed.$$ ` + b + ` 2>/dev/null && [ -f ` + b + ` ]; then :; else ` +
-		`rm -f ` + b + `.seed.$$ 2>/dev/null; if [ -d ` + b + ` ]; then rm -rf ` + b + `/` + path.Base(b) + `.seed.$$; echo ` + shQuote("engine-guard: ГРОМКИЙ: путь "+b+" — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, бэкап НЕ посеян") + `; else echo ` + shQuote("engine-guard: ГРОМКИЙ: engine-backup НЕ посеян (cp/mv не прошли — ENOSPC?) — у гарда нет restore-источника") + `; fi; fi; }` + "\n"
+		`rm -f ` + b + `.seed.$$ 2>/dev/null; if [ -d ` + b + ` ]; then rm -rf ` + b + `/` + path.Base(b) + `.seed.$$; echo ` + shQuote("engine-guard: ГРОМКИЙ: путь "+b+" — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): снятие осколка запрошено (при read-only флешь проверь ls), бэкап НЕ посеян") + `; else echo ` + shQuote("engine-guard: ГРОМКИЙ: engine-backup НЕ посеян (cp/mv не прошли — ENOSPC?) — у гарда нет restore-источника") + `; fi; fi; }` + "\n"
 }
 
 // enginePinScript — sh-исполнение вердикта. Line валидируется беллистами
@@ -579,6 +606,14 @@ func enginePinScript(d enginePinDecision) string {
 	var b strings.Builder
 	evDir := path.Dir(engineguard.BackupPath)
 	fmt.Fprintf(&b, "mkdir -p %s 2>/dev/null\n", evDir)
+	// W8 design D5 (W8-D5): tmp-семейный свип НАЧАЛОМ скрипта, до ветвей
+	// вердикта — на любой ветке (keep без улики в том числе) прошлый
+	// оборванный прогон не оставляет мусора; паритет с postinst
+	// (build-ipk.sh, свип над гейтами). ВНИМАНИЕ гейдам формы: строки свипа
+	// — константы пакета (данные в них не embed-ятся), но несут двойные
+	// кавычки при-loop-дисциплины (rm без word-splitting, класс F-4) —
+	// TestEnginePinScript_KeepReasonInjection снимает блок перед проверкой.
+	b.WriteString(tmpSweepLines())
 	// Суффикс имени улики валидирован (pinSHA_RE на входе вердикта),
 	// инъекции в shell нет по построению (C5: sha12 вместо sha8 — S8).
 	evidence := ""
@@ -612,7 +647,7 @@ func enginePinScript(d enginePinDecision) string {
 		// дисковое значение ЦЕЛО) от «mv ок, read-back разошёлся» (прежний
 		// пин ЗАМЕНЁН неподтверждёнными байтами) — прежняя одна строка на оба
 		// случая врала про «значение не изменено» во второй.
-		// W7 design F-7 (публикация): mv rc0 сам по себе не доказывает, что
+		// W7 design F-3 (публикация; тег исправлен W8 quality P3-1): mv rc0 сам по себе не доказывает, что
 		// пин лежит по цели — mv на КАТАЛОГ даёт rc0 и кладёт tmp ВНУТРЬ
 		// (ложный успех «записан/подтверждён» при несуществующей цели).
 		// [ -f PinPath ]-подтверждение после mv: нет файла → PIN_DIR —
@@ -646,14 +681,15 @@ func enginePinScript(d enginePinDecision) string {
 		// C10 P3-5: три исхода вместо двух — «mv отказал» и «mv ок, но
 		// read-back разошёлся» печатают РАЗНЫЕ строки (второй честно говорит,
 		// что прежнее значение ЗАМЕНЕНО неподтверждёнными байтами).
-		// W7 design F-7 + W7 design F-4 (parity, задача 4 брифа): четвёртый
+		// W7 design F-3 + W7 design F-4 (parity, задача 4 брифа; F-7→F-3 —
+		// W8 quality P3-1): четвёртый
 		// исход — mv-в-каталог; набор ГРОМКИХ строк pin-write теперь
 		// зеркалится в postinst build-ipk.sh побайтово (с нормализацией
 		// PinPath↔$EG_PIN) — гейт TestBuildIpk_EvidenceParity_C9.
 		fmt.Fprintf(&b, "if [ $PIN_OK = 1 ]; then echo %s; elif [ $PIN_MV = 1 ]; then echo %s; elif [ $PIN_DIR = 1 ]; then echo %s; else echo %s; fi\n",
 			shQuote("engine-guard: пин записан deploy-путём: "+pin+" ("+d.Reason+")"),
 			shQuote("engine-guard: ГРОМКИЙ WARN: mv temp-пина прошёл, но read-back разошёлся — содержимое пина НЕ подтверждено (проверь cat "+engineguard.PinPath+"); прежняя декларация перезаписана неподтверждёнными байтами"),
-			shQuote("engine-guard: ГРОМКИЙ WARN: путь "+engineguard.PinPath+" — КАТАЛОГ (mv temp-пина положил tmp внутрь, rc0 — ложный успех): осколок снят, пин НЕ опубликован, проверь ls -ld "+engineguard.PinPath),
+			shQuote("engine-guard: ГРОМКИЙ WARN: путь "+engineguard.PinPath+" — КАТАЛОГ (mv temp-пина положил tmp внутрь, rc0 — ложный успех): снятие осколка запрошено (при read-only флешь проверь ls), пин НЕ опубликован, проверь ls -ld "+engineguard.PinPath),
 			shQuote("engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp или mv отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"))
 		return b.String()
 	}

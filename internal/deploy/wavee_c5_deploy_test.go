@@ -191,7 +191,8 @@ func TestEnginePinProbeScript_C5Nonce(t *testing.T) {
 
 // ---- S1: интеграция на живом sh — вектор зонда probe2 ----
 
-// W7 design F-2 (бриф колеса-7, п.7): t.Skip по отсутствию applet `timeout`
+// W7 design F-8 (бриф колеса-7, п.7-8; тег исправлен W8 quality P3-1 —
+// прежде подписывалось F-2): t.Skip по отсутствию applet `timeout`
 // снят — с C10 P1 проба гейтует бюджеты `command -v` ($T5/$T20 пусты без
 // applet, команды идут напрямую), форж-ряд от applet НЕ зависит. Ряд
 // прогоняется ДВАЖДЫ: с живым applet (PATH хоста) и без него (c10BinShim —
