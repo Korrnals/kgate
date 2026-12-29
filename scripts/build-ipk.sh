@@ -113,9 +113,12 @@ cat > "$T/eg-block.sh" <<'EGEOF'
 
 # ---- engine-guard (v1.19.4 P1-2): пин движка + бэкап + чужой-движок-детект ----
 # C10 P1 (поле 29.12, Netcraze): applet `timeout` ОТСУТСТВУЕТ в PATH роутера
-# (`/opt/bin/sh: timeout: not found`). В deploy-пути это безвредно (Go-ctx
-# рвёт ssh-вызов), но postinst исполняется opkg СИНХРОННО и без ctx —
-# зависший на FIFO sha256sum повесил бы установку. Форма:
+# (`/opt/bin/sh: timeout: not found`). В deploy-пути зависание отсекает
+# per-call бюджет транспорта (watchdog в не-PTY ветке sshRunner.exec,
+# W7 design F-1 — НЕ ctx: у exec ctx не было и нет; атрибуция «Go-ctx рвёт
+# ssh-вызов» была ложью и переписана), но postinst исполняется opkg
+# СИНХРОННО и вообще без Go-бюджетов — зависший на FIFO sha256sum/cp повесил
+# бы установку. Форма:
 #   (a) бюджет timeout гейтится наличием applet (`command -v`): EG_T пуст —
 #       sha256sum идёт напрямую;
 #   (b) где sha пишется, вызов предваряется [ -f ] с ГРОМКОЙ skip-веткой.
@@ -139,19 +142,40 @@ EG_T=""; command -v timeout >/dev/null 2>&1 && EG_T="timeout 20"
 # висеть до следующего sha-совпадения.
 for p in /opt/etc/kgate/engine-backup/.ipk-sing-box-*.part; do if [ -e "$p" ]; then echo "engine-guard:   ГРОМКИЙ: предыдущая улика не опубликована до конца (остался .part): $p — снимается"; fi; done
 rm -f /opt/etc/kgate/engine-backup/.ipk-sing-box-*.part 2>/dev/null
+# W7 design F-7 (tmp-семейный свип, та же дисциплина над ветвлениями):
+# осколки tmp прошлого оборванного прогона — pin-write ($EG_PIN.tmp.$$),
+# backup-seed/refresh (sing-box.tmp.* — свои имена; .seed./.refresh.* —
+# семья deploy-пути, та же флешь). [ -e ]-гейт: busybox-глоб без совпадения
+# остаётся литералом — ложной работы/ошибки нет.
+for p in /opt/etc/kgate/engine.pin.tmp.* /opt/etc/kgate/engine-backup/sing-box.tmp.* /opt/etc/kgate/engine-backup/sing-box.refresh.* /opt/etc/kgate/engine-backup/sing-box.seed.*; do if [ -e "$p" ]; then rm -rf "$p" 2>/dev/null; fi; done
 eg_p12() { echo "$1" | cut -c1-12; }
 eg_ver_gt() { awk -v a="$1" -v b="$2" 'BEGIN{split(a,x,".");split(b,y,".");for(i=1;i<=3;i++){if((x[i]+0)>(y[i]+0))exit 0;if((x[i]+0)<(y[i]+0))exit 1}exit 1}'; }
+EG_SHA=""; EG_MEASURED=1
 if [ -f /opt/sbin/sing-box ]; then
   EG_SHA=$($EG_T sha256sum /opt/sbin/sing-box 2>/dev/null | awk '{print $1}')
 else
-  EG_SHA=""
-  echo "engine-guard: ГРОМКИЙ: /opt/sbin/sing-box — НЕ regular-файл (FIFO/устройство/каталог?) — sha движка не замерен, детект чужого ослаблен"
+  echo "engine-guard: ГРОМКИЙ: /opt/sbin/sing-box — НЕ regular-файл (FIFO/устройство/каталог?) — sha движка не замерен"
 fi
+# W7 design F-6 (EG_MEASURED): [ ! -f ] выше, ИЛИ нет sha256sum (rc127 →
+# пустой stdout), ИЛИ EG_T отсек зависший замер — sha НЕ измерена. При
+# неизмеренной sha детект чужого не работоспособен, а перезапись пина
+# декларацией ipk — ровно тот слепой регресс, от которого пин защищает;
+# deploy-путь (decideEnginePin S2) при неизмеренной держит пин — зеркало.
+[ -n "$EG_SHA" ] || EG_MEASURED=0
 # тот же класс (postinst без ctx): sed на FIFO-подставе пина завис бы на
 # open() — stat-гейт дешёв и не открывает файл.
-EG_OLD_SHA=""; [ -f "$EG_PIN" ] && EG_OLD_SHA=$(sed -n 's/.*sha256=\([0-9a-fA-F]\{8,\}\).*/\1/p' "$EG_PIN" 2>/dev/null)
+# W7 design F-8 (портативность): интервал \{8,\} в sed — вариативен на
+# старых/busybox sed; форма без интервала + shell-проверка длины.
+EG_OLD_SHA=""; [ -f "$EG_PIN" ] && EG_OLD_SHA=$(sed -n 's/.*sha256=\([0-9a-fA-F]*\).*/\1/p' "$EG_PIN" 2>/dev/null)
+[ "${#EG_OLD_SHA}" -ge 8 ] || EG_OLD_SHA=""
 EG_OLD_VER=""; [ -f "$EG_PIN" ] && EG_OLD_VER=$(sed -n 's/.*version=\([^ ]*\).*/\1/p' "$EG_PIN" 2>/dev/null)
-if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; then
+if [ -n "$EG_OLD_SHA" ] && [ "$EG_MEASURED" != 1 ]; then
+  # W7 design F-6: неизмеренная sha живого + живой пин с sha — keep: пин и
+  # бэкап НЕ трогаются (декларация ipk не записывается поверх unverifiable).
+  # Первая установка (пина нет/без sha) в эту ветку не попадает — пин пишется
+  # (гард не должен слепнуть), ГРОМКАЯ строка «не замерен» уже напечатана.
+  echo "engine-guard: ГРОМКИЙ WARN: sha256 живого /opt/sbin/sing-box НЕ замерен ([ -f ] гейт / нет sha256sum / обрезка timeout) — детект чужого не работоспособен, пин поля НЕ перезаписан декларацией ipk (пин оставлен); сверь руками: sha256sum /opt/sbin/sing-box и cat $EG_PIN"
+elif [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; then
   # ЧУЖОЙ движок = ipk НЕ несёт версию СТРОГО НОВЕЕ пина поля (decl <= old,
   # включая равные версии с другими байтами — tamper-класс): fail-safe,
   # restore + громкий WARN, пин не переписываем. Легитимный апгрейд — только
@@ -175,16 +199,19 @@ if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; t
       # C10 P3-5 (задача 4): .part-уборка (loud + rm) поднята к началу блока —
       # на все ветви, не только sha-match.
       EGCP=$($EG_T sha256sum "$EGP" 2>/dev/null | awk '{print $1}' | tr -cd 0-9a-f)
+      # W7 design F-7: mv rc0 ≠ публикация — mv на КАТАЛОГ кладёт .part
+      # ВНУТРЬ; [ -f ЦЕЛЬ ]-подтверждение, ложный успех — отдельная ГРОМКАЯ
+      # строка + снятие осколка (${EGP##*/} — форма S99-cleanup).
       if [ "$EGCP" = "$EG_SHA" ]; then
         if mv -f "$EGP" "$EV" 2>/dev/null; then
-          echo "engine-guard: сохранённый чужой бинарь — $EV (sha256 копии сверен с замером)"
+          if [ -f "$EV" ]; then echo "engine-guard: сохранённый чужой бинарь — $EV (sha256 копии сверен с замером)"; else rm -rf "$EV/${EGP##*/}" 2>/dev/null; echo "engine-guard:   ГРОМКИЙ: цель улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, улика НЕ опубликована по пути $EV"; fi
         else
           echo "engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся $EGP"
         fi
       else
         EGU=/opt/etc/kgate/engine-backup/ipk-sing-box-$(printf %s "$EGCP" | cut -c1-12)-$(date +%s)-$$-unverified
         if mv -f "$EGP" "$EGU" 2>/dev/null; then
-          echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с замером — движок менялся во время cp (улика помечена, sha копии в имени): $EGU"
+          if [ -f "$EGU" ]; then echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с замером — движок менялся во время cp (улика помечена, sha копии в имени): $EGU"; else rm -rf "$EGU/${EGP##*/}" 2>/dev/null; echo "engine-guard:   ГРОМКИЙ: цель unverified-улики — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, улика НЕ опубликована"; fi
         else
           echo "engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся $EGP"
         fi
@@ -206,13 +233,25 @@ if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; t
     # grep -qxF read-back; «записан» не заявляется, пока read-back не
     # подтверждён (pre-fix `echo > pin` неатомарен: наблюдатель ловит пустое
     # тело в окне перезаписи, ENOSPC даёт рваный пин).
+    # W7 design F-4 (бриф п.4, зеркалирование + ассерт): четыре исхода вместо
+    # «одна строка на все отказы», формулировки — побайтовое зеркало
+    # enginePinScript с нормализацией $EG_PIN (гейт
+    # TestBuildIpk_EvidenceParity_C9). mv на КАТАЛОГ даёт rc0 и кладёт tmp
+    # ВНУТРЬ (W7 design F-7) — [ -f ]-подтверждение + снятие осколка
+    # (форма S99-cleanup с ${##*/}).
     EG_PT="$EG_PIN.tmp.$$"
-    if echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PT" 2>/dev/null && mv -f "$EG_PT" "$EG_PIN" 2>/dev/null && grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN" 2>/dev/null; then :; else rm -f "$EG_PT" 2>/dev/null; echo "engine-guard: ГРОМКИЙ: engine.pin НЕ опубликован (tmp+mv или read-back не прошли — ENOSPC/flash read-only?)"; fi
+    EG_PMV=0; EG_PDIR=0; EG_POK=0
+    if echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PT" 2>/dev/null && mv -f "$EG_PT" "$EG_PIN" 2>/dev/null; then if [ -f "$EG_PIN" ]; then EG_PMV=1; else EG_PDIR=1; rm -rf "$EG_PIN/${EG_PT##*/}" 2>/dev/null; fi; else rm -f "$EG_PT" 2>/dev/null; fi
+    if [ "$EG_PMV" = 1 ] && grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN" 2>/dev/null; then EG_POK=1; fi
+    if [ "$EG_POK" = 1 ]; then :; elif [ "$EG_PMV" = 1 ]; then echo "engine-guard: ГРОМКИЙ WARN: mv temp-пина прошёл, но read-back разошёлся — содержимое пина НЕ подтверждено (проверь cat $EG_PIN); прежняя декларация перезаписана неподтверждёнными байтами"; elif [ "$EG_PDIR" = 1 ]; then echo "engine-guard: ГРОМКИЙ WARN: путь $EG_PIN — КАТАЛОГ (mv temp-пина положил tmp внутрь, rc0 — ложный успех): осколок снят, пин НЕ опубликован, проверь ls -ld $EG_PIN"; else echo "engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp или mv отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"; fi
     # бэкап = объявленный движок; тот же ENOSPC-класс design-5: прямой
     # cp -f на полной флешь оставляет TRUNCATED backup как «хороший»
-    # restore-источник — cp → tmp, mv по успеху.
+    # restore-источник — cp → tmp, mv по успеху. W7 design F-1/F-7:
+    # [ -f ]-гейт источника (stat не открывает — FIFO/chardev-ловушка cp
+    # висячего open; симметрия с deploy backupRefreshLines) + [ -f ЦЕЛЬ ]
+    # подтверждение публикации + снятие осколка mv-в-каталог.
     EG_BT="$EG_BAK.tmp.$$"
-    if cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" "$EG_BAK" 2>/dev/null; then :; else rm -f "$EG_BT" 2>/dev/null; echo "engine-guard: ГРОМКИЙ: engine-backup НЕ refresh-нут (cp/mv не прошли — ENOSPC?)"; fi
+    if [ ! -f /opt/sbin/sing-box ]; then echo "engine-guard: ГРОМКИЙ: /opt/sbin/sing-box — НЕ regular-файл ([ -f ] гейт) — engine-backup НЕ обновлён (cp на FIFO/устройство завис бы на open) — restore-источник: $EG_BAK (если был)"; elif cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" "$EG_BAK" 2>/dev/null && [ -f "$EG_BAK" ]; then :; else rm -f "$EG_BT" 2>/dev/null; if [ -d "$EG_BAK" ]; then rm -rf "$EG_BAK/${EG_BT##*/}"; echo "engine-guard: ГРОМКИЙ: путь $EG_BAK — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, бэкап НЕ обновлён"; else echo "engine-guard: ГРОМКИЙ: engine-backup НЕ обновлён (cp/mv не прошли — ENOSPC/чтение /opt/sbin/sing-box?) — restore-источник: $EG_BAK (если был)"; fi; fi
   fi
 else
   if [ ! -f "$EG_PIN" ] && [ -f "$EG_BAK" ]; then
@@ -221,11 +260,25 @@ else
       echo "engine-guard: ГРОМКИЙ WARN: на поле был движок sha $(eg_p12 "$EG_PRE_SHA") — ipk заменил его на объявленный ${EG_DECL_VER:-unknown} (sha $(eg_p12 "$EG_DECL_SHA")); прежний сохранён в $EG_BAK (restore: cp $EG_BAK /opt/sbin/sing-box && /opt/etc/init.d/S99kgate restart)"
     fi
   fi
+  # W7 design F-4/F-7: та же 4-исходная форма pin-write, что в accept-ветке
+  # и в deploy enginePinScript (зеркало с нормализацией $EG_PIN). Первая
+  # установка при НЕзамеренной sha — пин пишется (декларация из сборки,
+  # симметрия с deploy pinWriteFirst: без пина гард демона слеп; ГРОМКАЯ
+  # строка «sha не замерена» напечатана выше), а ветка «живой пин +
+  # неизмеренная sha» в этот блок не доходит — keep там (W7 design F-6).
   EG_PT="$EG_PIN.tmp.$$"
-  if echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PT" 2>/dev/null && mv -f "$EG_PT" "$EG_PIN" 2>/dev/null && grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN" 2>/dev/null; then :; else rm -f "$EG_PT" 2>/dev/null; echo "engine-guard: ГРОМКИЙ: engine.pin НЕ опубликован (tmp+mv или read-back не прошли — ENOSPC/flash read-only?)"; fi
+  EG_PMV=0; EG_PDIR=0; EG_POK=0
+  if echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PT" 2>/dev/null && mv -f "$EG_PT" "$EG_PIN" 2>/dev/null; then if [ -f "$EG_PIN" ]; then EG_PMV=1; else EG_PDIR=1; rm -rf "$EG_PIN/${EG_PT##*/}" 2>/dev/null; fi; else rm -f "$EG_PT" 2>/dev/null; fi
+  if [ "$EG_PMV" = 1 ] && grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN" 2>/dev/null; then EG_POK=1; fi
+  if [ "$EG_POK" = 1 ]; then :; elif [ "$EG_PMV" = 1 ]; then echo "engine-guard: ГРОМКИЙ WARN: mv temp-пина прошёл, но read-back разошёлся — содержимое пина НЕ подтверждено (проверь cat $EG_PIN); прежняя декларация перезаписана неподтверждёнными байтами"; elif [ "$EG_PDIR" = 1 ]; then echo "engine-guard: ГРОМКИЙ WARN: путь $EG_PIN — КАТАЛОГ (mv temp-пина положил tmp внутрь, rc0 — ложный успех): осколок снят, пин НЕ опубликован, проверь ls -ld $EG_PIN"; else echo "engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp или mv отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"; fi
   if [ ! -f "$EG_BAK" ]; then
+    # W7 design F-1/F-7: seed — под [ -f ]-гейтом источника (этот блок —
+    # как раз ветка «НЕ regular-файл»: прямой cp на FIFO висит на open,
+    # postinst без ctx — opkg ложится; ГРОМКИЙ loud-skip) + [ -f ЦЕЛЬ ]
+    # подтверждение + снятие осколка mv-в-каталог. Формулировки seed-отказа
+    # выровнены с deploy backupSeedLines (W7 design F-4).
     EG_BT="$EG_BAK.tmp.$$"
-    if cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" "$EG_BAK" 2>/dev/null; then :; else rm -f "$EG_BT" 2>/dev/null; echo "engine-guard: ГРОМКИЙ: engine-backup НЕ посеян (cp/mv не прошли — ENOSPC?) — у гарда нет restore-источника"; fi
+    if [ ! -f /opt/sbin/sing-box ]; then echo "engine-guard: ГРОМКИЙ: /opt/sbin/sing-box — НЕ regular-файл ([ -f ] гейт) — engine-backup НЕ посеян (cp на FIFO/устройство завис бы на open) — у гарда нет restore-источника"; elif cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" "$EG_BAK" 2>/dev/null && [ -f "$EG_BAK" ]; then :; else rm -f "$EG_BT" 2>/dev/null; if [ -d "$EG_BAK" ]; then rm -rf "$EG_BAK/${EG_BT##*/}"; echo "engine-guard: ГРОМКИЙ: путь $EG_BAK — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, бэкап НЕ посеян"; else echo "engine-guard: ГРОМКИЙ: engine-backup НЕ посеян (cp/mv не прошли — ENOSPC?) — у гарда нет restore-источника"; fi; fi
   fi
 fi
 EGEOF
@@ -277,10 +330,14 @@ cat "$T/rr-block.sh" >> "$T/control/postinst"
 cat > "$T/control/preinst" <<'EOF'
 #!/bin/sh
 # engine-guard (v1.19.4 P1-2): сеять бэкап полевого движка до распаковки.
+# W7 design F-7: mv rc0 — не публикация (на КАТАЛОГ tmp ложится ВНУТРЬ,
+# «существующий» бэкап — фикция): [ -f ЦЕЛЬ ]-подтверждение + снятие осколка
+# (форма S99-cleanup с ${##*/}). Формулировка отказа — зеркало deploy
+# backupSeedLines (W7 design F-4; канал preinst — stderr opkg).
 if [ ! -f /opt/etc/kgate/engine-backup/sing-box ] && [ -f /opt/sbin/sing-box ]; then
   mkdir -p /opt/etc/kgate/engine-backup 2>/dev/null
   EG_BT=/opt/etc/kgate/engine-backup/sing-box.tmp.$$
-  if cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" /opt/etc/kgate/engine-backup/sing-box 2>/dev/null; then :; else rm -f "$EG_BT" 2>/dev/null; echo "engine-guard preinst: ГРОМКИЙ: бэкап не посеян (cp/mv не прошли — ENOSPC?)" >&2; fi
+  if cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" /opt/etc/kgate/engine-backup/sing-box 2>/dev/null && [ -f /opt/etc/kgate/engine-backup/sing-box ]; then :; else rm -f "$EG_BT" 2>/dev/null; if [ -d /opt/etc/kgate/engine-backup/sing-box ]; then rm -rf "/opt/etc/kgate/engine-backup/sing-box/${EG_BT##*/}" 2>/dev/null; echo "engine-guard preinst: ГРОМКИЙ: путь /opt/etc/kgate/engine-backup/sing-box — КАТАЛОГ (mv положил tmp внутрь, rc0 — ложный успех): осколок снят, бэкап НЕ посеян" >&2; else echo "engine-guard preinst: ГРОМКИЙ: engine-backup НЕ посеян (cp/mv не прошли — ENOSPC?) — у гарда нет restore-источника" >&2; fi; fi
 fi
 exit 0
 EOF

@@ -15,7 +15,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -232,6 +234,34 @@ func readTTYPassword(prompt string) ([]byte, error) {
 	return b, nil
 }
 
+// stepExecBudget — per-call бюджет не-PTY ветки exec (W7 design F-1 +
+// W7 security P3-1). Прежняя атрибуция «висячий вызов рвёт Go-ctx транспорта»
+// была ложью: у exec нет ни ctx, ни дедлайна (Timeout есть только dial,
+// ssh.go connect), и зависшая удалённая команда (FIFO в EnginePath при
+// sha256sum/cp без timeout-applet, заблокированный cat>-upload-шейл) вешала
+// деплоер навсегда. Форма: горутина-таймер, по истечении — sess.Close
+// (размораживает Run, как в PTY-watchdog), страховочный client.Close если
+// горутина не финишировала, транспорт помечается ядовитым (s.client=nil —
+// следующий шаг переподключается), шаг отдаёт ГРОМКУЮ ошибку и НЕ ретраится
+// в недрах сеама (семантика step: красная строка; ретрай — решение
+// вызывающего). Дефолт щедрый (5 мин на шаг): штатная полная раскладка/
+// рестарт-вербы ходят минутами, а probe/evidence-шаги без timeout-applet
+// легально делают прямые замеры sha256sum/cp ~30MB на медленной mipsel-флешь
+// — тесный внешний бюджет снова превратил бы C10 P1 (замер без applet) в
+// ложный отказ; их внутренние T5/T20 остаются более тесными, когда applet
+// есть. Конфигурируется окружением KGATE_SSH_STEP_BUDGET (секунды; операционная
+// ручка, тот же класс что KGATE_SSH_PASSWORD bootstrap-контур) и var-seam'ом
+// пакета (тесты ставят малый бюджет).
+var stepExecBudget = func() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("KGATE_SSH_STEP_BUDGET")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+		fmt.Fprintf(os.Stderr, "kgate: KGATE_SSH_STEP_BUDGET=%q — не положительное число секунд, используется дефолт 300\n", v)
+	}
+	return 5 * time.Minute
+}()
+
 // run executes a shell script and returns combined output; a dropped
 // connection is re-established once before giving up.
 // run выполняет скрипт БЕЗ PTY — ПРАВИЛО: pty-сессия становится controlling
@@ -297,14 +327,35 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 				return "", fmt.Errorf("ndmc не ответил за %v (pty-чтение; D-state/клин ndm-core) — попытка прервана watchdog", ndmcPtyCallTimeout)
 			}
 		}
-		runErr = sess.Run(script)
+		// W7 design F-1 (security P3-1): не-PTY ветка — под тем же классом
+		// per-call watchdog, что PTY-чтения выше: горутина + таймер
+		// stepExecBudget; по истечении sess.Close размораживает Run,
+		// страховка client.Close, транспорт ядовит (следующий шаг
+		// переподключится), вердикт — ГРОМКАЯ ошибка без retry внутри шва.
+		doneNonPTY := make(chan error, 1)
+		go func() { doneNonPTY <- sess.Run(script) }()
+		select {
+		case runErr = <-doneNonPTY:
+		case <-time.After(stepExecBudget):
+			sess.Close()
+			select {
+			case <-doneNonPTY: // Run вернулся после разрыва — горутина прибрана
+			case <-time.After(5 * time.Second): // страховка от вечного канала
+				if s.client != nil {
+					s.client.Close()
+				}
+			}
+			s.client = nil
+			return "", fmt.Errorf("step budget exceeded (%v) — удалённая команда не вернулась (не-PTY exec; транспорт закрыт watchdog-таймером, шаг не ретраен)", stepExecBudget)
+		}
 		// P2-1 (design, каскад-Е колесо-5; комментарий шва переписан C10 P2
 		// честно). Терминальная гигиена ПО ШВУ, а не по call-site'ам.
 		// Закрытые каналы роутер-вывода в терминал оператора:
 		//   - exec не-PTY: stdout+stderr конкатенация проходит
 		//     stripRouterControl единственный раз здесь — имена файлов с
 		//     BEL/ESC/DEL/C1 (stderr-ошибки shell'а, эхи find/ls) не едут
-		//     ни через один fmt.Print пакета;
+		//     ни через один fmt.Print пакета; ветка так же под per-call
+		//     step-бюджетом (W7 design F-1 — watchdog транспорта, НЕ ctx);
 		//   - upload (cat > file): stderr БОЛЬШЕ не привязан к os.Stderr
 		//     напрямую — capped-буфер + strip при сборке ошибки (ниже);
 		//   - setup_rotate: строки роутера наружу только через %q;
@@ -321,7 +372,8 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 		// policy.StripANSI/ClassifyInterfaceRender (garbage-класс гейт) и
 		// printStepEcho. Полноценный stripRouterControlKeepCR на возврат
 		// ptyRun здесь НЕ введён: это C1-класс-резидуум PTY-ветки —
-		// кандидат C11/реестр (quality P3-6, бриф C10 п.10 «не раздувай»).
+		// KGATE/P14 (backstop 2027-02-15; docs-нога колеса-6 зарегистрировала
+		// реестрную строку — ссылка по номеру записи, не по номеру волны).
 		return stripRouterControl(buf.String() + errBuf.String()), runErr
 	}
 	if runErr != nil {
@@ -341,12 +393,20 @@ const uploadStderrCap = 8192
 // память деплоера, а прежняя прямая привязка к os.Stderr (резидуум P2-1,
 // находка security-ноги колеса-6) была каналом и объёма, и control-байтов
 // в обход шва.
+// W7 design F-2 (security P3-2): Write вызывается горутиной копирования
+// stderr из x/crypto/ssh параллельно с ранними возвратами upload
+// (stdin.Write/Close — ошибка до Wait), поэтому буфер/счётчик под mutex, а
+// наружу только через snapshot. Join-дождение sess.Wait() на ранних возвратах
+// (см. upload) — первая линия; mutex — вторая (определимость -race).
 type cappedStderr struct {
+	mu   sync.Mutex
 	buf  []byte
 	drop int
 }
 
 func (c *cappedStderr) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if room := uploadStderrCap - len(c.buf); len(p) > room {
 		if room > 0 {
 			c.buf = append(c.buf, p[:room]...)
@@ -356,6 +416,13 @@ func (c *cappedStderr) Write(p []byte) (int, error) {
 	}
 	c.buf = append(c.buf, p...)
 	return len(p), nil
+}
+
+// snapshot — копия буфера и счётчик отброшенного под mutex.
+func (c *cappedStderr) snapshot() (string, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return string(c.buf), c.drop
 }
 
 // upload streams data to remoteCmd's stdin (the `cat > file` pattern).
@@ -399,9 +466,17 @@ func (s *sshRunner) upload(data []byte, remoteCmd string) error {
 	}
 	if _, err := stdin.Write(data); err != nil {
 		stdin.Close()
+		// W7 design F-2 (security P3-2): до сборки ошибки — дождаться Wait()
+		// (rc игнорим): он join-ит горутины копирования stdout/stderr
+		// x/crypto/ssh, иначе snapshot конкурентен с незавершённым Write в
+		// cappedStderr (data race на -race, «dying cat»: remote умер во
+		// время записи stdin). Ждать конечное: Write-ошибка означает
+		// сломанный канал, Wait на нём возвращается (нет зависания).
+		_ = sess.Wait()
 		return uploadStderrError(err, errBuf)
 	}
 	if err := stdin.Close(); err != nil {
+		_ = sess.Wait()
 		return uploadStderrError(err, errBuf)
 	}
 	if err := sess.Wait(); err != nil {
@@ -410,17 +485,24 @@ func (s *sshRunner) upload(data []byte, remoteCmd string) error {
 	return nil
 }
 
-// uploadStderrError — loud-причина отказа upload: забufferенный stderr
-// проходит stripRouterControl ЗДЕСЬ (на берегу шва), и Runner.upload/
+// uploadStderrError — loud-причина отказа upload: собранный в capped-буфер
+// stderr проходит stripRouterControl ЗДЕСЬ (на берегу шва), и Runner.upload/
 // uploadErr печатают его через стандартную красную строку %v. Пустой после
-// санитизации буфер не добавляет шума — остаётся голая ошибка транспорта.
+// санитизации буфер не добавляет шума — остаётся голая ошибка транспорта,
+// НО если при этом что-то отброшено cap'ом (drop>0), молчать нельзя:
+// печатается маркер отброса (W7 design F-2 — иначе «пустой» stderr с
+// 20KB control-спама выглядит как «stderr не было вовсе»).
 func uploadStderrError(err error, buf *cappedStderr) error {
-	cause := strings.TrimSpace(stripRouterControl(string(buf.buf)))
+	raw, drop := buf.snapshot()
+	cause := strings.TrimSpace(stripRouterControl(raw))
 	if cause == "" {
+		if drop > 0 {
+			return fmt.Errorf("%w: stderr: %d байт отброшено capped-буфером, после санитизации читаемых не осталось", err, drop)
+		}
 		return err
 	}
-	if buf.drop > 0 {
-		cause += fmt.Sprintf(" …(+%d байт stderr отброшено capped-буфером)", buf.drop)
+	if drop > 0 {
+		cause += fmt.Sprintf(" …(+%d байт stderr отброшено capped-буфером)", drop)
 	}
 	return fmt.Errorf("%w: stderr: %s", err, cause)
 }

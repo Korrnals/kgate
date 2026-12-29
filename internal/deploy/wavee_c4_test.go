@@ -114,7 +114,7 @@ func TestFiles_EnginePin_LiveShaGateOnDowngrade(t *testing.T) {
 	out := filesQuiet(t, r)
 
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, engineguard.PinPath+".tmp") {
+	if strings.Contains(joined, "PIN_MV=0") {
 		t.Fatal("подмена сместила пин ВНИЗ по версии чужого бинаря — live sha не гейтит запись (D-F3/F-3)")
 	}
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
@@ -187,7 +187,7 @@ func TestFiles_EnginePin_SubstitutionFirstWriteSeedsNoBackup(t *testing.T) {
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
 
-	if !strings.Contains(joined, engineguard.PinPath+".tmp") {
+	if !strings.Contains(joined, "PIN_MV=0") {
 		t.Fatal("подмена на первой записи оставила гард слепым — пин(payload) писать обязан (контракт v1.19.6)")
 	}
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {

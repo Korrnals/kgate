@@ -407,7 +407,9 @@ func TestEnginePinScript_ThreeOutcomes_C10(t *testing.T) {
 			}
 		}
 		cmd := exec.Command(shp, "-c", scr)
-		cmd.Env = append(os.Environ(), "PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// W7 quality (бриф п.9): один хелпер withShimPath — прежний append
+		// давал второй PATH в env (os.Environ() уже несёт PATH).
+		cmd.Env = withShimPath(shimDir)
 		out, rerr := cmd.CombinedOutput()
 		if rerr != nil {
 			t.Fatalf("sh-прогон write-ветки (%v):\n%s", rerr, out)

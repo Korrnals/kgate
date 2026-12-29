@@ -162,6 +162,52 @@ grep -q '^version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "upgrade: пин 
 [ "$(cat "$T/sbx/engine-backup/sing-box")" = "NEW declared engine" ] || fail "upgrade: бэкап не refresh-нут на новый объявленный"
 ok "engine-guard upgrade: decl>пин принят, пин и бэкап refresh-нуты"
 
+# ---------- 2d-доп. сценарии колеса-7 (W7 design F-3/F-6/F-7) ----------
+# сценарий 4 — pin-цель = КАТАЛОГ: прежняя форма «mv && grep» на каталог-
+# ловушке либо молчала, либо врала; теперь ГРОМКАЯ строка с КАТАЛОГ и
+# снятие осколка (mv rc0 кладёт tmp ВНУТРЬ каталога — ложный успех).
+rm -f "$T/sbx/engine.pin"
+mkdir "$T/sbx/engine.pin"
+mkengine "$T/sbx/sing-box" "another declared"
+sh "$T/eg-postinst.sh" > "$T/eg4.log" 2>&1 || fail "fresh-dirtrap: rc!=0 — postinst не должен валиться"
+grep -q 'КАТАЛОГ (mv temp-пина положил tmp внутрь' "$T/eg4.log" \
+  || fail "W7 F-3: mv-в-каталог по цели пина не пойман ГРОМКОЙ строкой: $(cat "$T/eg4.log")"
+if [ -n "$(ls -A "$T/sbx/engine.pin" 2>/dev/null)" ]; then
+  fail "W7 F-3: осколок tmp остался внутри каталога-цели: $(ls -A "$T/sbx/engine.pin")"
+fi
+ok "W7 F-3: каталог-ловушка pin-цели поймана, осколок снят"
+
+# сценарий 5 — движок НЕ regular (каталог-ловушка FIFO-класса; [ -f ] stat
+# одинаково отсекает и FIFO, и chardev, и каталог) + живой пин с sha:
+# W7 design F-6 (EG_MEASURED): sha не замерена → детект чужого
+# неработоспособен → пин НЕ перезаписывается декларацией (keep, как
+# deploy-путь), ГРОМКАЯ строка. Прежняя форма падала в else-ветку и ТИХО
+# затирала пин декларацией ipk.
+rm -rf "$T/sbx/engine.pin"
+printf 'version=1.14.11 sha256=%s\n' "$(sha256sum "$T/sbx/engine-backup/sing-box" | awk '{print $1}')" > "$T/sbx/engine.pin"
+KEEP_PIN=$(cat "$T/sbx/engine.pin")
+rm -f "$T/sbx/sing-box"
+mkdir "$T/sbx/sing-box"   # не-regular по пути движка (тот же предикат, что FIFO)
+sh "$T/eg-postinst.sh" > "$T/eg5.log" 2>&1 || fail "unmeasured-keep: rc!=0"
+grep -q 'НЕ замерен' "$T/eg5.log" || fail "W7 F-6: нет ГРОМКОЙ строки «sha не замерен» : $(cat "$T/eg5.log")"
+grep -q 'пин поля НЕ перезаписан декларацией ipk (пин оставлен)' "$T/eg5.log" \
+  || fail "W7 F-6: keep-ветка не названа по имени: $(cat "$T/eg5.log")"
+[ "$(cat "$T/sbx/engine.pin")" = "$KEEP_PIN" ] || fail "W7 F-6: пин перезаписан при НЕзамеренной sha (слепой регресс защиты)"
+ok "W7 F-6: неизмеренная sha + живой пин — keep громко"
+
+# сценарий 6 — tmp-семейный свип (W7 design F-7): осколки прошлых прогонов
+# сносятся над ветвлениями; первая установка при НЕ regular-движке — seed
+# ГРОМКО скипается (cp на такой источник виснет на open — opkg без ctx).
+rm -rf "$T/sbx/engine.pin"
+rm -f "$T/sbx/engine-backup/sing-box"   # seed-ветка обязана сработать заново
+touch "$T/sbx/engine.pin.tmp.666" "$T/sbx/engine-backup/sing-box.tmp.666"
+sh "$T/eg-postinst.sh" > "$T/sbx/eg6.log" 2>&1 || fail "tmp-sweep: rc!=0"
+[ ! -e "$T/sbx/engine.pin.tmp.666" ] || fail "W7 F-7: осколок engine.pin.tmp.* не снесён свипом"
+[ ! -e "$T/sbx/engine-backup/sing-box.tmp.666" ] || fail "W7 F-7: осколок sing-box.tmp.* не снесён свипом"
+grep -q 'НЕ посеян (cp на' "$T/sbx/eg6.log" || fail "W7 F-1: seed-cp на не-regular источник не скипнут ГРОМКО: $(cat "$T/sbx/eg6.log")"
+rm -rf "$T/sbx/sing-box"   # cleanup: следующие сценарии строят движок заново
+ok "W7 F-7/F-1: tmp-свип над ветвлениями + loud-skip seed на не-regular источник"
+
 # ---------- 2e. restart-required маркер postinst (v1.19.5 волна B, B2) ----------
 # Поле 26.12 (k8-F/G): opkg НЕ рестартует демона — прежний процесс продолжает
 # работать старым кодом молча (postinst нес только echo-подсказки). Маркер

@@ -380,7 +380,8 @@ func TestEvidenceScript_C9LoudMvFail(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := exec.Command(shp, "-c", scr)
-			cmd.Env = append(os.Environ(), "PATH="+shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+			// W7 quality (бриф п.9): с тем же withShimPath (без дубля PATH).
+			cmd.Env = withShimPath(shims)
 			out, rerr := cmd.CombinedOutput()
 			got := string(out)
 			c9NoCtrl(t, "вывод evidenceScript", got) // sh не эмитит control bytes — контроль формы вывода
@@ -541,17 +542,48 @@ func TestBuildIpk_EvidenceParity_C9(t *testing.T) {
 		`mv -f "$EG_PT" "$EG_PIN"`,
 		`grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN"`,
 		`rm -f "$EG_PT" 2>/dev/null`,
-		`engine.pin НЕ опубликован`,
+		// W7 design F-4: исход «mv ок, но read-back разошёлся», каталог-ловушка
+		// и честный mv-отказ — три РАЗНЫЕ ГРОМКИЕ строки (была одна слитная
+		// «tmp+mv или read-back не прошли», врала про неизменность диска во
+		// второй); форма — зеркало enginePinScript (гейт множества ниже).
+		`mv temp-пина прошёл, но read-back разошёлся`,
+		`— КАТАЛОГ (mv temp-пина положил tmp внутрь`,
+		`пин НЕ записан (tmp или mv отказали`,
 	} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("C10 P2: pin-write потерял форму tmp+mv+read-back (%q)", want)
+			t.Fatalf("C10 P2/W7 F-4: pin-write потерял форму tmp+mv+read-back (%q)", want)
 		}
 	}
 	if n := strings.Count(s, `EG_PT="$EG_PIN.tmp.$$"`); n != 2 {
 		t.Fatalf("C10 P2: атомарная запись пина обязательна на обеих write-ветках (accept/fresh), найдено %d", n)
 	}
+	for _, want := range []string{`mv temp-пина прошёл, но read-back разошёлся`, `— КАТАЛОГ (mv temp-пина положил tmp внутрь`, `пин НЕ записан (tmp или mv отказали`} {
+		if n := strings.Count(s, want); n != 2 {
+			t.Fatalf("W7 F-4: ГРОМКАЯ строка pin-write (%q) обязана стоять на обеих write-ветках, найдено %d", want, n)
+		}
+	}
 	if strings.Contains(s, `sha256=$EG_DECL_SHA" > "$EG_PIN"`) {
 		t.Fatal("C10 P2: прямой echo в $EG_PIN остался (неатомарная ветка)")
+	}
+	if strings.Contains(s, "tmp+mv или read-back не прошли") {
+		t.Fatal("W7 F-4: слитая прежняя строка pin-write жива (mv-отказ и read-back не различаются)")
+	}
+
+	// ---- W7 design F-4 (бриф п.4): РАВЕНСТВО МНОЖЕСТВ ГРОМКИХ строк
+	// pin-write Go↔build-ipk (зеркалирование + ассерт). Нормализация:
+	// engineguard.PinPath ↔ "$EG_PIN" (Go embed-ит константу, postinst —
+	// переменную с тем же значением). ----
+	goSet := c11PinWriteLouds(enginePinScript(enginePinDecision{
+		Action: pinWriteUpgrade,
+		Line:   "version=1.14.12 sha256=" + strings.Repeat("cd", 32),
+		Reason: "parity",
+	}))
+	ipkSet := c11PinWriteLouds(s)
+	if len(goSet) != 3 || len(ipkSet) != 3 {
+		t.Fatalf("W7 F-4: множества pin-write-строк неполные (go=%d ipk=%d):\nGO:\n%s\nIPK:\n%s", len(goSet), len(ipkSet), strings.Join(goSet, "\n"), strings.Join(ipkSet, "\n"))
+	}
+	if !reflect.DeepEqual(goSet, ipkSet) {
+		t.Fatalf("W7 F-4: ГРОМКИЕ строки pin-write рассинхронизированы Go↔postinst:\nGO:\n%s\nIPK:\n%s", strings.Join(goSet, "\n---\n"), strings.Join(ipkSet, "\n---\n"))
 	}
 	// backup-write (ENOSPC-класс design-5): cp → tmp, mv по успеху —
 	// refresh/seed в postinst (переменная EG_BAK) и seed в preinst (литерал).

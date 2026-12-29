@@ -49,7 +49,7 @@ memory_mb ≤ (MemAvailable_idle − stubby_RSS − headroom) / 2
 
 | Требование | Детали |
 |---|---|
-| ОС | Linux amd64/arm64 (инсталлер и релизные архивы — под Linux; Windows-пользователи: скачайте архив вручную и положите `kgate` в PATH) |
+| ОС | Linux amd64/arm64 (инсталлер и релизные архивы — под Linux; Windows-ассеты не выпускаются (сборка GOOS=windows не поддерживается — internal/subscribe O_NOFOLLOW); платформа релиза — Linux amd64/arm64) |
 | ssh-ключ до роутера | клиентский ssh-транспорт — чистый Go (x/crypto/ssh), бинарник ssh на ноутбуке **не нужен**; host-ключи пишутся TOFU в `~/.ssh/known_hosts` |
 | Редактор для `config create` | любой (`$VISUAL`/`$EDITOR`) |
 | curl | только для однострочника-инсталлера; сам kgate ходит в сеть чистым Go (net/http) |

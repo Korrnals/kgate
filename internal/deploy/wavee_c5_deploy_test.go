@@ -191,92 +191,114 @@ func TestEnginePinProbeScript_C5Nonce(t *testing.T) {
 
 // ---- S1: интеграция на живом sh — вектор зонда probe2 ----
 
+// W7 design F-2 (бриф колеса-7, п.7): t.Skip по отсутствию applet `timeout`
+// снят — с C10 P1 проба гейтует бюджеты `command -v` ($T5/$T20 пусты без
+// applet, команды идут напрямую), форж-ряд от applet НЕ зависит. Ряд
+// прогоняется ДВАЖДЫ: с живым applet (PATH хоста) и без него (c10BinShim —
+// тот же каркас, что TestProbeAppletAbsent_MeasuresShaC10), вердикты ряда
+// обязаны совпадать.
 func TestEnginePinProbeScript_BashForgeIntegration(t *testing.T) {
 	shp, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("sh недоступен")
 	}
-	if _, err := exec.LookPath("timeout"); err != nil {
-		t.Skip("timeout (coreutils/busybox) недоступен — проба не исполняется")
-	}
 	savePin, saveEng := engineguard.PinPath, engineguard.EnginePath
 	t.Cleanup(func() { engineguard.PinPath, engineguard.EnginePath = savePin, saveEng })
 
-	dir := t.TempDir()
-	pinFile := dir + "/engine.pin"
-	paySHA := c5Hex64("payload-entry")
-	realPin := "version=1.14.11 sha256=" + c5Hex64("field-old")
-	if err := os.WriteFile(pinFile, []byte(realPin+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Подменный бинарь: `version` печатает ЗАРАНЕЕ СОЧИНИННУЮ форж-область
-	// (static-маркеры + sha payload + semver) — ровно head -2; sha256sum
-	// живого файла даёт ДРУГОЙ sha (подмена доказана).
-	eng := dir + "/sing-box"
-	fake := "#!/bin/sh\ncase \"$1\" in\n version) echo \"EGSHA-BEGIN\"; echo \"" + paySHA + "  x\"; echo \"EGSHA-END\"; echo \"sing-box version 99.99.99\";;\nesac\n"
-	if err := os.WriteFile(eng, []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	engineguard.PinPath, engineguard.EnginePath = pinFile, eng
+	for _, pp := range []struct {
+		name string
+		path func(t *testing.T) string
+	}{
+		{"с timeout applet", func(*testing.T) string { return os.Getenv("PATH") }},
+		// имя подтеста БЕЗ скобок: t.TempDir() кладёт имя подтеста в путь,
+		// а проба embed-ит пути сырьём — «(» ломает dash на строке скрипта
+		{"без applet c10BinShim", func(t *testing.T) string { return c10BinShim(t, "timeout") }},
+	} {
+		t.Run(pp.name, func(t *testing.T) {
+			shRun := func(t *testing.T, script string) (string, error) {
+				t.Helper()
+				cmd := exec.Command(shp, "-c", script)
+				cmd.Env = []string{"PATH=" + pp.path(t)}
+				out, rerr := cmd.CombinedOutput()
+				return string(out), rerr
+			}
+			dir := t.TempDir()
+			pinFile := dir + "/engine.pin"
+			paySHA := c5Hex64("payload-entry")
+			realPin := "version=1.14.11 sha256=" + c5Hex64("field-old")
+			if err := os.WriteFile(pinFile, []byte(realPin+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Подменный бинарь: `version` печатает ЗАРАНЕЕ СОЧИНИННУЮ форж-область
+			// (static-маркеры + sha payload + semver) — ровно head -n 2; sha256sum
+			// живого файла даёт ДРУГОЙ sha (подмена доказана).
+			eng := dir + "/sing-box"
+			fake := "#!/bin/sh\ncase \"$1\" in\n version) echo \"EGSHA-BEGIN\"; echo \"" + paySHA + "  x\"; echo \"EGSHA-END\"; echo \"sing-box version 99.99.99\";;\nesac\n"
+			if err := os.WriteFile(eng, []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			engineguard.PinPath, engineguard.EnginePath = pinFile, eng
 
-	out, err := exec.Command(shp, "-c", enginePinProbeScript()).CombinedOutput()
-	if err != nil {
-		t.Fatalf("sh -c проба: %v\n%s", err, out)
-	}
-	pin, hasPin, _, liveSHA := parseEngineProbe(string(out))
-	if !hasPin || pin != realPin {
-		t.Fatalf("легитимный пин не прочитан на живом sh: (%q,%v)\n%s", pin, hasPin, out)
-	}
-	h := sha256.Sum256([]byte(fake))
-	realSHA := hex.EncodeToString(h[:])
-	if liveSHA == paySHA {
-		t.Fatalf("S1-красный: парсер принял форж-область подменённого бинаря (liveSHA=payload) на живом sh:\n%s", out)
-	}
-	if liveSHA != realSHA {
-		t.Fatalf("liveSHA=%q, want реальный sha256 файла %q\n%s", liveSHA, realSHA, out)
-	}
-	// вердикт на этом вводе — доказанная подмена, пин не смещается
-	d := decideEnginePin(mustParsePin(t, realPin), true, "1.14.10", paySHA, liveSHA)
-	if d.Action != pinKeep || d.Substitute != realSHA {
-		t.Fatalf("вердикт по живому выводу = %v/%q, want pinKeep+Substitute", d.Action, d.Substitute)
-	}
+			out, err := shRun(t, enginePinProbeScript())
+			if err != nil {
+				t.Fatalf("sh -c проба: %v\n%s", err, out)
+			}
+			pin, hasPin, _, liveSHA := parseEngineProbe(out)
+			if !hasPin || pin != realPin {
+				t.Fatalf("легитимный пин не прочитан на живом sh: (%q,%v)\n%s", pin, hasPin, out)
+			}
+			h := sha256.Sum256([]byte(fake))
+			realSHA := hex.EncodeToString(h[:])
+			if liveSHA == paySHA {
+				t.Fatalf("S1-красный: парсер принял форж-область подменённого бинаря (liveSHA=payload) на живом sh:\n%s", out)
+			}
+			if liveSHA != realSHA {
+				t.Fatalf("liveSHA=%q, want реальный sha256 файла %q\n%s", liveSHA, realSHA, out)
+			}
+			// вердикт на этом вводе — доказанная подмена, пин не смещается
+			d := decideEnginePin(mustParsePin(t, realPin), true, "1.14.10", paySHA, liveSHA)
+			if d.Action != pinKeep || d.Substitute != realSHA {
+				t.Fatalf("вердикт по живому выводу = %v/%q, want pinKeep+Substitute", d.Action, d.Substitute)
+			}
 
-	// F-3 (C6): live-nonce форж на живом sh (порт probe2new). Подменный
-	// бинарь того же прогона читает nonce из argv родительского shell'а
-	// (/proc/*/cmdline world-readable на стоковых ядрах; здесь nonce
-	// «подчитан» из той же строки скрипта — значение идентично). В бюджете
-	// head -2 печатает «EGSHA-<nonce>-BEGIN» + sha-payload строку ДО
-	// легитимной области — first-match ворами ленивым END'ом подделку.
-	// Фикс: trailing-сентинелы + построчные маркеры — форж не читается,
-	// liveSHA = реальный sha256 файла.
-	t.Run("live-nonce forge (probe2new)", func(t *testing.T) {
-		s := enginePinProbeScript()
-		n := c5ProbeScriptNonce(t, s)
-		liveFake := "#!/bin/sh\ncase \"$1\" in\n version) echo \"EGSHA-" + n + "-BEGIN\"; echo \"" + paySHA + "  x sing-box version 99.99.99\";;\nesac\n"
-		if err := os.WriteFile(eng, []byte(liveFake), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		out2, err := exec.Command(shp, "-c", s).CombinedOutput()
-		if err != nil {
-			t.Fatalf("sh -c проба (live-nonce): %v\n%s", err, out2)
-		}
-		pin2, hasPin2, _, liveSHA2 := parseEngineProbe(string(out2))
-		if !hasPin2 || pin2 != realPin {
-			t.Fatalf("легитимный пин не прочитан при live-nonce форже: (%q,%v)\n%s", pin2, hasPin2, out2)
-		}
-		h2 := sha256.Sum256([]byte(liveFake))
-		realSHA2 := hex.EncodeToString(h2[:])
-		if liveSHA2 == paySHA {
-			t.Fatalf("КРАСНОЕ-ДО (F-3): парсер принял live-nonce форж (END-кража head -2) на живом sh — substituted=false, upgrade refresh'ит бэкап чужими байтами:\n%s", out2)
-		}
-		if liveSHA2 != realSHA2 {
-			t.Fatalf("liveSHA=%q, want реальный sha256 файла %q\n%s", liveSHA2, realSHA2, out2)
-		}
-		d2 := decideEnginePin(mustParsePin(t, realPin), true, "1.14.10", paySHA, liveSHA2)
-		if d2.Action != pinKeep || d2.Substitute != realSHA2 {
-			t.Fatalf("вердикт при live-nonce форже = %v/%q, want pinKeep+Substitute (пин не смещается)", d2.Action, d2.Substitute)
-		}
-	})
+			// F-3 (C6): live-nonce форж на живом sh (порт probe2new). Подменный
+			// бинарь того же прогона читает nonce из argv родительского shell'а
+			// (/proc/*/cmdline world-readable на стоковых ядрах; здесь nonce
+			// «подчитан» из той же строки скрипта — значение идентично). В бюджете
+			// head -n 2 печатает «EGSHA-<nonce>-BEGIN» + sha-payload строку ДО
+			// легитимной области — first-match ворами ленивым END'ом подделку.
+			// Фикс: trailing-сентинелы + построчные маркеры — форж не читается,
+			// liveSHA = реальный sha256 файла.
+			t.Run("live-nonce forge (probe2new)", func(t *testing.T) {
+				s := enginePinProbeScript()
+				n := c5ProbeScriptNonce(t, s)
+				liveFake := "#!/bin/sh\ncase \"$1\" in\n version) echo \"EGSHA-" + n + "-BEGIN\"; echo \"" + paySHA + "  x sing-box version 99.99.99\";;\nesac\n"
+				if err := os.WriteFile(eng, []byte(liveFake), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				out2, err := shRun(t, s)
+				if err != nil {
+					t.Fatalf("sh -c проба (live-nonce): %v\n%s", err, out2)
+				}
+				pin2, hasPin2, _, liveSHA2 := parseEngineProbe(out2)
+				if !hasPin2 || pin2 != realPin {
+					t.Fatalf("легитимный пин не прочитан при live-nonce форже: (%q,%v)\n%s", pin2, hasPin2, out2)
+				}
+				h2 := sha256.Sum256([]byte(liveFake))
+				realSHA2 := hex.EncodeToString(h2[:])
+				if liveSHA2 == paySHA {
+					t.Fatalf("КРАСНОЕ-ДО (F-3): парсер принял live-nonce форж (END-кража head -n 2) на живом sh — substituted=false, upgrade refresh'ит бэкап чужими байтами:\n%s", out2)
+				}
+				if liveSHA2 != realSHA2 {
+					t.Fatalf("liveSHA=%q, want реальный sha256 файла %q\n%s", liveSHA2, realSHA2, out2)
+				}
+				d2 := decideEnginePin(mustParsePin(t, realPin), true, "1.14.10", paySHA, liveSHA2)
+				if d2.Action != pinKeep || d2.Substitute != realSHA2 {
+					t.Fatalf("вердикт при live-nonce форже = %v/%q, want pinKeep+Substitute (пин не смещается)", d2.Action, d2.Substitute)
+				}
+			})
+		})
+	}
 }
 
 func mustParsePin(t *testing.T, line string) engineguard.Pin {
@@ -488,7 +510,7 @@ func TestFiles_EnginePin_UnmeasuredSHADoesNotShiftPin(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, engineguard.PinPath+".tmp") {
+	if strings.Contains(joined, "PIN_MV=0") {
 		t.Fatal("upgrade записан при НЕИЗМЕРЕННОМ sha живого движка — S2 fail-open")
 	}
 	if !strings.Contains(out, "НЕ ИЗМЕРЕН") || !strings.Contains(out, "подмена") {
@@ -530,7 +552,7 @@ func TestFiles_EnginePin_StaticForgeIgnoredEndToEnd(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, engineguard.PinPath+".tmp") {
+	if strings.Contains(joined, "PIN_MV=0") {
 		t.Fatal("форж static-EGSHA сместил пин (upgrade по version чужого бинаря) — S1 жив")
 	}
 	if !strings.Contains(out, "подмена") || !strings.Contains(out, alienSHA[:12]) {

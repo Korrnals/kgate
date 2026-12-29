@@ -219,7 +219,7 @@ func TestFiles_EnginePin_C8LiveNonceForgeEndToEnd(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, engineguard.PinPath+".tmp") {
+	if strings.Contains(joined, "PIN_MV=0") {
 		t.Fatal("КРАСНОЕ-ДО: live-nonce форж сместил пин (upgrade по version ворованной области) — F-3 жив")
 	}
 	if !strings.Contains(out, "подмена") || !strings.Contains(out, alienSHA[:12]) {
