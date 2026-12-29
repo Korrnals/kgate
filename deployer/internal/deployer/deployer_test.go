@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"kgate/deployer/internal/deploy"
 	"kgate/internal/cli"
-	"kgate/internal/deploy"
 
 	"github.com/spf13/cobra"
 )

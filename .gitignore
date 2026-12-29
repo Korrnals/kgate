@@ -5,11 +5,12 @@ kgate
 # реальные конфиги local/etc и не должен когда-либо попасть в коммит
 # (инцидент v1.3.1: git add -A после make payload закоммитил 15MB реального
 # payload'а в публичный репо — история отскраблена, релиз отозван)
-internal/deploy/payload.tgz
+# wave F F3: payload живёт в модуле ./deployer (деплой-семья вынесена из root)
+deployer/internal/deploy/payload.tgz
 # payload.embed.tgz = 45-байтовая заглушка, КОММИТИТСЯ: //go:embed требует
 # файл на свежем checkout (иначе verify/lint-гейты падают); make ensure-empty
 # копирует её в payload.tgz
-internal/deploy/payload-empty.tgz
+deployer/internal/deploy/payload-empty.tgz
 
 # реальные конфиги и материалы (секреты, ключи, rulesets)
 local/

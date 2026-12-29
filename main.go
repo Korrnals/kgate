@@ -1,50 +1,70 @@
-// kgate — единая утилита управления VPN-стеком Netcraze Ultra.
-//
-// Волна F Phase 2 (ADR-0006 п.3, «CLI-экстракция»): каркас корневой команды и
-// роутерные глаголы — internal/cli.NewRootCmd; СЕМЕЙСТВО деплой-глаголов
-// (deploy/apply, setup, destroy, purge, reinstall, subscribe, rollback,
-// certs) — internal/deployer.RegisterCommands, единственная точка склейки
-// команд с deploy.Runner. main больше не импортирует internal/deploy напрямую:
-// ssh-код приходит в бинарь транзитивно через deployer — удаление глаголов из
-// роутер-артефакта (заглушки + разнесение модулей ./deployer) — фаза 3.
+// kgate — роутерный бинарь (корневой модуль, волна F Phase 3, ADR-0006):
+// serve + роутерная поверхность глаголов (internal/cli.NewRootCmd).
+// Деплой-семейство (deploy/setup/destroy/purge/reinstall/subscribe/rollback/
+// certs) в этот артефакт НЕ компилируется — ssh/x/crypto не входит в
+// build-граф роутера by construction (инвариант F3; импорт-гейт F4 меряет
+// `go list -deps .`), а глаголы доступны как заглушки с направлением:
+// полный состав — ноутбучный бинарь kgate-deployer (модуль ./deployer,
+// goreleaser builds.main). Мипсель-линия (KN-1810) собирается отсюда же на
+// замороженном go1.24.13 (Makefile, GOTOOLCHAIN).
 package main
 
 import (
-	_ "embed"
+	"fmt"
 	"os"
 
+	kgatedocs "kgate/docs"
+	kgateexamples "kgate/examples"
 	"kgate/internal/cli"
-	"kgate/internal/deployer"
 
 	"github.com/spf13/cobra"
 )
 
-// configTemplate is the packaged yaml template with placeholders; `kgate
-// config create` copies it to the default path and opens the editor.
-//
-//go:embed examples/kgate.yaml.example
-var configTemplate []byte
+// deployFamily — имена деплой-семейства, живущие в kgate-deployer
+// (алиасы — как в RegisterCommands, чтобы `kgate undeploy` на роутере вёл
+// себя как команда-заглушка, а не «unknown command»).
+var deployFamily = []struct{ use, aliases, short string }{
+	{"deploy", "apply", "деплой стека на роутер (в ноутбучном бинаре)"},
+	{"setup", "", "первая установка одним шагом (в ноутбучном бинаре)"},
+	{"destroy", "undeploy", "снять стек с роутера (в ноутбучном бинаре)"},
+	{"purge", "uninstall", "полная зачистка (в ноутбучном бинаре)"},
+	{"reinstall", "", "переустановка поколения на живом шлюзе (в ноутбучном бинаре)"},
+	{"subscribe", "", "подписка на фид (в ноутбучном бинаре)"},
+	{"rollback", "", "откат конфигурации (в ноутбучном бинаре)"},
+	{"certs", "", "управление сертификатами (в ноутбучном бинаре)"},
+}
 
-//go:embed examples/etc/sing-box/config.json
-var subscribeSkeleton []byte
-
-// manPage is the kgate(1) roff source; `kgate man` renders it through man(1)
-// when available.
-//
-//go:embed docs/kgate.1
-var manPage []byte
-
-// buildRoot собирает полный реестр команд единого бинаря: роутерная
-// поверхность (internal/cli) + деплой-семейство (internal/deployer). Один
-// источник сборки для main и поведенческого теста (реестр ДО/ПОСЛЕ
-// экстракции обязан совпадать, ADR-0006 Phase 2 гейт).
 func buildRoot() *cobra.Command {
 	root := cli.NewRootCmd(cli.Assets{
-		ConfigTemplate: configTemplate,
-		ManPage:        manPage,
+		ConfigTemplate: kgateexamples.ConfigTemplate,
+		ManPage:        kgatedocs.ManPage,
 	})
-	deployer.RegisterCommands(root, deployer.Assets{SubscribeSkeleton: subscribeSkeleton})
+	for _, v := range deployFamily {
+		v := v
+		cmd := &cobra.Command{
+			Use:     v.use,
+			Aliases: splitAliases(v.aliases),
+			Short:   v.short,
+			Long: fmt.Sprintf(`Заглушка роутерного бинаря: глагол %q вместе с ssh-механикой вынесен
+в ноутбучный kgate-deployer (волна F Phase 3, ADR-0006). Роутерный артефакт
+не линкует деплой-семью — это цель разнесения модулей (mipsel-линия,
+импорт-гейт). На ноутбуке установите комплект kgate-deployer (goreleaser
+архив kgate_<ver>_linux_{amd64,arm64}) и выполните ту же команду там.`, v.use),
+			RunE: func(*cobra.Command, []string) error {
+				return fmt.Errorf("%s: в роутерном бинаре недоступен — выполните на ноутбуке бинарём kgate-deployer (ADR-0006 Phase 3)", v.use)
+			},
+		}
+		cmd.SilenceUsage = true
+		root.AddCommand(cmd)
+	}
 	return root
+}
+
+func splitAliases(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return []string{s}
 }
 
 func main() {

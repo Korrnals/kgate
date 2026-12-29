@@ -480,10 +480,11 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 	if len(c16CoordinationCatalog) < 5 {
 		t.Fatalf("каталог мутирующих входов ужался до %d (<5) — floor C17: записи удаляться молча не могут", len(c16CoordinationCatalog))
 	}
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	var sources []string // путь + содержимое отслеживаемых non-test .go internal/**
 	for _, rel := range c16TrackedFiles(t, "*.go") {
-		if !strings.HasPrefix(rel, "internal/") || strings.HasSuffix(rel, "_test.go") {
+		// Волна F F3: деплой переехал в модуль kgate/deployer — оба дерева в скоупе.
+		if !(strings.HasPrefix(rel, "internal/") || strings.HasPrefix(rel, "deployer/internal/")) || strings.HasSuffix(rel, "_test.go") {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
@@ -552,7 +553,7 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 // зеркально); после коммита гейт видит и свой докстринг — текст здесь
 // намеренно без carrier-форм.
 func TestMainGoCarrierSweep_C16(t *testing.T) {
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	// Глаголы-претенденты, именные формы и EN-носители (круг 13 A26; круг 14
 	// C18 P2-4: граница начала/конца строки, префикс-слэш, resides/lives/
 	// carrier/holds/hosts/links/imports). Иллюстративная именная форма
@@ -630,7 +631,7 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 	allowUsed := map[string]bool{}
 	for _, rel := range c16TrackedFiles(t, "*.go") {
 		// Круг 13 (унификация с A20): скоуп — internal/**, корневые *.go и cmd/**.
-		if !(strings.HasPrefix(rel, "internal/") || !strings.Contains(rel, "/") || strings.HasPrefix(rel, "cmd/")) {
+		if !(strings.HasPrefix(rel, "internal/") || strings.HasPrefix(rel, "deployer/") || !strings.Contains(rel, "/") || strings.HasPrefix(rel, "cmd/")) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))

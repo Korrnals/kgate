@@ -172,12 +172,12 @@ func TestFilesUntarScript_RuleSetsFailLoud(t *testing.T) {
 // Мутация «скелет обзавёлся DoT-апстримом» красит (1)/(2)/(5) — и это
 // сигнал вернуть гвард в filesUntarScript (см. waiver в deploy.go).
 func TestBootstrapSkeleton_NoFeedDNS(t *testing.T) {
-	skel, err := os.ReadFile("../../examples/etc/sing-box/config.json")
+	skel, err := os.ReadFile("../../../examples/etc/sing-box/config.json")
 	if err != nil {
 		t.Fatalf("скелет payload (examples/etc/sing-box/config.json) не читается: %v", err)
 	}
 	checkSkeletonNoFeedDNS(t, "examples/etc", skel)
-	if localSkel, lerr := os.ReadFile("../../local/etc/sing-box/config.json"); lerr == nil {
+	if localSkel, lerr := os.ReadFile("../../../local/etc/sing-box/config.json"); lerr == nil {
 		checkSkeletonNoFeedDNS(t, "local/etc", localSkel)
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		t.Fatalf("local/etc/sing-box/config.json есть, но не читается: %v", lerr)
@@ -243,7 +243,7 @@ func checkSkeletonNoFeedDNS(t *testing.T, origin string, skel []byte) {
 // релиз, собранный из developer-конфига local/etc (реальные креды, возможный
 // DoT), молча нарушил бы и секрет-гигиену, и dns-инвариант.
 func TestBootstrapSkeleton_PayloadReleaseExamplesEtc(t *testing.T) {
-	mk, err := os.ReadFile("../../Makefile")
+	mk, err := os.ReadFile("../../../Makefile")
 	if err != nil {
 		t.Fatalf("Makefile не читается: %v", err)
 	}
@@ -284,7 +284,7 @@ func TestBootstrapSkeleton_PayloadReleaseExamplesEtc(t *testing.T) {
 // diff-only ревью/каскад по якорю карты). Пин робаст к запуску из main-tree:
 // wt/.git исключаются из обхода.
 func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
-	root := "../.."
+	root := "../../.."
 	sanitize := map[string]int{}
 	poisonFree := map[string]int{}
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
@@ -334,7 +334,7 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 		"internal/policy/dnspoison.go":         1,
 		"internal/daemon/configgen.go":         1,
 		"internal/daemon/subscribe_refresh.go": 1,
-		"internal/deploy/deploy.go":            2,
+		"deployer/internal/deploy/deploy.go":   2,
 	}
 	if !reflect.DeepEqual(sanitize, wantSanitize) {
 		t.Fatalf("состав вхождений SanitizeDNSPoison( (декларация + call-sites поверхностей 1-4) разошёлся с картой поверхностей (dnspoison.go, КАРТА ПОВЕРХНОСТЕЙ): got %v, want %v — новый путь записи движкового конфига обязан идти через гвард, карту обнови осознанно", sanitize, wantSanitize)
@@ -380,7 +380,7 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 	if !reflect.DeepEqual(poisonFree, wantPoisonFree) {
 		t.Fatalf("состав вхождений poisonFreeUpstreams( разошёлся с картой поверхностей: got %v, want %v (decl + единственный вызов в newDNSHealthMonitor — поверхность 5, state-load)", poisonFree, wantPoisonFree)
 	}
-	dh, err := os.ReadFile("../../internal/daemon/dnshealth.go")
+	dh, err := os.ReadFile("../../../internal/daemon/dnshealth.go")
 	if err != nil {
 		t.Fatalf("dnshealth.go не читается: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestPoisonGuardSurfaces_AggregatePin(t *testing.T) {
 		t.Fatalf("вызов poisonFreeUpstreams( ушёл из newDNSHealthMonitor (или декларация переехала): monitor=%d call=%d — поверхность 5 карты обязана оставаться в конструкторе монитора", iMonitor, iCall)
 	}
 	// (3) якорь карты поверхностей в шапке dnspoison.go.
-	dp, err := os.ReadFile("../../internal/policy/dnspoison.go")
+	dp, err := os.ReadFile("../../../internal/policy/dnspoison.go")
 	if err != nil {
 		t.Fatalf("dnspoison.go не читается: %v", err)
 	}

@@ -56,6 +56,7 @@ import (
 
 	"kgate/internal/bindings"
 	"kgate/internal/model"
+	"kgate/internal/opwindow"
 	"kgate/internal/policy"
 )
 
@@ -854,79 +855,9 @@ const purgePhaseMarker = "phase:kgate-purge-"
 // (прод — setup.tcpAlive; эмулятор не диалит сеть).
 var purgeTCPAlive = tcpAlive
 
-// StackStopVerifiedDeadScript — ЕДИНЫЙ билдер стоп-скрипта verified-dead
-// (каскад A1 #10: рукописные копии в purge и reinstall разъезжались бы).
-// Потребители в пакете: purgeStopStackScript (без refresh deploy-маркера) и
-// reinstallStopScript (с refresh: окно рестарта = «внешнее выключение»
-// супервизора, поле 2026-11-11). ТРЕТЬЯ копия — internal/daemon/
-// reinstall_survivor.go (исполнитель отката; демон СОЗНАТЕЛЬНО не импортирует
-// deploy — копия неустранима); её семантика сверена парити-пином
-// TestReinstallSurvivor_StopScriptParityWithDeploy (механика kill/verified-dead
-// построчно) — правя тело здесь, проверь пин демона.
-//
-// Стоп стека снимает kernel-артефакты gracefulRestore/downgrade-путями
-// демона и S99kgate. Kill — ТОЛЬКО по процессам с kgate-путями в cmdline
-// (каскад P3-20: `killall sing-box xray` убивал ЧУЖИЕ движки владельца —
-// легаси sing-box/xray на других конфигах), скоуп смотрит xray тоже
-// (каскад P3-22); в kill-пайплайне собственный sh -c вычтен (grep -v
-// "^ *$$ ", "grep -E"): при однолинейном ps-рендере argv (procps/
-// Entware-procps) единственная ps-строка скрипта начинается с ЕГО pid —
-// без вычета скрипт убивал сам себя; embedded-строки busybox-рендера дают
-// мусорные kill-токены (kill мимо, безвредно).
-//
-// verified-dead — НЕ ps-греп: брект-трюк защищает grep от самого себя, но не
-// argv скрипта — ps-греп матчнул СОБСТВЕННУЮ cmdline стоп-скрипта (sh -c
-// несёт литералы sing-box/kgate из killall-аргументов и KGPATHS), поле
-// 27.12: killall убил стек, ассерт красил purge на МЁРТВОМ стеке (ложный
-// fail-loud «стоп не подтвердил смерть процессов»). Смерть доказывается
-// pidof-механикой: pidof матчит по ИМЕНИ процесса — sh -c не называется
-// kgate/sing-box/xray, self-match невозможен; kgate_alive поверх pidof
-// проверяет /proc/$p/cmdline — имя-класс KGSCOPE × путь-класс KGPATHS,
-// точное зеркало kill-скоупа (чужой движок владельца: имя совпало, путь
-// нет — НЕ красит, каскад P3-20). Нет pidof = смерть недоказуема →
-// fail-closed (симметрично netstat-гварду канала). set -e для ОБЕИХ копий
-// (раньше был только у reinstall): все ветки либо guard-нуты (|| true,
-// явные exit 1), либо в условных контекстах — полумёртвый shell недопустим.
-func StackStopVerifiedDeadScript(phaseMarker string, refreshDeployEpoch bool) string {
-	head := `echo "` + phaseMarker + `"
-set -e
-`
-	if refreshDeployEpoch {
-		// атомарный tmp+mv refresh (колесо 8 design P3-1) — тот же
-		// deployEpochRefreshScript, что у Services(); голая truncate-запись
-		// при обрыве оставляла пустое тело = «не окно» (fail-open).
-		head += deployEpochRefreshScript + "\n"
-	}
-	return head + `command -v pidof >/dev/null 2>&1 || { echo "FAILED: pidof недоступен — смерть стека недоказуема (fail-closed)"; exit 1; }
-/opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true
-sleep 1
-KGSCOPE='[s]ing-box|[k]gate serve|[x]ray'
-KGPATHS='/opt/etc/kgate|/opt/etc/sing-box|/opt/sbin/kgate|/opt/sbin/sing-box'
-for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do
-  kill -9 "$p" 2>/dev/null || true
-done
-rm -f /opt/var/run/kgate-singbox.pid /opt/var/run/kgate-xray.pid /opt/var/run/singbox.pid /opt/var/run/kgate.pid
-kgate_alive() {
-  for p in $(pidof kgate sing-box xray 2>/dev/null); do
-    CL=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
-    case "$CL" in *sing-box*|*"kgate serve"*|*xray*) ;; *) continue ;; esac
-    case "$CL" in */opt/etc/kgate*|*/opt/etc/sing-box*|*/opt/sbin/kgate*|*/opt/sbin/sing-box*) return 0 ;; esac
-  done
-  return 1
-}
-i=0
-while [ $i -lt 10 ]; do
-  kgate_alive || break
-  for p in $(ps w | grep -E "$KGSCOPE" | grep -E "$KGPATHS" | grep -v -e "^ *$$ " -e "grep -E" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null || true; done
-  sleep 1
-  i=$((i+1))
-done
-if kgate_alive; then
-  echo "FAILED: пережили killall (живой движок kgate-скоупа): $(pidof kgate sing-box xray 2>/dev/null)"
-  exit 1
-fi
-echo "stack stopped (verified dead)"`
-}
+// StackStopVerifiedDeadScript — единый дом internal/opwindow (F3), алиас:
+// verified-dead билдер стопа — общий с исполнителем демона (парити-пин).
+var StackStopVerifiedDeadScript = opwindow.StackStopVerifiedDeadScript
 
 // purgeStopStackScript — стоп стека purge: ЕДИНЫЙ билдер без refresh
 // deploy-маркера (полная семантика и полевые уроки — в доке билдера).

@@ -334,7 +334,7 @@ ok "ipk-mipsel: sed-костыль удалён, ARCH передаётся ар�
 # F-7 (design, колесо-Е C6): все deploy-sing-box-/ipk-sing-box- суффиксы —
 # 12 hex; в build-ipk.sh не должно остаться 8-среза (тот же антиколлизия-
 # аргумент, что C5 S8 на deploy-пути; Go-зеркало гейта —
-# TestEvidenceSuffixWidthGate_C8 в internal/deploy)
+# TestEvidenceSuffixWidthGate_C8 в deployer/internal/deploy (модуль kgate/deployer с волны F F3))
 if grep -q 'cut -c1-8' scripts/build-ipk.sh; then
   fail "F-7: build-ipk.sh содержит cut -c1-8 (sha8-коллизия двух чужих улик)"
 fi
@@ -358,11 +358,11 @@ grep -q '^ndmc -c "ip name-server 77.88.8.8"' examples/ndm-commands.sh \
   && fail "ndm-commands.sh: мёртвый name-server 77.88.8.8 вернулся (9c1071c: ТСПУ режет внешний UDP:53)"
 grep -q '^ndmc -c "ip route 77.88.8.8' examples/ndm-commands.sh \
   && fail "ndm-commands.sh: мёртвый pin 77.88.8.8 вернулся (9c1071c)"
-grep -q 'verify standby 0/0 via Proxy0' internal/deploy/deploy.go \
+grep -q 'verify standby 0/0 via Proxy0' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-gate standby 0/0 Proxy0 (9c1071c)"
-grep -q 'un-route stale' internal/deploy/deploy.go \
+grep -q 'un-route stale' deployer/internal/deploy/deploy.go \
   && fail "deploy.go: старый un-route шаг вернулся (9c1071c заменил его presence-gate)"
-grep -q 'dnsUpstreamsUnbindScript' internal/deploy/deploy.go \
+grep -q 'dnsUpstreamsUnbindScript' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: потерян kgate-015 dns-upstreams unbind (пересечение 9c1071c x main)"
 grep -q '^ndmc -c "no ip route $SERVER_IP ISP"' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: нет cleanup легаси on-link пина \$SERVER_IP перед GW-формой (каскад-2 P2)"
@@ -399,7 +399,7 @@ got=$(printf '0.0.0.0/0\t0.0.0.0\tProxy0\tU\t1000\n0.0.0.0/0\t91.238.91.1\tISP\t
 got=$(printf '0.0.0.0/0\t0.0.0.0\tt2s0\tU\t1000\n' | parse_defif)
 [ "$got" = "t2s0" ] || fail "DEFIF-парсер: gateway-less p2p-дефолт не распознан (got: '$got', хочу t2s0)"
 ok "DEFIF-парсер: скан полей, WAN- и t2s0-фикстуры распознаны"
-grep -q 'proxy0Missing' internal/deploy/deploy.go \
+grep -q 'proxy0Missing' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-гейта Proxy0 (каскад-2 P1: verify standby только при существующем Proxy0)"
 grep -q 'InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin' internal/dnsprobe/dnsprobe.go \
   || fail "dnsprobe.go: режим пина изменён (trust-on-pin) или пропала no-pin chain-validation (каскад-2 P2)"

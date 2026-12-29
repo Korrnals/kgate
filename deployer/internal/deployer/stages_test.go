@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"kgate/internal/deploy"
+	"kgate/deployer/internal/deploy"
 	"kgate/internal/model"
 )
 

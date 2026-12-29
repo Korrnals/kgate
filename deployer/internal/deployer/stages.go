@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"kgate/deployer/internal/deploy"
 	"kgate/internal/cli"
 	"kgate/internal/client"
-	"kgate/internal/deploy"
 	"kgate/internal/model"
 	"kgate/internal/osc"
 

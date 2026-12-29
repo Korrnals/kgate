@@ -50,7 +50,7 @@ import (
 // нет — CR-019; кластер и dev-машины гоняют тесты из git-checkout).
 func c16TrackedFiles(t *testing.T, patterns ...string) []string {
 	t.Helper()
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	run := func(extra ...string) []byte {
 		args := append([]string{"-C", root, "ls-files", "-z"}, extra...)
 		args = append(args, patterns...)
@@ -424,11 +424,11 @@ func TestPurge_AfterClearOnDonePasses_C13(t *testing.T) {
 // ложнокрасный из main-checkout при зелёном изолированном worktree.
 func TestHeadPortability_C13(t *testing.T) {
 	re := regexp.MustCompile(`head -\d`)
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	var files []string
 	for _, f := range c16TrackedFiles(t, "*.go", "*.sh") {
 		switch {
-		case strings.HasPrefix(f, "internal/") && strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go"),
+		case (strings.HasPrefix(f, "internal/") || strings.HasPrefix(f, "deployer/internal/")) && strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go"),
 			strings.HasPrefix(f, "scripts/") && strings.HasSuffix(f, ".sh"),
 			strings.HasPrefix(f, "lab/") && strings.HasSuffix(f, ".sh"),
 			// addendum A20 (круг 12): корневые неплейтестовые *.go и cmd/**
@@ -546,7 +546,7 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 	fqdnNeedle := "^[a-z0-9]([a-z0-9-]*[a-z0-9])?" + "(\\."
 	fqdnHome := "internal/model/config.go"
 
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	var found []string
 	var gramHits []string
 	var fqdnHits []string

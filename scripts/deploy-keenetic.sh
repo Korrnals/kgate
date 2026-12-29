@@ -33,9 +33,11 @@ CFG="${KGATE_CONFIG:-$HOME/.kgate/kgate.yaml}"
 [ -f "$CFG" ] || { echo "нет конфига $CFG — сделай kgate config create"; exit 1; }
 
 if [ "$SKIP_BUILD" != "1" ] && { [ "$ONLY" = "all" ] || [ "$ONLY" = "build" ]; }; then
-  # KGATE/P9 (архком 2026-12-29): mipsel вне поезда v1.19.6 — если go-директива
-  # go.mod выше замороженного mipsle-тулчейна (go1.24.13, Makefile), сборка на этом
-  # дереве невозможна; выходим с причиной вместо падения посреди рецепта.
+  # KGATE/P9 (архком 2026-12-29; с волны F Phase 3 — ТРИПВАЙР, mipsel возвращён:
+  # root-модуль держит go ≤1.24, ssh живёт в ./deployer). Если go-директива
+  # КОРНЕВОГО go.mod снова вырастет выше замороженного mipsle-тулчейна
+  # (go1.24.13, Makefile) — это регресс разнесения модулей; выходим с причиной
+  # вместо падения посреди рецепта.
   # P3-6 (design, колесо-5): sed под set -euo pipefail убивал скрипт при
   # нечитаемом go.mod (rc присваивания = rc команды; «нет причины в
   # сообщении»). Честная семантика гарда — ОТКАЗ по доказанному P9-нарушению,
@@ -52,7 +54,7 @@ if [ "$SKIP_BUILD" != "1" ] && { [ "$ONLY" = "all" ] || [ "$ONLY" = "build" ]; }
   echo "=== [1/3] сборка mipsle-стека ==="
   make -s build-mipsel
   echo "=== артефакты ==="
-  ls -la build/kgate-mipsle build/sing-box-mipsle kgate-deployer internal/deploy/payload.tgz
+  ls -la build/kgate-mipsle build/sing-box-mipsle kgate-deployer deployer/internal/deploy/payload.tgz
 fi
 
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "deploy" ]; then

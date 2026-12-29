@@ -1,4 +1,6 @@
-# kgate — сборка и артефакты
+# kgate — сборка и артефакты (два модуля с волны F Phase 3, ADR-0006:
+# root=kgate роутерный артефакт ≤go1.24 без ssh; ./deployer=kgate-deployer
+# лэптоп-бинарь с деплой-семьей и x/crypto).
 # Полный пайплайн: make build (скачает sing-box, соберёт kgate arm64 + хостовый,
 # упакует payload для деплоя). Реальные конфиги кладутся в local/etc/* (gitignored),
 # при их отсутствии используются examples/etc/*.
@@ -30,8 +32,13 @@ DIST_DIR ?= dist
 ETC_DIR := $(if $(wildcard local/etc/sing-box/config.json),local/etc,examples/etc)
 
 ensure-empty:
-	@if [ ! -f internal/deploy/payload.tgz ]; then cp internal/deploy/payload.embed.tgz internal/deploy/payload.tgz; fi
+	@if [ ! -f deployer/internal/deploy/payload.tgz ]; then cp deployer/internal/deploy/payload.embed.tgz deployer/internal/deploy/payload.tgz; fi
 
+# build/kgate-arm64 — РОУТЕРНЫЙ артефакт (root-модуль, serve + роутерные
+# глаголы + заглушки деплой-семьи): в него не входит ssh/x/crypto
+# (инвариант F3, `go list -deps . | grep ^golang.org/x/crypto` пуст). Член
+# payload носит имя kgate-arm64 — deploy (kgate-deployer) кладёт его на
+# роутер как /opt/sbin/kgate.
 build/kgate-arm64: ensure-empty
 	@mkdir -p build
 	GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o build/kgate-arm64 .
@@ -73,19 +80,23 @@ payload-common:
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
 	@cp -f assets/ca-bundle.crt build/root/opt/etc/kgate/ca-bundle.crt
-	@tar -czf internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
-	@ls -la internal/deploy/payload.tgz | awk '{print "payload: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
+	@tar -czf deployer/internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
+	@ls -la deployer/internal/deploy/payload.tgz | awk '{print "payload: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
+# build — ЛЭПТОПНЫЙ kgate-deployer с вшитым payload (полный реестр глаголов):
+# собирается из модуля ./deployer (require kgate + replace ../).
 build: payload
-	go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o kgate .
+	cd deployer && go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o ../kgate .
 
 # релизные Go-бинари: демон/клиент для роутера (arm64) и оператора (amd64)
 # CGO_ENABLED=0 — оба бинаря должны быть статическими Go-исполняемыми файлами
 # (без пина нативная amd64-сборка линкуется динамически через cgo)
+# release-binaries: роутерные артефакты (root-модуль) для ipk/feed.
+# Ноутбучные бинари (kgate-deployer) собирает goreleaser из ./deployer
+# (builds.main) — здесь только слот ipk: aarch64-роутер.
 release-binaries: ensure-empty
 	@mkdir -p $(DIST_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/kgate-$(VERSION)-linux-arm64 .
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/kgate-$(VERSION)-linux-amd64 .
 	@ls -la $(DIST_DIR)/
 
 # Entware .ipk: бинарник + init-скрипт + конфиг-пример; ставится opkg install
@@ -109,21 +120,25 @@ update-ca-bundle:
 # verify-цепочка несёт и shell-тесты (каскад-2, P2-10): bash -n + структурные
 # ассерты + негативные кейсы ipk/feed — build без них пропускал бы поломку
 # скриптов релиза до самого релиза
-verify: ensure-empty test-scripts ## compile all packages + shell-tests (embed needs the payload stub on fresh checkouts)
+verify: ensure-empty test-scripts ## compile all packages of BOTH modules + shell-tests (embed needs the payload stub on fresh checkouts)
 	go build ./...
-lint: ensure-empty ## gofmt + go vet
+	cd deployer && go build ./...
+lint: ensure-empty ## gofmt + go vet (оба модуля; gofmt -l . рекурсивен и покрывает deployer/)
 	@out=$$(gofmt -l . 2>/dev/null); if [ -n "$$out" ]; then echo "gofmt needed: $$out"; exit 1; fi
 	go vet ./...
-test: ensure-empty ## go test ./...
+	cd deployer && go vet ./...
+test: ensure-empty ## go test ./... (root) + ./... (kgate/deployer)
 	go test ./...
+	cd deployer && go test ./...
 test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты
 	bash scripts/tests/mips-native.test.sh
 security: ## govulncheck на запиненном тулчейне: go run собирает analyzer тем же GOTOOLCHAIN —
 ## преbuilt-бинарь другой эпохи (напр. go1.25 на runner'е) не читает stdlib 1.26+
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+	cd deployer && go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
 clean:
-	rm -rf build dist internal/deploy/payload.tgz kgate
+	rm -rf build dist deployer/internal/deploy/payload.tgz kgate
 
 # --- mipsel legacy (KN-1810 / MT7621 / EAEU) --------------------------------
 # Жёсткие пины поля: go1.25+ рантайм замерзает в serve на ядре 4.9-ndm-5
@@ -132,14 +147,15 @@ clean:
 # минимум 1.24). FIELD-TEST REQUIRED at KN-1810 (M1): go1.24 на ядре
 # 4.9-ndm-5 в поле НЕ тестирован — до прогона mipsle-артефакты в поле не
 # выпускать; fallback при замерзании — documented known-limitation (LAN-only
-# posture), решение на M1. С ноги C6-deps (x/crypto v0.56.0 ради зелёного
-# security-гейта) go.mod поднят до 1.26.0: заморозка go1.24.13 больше НЕ
-# собирает модуль (go: go.mod requires go >= 1.26.0) — build/kgate-mipsle и
-# ipk-mipsel красны на этом SHA. РЕШЕНИЕ архкома 2026-12-29 (KGATE/P9, комбо
-# В→А): mipsel вне поезда v1.19.6 (before-hook в .goreleaser.yaml выключён с
-# причиной; KN-1810 остаётся на v1.19.6-test.1), возврат — волна F: корень =
-# роутер-модуль go ≤1.24 без ssh-замыкания (daemon→client→deploy), вложенный
-# ./deployer ≥1.26 — см. docs/adr/0006-build-topology-router-deployer.md.
+# posture), решение на M1. История блока (снята срезом F3): с ноги C6-deps
+# (x/crypto v0.56.0) корневой go.mod был поднят до 1.26.0, заморозка
+# go1.24.13 перестала собирать модуль, и архком 2026-12-29 (KGATE/P9, комбо
+# В→А) вывел mipsel из поезда v1.19.6. ВОЗВРАТ ИСПОЛНЕН (волна F Phase 3,
+# срез F3): корень = роутер-модуль go 1.24.0 без x/crypto в build-графе
+# (ssh-семья переехала в kgate/deployer, ADR-0006), build/kgate-mipsle ниже
+# собирает РОУТЕРНЫЙ бинарь на go1.24.13 — rc=0; ноутбучный бинарь
+# (kgate-deployer, полный состав глаголов) строится из ./deployer (go 1.26);
+# before-hook ipk-mipsel в .goreleaser.yaml возвращён.
 # sing-box-mipsle: НАТИВНЫЙ путь — запиненный релиз SagerNet (старое убеждение
 # «готовых mipsle-бинарей не существует» исправлено 2026-12-15: ассет
 # linux-mipsle-softfloat существует, имя и sha256 сверены с GitHub API, sha256
@@ -201,23 +217,23 @@ payload-mipsel-common:
 	  || { echo "FATAL: rulesets не собрались в payload (источник $(ETC_DIR)/sing-box/rulesets) — payload без .srs = молчаливая неверная маршрутизация на роутере (тикет eb5fe082)"; exit 1; }
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
-	@tar -czf internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
+	@tar -czf deployer/internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
 	@if [ -f build/sing-box.local ]; then cp -f build/sing-box.local build/sing-box; echo "payload-mipsel: слот build/sing-box восстановлен в arm64 (INC-1712-гигиена)"; else rm -f build/sing-box; echo "WARN: build/sing-box.local нет — слот build/sing-box удалён; \`make ipk\` перекачает arm64 заново"; fi
 	@rm -f build/kgate-arm64 && echo "payload-mipsel: слот build/kgate-arm64 очищен (mipsle-бинарь не должен переживать до следующей arm64-сборки, P3 quality-ревью 17.12)"
-	@ls -la internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
+	@ls -la deployer/internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
 # деплойер для ноутбука (amd64) с ВШИТЫМ mipsle-payload: пушится в ветку,
 # запускается в WSL против роутера. Хостовый бинарь — ядро 4.9-ndm-5 не
 # касается его рантайма: глобальный GOTOOLCHAIN (go1.27.5), НЕ mipsle-пин.
 build-mipsel: payload-mipsel
-	CGO_ENABLED=0 go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o kgate-deployer .
+	cd deployer && CGO_ENABLED=0 go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o ../kgate-deployer .
 
 ipk-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@mkdir -p $(DIST_DIR)
 	@SB_DECL_VER=$(SB_MIPSLE_VER) IPK_DIR=$(DIST_DIR) scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4
 
 clean-mipsel:
-	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer internal/deploy/payload.tgz
+	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer deployer/internal/deploy/payload.tgz
 
 
 .PHONY: ensure-empty build/sing-box payload payload-release payload-common build release-binaries ipk install-cli update-ca-bundle verify lint test test-scripts security clean build/kgate-mipsle build/sing-box-mipsle payload-mipsel payload-mipsel-common build-mipsel ipk-mipsel clean-mipsel

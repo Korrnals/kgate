@@ -32,7 +32,7 @@ func TestPurgePlan_ChannelTeardownWarning(t *testing.T) {
 	}
 	// доки: тот же контент живёт в uninstall.md (гейт владельца «что
 	// удалит purge» читает док, а не --help)
-	doc, err := os.ReadFile("../../docs/admin/uninstall.md")
+	doc, err := os.ReadFile("../../../docs/admin/uninstall.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestPurgePlan_ChannelTeardownWarning(t *testing.T) {
 // scp-чанки: полевая находка KN — 27MB ipk через dropbear рвётся; заметка
 // чанковой загрузки обязана жить в field-доке (без кода).
 func TestFieldDocs_ScpChunks(t *testing.T) {
-	doc, err := os.ReadFile("../../docs/deploy-kn1810.md")
+	doc, err := os.ReadFile("../../../docs/deploy-kn1810.md")
 	if err != nil {
 		t.Fatal(err)
 	}

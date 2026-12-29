@@ -21,6 +21,7 @@ import (
 	"kgate/internal/bindings"
 	"kgate/internal/certs"
 	"kgate/internal/model"
+	"kgate/internal/opwindow"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
 	"kgate/internal/subscribe"
@@ -1334,20 +1335,8 @@ const deployEpochClearScript = `rm -f /opt/etc/kgate/deploy.epoch`
 // проверяет результат, а не путь к нему.
 const deployEpochStampScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ && mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch && echo "deploy epoch stamped" || { rm -f /opt/etc/kgate/deploy.epoch /opt/etc/kgate/deploy.epoch.tmp.$$; echo "deploy epoch stamp FAILED"; exit 1; }`
 
-// deployEpochRefreshScript — REFRESH живого штампа (TTL-перезабив): Services()
-// перед рестартом движка и head стоп-скрипта reinstall-круга
-// (StackStopVerifiedDeadScript, refresh=true; окно рестарта = «внешнее
-// выключение», поле 2026-11-11). Та же tmp+mv-атомарность, что у входного
-// взвода (колесо 8 design P3-1): прежняя голая `date +%s > файл` при обрыве
-// оставляла ПУСТОЕ тело — «не окно» для супервизора, ровно тот fail-open,
-// против которого взвод и ставился; обрыв дозаполнения refresh-файла теперь
-// оставляет СТАРОЕ значение окна. Без mkdir: каталог гарантирован входным
-// взводом (Services — только после deployEpochStampFn в internal/deployer/stages.go, провал
-// взвода отказывает деплой до стадий; reinstall-круг штампует
-// deployEpochScript до стоп-скрипта). Read-back числом + FAILED/exit 1 —
-// шаг честен и под set -e (обе поверхности вызова), но вето на развилку
-// оператора не переносит: провал refresh = провал шага, не «тихая дыра».
-const deployEpochRefreshScript = `date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ && mv -f /opt/etc/kgate/deploy.epoch.tmp.$$ /opt/etc/kgate/deploy.epoch && grep -q '[0-9]' /opt/etc/kgate/deploy.epoch || { rm -f /opt/etc/kgate/deploy.epoch.tmp.$$; echo "deploy epoch refresh FAILED"; exit 1; }`
+// deployEpochRefreshScript — единый дом internal/opwindow (F3), алиас.
+const deployEpochRefreshScript = opwindow.DeployEpochRefreshScript
 
 // StampDeployEpoch — взвод deploy.epoch на ВХОДЕ деплоя, сразу за
 // window/lease choke'ом и до первой мутации (фикс-волна 5C design P2-1;

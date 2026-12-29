@@ -84,11 +84,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"kgate/internal/model"
+	"kgate/internal/opwindow"
 	"kgate/internal/policy"
 )
 
@@ -102,9 +102,12 @@ const (
 
 	// reinstallWindowStampPath — штамп окна survivor (см. доку выбора в шапке).
 	reinstallWindowStampPath = "/opt/etc/kgate/reinstall.window"
-	// reinstallWindowStampOp — класс операции в штампе (TTL считает P3 в коде).
-	reinstallWindowStampOp = "reinstall"
 )
+
+// reinstallWindowStampOp — класс операции в штампе. Единый дом контракта —
+// internal/opwindow (волна F Phase 3); deploy re-экспортирует алиасом
+// (прецедент шва F1 internal/decl): вызывающие коды и пины не правятся.
+const reinstallWindowStampOp = opwindow.ReinstallWindowStampOp
 
 func reinstallStagingTgz(ts int64) string {
 	return fmt.Sprintf("/tmp/kgate-reinstall-payload-%d.tgz", ts)
@@ -112,21 +115,10 @@ func reinstallStagingTgz(ts int64) string {
 func reinstallStagingDir(ts int64) string { return fmt.Sprintf("/tmp/kgate-reinstall-staging-%d", ts) }
 func reinstallBlueDir(ts int64) string    { return fmt.Sprintf("/tmp/kgate-reinstall-blue-%d", ts) }
 
-// ReinstallSwapPairs — МАНИФЕСТ ПОКОЛЕНИЯ = 4 файла (бинари, ndm-скрипт,
-// init-скрипт). live → имя в blue-aside. Конфиги (config.json/kgate.yaml) и
-// серты СЮДА НЕ ВХОДЯТ осознанно (см. шапку: config не поколение, CA
-// MustReuse). ЭКСПОРТ (каскад A1 #3): daemon-пакет не может импортировать
-// deploy, его копия-зеркало сверяется парити-пином
-// TestReinstallSwapManifestParityWithDeploy (test-only импорт deploy —
-// бинарь демона не растёт); ЛЮБОЕ изменение состава поколения правит ОБЕ
-// стороны. Участники свопа/restore/сноса выводятся ТОЛЬКО из этого
-// манифеста — рукописных копий состава в пакете больше нет.
-var ReinstallSwapPairs = [][2]string{
-	{"/opt/sbin/kgate", "kgate"},
-	{"/opt/sbin/sing-box", "sing-box"},
-	{"/opt/etc/ndm-commands.sh", "ndm-commands.sh"},
-	{"/opt/etc/init.d/S99kgate", "S99kgate"},
-}
+// ReinstallSwapPairs — манифест поколения; единый дом — internal/opwindow
+// (F3): демон-зеркало и этот первичник сверяются парити-пином на opwindow
+// (каскад A1 #3).
+var ReinstallSwapPairs = opwindow.ReinstallSwapPairs
 
 // ---- сеамы (тесты; прод — реализации по умолчанию) ----
 
@@ -251,12 +243,9 @@ mv "$T" %s && echo "reinstall window stamp armed" || { rm -f "$T"; echo "reinsta
 
 const reinstallWindowStampClearScript = `rm -f ` + reinstallWindowStampPath + ` && echo "reinstall window stamp cleared"`
 
-// ReinstallWindowTTL — зеркало TTL сторожа окна (reinstallSurvivorTTL в
-// internal/daemon/reinstall_survivor.go; парити-пин
-// TestReinstallSurvivor_TTLMatchesDeployMirror — рассинхрон = дефект:
-// классификация «живой/протухший» в CLI-гейтах разъедется со сторожем).
-// Используется координационными гейтами взаимного исключения (каскад A1 #2).
-const ReinstallWindowTTL = 12 * time.Minute
+// ReinstallWindowTTL — TTL живого окна; единый дом — internal/opwindow
+// (F3), алиас сохраняет имя и семантику (парити-пин зеркала сторожа там же).
+const ReinstallWindowTTL = opwindow.ReinstallWindowTTL
 
 // reinstallWindowStampProbeScript — read-only чтение штампа окна
 // (координация, не мутация): тело штампа + именованный маркер presence.
@@ -317,126 +306,26 @@ func reinstallWindowBlueFromBody(body string) string {
 // сторожа = «живой по CLI штамп уже стреляет у гарда» (тот же класс
 // дефекта, что TTL-рассинхрон, каскад A1 #2).
 
-// Классы тела штампа (возврат ClassifyReinstallWindowBody).
+// Классы тела штампа (возврат ClassifyReinstallWindowBody) — единый дом
+// internal/opwindow (F3); алиасы сохраняют имена пакета.
 const (
-	WindowClassStrict = "strict" // штатная форма писателя P2 (opened/op/blue)
-	WindowClassLegacy = "legacy" // LEGACY-форма (opened/op, без blue) — тоже своё
-	WindowClassBroken = "broken" // чужая/битая форма — класс операции неизвестен
+	WindowClassStrict = opwindow.WindowClassStrict
+	WindowClassLegacy = opwindow.WindowClassLegacy
+	WindowClassBroken = opwindow.WindowClassBroken
 )
 
-func safeReinstallWindowPath(s string) bool {
-	if s == "" || len(s) > 4096 || !strings.HasPrefix(s, "/") || strings.Contains(s, "..") {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '.', r == '-', r == '_', r == '/':
-		default:
-			return false
-		}
-	}
-	return true
-}
+// safeReinstallWindowPath — единый дом internal/opwindow (F3), алиас.
+var safeReinstallWindowPath = opwindow.SafeReinstallWindowPath
 
-// parseReinstallWindowStrict — strict-разбор тела (зеркало daemon-парсера):
-// три известных ключа без дублей, op=reinstall, opened — положительная
-// unix-секунда, blue — безопасная форма пути. Ошибка формулирует причину.
-func parseReinstallWindowStrict(body string) (int64, error) {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return 0, errors.New("штамп окна пуст (окно записи/обрыв) — чужая/битая форма")
-	}
-	var opened int64
-	seen := map[string]bool{}
-	for _, ln := range strings.Split(trimmed, "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(ln, "=")
-		if !ok || k == "" || v == "" {
-			return 0, fmt.Errorf("строка штампа %q вне формы key=value — чужая/битая форма", ln)
-		}
-		if seen[k] {
-			return 0, fmt.Errorf("дублирующийся ключ %q в штампе — чужая/битая форма", k)
-		}
-		seen[k] = true
-		switch k {
-		case "opened":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || n <= 0 {
-				return 0, fmt.Errorf("opened=%q не unix-секунда — чужая/битая форма", v)
-			}
-			opened = n
-		case "op":
-			if v != reinstallWindowStampOp {
-				return 0, fmt.Errorf("op=%q — чужой класс операции (жду %q)", v, reinstallWindowStampOp)
-			}
-		case "blue":
-			if !safeReinstallWindowPath(v) {
-				return 0, fmt.Errorf("blue=%q вне безопасной формы пути — чужая/битая форма", v)
-			}
-		default:
-			return 0, fmt.Errorf("неизвестный ключ %q в штампе — чужая форма", k)
-		}
-	}
-	if !seen["opened"] || !seen["op"] || !seen["blue"] {
-		return 0, fmt.Errorf("штамп неполон (opened/op/blue: %v/%v/%v) — чужая/битая форма", seen["opened"], seen["op"], seen["blue"])
-	}
-	return opened, nil
-}
+// parseReinstallWindowStrict — единый дом internal/opwindow (F3), алиас
+// (парити демона пингуется на первичнике).
+var parseReinstallWindowStrict = opwindow.ParseReinstallWindowStrict
 
-// legacyReinstallWindowOpened — LEGACY-форма (промежуточный P2-коммит: ровно
-// opened+op=reinstall, blue ОТСУТСТВУЕТ, чужих ключей нет). Зеркало
-// daemon-legacyReinstallWindowStampBody.
-func legacyReinstallWindowOpened(body string) (int64, bool) {
-	var opened int64
-	sawOpened, sawOp := false, false
-	for _, ln := range strings.Split(strings.TrimSpace(body), "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(ln, "=")
-		if !ok {
-			return 0, false
-		}
-		switch k {
-		case "opened":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || n <= 0 {
-				return 0, false
-			}
-			opened, sawOpened = n, true
-		case "op":
-			if v != reinstallWindowStampOp {
-				return 0, false
-			}
-			sawOp = true
-		case "blue":
-			return 0, false // blue есть — это не legacy
-		default:
-			return 0, false // чужой ключ — broken, не legacy
-		}
-	}
-	if !sawOpened || !sawOp {
-		return 0, false
-	}
-	return opened, true
-}
+// legacyReinstallWindowOpened — единый дом internal/opwindow (F3), алиас.
+var legacyReinstallWindowOpened = opwindow.LegacyReinstallWindowOpened
 
-// ClassifyReinstallWindowBody — класс тела штампа + opened валидных форм.
-// Экспортирован для парити-пина со стороны демона (test-only).
-func ClassifyReinstallWindowBody(body string) (int64, string) {
-	if opened, err := parseReinstallWindowStrict(body); err == nil {
-		return opened, WindowClassStrict
-	}
-	if opened, ok := legacyReinstallWindowOpened(body); ok {
-		return opened, WindowClassLegacy
-	}
-	return 0, WindowClassBroken
-}
+// ClassifyReinstallWindowBody — единый дом internal/opwindow (F3), алиас.
+var ClassifyReinstallWindowBody = opwindow.ClassifyReinstallWindowBody
 
 // stampBodyFromProbe — ОБЩИЙ экстрактор тела штампа из вывода пробы
 // (фикс-волна 5A quality P3-2: прежде — две побуквенные копии с разными
@@ -696,11 +585,8 @@ func (r *Runner) windowGate(op windowGateOp) error {
 // читает (скоуп-гвард, прецедент survivor-шапки).
 const deployEpochStampPath = "/opt/etc/kgate/deploy.epoch"
 
-// DeployInFlightTTL — зеркало daemon-константы deployInFlightWindow
-// (internal/daemon/daemon.go:1636 = 270 с). Парити-пин
-// TestReinstallSurvivor_TTLMatchesDeployMirror (daemon, test-only импорт):
-// рассинхрон = «живой по CLI штамп уже протух у демона» и наоборот.
-const DeployInFlightTTL = 270 * time.Second
+// DeployInFlightTTL — единый дом internal/opwindow (F3), алиас (4A design P2-1).
+const DeployInFlightTTL = opwindow.DeployInFlightTTL
 
 // deployEpochProbeScript — read-only проба штампа деплоя (координация, не
 // мутация): тело + именованный маркер presence (форма reinstall-пробы).
@@ -721,28 +607,8 @@ func deployEpochBodyFromProbe(out string) (string, bool) {
 	return stampBodyFromProbe(out, "DEPLOY_EPOCH:PRESENT", "DEPLOY_EPOCH:ABSENT")
 }
 
-// ParseDeployEpochBody — разбор тела deploy.epoch (фикс-волна 5A quality
-// P3-1 + design F3): ТО ПОЛЕ после TrimSpace, зеркало daemon.deployInFlight
-// (internal/daemon/daemon.go — strconv.ParseInt(strings.TrimSpace(string(b)),
-// 10, 64)). Прежний CLI-разбор брал firstLine — вердикты расходились на
-// «\nN» (живой у демона, проходимый у CLI = reinstall в чужое окно) и на
-// «N\njunk» (мёртвый у демона, отказываемый CLI). Кросс-пакетный паритет
-// пинится таблицей body→verdict на стороне демона
-// (TestDeployEpochParseParityWithDaemon; демон не может импортировать deploy
-// в проде, deploy не импортирует демон — зеркало + пин, прецедент классов
-// окна). Экспортирован для пина (test-only потребитель), как
-// ClassifyReinstallWindowBody.
-func ParseDeployEpochBody(body string) (int64, error) {
-	s := strings.TrimSpace(body)
-	if s == "" {
-		return 0, errors.New("пустое тело deploy.epoch — не окно")
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("deploy.epoch %q не читается как единое целое — не окно", s)
-	}
-	return n, nil
-}
+// ParseDeployEpochBody — единый дом internal/opwindow (F3), алиас.
+var ParseDeployEpochBody = opwindow.ParseDeployEpochBody
 
 // DeployEpochRefusal — симметричный гейт reinstall (вход Reinstall, g2) по
 // живому штампу деплоя: живой deploy.epoch (возраст < DeployInFlightTTL —

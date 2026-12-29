@@ -106,7 +106,7 @@ func TestPushConfig_CleanMergedByteIdentical(t *testing.T) {
 // ДО вызова pushSubscriptionConfig (второй рубеж — poison из подписки
 // после рендера); fatal-строка все-ядо присутствует.
 func TestFiles_WiresSanitizeGuardBeforePush(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "internal", "deploy", "deploy.go"))
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "deployer", "internal", "deploy", "deploy.go"))
 	if err != nil {
 		t.Fatalf("deploy.go не читается: %v", err)
 	}

@@ -564,7 +564,7 @@ func TestEnginePinFormatParityIPK(t *testing.T) {
 	// шаблон постинста: тот же порядок/разделители (читаем скрипт сборки).
 	// C10 P2 (design D2): публикация пина — через tmp+mv+read-back, но
 	// ШАБЛОН СТРОКИ неизменен и пишется в "$EG_PT" (обе write-ветки).
-	scr, err := os.ReadFile("../../scripts/build-ipk.sh")
+	scr, err := os.ReadFile("../../../scripts/build-ipk.sh")
 	if err != nil {
 		t.Fatalf("build-ipk.sh: %v", err)
 	}

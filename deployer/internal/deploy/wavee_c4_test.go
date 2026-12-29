@@ -371,7 +371,7 @@ func TestPinVerDisplay_Matrix(t *testing.T) {
 
 func readS99Example(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile("../../examples/S99kgate")
+	b, err := os.ReadFile("../../../examples/S99kgate")
 	if err != nil {
 		t.Fatalf("examples/S99kgate не читается: %v", err)
 	}

@@ -330,7 +330,7 @@ func TestEvidenceRetention_C8WordSplitSurvival(t *testing.T) {
 // ---- F-7: ipk-ветка улики — суффикс 12 (гейт ширины) ----
 
 func TestEvidenceSuffixWidthGate_C8(t *testing.T) {
-	ipk, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-ipk.sh"))
+	ipk, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "build-ipk.sh"))
 	if err != nil {
 		t.Fatalf("build-ipk.sh: %v", err)
 	}
@@ -414,7 +414,7 @@ func TestPurge_RouterEchoSanitized_C8(t *testing.T) {
 
 func readS99ForC8(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "examples", "S99kgate"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "examples", "S99kgate"))
 	if err != nil {
 		t.Fatalf("examples/S99kgate: %v", err)
 	}

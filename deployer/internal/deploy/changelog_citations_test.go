@@ -111,10 +111,10 @@ var changelogCitePin = map[string]map[int]string{
 	// routes.go 1323->1324 (A17 свип-комментарии выше якорей) — ре-пины в
 	// таблице и docs-хвосте этим же актом) ----
 	"deploy.go": {
-		498:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		846:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		984:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1881: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
+		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
+		985:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
+		1870: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -122,9 +122,9 @@ var changelogCitePin = map[string]map[int]string{
 		826: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
-		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
-		1398: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397; C16 +1 (A17 свип в purge.go выше)]
-		1556: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
+		239:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
+		1329: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397; C16 +1 (A17 свип в purge.go выше)]
+		1487: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
 	},
 	"daemon.go": {
 		2469: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
@@ -178,10 +178,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		858:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
-		1528: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
-		1612: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
-		1661: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+		859:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
+		1517: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
+		1601: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
+		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
 		1324: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше)
@@ -220,7 +220,7 @@ var proposalsCitePin = map[string]map[int]string{
 // selfstop_stamps_c2_test.go:172 запинена); регресс-пруфа детектора — ниже
 // внутренней синтетикой (реальный реестр не трогается).
 func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "proposals-kgate.md"))
 	if err != nil {
 		t.Fatalf("docs/proposals-kgate.md не читается: %v", err)
 	}
@@ -356,7 +356,7 @@ func proposalsLineCarries(t *testing.T, base string, n int, want string) bool {
 		t.Errorf("%s вне ls-files-скоупа — реестровая цитата указывает в неигнорируемый/неотслеживаемый файл", base)
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(base)))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", filepath.FromSlash(base)))
 	if err != nil {
 		t.Errorf("%s не читается: %v", base, err)
 		return false
@@ -582,7 +582,7 @@ var changelogHistoricalCites = map[string]string{
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "CHANGELOG.md"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "CHANGELOG.md"))
 	if err != nil {
 		t.Fatalf("CHANGELOG.md не читается: %v", err)
 	}
@@ -673,7 +673,7 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 	// historical без объяснения» красит именно здесь.
 	histNote := regexp.MustCompile(`(?i)(HEAD [0-9a-f]{7,40}|@ ?[0-9a-f]{7,40}|release/v|\[\d+\.\d+\.\d+|волны[- ]?\d+|раунда[- ]?\d+|до[- ]?F2|после[- ]?F2|KGATE/P\d+|историче|заморожен|frozen|переход цикла|жизненный цикл)`)
 	kgateRef := regexp.MustCompile(`(?i)KGATE/P\d+`)
-	regRaw, rgerr := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	regRaw, rgerr := os.ReadFile(filepath.Join("..", "..", "..", "docs", "proposals-kgate.md"))
 	if rgerr != nil {
 		t.Fatalf("docs/proposals-kgate.md не читается: %v", rgerr)
 	}
@@ -717,7 +717,7 @@ func changelogLineCarries(t *testing.T, base string, n int, want string) bool {
 	if strings.TrimSpace(want) == "" {
 		return false
 	}
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	found := false
 	for _, rel := range c16TrackedFiles(t, "*"+base) {
 		if filepath.Base(filepath.ToSlash(rel)) != base {
@@ -744,7 +744,7 @@ func changelogLineCarries(t *testing.T, base string, n int, want string) bool {
 // заведомо мёртвую цитату. На старом резолвере (WalkDir по всему дереву)
 // тест КРАСЕН — decoy находился и matched=true; на скоуп-резолвере — зелёен.
 func TestChangelogResolverScopeDecoy_C17(t *testing.T) {
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	relDir := filepath.Join(root, "wt", "c17-decoy", "internal", "deploy")
 	if err := os.MkdirAll(relDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -761,7 +761,7 @@ func TestChangelogResolverScopeDecoy_C17(t *testing.T) {
 	// контроль скоупа (C17 A24, зеркальный): свежий НЕИГНОРИРУЕМЫЙ untracked-
 	// файл в internal/ обязан попадать в c16TrackedFiles (урок C16b — гейт
 	// не должен слепнуть на собственный новый файл до коммита).
-	probeDir := filepath.Join("..", "..", "internal", "deploy")
+	probeDir := filepath.Join("..", "..", "internal", "deploy") // модуль kgate/deployer (F3)
 	probe := filepath.Join(probeDir, "c17_scope_probe_gen.go")
 	if err := os.WriteFile(probe, []byte("package deploy\n\n// c17 scope probe\nfunc c17ScopeProbe() {}\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -813,13 +813,13 @@ var adrCitePin = map[string]map[int]string{
 		5053: "ClientAuth:   tls.RequireAndVerifyClientCert,",
 	},
 	"deploy.go": {
-		317:  "// месте, без дубля 1800 в ассерте.",
-		323:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
-		496:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
-		499:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		858:  "mv -f kgate-arm64 /opt/sbin/kgate",
-		1000: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1664: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		318:  "// месте, без дубля 1800 в ассерте.",
+		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
+		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
+		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
+		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
+		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
 	"doctor.go": {
 		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
@@ -853,26 +853,26 @@ var adrCitePin = map[string]map[int]string{
 	"internal/daemon/routes.go": {
 		296: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})",
 	},
-	"internal/deploy/deploy.go": {
-		317: "// месте, без дубля 1800 в ассерте.",
+	"deployer/internal/deploy/deploy.go": {
+		318: "// месте, без дубля 1800 в ассерте.",
 	},
-	"internal/deploy/healthgate.go": {
+	"deployer/internal/deploy/healthgate.go": {
 		180: "return fmt.Errorf(\"health-gate: сеамы daemonUp/waitUp/probe/confirm не",
 	},
-	"internal/deploy/policies.go": {
+	"deployer/internal/deploy/policies.go": {
 		122: "func buildPolicyPlan(rows []bindings.Row, ipPolicy string, warn func(s",
 		330: "drift := bindings.DecisionRows(rows)",
 	},
-	"internal/deploy/policies_drift.go": {
+	"deployer/internal/deploy/policies_drift.go": {
 		169: "// прежнему поведению: маркер обязан быть доказан, а не предположен).",
 	},
-	"internal/deploy/ssh.go": {
+	"deployer/internal/deploy/ssh.go": {
 		45: "if home, err := os.UserHomeDir(); err == nil {",
 	},
-	"internal/deployer/deployer.go": {
+	"deployer/internal/deployer/deployer.go": {
 		311: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
 	},
-	"internal/deployer/stages.go": {
+	"deployer/internal/deployer/stages.go": {
 		286: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
 	},
 	"internal/model/config.go": {
@@ -895,8 +895,8 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
-		623:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1107: "l = strings.TrimSpace(l)",
+		624:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
+		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
@@ -908,7 +908,7 @@ var adrCitePin = map[string]map[int]string{
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
 	},
 	"scripts/deploy-keenetic.sh": {
-		36: "# KGATE/P9 (архком 2026-12-29): mipsel вне поезда v1.19.6 — если go-ди",
+		36: "# KGATE/P9 (архком 2026-12-29; с волны F Phase 3 — ТРИПВАЙР, mipsel возвращён:",
 	},
 	"scripts/tests/mips-native.test.sh": {
 		329: "grep -q 'build-ipk-mipsel.sh' Makefile && fail \"Makefile: sed-костыль ",
@@ -943,23 +943,23 @@ var adrCitePin = map[string]map[int]string{
 // прецедент changelogHistoricalCites. Re-пин семантики selfkey- ranges —
 // docs-нога (KGATE/P28).
 var adrHistoricalCites = map[string]string{
-	"main.go:22":                    "до-F2 комментарий-шов в main (ныне на :22 — docstring configTemplate; шов-атрибуция — пакетный докстринг internal/deployer/deployer.go); ADR-0006 «Ссылки», ре-пин C17",
-	"main.go:711":                   "глагол-обвязка до F2 (ADR-0003 факт-база HEAD 4995d7e)",
-	"main.go:842":                   "обвязка до F2",
-	"main.go:846":                   "обвязка до F2 (ranged :846–848)",
-	"main.go:879":                   "SetStackHealthProbe-связка до F2 → internal/deployer/stages.go:286 (влит join-7)",
-	"main.go:1075":                  "deploy-глагол до F2 → семья internal/deployer/deployer.go (8 глаголов, состояние в «Ссылках»)",
-	"main.go:1096":                  "setup-глагол до F2 → internal/deployer/deployer.go",
-	"main.go:1160":                  "destroy-глагол до F2 → internal/deployer/deployer.go",
-	"main.go:1197":                  "purge-глагол до F2 → internal/deployer/deployer.go",
-	"main.go:1337":                  "OscSetAxes-связка до F2 → internal/deployer/deployer.go:311 (влит join-7)",
-	"selfkey.go:26":                 "ключевые примитивы по HEAD f081b83 (ADR-0004 :14); после рефакторинга волн C/E строка — import-секция; семантика — «25519 в чистом Go» (ныне generateKeyPair ~:97); re-пин docs-ногой (KGATE/P28)",
-	"selfkey.go:43":                 "факт-база HEAD f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
-	"selfkey.go:81":                 "У1–У8/keyboard-interactive-проверка по f081b83; ныне строка внутри ensureKeyPair — семантику сверяет docs-нога (KGATE/P28)",
-	"selfkey.go:85":                 "HostKeyCallback-дыра по HEAD f081b83; закрыта волной C (PasswordHostKeyCallback, hostkey.go/selfkey.go :162/:202) — исторично",
-	"selfkey.go:104":                "append-only установка (grep -qF) по f081b83; ныне скрипт-контур :226 — re-пин docs-ногой (KGATE/P28)",
-	"selfkey.go:147":                "never-clobber по HEAD f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой (KGATE/P28)",
-	"internal/deploy/selfkey.go:26": "то же, path-форма ADR-0004 :118; факт-база HEAD f081b83 (26.12), ре-пин семантики — KGATE/P28",
+	"main.go:22":                             "до-F2 комментарий-шов в main (ныне на :22 — docstring configTemplate; шов-атрибуция — пакетный докстринг internal/deployer/deployer.go); ADR-0006 «Ссылки», ре-пин C17",
+	"main.go:711":                            "глагол-обвязка до F2 (ADR-0003 факт-база HEAD 4995d7e)",
+	"main.go:842":                            "обвязка до F2",
+	"main.go:846":                            "обвязка до F2 (ranged :846–848)",
+	"main.go:879":                            "SetStackHealthProbe-связка до F2 → internal/deployer/stages.go:286 (влит join-7)",
+	"main.go:1075":                           "deploy-глагол до F2 → семья internal/deployer/deployer.go (8 глаголов, состояние в «Ссылках»)",
+	"main.go:1096":                           "setup-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1160":                           "destroy-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1197":                           "purge-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1337":                           "OscSetAxes-связка до F2 → internal/deployer/deployer.go:311 (влит join-7)",
+	"selfkey.go:26":                          "ключевые примитивы по HEAD f081b83 (ADR-0004 :14); после рефакторинга волн C/E строка — import-секция; семантика — «25519 в чистом Go» (ныне generateKeyPair ~:97); re-пин docs-ногой (KGATE/P28)",
+	"selfkey.go:43":                          "факт-база HEAD f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
+	"selfkey.go:81":                          "У1–У8/keyboard-interactive-проверка по f081b83; ныне строка внутри ensureKeyPair — семантику сверяет docs-нога (KGATE/P28)",
+	"selfkey.go:85":                          "HostKeyCallback-дыра по HEAD f081b83; закрыта волной C (PasswordHostKeyCallback, hostkey.go/selfkey.go :162/:202) — исторично",
+	"selfkey.go:104":                         "append-only установка (grep -qF) по f081b83; ныне скрипт-контур :226 — re-пин docs-ногой (KGATE/P28)",
+	"selfkey.go:147":                         "never-clobber по HEAD f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой (KGATE/P28)",
+	"deployer/internal/deploy/selfkey.go:26": "то же, path-форма ADR-0004 :118; факт-база HEAD f081b83 (26.12), ре-пин семантики — KGATE/P28",
 }
 
 // adrLineCarries — резолв координаты ADR-цитаты по ls-files-скоупу:
@@ -970,7 +970,7 @@ func adrLineCarries(t *testing.T, base string, n int, want string) bool {
 	if strings.TrimSpace(want) == "" {
 		return false
 	}
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	wantRel := filepath.ToSlash(base)
 	wantBase := filepath.Base(wantRel)
 	found := false
@@ -1010,7 +1010,7 @@ func adrLineCarries(t *testing.T, base string, n int, want string) bool {
 // (урок C16b). Регресс-пруфа внутренней синтетикой: заведомо ложная
 // ADR-координата не резолвится и не прячется таблицей/historical.
 func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
-	root := filepath.Join("..", "..")
+	root := filepath.Join("..", "..", "..")
 	var docs []string
 	for _, f := range c16TrackedFiles(t, "*.md") {
 		if strings.HasPrefix(f, "docs/adr/") {
@@ -1059,7 +1059,7 @@ func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
 		}
 	}
 	histNote := regexp.MustCompile(`(?i)(HEAD [0-9a-f]{7,40}|до[- ]?F2|после[- ]?F2|KGATE/P\d+)`)
-	regAdr, arerr := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	regAdr, arerr := os.ReadFile(filepath.Join("..", "..", "..", "docs", "proposals-kgate.md"))
 	if arerr != nil {
 		t.Fatalf("docs/proposals-kgate.md не читается: %v", arerr)
 	}
@@ -1089,18 +1089,18 @@ func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
 		}
 	}
 	// Регресс-пруфа A22: ложная координата ловится, а не проходит зелёной.
-	synth := "см. `internal/deploy/deploy.go:999999` — синтетика C17"
+	synth := "см. `deploy.go:999999` — синтетика C17 (bare, стабильна к пути)"
 	m := citeRE.FindStringSubmatch(dashRange.ReplaceAllString(synth, ""))
-	if m == nil || m[1] != "internal/deploy/deploy.go" || m[2] != "999999" {
+	if m == nil || m[1] != "deploy.go" || m[2] != "999999" {
 		t.Fatalf("citeRE не поймал синтетическую ADR-координату: %v", m)
 	}
 	if _, ok := adrCitePin[m[1]][999999]; ok {
 		t.Fatal("заведомо ложная координата обнаружилась в adrCitePin — прufa битая")
 	}
-	if _, hist := adrHistoricalCites["internal/deploy/deploy.go:999999"]; hist {
+	if _, hist := adrHistoricalCites["deploy.go:999999"]; hist {
 		t.Fatal("ложная координата спрятана в historical — прufa битая")
 	}
-	if adrLineCarries(t, "internal/deploy/deploy.go", 999999, "синтетика") {
+	if adrLineCarries(t, "deploy.go", 999999, "синтетика") {
 		t.Fatal("резолвер резолвит строку за EOF — вакуум-грин")
 	}
 }

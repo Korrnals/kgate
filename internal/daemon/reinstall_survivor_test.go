@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"kgate/internal/deploy" // test-only: парити-пины зеркал (бинарь демона не растёт)
+	"kgate/internal/opwindow" // test-only: парити-пины зеркал (бинарь демона не растёт)
 )
 
 // survHarness — демон с intentPath в t.TempDir + перехваченные швы гарда
@@ -264,17 +264,17 @@ func TestWindowProbeParityUnreadableWindow(t *testing.T) {
 // ---- 0. Парити зеркал с deploy (test-only импорт; каскад A1 #2/#3) ----
 
 // TestReinstallSurvivor_TTLMatchesDeployMirror — TTL сторожа и TTL
-// CLI-гейтов взаимного исключения (deploy.ReinstallWindowTTL) обязаны
+// CLI-гейтов взаимного исключения (opwindow.ReinstallWindowTTL — единый дом с deploy, F3) обязаны
 // совпадать: рассинхрон = «живой» по CLI штамп уже стреляет у сторожа.
 func TestReinstallSurvivor_TTLMatchesDeployMirror(t *testing.T) {
-	if reinstallSurvivorTTL != deploy.ReinstallWindowTTL {
-		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, deploy.ReinstallWindowTTL)
+	if reinstallSurvivorTTL != opwindow.ReinstallWindowTTL {
+		t.Fatalf("TTL сторожа %s ≠ зеркалу deploy %s — рассинхрон классификации живого окна (каскад A1 #2)", reinstallSurvivorTTL, opwindow.ReinstallWindowTTL)
 	}
 	// фикс-волна 4A design P2-1: симметричный CLI-гейт reinstall по
 	// deploy.epoch считает живость по ЭТОМУ ЖЕ TTL, что deployInFlight, —
 	// рассинхрон = «живой по CLI штамп уже отпущен демоном» (и наоборот).
-	if deployInFlightWindow != deploy.DeployInFlightTTL {
-		t.Fatalf("deployInFlightWindow %s ≠ зеркалу deploy.DeployInFlightTTL %s — рассинхрон взаимного исключения deploy↔reinstall", deployInFlightWindow, deploy.DeployInFlightTTL)
+	if deployInFlightWindow != opwindow.DeployInFlightTTL {
+		t.Fatalf("deployInFlightWindow %s ≠ зеркалу opwindow.DeployInFlightTTL %s — рассинхрон взаимного исключения deploy↔reinstall", deployInFlightWindow, opwindow.DeployInFlightTTL)
 	}
 }
 
@@ -303,13 +303,13 @@ func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
 		"  opened=1700000000  \n  op=reinstall  \n  blue=/tmp/x  \n",
 	}
 	for _, body := range bodies {
-		wantClass := deploy.WindowClassBroken
+		wantClass := opwindow.WindowClassBroken
 		if _, err := parseReinstallWindowStamp([]byte(body)); err == nil {
-			wantClass = deploy.WindowClassStrict
+			wantClass = opwindow.WindowClassStrict
 		} else if _, ok := legacyReinstallWindowStampBody([]byte(body)); ok {
-			wantClass = deploy.WindowClassLegacy
+			wantClass = opwindow.WindowClassLegacy
 		}
-		if _, got := deploy.ClassifyReinstallWindowBody(body); got != wantClass {
+		if _, got := opwindow.ClassifyReinstallWindowBody(body); got != wantClass {
 			t.Errorf("класс тела %q: CLI=%s, демон=%s — парсеры разъехались", body, got, wantClass)
 		}
 	}
@@ -318,7 +318,7 @@ func TestReinstallWindowBodyClassParityWithDaemon(t *testing.T) {
 // TestDeployEpochParseParityWithDaemon — фикс-волна 5A quality P3-1 + design
 // F3 (КОНВЕРГЕНТНО): табличный пин body→verdict для ОБОИХ реализаций
 // разбора deploy.epoch — демон (deployInFlight: TrimSpace + ParseInt по
-// ПОЛНУЮ полю, реальное время) и CLI (deploy.ParseDeployEpochBody + тот же
+// ПОЛНУЮ полю, реальное время) и CLI (opwindow.ParseDeployEpochBody + тот же
 // TTL). Прежний CLI брал firstLine: «\nN» — живой у демона, проходимый у
 // reinstall (отказоопасная сторона); «N\njunk» — наоборот. Пишем тело в
 // штатный путь штампа харнеса, verdict'ы сравниваем построчно (форма пина
@@ -346,8 +346,8 @@ func TestDeployEpochParseParityWithDaemon(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := d.deployInFlight()
-		epoch, err := deploy.ParseDeployEpochBody(tc.body)
-		got := err == nil && time.Since(time.Unix(epoch, 0)) < deploy.DeployInFlightTTL
+		epoch, err := opwindow.ParseDeployEpochBody(tc.body)
+		got := err == nil && time.Since(time.Unix(epoch, 0)) < opwindow.DeployInFlightTTL
 		if got != want {
 			t.Errorf("verdict тела %q (%s): CLI=%v, демон=%v — разбор разъехался (5A quality P3-1)", tc.body, tc.name, got, want)
 		}
@@ -356,11 +356,11 @@ func TestDeployEpochParseParityWithDaemon(t *testing.T) {
 
 // TestReinstallSwapManifestParityWithDeploy — каскад A1 #3: манифест
 // поколения в демоне (reinstallSwapPairs) обязан быть ПОЭЛЕМЕНТНО равен
-// первичнику deploy.ReinstallSwapPairs; строки restore_member исполнителя
+// первичнику opwindow.ReinstallSwapPairs; строки restore_member исполнителя
 // выводятся из того же манифеста (единственный источник состава в пакете).
 // Импорт deploy — test-only: бинарь демона не растёт.
 func TestReinstallSwapManifestParityWithDeploy(t *testing.T) {
-	dep := deploy.ReinstallSwapPairs
+	dep := opwindow.ReinstallSwapPairs
 	if len(dep) != len(reinstallSwapPairs) {
 		t.Fatalf("манифест поколения разъехался: deploy=%d пар, daemon=%d пар (каскад A1 #3)", len(dep), len(reinstallSwapPairs))
 	}
@@ -383,11 +383,11 @@ func TestReinstallSwapManifestParityWithDeploy(t *testing.T) {
 // TestReinstallSurvivor_StopScriptParityWithDeploy — каскад A1 #10: копия
 // verified-dead механики в исполнителе демона (демон сознательно не
 // импортирует deploy) сверена ПОСТРОЧНО с единым билдером
-// deploy.StackStopVerifiedDeadScript: каждая не-echo строка билдера обязана
+// opwindow.StackStopVerifiedDeadScript: каждая не-echo строка билдера обязана
 // присутствовать в исполнителе (echo-строки сознательно различаются —
 // фазовые маркеры и человеческие тексты разных путей).
 func TestReinstallSurvivor_StopScriptParityWithDeploy(t *testing.T) {
-	core := deploy.StackStopVerifiedDeadScript("phase:test-stop", false)
+	core := opwindow.StackStopVerifiedDeadScript("phase:test-stop", false)
 	for _, l := range strings.Split(core, "\n") {
 		tl := strings.TrimSpace(l)
 		switch {

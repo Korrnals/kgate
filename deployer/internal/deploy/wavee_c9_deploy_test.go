@@ -498,7 +498,7 @@ func TestEnginePinScript_C9AtomicPinWrite(t *testing.T) {
 // ---- P3-1 [security]: build-ipk.sh eg-block — паритет формы улики ----
 
 func TestBuildIpk_EvidenceParity_C9(t *testing.T) {
-	ipk, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-ipk.sh"))
+	ipk, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "build-ipk.sh"))
 	if err != nil {
 		t.Fatalf("build-ipk.sh: %v", err)
 	}

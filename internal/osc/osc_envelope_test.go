@@ -155,15 +155,16 @@ func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 // HealthSnapshotRaw(: возврат «голого парса» в корневой мейн краснит, а не
 // только «не тот шов». Финальный набор СТРОЖЕ базы f2a7559.
 func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
-	// C18 P3 (круг 14): носители ЭНУМЕРИРУЮТСЯ по ls-files-скоупу
-	// (отслеживаемые+неигнорируемые .go в internal/deployer), а не
-	// хардкод-списком из двух файлов: третий файл с client.HealthSnapshot(
-	// (новый мутационный гейт) не может пройти мимо count==1-проверки —
-	// он красит либо составом, либо своей единицей. Ожидаемый состав
-	// зафиксирован явно; расширение — осознанный ре-пин пина.
+	// C18 P3 (круг 14): носители ЭНУМЕРИРУЮТСЯ по ls-files-скоупу, а не
+	// хардкод-списком: третий файл с client.HealthSnapshot( (новый
+	// мутационный гейт) не может пройти мимо count==1-проверки — он красит
+	// либо составом, либо своей единицей. Волна F F3 (ADR-0006): сеамы
+	// переехали в модуль kgate/deployer — путь перечисления обновлён тем же
+	// актом; ожидаемый состав зафиксирован явно, расширение — осознанный
+	// ре-пин пина.
 	var list []string
-	for _, sub := range [][]string{{"ls-files", "-z", "internal/deployer/*.go"},
-		{"ls-files", "--others", "--exclude-standard", "-z", "internal/deployer/*.go"}} {
+	for _, sub := range [][]string{{"ls-files", "-z", "deployer/internal/deployer/*.go"},
+		{"ls-files", "--others", "--exclude-standard", "-z", "deployer/internal/deployer/*.go"}} {
 		args := append([]string{"-C", filepath.Join("..", "..")}, sub...)
 		out, err := exec.Command("git", args...).Output()
 		if err != nil {
@@ -204,7 +205,7 @@ func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
 	}
 	// Состав носителем фиксирован явно (C18 P3): ровно два известных файла;
 	// третий носитель или исчезнувший сеам — красный с направлением ревизии.
-	known := map[string]bool{"internal/deployer/stages.go": true, "internal/deployer/deployer.go": true}
+	known := map[string]bool{"deployer/internal/deployer/stages.go": true, "deployer/internal/deployer/deployer.go": true} // волна F F3: модуль kgate/deployer
 	if len(carriers) != len(known) {
 		t.Fatalf("носителей client.HealthSnapshot( в internal/deployer = %v, want ровно [deployer.go stages.go] — новый мутационный гейт/исчезнувший сеам, ревизия пина обязательна (C18 P3)", carriers)
 	}
