@@ -130,8 +130,9 @@ lint: ensure-empty ## gofmt + go vet (оба модуля; gofmt -l . рекур
 test: ensure-empty ## go test ./... (root) + ./... (kgate/deployer)
 	go test ./...
 	cd deployer && go test ./...
-test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты
+test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты; + F4: артефактный гейт root-без-x/crypto и пины сплита
 	bash scripts/tests/mips-native.test.sh
+	bash scripts/tests/router-nodeps.test.sh
 security: ## govulncheck на запиненном тулчейне: go run собирает analyzer тем же GOTOOLCHAIN —
 ## преbuilt-бинарь другой эпохи (напр. go1.25 на runner'е) не читает stdlib 1.26+
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...

@@ -841,6 +841,21 @@
   probe-interval), акт потолка 253 в KGATE/P29 исправлен C18→C17, тайпо
   «вdnsFqdnRE» починен; roadmap пополнился строкой регистрации круга 14
   (CR-067). Правки — тесты/docs; production не тронут.
+- **Волна F Phase 4 (срез F4) — гейт инварианта в конвейере (ADR-0006, KGATE/P9)** —
+  новый риг `scripts/tests/router-nodeps.test.sh` подключён к `make test-scripts`
+  (значит и к `make verify`, и к кластерному входу через него): якорем
+  `^golang.org/x/crypto` отличает ВНЕШНИЙ модуль (0 — обязан) от легальных
+  vendor-копий стандартной библиотеки (chacha20/cryptobyte/poly1305 — остаются,
+  их тащит crypto/tls; наивная подстрока красила бы ложным красным); проверяются
+  `go list -deps` роутерной цели И всего root-модуля (fail-closed на нерезольвящемся
+  графе); пин go-директивы root ≤1.24 + запрет `toolchain`-директивы (причина —
+  заморозка mipsel-тулчейна go1.24.13); hygiene-пин отсутствия x/crypto в
+  root-require; обратная регрессия сплита (deployer ≥1.26 + x/crypto +
+  replace ../ + goreleaser dir ./deployer + Makefile-рецепт mipsel @ go1.24.13);
+  self-validation матчера синтетикой (vendor ловится как легальный, внешний —
+  как красный; анти-вакуум прецедента helpdiff F2). Plant-пруфы на финальном
+  HEAD: импорт x/crypto/ssh в main.go без require — RED (fail-closed),
+  с require — RED на счётчике якоря, go-директива 1.26 — RED, toolchain-строка — RED.
 - **Волна F Phase 3 (срез F3) — разнесение модулей (ADR-0006, KGATE/P9)** —
   деплой-семья с ssh переехала в отдельный Go-модуль `./deployer`
   (`kgate/deployer`: internal/deploy + internal/deployer + собственный main;
