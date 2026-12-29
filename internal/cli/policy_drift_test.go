@@ -5,7 +5,7 @@ package cli
 // называет. Перенос из main_policy_drift_test.go (волна F Phase 2):
 // policy — роутерный глагол (висит на internal/client, не на deploy);
 // упоминание deploy-FINALLY в шапке прежнего файла указывало на диапазон
-// строк main.go (~700-730) — после экстракции тело deploy живёт в
+// строк main.go (~700-730) — после экстракции тело deploy переехало в
 // internal/deployer/stages.go.
 
 import (

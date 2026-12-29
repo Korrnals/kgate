@@ -246,26 +246,177 @@ var c16CoordinationSeamMarkers = []string{
 // при себе (иначе «забытый гейт» молча зелён — класс находки A15).
 const c16ExemptMarker = "// coordination: exempt —"
 
-// c16CoordinationCatalog — мутирующие входы, требующие координации. Третий
-// слот — wave-F embed (router-бинарь без деплой-семьи после фаз 3–5): при
-// появлении нового мутирующего входа каталог расширяется ЭТИМ же коммитом.
+// c16CoordinationCatalog — мутирующие входы, требующие координации
+// (функции и методы; поиск по определению с receiver-формой). Следующие
+// слоты — wave-F embed (роутер-бинарь без деплой-семьи после фаз 3–5); при
+// появлении нового мутирующего входа запись добавляется ЭТИМ же коммитом.
 var c16CoordinationCatalog = []struct {
-	fn string // имя функции-входа (определение ищется сканом)
+	fn  string // имя функции/метода-входа (определение ищется сканом)
+	why string
 }{
-	{"RunSetup"},        // bootstrap/ревизия (мутирует учётку/канал/ключ)
-	{"RunRotate"},       // ротация ключа учётки (мутирует kgate_authorized_keys)
-	{"runDeployStages"}, // деплой/apply/rollback-ядро (мутирует ndm/файлы стека)
-	// TODO(wave-F Phase 3): embed-носитель роутер-бинаря — слот третьего
+	{"RunSetup", "bootstrap/ревизия (мутирует учётку/канал/ключ)"},
+	{"RunRotate", "ротация ключа учётки (мутирует kgate_authorized_keys)"},
+	{"runDeployStages", "деплой/apply/rollback-ядро (мутирует ndm/файлы стека)"},
+	{"Purge", "purge (снос состояния; гейты окна/lease/epoch)"},
+	{"Destroy", "destroy (rm -rf /opt/etc/kgate + ndm-снос)"},
+	{"Reinstall", "reinstall (overlap-окно ADR-0005)"},
+	// TODO(wave-F Phase 3): embed-носитель роутер-бинаря — слот следующего
 	// мутирующего входа; при открытии — запись в каталог + гейт exempt-или-шов.
 }
 
-// TestCoordinationCatalog_C16 — класс «забытый гейт» (addendum A15): каждый
-// мутирующий вход из каталога обязан либо вызывать координационный шов,
-// либо нести явную exemption-строку с причиной. Скан по ОПРЕДЕЛЕНИЯМ (func
-// NAME( ищется во всех отслеживаемых non-test .go, тело вырезается до
-// закрытия на нулевом столбце) — переезд тела в другой пакет (ADR-0006
-// Phase 3) не ломает пин; пропажа/переименование входа — красит.
+// c17GoFuncSpan — скобочный скан Go-исходника от индекса «func»: индекс
+// сразу за закрытием тела + текст функции с зачищенными комментариями
+// (длина байт-в-байт сохранена; строки/руны/raw-строки пропускаются
+// целиком). Прежний срез Index("\n}") резался на «}» внутри raw-string
+// (вакуум-грин A15-деликтов, круг 13 C17).
+func c17GoFuncSpan(src string, i int) (end int, code string, ok bool) {
+	var b []byte
+	depth, started := 0, false
+	for j := i; j < len(src); j++ {
+		c := src[j]
+		switch {
+		case c == '/' && j+1 < len(src) && src[j+1] == '/':
+			for j < len(src) && src[j] != '\n' {
+				b = append(b, ' ')
+				j++
+			}
+			if j < len(src) {
+				b = append(b, '\n')
+			}
+		case c == '/' && j+1 < len(src) && src[j+1] == '*':
+			b = append(b, ' ', ' ')
+			j += 2
+			for j+1 < len(src) && !(src[j] == '*' && src[j+1] == '/') {
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, ' ', ' ')
+			j++ // закрывающий '/'
+		case c == '`':
+			b = append(b, c)
+			j++
+			for j < len(src) && src[j] != '`' {
+				b = append(b, src[j])
+				j++
+			}
+			if j >= len(src) {
+				return 0, "", false
+			}
+			b = append(b, '`')
+		case c == '"':
+			b = append(b, c)
+			j++
+			for j < len(src) && src[j] != '"' {
+				if src[j] == '\\' {
+					b = append(b, '\\')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				b = append(b, src[j])
+				j++
+			}
+			if j >= len(src) {
+				return 0, "", false
+			}
+			b = append(b, '"')
+		case c == '\'':
+			b = append(b, c)
+			j++
+			for j < len(src) && src[j] != '\'' {
+				if src[j] == '\\' {
+					b = append(b, '\\')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				b = append(b, src[j])
+				j++
+			}
+			if j >= len(src) {
+				return 0, "", false
+			}
+			b = append(b, '\'')
+		case c == '{':
+			depth++
+			started = true
+			b = append(b, c)
+		case c == '}':
+			depth--
+			b = append(b, c)
+			if started && depth == 0 {
+				return j + 1, string(b), true
+			}
+		default:
+			b = append(b, c)
+		}
+	}
+	return 0, "", false
+}
+
+// c17BraceDepth — глубина открытых скобок на target (считаем от «func» в
+// src[i:]): 1 = непосредственно тело функции, >1 = внутри блока if/func.
+func c17BraceDepth(src string, i, target int) (int, bool) {
+	depth, started := 0, false
+	for j := i; j < target && j < len(src); j++ {
+		c := src[j]
+		switch {
+		case c == '/' && j+1 < len(src) && src[j+1] == '/':
+			for j < target && src[j] != '\n' {
+				j++
+			}
+		case c == '/' && j+1 < len(src) && src[j+1] == '*':
+			j += 2
+			for j+1 < target && !(src[j] == '*' && src[j+1] == '/') {
+				j++
+			}
+			j++
+		case c == '`':
+			j++
+			for j < target && src[j] != '`' {
+				j++
+			}
+		case c == '"', c == '\'':
+			q := c
+			j++
+			for j < target && src[j] != q {
+				if src[j] == '\\' {
+					j++
+				}
+				j++
+			}
+		case c == '{':
+			depth++
+			started = true
+		case c == '}':
+			depth--
+		}
+	}
+	if !started {
+		return 0, false
+	}
+	return depth, true
+}
+
+// TestCoordinationCatalog_C16 — класс «забытый гейт» (addendum A15,
+// усиление C17): каждый мутирующий вход из каталога обязан либо вызывать
+// координационный шов/гейт, либо нести явную exemption-строку с причиной.
+// Скан по ОПРЕДЕЛЕНИЯМ (func с receiver-формой во всех отслеживаемых
+// non-test .go); тело ограничивается скобочным сканером, seam-маркеры
+// ищутся вне comment-сегментов (комментарий про гейт — не вызов),
+// exemption ищется в исходном тексте (это комментарий). Пропажа/
+// переименование входа — красит; floor каталога >=5 запрещает молчаливое
+// ужатие списка.
 func TestCoordinationCatalog_C16(t *testing.T) {
+	if len(c16CoordinationCatalog) < 5 {
+		t.Fatalf("каталог мутирующих входов ужался до %d (<5) — floor C17: записи удаляться молча не могут", len(c16CoordinationCatalog))
+	}
 	root := filepath.Join("..", "..")
 	var sources []string // путь + содержимое отслеживаемых non-test .go internal/**
 	for _, rel := range c16TrackedFiles(t, "*.go") {
@@ -279,40 +430,39 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 		sources = append(sources, rel+"\x00"+string(raw))
 	}
 	for _, e := range c16CoordinationCatalog {
-		var foundIn string
-		var body string
+		sig := regexp.MustCompile(`(?m)^func (?:\([^)]*\) )?` + regexp.QuoteMeta(e.fn) + `\(`)
+		foundIn, rawBody, codeBody := "", "", ""
 		for _, src := range sources {
 			sep := strings.Index(src, "\x00")
 			path, s := src[:sep], src[sep+1:]
-			i := strings.Index(s, "func "+e.fn+"(")
-			if i < 0 {
+			loc := sig.FindStringIndex(s)
+			if loc == nil {
 				continue
 			}
-			rest := s[i:]
-			j := strings.Index(rest, "\n}") // тело до закрытия функции на нулевом столбце
-			if j < 0 {
-				t.Fatalf("func %s в %s не закрыта в ожидаемой форме — обнови скан осознанно", e.fn, path)
+			end, code, ok := c17GoFuncSpan(s, loc[0])
+			if !ok {
+				t.Fatalf("func %s в %s не закрыта корректно (скобочный скан) — обнови пин осознанно", e.fn, path)
 			}
-			foundIn, body = path, rest[:j+2]
+			foundIn, rawBody, codeBody = path, s[loc[0]:end], code
 			break
 		}
 		if foundIn == "" {
-			t.Fatalf("мутирующий вход %q не найден среди отслеживаемых internal/** non-test .go — переехал/переименован/удалён: каталог (и координация) требуют ревизии осознанно", e.fn)
+			t.Fatalf("мутирующий вход %q (%s) не найден среди отслеживаемых internal/** non-test .go — переехал/переименован/удалён: каталог (и координация) требуют ревизии осознанно", e.fn, e.why)
 		}
 		seam := ""
 		for _, m := range c16CoordinationSeamMarkers {
-			if strings.Contains(body, m) {
+			if strings.Contains(codeBody, m) {
 				seam = m
 				break
 			}
 		}
-		if seam == "" && !strings.Contains(body, c16ExemptMarker) {
-			t.Fatalf("вход %s (%s) не вызывает координационный шов и не несёт %q — класс «забытый гейт» (A15): либо прикрути гейт, либо подпиши exempt с причиной", e.fn, foundIn, c16ExemptMarker)
+		if seam == "" && !strings.Contains(rawBody, c16ExemptMarker) {
+			t.Fatalf("вход %s (%s) не вызывает координационный шов и не несёт %q — класс «забытый гейт» (A15/C17): либо прикрути гейт, либо подпиши exempt с причиной", e.fn, foundIn, c16ExemptMarker)
 		}
 	}
 }
 
-// ---- A17 (addendum круга 12): ноль present-tense main.go-носителя ----
+// ---- A17 (addendum круга 12): ноль present-tense carrier-утверждений про main.go ----
 
 // TestMainGoCarrierSweep_C16 — недобитый свип F2 (addendum A17). Ловит
 // строки, претендующие, будто в НАСТОЯЩЕМ времени мутирующий шов/глагол/
@@ -330,24 +480,65 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 // намеренно без carrier-форм.
 func TestMainGoCarrierSweep_C16(t *testing.T) {
 	root := filepath.Join("..", "..")
-	// Глаголы-претенденты с пробельной границей (носитель/носитЕЛЬ не ловится).
-	carrier := regexp.MustCompile(`(?i)[\s("»'` + "`](" +
+	// Глаголы-претенденты И именные формы (круг 13 A26: «носител[ьяеем]+» —
+	// «носител: main.go» тоже carrier-утверждение) с пробельной границей
+	// (составное слово без хвостовой границы не токен; дефисное начало «прод-шов» — токен).
+	carrier := regexp.MustCompile(`(?i)[\s("»«'` + "`" + `\-,;:](` +
 		strings.Join([]string{
-			"носит", "несёт", "несут", "живёт", "живет", "живут", "линкует",
-			"импортирует", "вызывает", "печатает", "печатается", "подаёт", "подает",
-			"используется", "замыкание", "замыкания", "замыканием", "шов", "швы", "шва",
-			"стоит", "стоят", "рядом с", "вызывающий",
+			"носител[а-яё]+", "носит", "несёт", "несут", "живёт", "живет", "живут",
+			"линкует", "импортирует", "вызывает", "печатает", "печатается",
+			"подаёт", "подает", "используется", "замыкание", "замыкания", "замыканием",
+			"шов", "швы", "шва", "стоит", "стоят", "рядом с", "вызывающий",
 		}, "|") + `)[\s.,:!?)"'` + "`]")
-	historical := regexp.MustCompile(`(?i)(раньше|прежн|до F2|после F2|после волны F|после экстракции|до волны|до Phase|до фазы|до main|до cli-экстракции|перенос|переез|переех|жил |жили |ушли|висели|заморожен|не меняется|остается|остаётся|истор|был |была |было |смещ|ре-пин|мёртв|мертв|верен дате|состояние до|на момент|не менялся|вышел из|убрана|убит|ушла|переезда)`)
-	allow := []string{
-		"main.go собирает корень",      // true: main собирает root (cli+deployer)
-		"main.go обязан передать",      // true: embed-байты передаёт main до фазы 3
-		"main.go embed",                // true: локация payload-эмбеда
-		"main.go вызывает обязательно", // true: root-мейн зовёт NewRootCmd/RegisterCommands
+	// Маркеры прошлого/документированной конвенции. Круг 13 A21: present-state
+	// лексемы («остается/остаётся», «не меняется», «был/была/было», «после
+	// волны F», «до main») из списка УБРАНЫ — это перефраз мёртвого якоря, а
+	// не историчность: форма «шов остаётся в main.go» обязана краснеть (ре-пин C17).
+	historical := regexp.MustCompile(`(?i)(раньше|прежн|до F2|после F2|до волны|до Phase|до фазы|перенос|переез|переех|жил|ушли|висели|мёртв|мертв|ре-пин|смещ|заморожен|верен дате|состояние до|на момент|вышел из|убрана|убит|истор)`)
+	norm := func(s string) string { return strings.Join(strings.Fields(strings.TrimSpace(s)), " ") }
+	// allow — ПОЛНЫЕ trimmed-строки (круг 13 A21): подстрока-соседство больше
+	// не экземпирует. Ключ собран конкатенацией, чтобы литерал не ловился
+	// собственным Contains(line,"main."+"go").
+	allow := map[string]bool{
+		// true-факт сборки корня: root-мейн вызывает RegisterCommands (не шов).
+		norm("// cli.NewRootCmd (main." + "go вызывает обязательно — иначе бинарь теряет"): true,
+	}
+	claimLine := func(line string) bool {
+		if !strings.Contains(line, "main."+"go") {
+			return false
+		}
+		if !carrier.MatchString(line) {
+			return false
+		}
+		if historical.MatchString(line) {
+			return false
+		}
+		return !allow[norm(line)]
+	}
+	// Регресс-пруфы C17 (прецедент A13 synthRow) — классификатор прямо:
+	// обе дыры обхода (present-state маркер, allow-соседство) + именная форма.
+	for _, synth := range []struct{ desc, line string }{
+		{"A21: «остаётся» больше не историчность", "// c17mut-allowless: шов остаётся в main." + "go."},
+		{"A26: именная форма носителя", "// c17mut-noun: носитель: main." + "go"},
+		{"A21: allow-запись в одной строке с ложным claim не спасает",
+			"// cli.NewRootCmd (main." + "go вызывает обязательно — иначе бинарь теряет" +
+				" // плюс ложный: баннер печатается main." + "go всегда"},
+	} {
+		if !claimLine(synth.line) {
+			t.Fatalf("классификатор пропустил регресс «%s»: %q (C17 A21/A26)", synth.desc, synth.line)
+		}
+	}
+	// Контроли: прошлое легально; легальная allow-строка экземпирована.
+	if claimLine("// перенос из main." + "go, волна F Phase 2") {
+		t.Fatal("классификатор поймал историчную форму — маркер-список сломан")
+	}
+	if claimLine("// cli.NewRootCmd (main." + "go вызывает обязательно — иначе бинарь теряет") {
+		t.Fatal("легальная allow-строка не экземпирована — allow-матчинг сломан (A21)")
 	}
 	hits := 0
 	for _, rel := range c16TrackedFiles(t, "*.go") {
-		if !strings.HasPrefix(rel, "internal/") {
+		// Круг 13 (унификация с A20): скоуп — internal/**, корневые *.go и cmd/**.
+		if !(strings.HasPrefix(rel, "internal/") || !strings.Contains(rel, "/") || strings.HasPrefix(rel, "cmd/")) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
@@ -355,30 +546,14 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
-			if !strings.Contains(line, "main.go") {
-				continue
-			}
-			if !carrier.MatchString(line) {
-				continue
-			}
-			if historical.MatchString(line) {
-				continue
-			}
-			skip := false
-			for _, a := range allow {
-				if strings.Contains(line, a) {
-					skip = true
-					break
-				}
-			}
-			if skip {
+			if !claimLine(line) {
 				continue
 			}
 			hits++
-			t.Errorf("%s:%d: present-tense «main.go-носитель» без ре-пина (класс F2-свипа, A17) — назови фактический носитель (internal/deployer|internal/cli) или подпиши историчность: %.140q", rel, i+1, strings.TrimSpace(line))
+			t.Errorf("%s:%d: present-tense carrier-утверждение про main.go без ре-пина (класс F2-свипа, A17) — назови фактический пакет (internal/deployer|internal/cli) или подпиши историчность: %.140q", rel, i+1, strings.TrimSpace(line))
 		}
 	}
 	if hits != 0 {
-		t.Fatalf("недобитых present-tense main.go-носителей: %d — свип F2 incomplete (A17)", hits)
+		t.Fatalf("недобитых carrier-утверждений про main.go: %d — свип F2 incomplete (A17)", hits)
 	}
 }

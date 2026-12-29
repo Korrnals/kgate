@@ -36,26 +36,38 @@ import (
 	"kgate/internal/model"
 )
 
-// c16TrackedFiles — ЕДИНЫЙ скоуп статических пинов этого файла (круг 12
-// quality C16 A5): ОТСЛЕЖИВАЕМЫЕ git-файлы репозитория. Прежний WalkDir от
-// корня дерева ловил СОСЕДНИЕ git-worktrees под wt/ (на этой машине — 52
-// копии hostRecordRE) и gitignored артефакты (lab/work/**/*.sh, build/,
-// dist/): из main-checkout пин краснел на чужих копиях, из изолированного
-// worktree был зелёным — ложнокрасный класс вместо настоящего дрейфа.
+// c16TrackedFiles — ЕДИНЫЙ скоуп статических пинов (круг 12 C16 A5;
+// объединение со «свежими» файлами — круг 13 C17 A24): ОТСЛЕЖИВАЕМЫЕ git-
+// файлы + untracked-неигнорируемые (`--others --exclude-standard`).
+// Прежний WalkDir от корня ловил СОСЕДНИЕ git-worktrees под wt/ (на этой
+// машине — 52 копии hostRecordRE) и gitignored артефакты (lab/work, dist/,
+// build/, local/): ложнокрасный из main-checkout при зелёном изолированном
+// worktree. Чистый ls-files (только tracked) дал зеркальную слепоту — урок
+// C16b: гейт не видел СОБСТВЕННЫЙ свежий тест-файл до коммита и рапортовал
+// ложное «зелено». A5-защита при этом сохраняется ignore-механикой: wt/
+// игнорируется (.gitignore), вложенные worktree-дерева — тоже.
 // N-git окружение: пин краснеет честно (молчаливого фоллбека на полный обход
 // нет — CR-019; кластер и dev-машины гоняют тесты из git-checkout).
 func c16TrackedFiles(t *testing.T, patterns ...string) []string {
 	t.Helper()
 	root := filepath.Join("..", "..")
-	args := append([]string{"-C", root, "ls-files", "-z"}, patterns...)
-	out, err := exec.Command("git", args...).Output()
-	if err != nil {
-		t.Fatalf("git ls-files по %s нечитаем (дерево вне git-checkout?): %v — скоуп пина определяется только отслеживаемыми файлами (C16 A5), тихий фоллбек на полный обход запрещён", root, err)
+	run := func(extra ...string) []byte {
+		args := append([]string{"-C", root, "ls-files", "-z"}, extra...)
+		args = append(args, patterns...)
+		out, err := exec.Command("git", args...).Output()
+		if err != nil {
+			t.Fatalf("git ls-files (%s) по %s нечитаем (дерево вне git-checkout?): %v — скоуп пина — отслеживаемые+неигнорируемые файлы (C16 A5/C17 A24), тихий фоллбек на полный обход запрещён", strings.Join(extra, " "), root, err)
+		}
+		return out
 	}
+	seen := map[string]bool{}
 	var files []string
-	for _, f := range strings.Split(string(out), "\x00") {
-		if f != "" {
-			files = append(files, f)
+	for _, out := range [][]byte{run(), run("--others", "--exclude-standard")} {
+		for _, f := range strings.Split(string(out), "\x00") {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				files = append(files, f)
+			}
 		}
 	}
 	if len(files) == 0 {
@@ -420,7 +432,7 @@ func TestHeadPortability_C13(t *testing.T) {
 			strings.HasPrefix(f, "scripts/") && strings.HasSuffix(f, ".sh"),
 			strings.HasPrefix(f, "lab/") && strings.HasSuffix(f, ".sh"),
 			// addendum A20 (круг 12): корневые неплейтестовые *.go и cmd/**
-			// — класс носителей роутерного шелла тот же (main.go держит
+			// — класс носителей роутерного шелла тот же (ре-пин C17: main.go держит
 			// embed-обвязку, cmd — будущие бинари).
 			!strings.Contains(f, "/") && strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go"),
 			strings.HasPrefix(f, "cmd/") && strings.HasSuffix(f, ".go"):
@@ -522,10 +534,19 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 	// design-ноги: докстринг с примером кода красил гейт сам на себе).
 	grammarNeedle := "ip" + " host "
 	grammarHome := "internal/decl/dnshostplan.go"
+	// Круг 13 C17 (design): вторая нога той же механики — анти-рекопье
+	// канона dns.hosts-формы (dnsFqdnRE). Дом литерала — internal/model/
+	// config.go; копия чарсета под любым именем вне дома = дрейф барьера
+	// (класс twin-расхождения writer/validator/unbind, закрытый C16-A11).
+	// Игла — префикс литерала регулярки; конкатенация разрывает его в
+	// исходнике этого файла, runtime-строка полна.
+	fqdnNeedle := "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(" + "(\\."
+	fqdnHome := "internal/model/config.go"
 
 	root := filepath.Join("..", "..")
 	var found []string
 	var gramHits []string
+	var fqdnHits []string
 	for _, f := range c16TrackedFiles(t, "*.go") {
 		raw, rerr := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
 		if rerr != nil {
@@ -534,14 +555,41 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 		if defRE.Match(raw) {
 			found = append(found, f)
 		}
-		if f == grammarHome {
-			continue
-		}
-		for _, m := range litRE.FindAllStringSubmatch(string(raw), -1) {
-			if strings.Contains(m[1], grammarNeedle) {
-				gramHits = append(gramHits, f)
-				break
+		if f != grammarHome {
+			for _, m := range litRE.FindAllStringSubmatch(string(raw), -1) {
+				if strings.Contains(m[1], grammarNeedle) {
+					gramHits = append(gramHits, f)
+					break
+				}
 			}
+		}
+		if f != fqdnHome {
+			for _, m := range litRE.FindAllStringSubmatch(string(raw), -1) {
+				if strings.Contains(m[1], fqdnNeedle) {
+					fqdnHits = append(fqdnHits, f)
+					break
+				}
+			}
+		}
+	}
+	// Живучесть fqdn-иглы (прецедент A9/A13-синтетики): аргумент MustCompile
+	// с синтетической копией ловится; конкатенационный байпас — НЕТ
+	// (честная граница litRE, вынесена в KGATE/P29).
+	synthLine := "re := regexp.MustCompile(\"" + fqdnNeedle + "[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$\")"
+	caught := false
+	for _, m := range litRE.FindAllStringSubmatch(synthLine, -1) {
+		if strings.Contains(m[1], fqdnNeedle) {
+			caught = true
+			break
+		}
+	}
+	if !caught {
+		t.Fatal("fqdn-игла не ловит синтетическую копию канона — нога мертва")
+	}
+	bypass := "re := regexp.MustCompile(\"^\" + \"" + "[a-z0-9]([a-z0-9-]*[a-z0-9])?(" + "(\\." + "\")"
+	for _, m := range litRE.FindAllStringSubmatch(bypass, -1) {
+		if strings.Contains(m[1], fqdnNeedle) {
+			t.Fatal("конкатенация НЕ байпасит litRE — аннотацию KGATE/P29 пора пересматривать осознанно")
 		}
 	}
 	if len(found) != 1 {
@@ -552,5 +600,8 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 	}
 	if len(gramHits) != 0 {
 		t.Fatalf("грамматика host-записей (`ip`+` host ` внутри MustCompile) вне %s: %v — копия грамматики (именованная или inline, под любым именем) = дрейф-класс F1; перенеси её на decl.ParseHostRecords", grammarHome, gramHits)
+	}
+	if len(fqdnHits) != 0 {
+		t.Fatalf("канон dnsFqdnRE (fqdn-charset литерал) скопирован вне %s: %v — барьеры writer/validator/unbind держатся ОДНИМ источником; копия = дрейф twin-класса (C16-A11/C17)", fqdnHome, fqdnHits)
 	}
 }

@@ -1389,12 +1389,15 @@ func dnsBlocklistTokenOK(s string) bool {
 var dnsFqdnRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 
 // DNSFqdnOK — канонический барьер ndm-безопасной fqdn-формы (беллист
-// dnsFqdnRE). Экспортирована для барьеров чужих sh-вербов (deploy
-// unbind-скрипты destroy-стадии): до волны-3 там жил байт-близнец с
-// дисциплиной «чинить ОБА в одном коммите» — теперь единый источник,
-// twin-тест deploy-пакета пинит совпадение вердиктов на общей таблице
-// векторов (evil/valid).
-func DNSFqdnOK(fqdn string) bool { return dnsFqdnRE.MatchString(fqdn) }
+// dnsFqdnRE + потолок длины 253, прецедент dnsBlocklistTokenOK/
+// ValidEntryToken — круг 13 C17: единый источник и для писателей, и для
+// валидатора dns.hosts; без потолка барьеры сходились только на коротких
+// именах). Экспортирована для барьеров чужих sh-вербов (deploy
+// unbind-скрипты destroy-стадии, daemon dnsapi, decl dns_host): до
+// волны-3 там жил байт-близнец с дисциплиной «чинить ОБА в одном
+// коммите» — теперь единый источник, twin-тест deploy-пакета пинит
+// совпадение вердиктов на общей таблице векторов (evil/valid).
+func DNSFqdnOK(fqdn string) bool { return len(fqdn) <= 253 && dnsFqdnRE.MatchString(fqdn) }
 
 // spkiRE — форма SPKI-пина: base64 SHA-256 SubjectPublicKeyInfo — ровно
 // 43 символа base64 + '=' (32 байта → 44 символа с одним паддингом).
@@ -1443,8 +1446,8 @@ func (d *DNS) Validate() error {
 		}
 	}
 	for fqdn, ip := range d.Hosts {
-		if !dnsFqdnRE.MatchString(fqdn) {
-			return fmt.Errorf("dns.hosts[%q]: fqdn пустой, не в нижнем регистре, без точки или содержит недопустимые для ndm символы", fqdn)
+		if !DNSFqdnOK(fqdn) { // единый барьер с писателем/destroy-unbind (C17)
+			return fmt.Errorf("dns.hosts[%q]: fqdn пустой, длиннее 253, не в нижнем регистре, без точки или содержит недопустимые для ndm символы", fqdn)
 		}
 		parsed := net.ParseIP(ip)
 		if parsed == nil || parsed.To4() == nil {

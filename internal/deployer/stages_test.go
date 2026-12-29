@@ -193,6 +193,18 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 			t.Fatalf("перед r.ClearDeployEpoch() в строке стоит %q — снятие обязано оставаться безусловным вызовом (ни defer, ни if — A19)", pre)
 		}
 	}
+	// A27 (круг 13): блочная форма обходила строчную проверку —
+	// `if cond {\n\tr.ClearDeployEpoch()\n}` оставляет строку вызова
+	// чистой, но снятие становится условным. Глубина открытых скобок от
+	// начала runDeployStages на уровне маркера обязана быть 1 (тело
+	// функции), строки/комментарии пропускаются сканером.
+	depth, dok := c17DepthAt(s, iFn, iFn+iClear)
+	if !dok {
+		t.Fatal("скобочный скан не добрался до маркера снятия — обнови пин осознанно (A27)")
+	}
+	if depth != 1 {
+		t.Fatalf("глубина скобок на уровне r.ClearDeployEpoch() = %d, want 1 — снятие уехало в условный блок/замыкание (A27: блочный if-обход красен)", depth)
+	}
 	// снятие — до выноса вердикта (gateErr разбирается после ClearDeployEpoch)
 	// и до первого os.Exit (вердикт-пути не переносят снятие «на потом»).
 	if iGateErr := strings.Index(body, "if gateErr != nil {"); iGateErr < 0 {
@@ -205,4 +217,53 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 	if iExit := strings.Index(body, "os.Exit(1)"); iExit < 0 || iExit < prev {
 		t.Fatalf("первый os.Exit(1)@%d обязан идти после снятия epoch и OscFinally@%d", iExit, prev)
 	}
+}
+
+// c17DepthAt — глубина открытых фигурных скобок на индексе target, считая
+// от src[i:] («func…»): 1 = непосредственно тело функции (A27). Скан
+// пропускает // и /* */ комментарии, "строки", `raw` и 'руны' — «{»/«}»
+// внутри шелл-литералов глубину не двигают. Дублирует c17BraceDepth из
+// internal/deploy/wavee_c16_deploy_test.go (кросс-пакетный импорт тестового
+// кода недоступен; копии сходится поведению, расхождение красит оба теста
+// на одном и том же дереве).
+func c17DepthAt(src string, i, target int) (int, bool) {
+	depth, started := 0, false
+	for j := i; j < target && j < len(src); j++ {
+		c := src[j]
+		switch {
+		case c == '/' && j+1 < len(src) && src[j+1] == '/':
+			for j < target && src[j] != '\n' {
+				j++
+			}
+		case c == '/' && j+1 < len(src) && src[j+1] == '*':
+			j += 2
+			for j+1 < target && !(src[j] == '*' && src[j+1] == '/') {
+				j++
+			}
+			j++
+		case c == '`':
+			j++
+			for j < target && src[j] != '`' {
+				j++
+			}
+		case c == '"', c == '\'':
+			q := c
+			j++
+			for j < target && src[j] != q {
+				if src[j] == '\\' {
+					j++
+				}
+				j++
+			}
+		case c == '{':
+			depth++
+			started = true
+		case c == '}':
+			depth--
+		}
+	}
+	if !started {
+		return 0, false
+	}
+	return depth, true
 }

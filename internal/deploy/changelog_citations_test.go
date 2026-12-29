@@ -30,7 +30,6 @@ package deploy
 // отдельно.
 
 import (
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -641,46 +640,75 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 	}
 }
 
-// changelogLineCarries — резолв basename по всему репо (цитаты в
-// CHANGELOG пишутся без путей): цитата засчитана, если ХОТЯ бы один
-// файл с таким basename несёт want на строке n (1-based).
+// changelogLineCarries — резолв basename по СКОУПУ c16TrackedFiles
+// (отслеживаемые+неигнорируемые; цитаты в CHANGELOG пишутся без путей):
+// цитата засчитана, если ХОТЯ бы один файл скоупа с таким basename несёт
+// want на строке n (1-based). Круг 13 C17 A25: прежний обход WalkDir по
+// всему дереву спасал мёртвую цитату НЕОТСЛЕЖИВАЕМЫМ обманщиком в wt/**
+// (тот же A5-класс, но для резолвера — ложная зелень вместо ре-пина);
+// скоуп = git ls-files, wt/ к которому игнор-закрыт (.gitignore).
 func changelogLineCarries(t *testing.T, base string, n int, want string) bool {
 	t.Helper()
 	root := filepath.Join("..", "..")
 	found := false
-	matched := false
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // нечитаемое место — не повод ронять резолв
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() != base {
-			return nil
+	for _, rel := range c16TrackedFiles(t, "*"+base) {
+		if filepath.Base(filepath.ToSlash(rel)) != base {
+			continue
 		}
 		found = true
-		raw, rerr := os.ReadFile(path)
+		raw, rerr := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if rerr != nil {
-			return nil
+			continue // нечитаемое место — не повод ронять резолв
 		}
 		ls := strings.Split(string(raw), "\n")
-		if n <= len(ls) && strings.Contains(ls[n-1], want) {
-			matched = true
-			return fs.SkipAll // WalkDir вернёт nil — matched несёт исход
+		if n >= 1 && n <= len(ls) && strings.Contains(ls[n-1], want) {
+			return true
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("обход репо для %s сорвался: %v", base, err)
 	}
 	if !found {
-		t.Fatalf("файл %s в репо не найден — цитаты CHANGELOG указывают в пустоту", base)
+		t.Fatalf("файл %s в скоупе (отслеживаемые+неигнорируемые) не найден — цитаты CHANGELOG указывают в пустоту", base)
 	}
-	return matched
+	return false
+}
+
+// TestChangelogResolverScopeDecoy_C17 — регресс A25 (прецедент A13-синтетики,
+// но на живом диске): обманщик в gitignored wt/** НЕ должен спасать
+// заведомо мёртвую цитату. На старом резолвере (WalkDir по всему дереву)
+// тест КРАСЕН — decoy находился и matched=true; на скоуп-резолвере — зелёен.
+func TestChangelogResolverScopeDecoy_C17(t *testing.T) {
+	root := filepath.Join("..", "..")
+	relDir := filepath.Join(root, "wt", "c17-decoy", "internal", "deploy")
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(filepath.Join(root, "wt", "c17-decoy")) })
+	decoy := filepath.Join(relDir, "deploy.go")
+	body := "// package deploy — обманщик A25\n\n\n\nMARKER-C17-DECOY\n" // маркер на строке 5
+	if err := os.WriteFile(decoy, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changelogLineCarries(t, "deploy.go", 5, "MARKER-C17-DECOY") {
+		t.Fatal("обманщик в wt/** спас цитату — резолвер выпал из ls-files-скоупа (A25); проверь .gitignore (wt/) и скоуп c16TrackedFiles")
+	}
+	// контроль скоупа (C17 A24, зеркальный): свежий НЕИГНОРИРУЕМЫЙ untracked-
+	// файл в internal/ обязан попадать в c16TrackedFiles (урок C16b — гейт
+	// не должен слепнуть на собственный новый файл до коммита).
+	probeDir := filepath.Join("..", "..", "internal", "deploy")
+	probe := filepath.Join(probeDir, "c17_scope_probe_gen.go")
+	if err := os.WriteFile(probe, []byte("package deploy\n\n// c17 scope probe\nfunc c17ScopeProbe() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(probe) })
+	in := false
+	for _, f := range c16TrackedFiles(t, "*.go") {
+		if filepath.Base(filepath.ToSlash(f)) == "c17_scope_probe_gen.go" {
+			in = true
+			break
+		}
+	}
+	if !in {
+		t.Fatal("untracked-неигнорируемый файл не попал в скоуп (A24) — ls-files --others не объединён; гейты снова слепы к свежим файлам до коммита")
+	}
 }
 
 func atoi(s string) int {
@@ -689,4 +717,302 @@ func atoi(s string) int {
 		return -1 // регулярка гарантирует цифры; -1 уйдёт в «не резолвится»
 	}
 	return n
+}
+
+// ---- круг 13 C17 A22: координатные цитаты ADR ----
+
+// adrCitePin — «файл:NN»-цитаты docs/adr/*.md → строка → подстрока (1-based).
+// Механика 1:1 с changelog/proposals-гейтами: leg1 таблица→диск, leg2
+// документ→таблица, leg3 обратная (каждая запись цитируется). Резолв — по
+// СКОУПУ c16TrackedFiles (отслеживаемые+неигнорируемые), не WalkDir по
+// дереву: obманщик в wt/** не спасает мёртвую цитату (урок A25).
+// adrCitePin — координатные цитаты docs/adr/*.md «файл(.go|.sh):NN» → строка →
+// обязательная подстрока строки (1-based). Механика та же, что changelog/proposals
+// (круг 13 C17 A22): гейт краснеет на дрейфе строк/переименовании; исторические
+// координаты — adrHistoricalCites (не резолвятся с диска, честная аннотация).
+var adrCitePin = map[string]map[int]string{
+	"certs.go": {
+		19: "// создаётся ТОЛЬКО если его нет — существующий корень НИКОГДА не пере",
+	},
+	"client.go": {
+		26: "// (демон возьмёт уже записанную). Содержимое не печатается.",
+		32: "if err != nil {",
+	},
+	"config.go": {
+		1557: "if pi < 5*time.Second {",
+	},
+	"configgen.go": {
+		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
+	},
+	"daemon.go": {
+		635:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",
+		5053: "ClientAuth:   tls.RequireAndVerifyClientCert,",
+	},
+	"deploy.go": {
+		317:  "// месте, без дубля 1800 в ассерте.",
+		323:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
+		496:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
+		499:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
+		858:  "mv -f kgate-arm64 /opt/sbin/kgate",
+		1000: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1664: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+	},
+	"doctor.go": {
+		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
+		493: "for _, art := range decl.KgateChannelArtifacts() {",
+	},
+	"internal/bindings/bindings.go": {
+		199: "return r.Class != ClassC0 && r.Class != ClassC1",
+	},
+	"internal/client/client.go": {
+		26: "func httpc(c *model.Config) *http.Client {",
+	},
+	"internal/client/doctor.go": {
+		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
+	},
+	"internal/client/policy_set.go": {
+		82: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —",
+	},
+	"internal/client/stackhealth.go": {
+		27: "func StackHealth(c *model.Config) decl.StackHealth {",
+	},
+	"internal/daemon/configgen.go": {
+		203: "// K6 24.12: guard-правила (pin/throw) рендерятся назначением через",
+	},
+	"internal/daemon/daemon.go": {
+		635:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",
+		2042: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус",
+	},
+	"internal/daemon/routes.go": {
+		296: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})",
+	},
+	"internal/deploy/deploy.go": {
+		317: "// месте, без дубля 1800 в ассерте.",
+	},
+	"internal/deploy/healthgate.go": {
+		180: "return fmt.Errorf(\"health-gate: сеамы daemonUp/waitUp/probe/confirm не",
+	},
+	"internal/deploy/policies.go": {
+		122: "func buildPolicyPlan(rows []bindings.Row, ipPolicy string, warn func(s",
+		330: "drift := bindings.DecisionRows(rows)",
+	},
+	"internal/deploy/policies_drift.go": {
+		169: "// прежнему поведению: маркер обязан быть доказан, а не предположен).",
+	},
+	"internal/deploy/ssh.go": {
+		45: "if home, err := os.UserHomeDir(); err == nil {",
+	},
+	"internal/deployer/deployer.go": {
+		311: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
+	},
+	"internal/deployer/stages.go": {
+		286: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
+	},
+	"internal/model/config.go": {
+		341:  "PrivateThrows []string `yaml:\"private_throws,omitempty\"`",
+		1557: "if pi < 5*time.Second {",
+	},
+	"internal/update/update.go": {
+		948: "// &&-дисциплина: прежняя",
+	},
+	"ndm-commands.sh": {
+		26: "ndmc -c \"interface Proxy0 description \\\"HYST VPN (sing-box)\\\"\"",
+	},
+	"osc_deploy.go": {
+		129: "type StackHealth = decl.StackHealth",
+	},
+	"policies.go": {
+		335: "// E3-A (волна E, поле 28.12): отличаем «baseline отсутствует/бит»",
+	},
+	"policy.go": {
+		52: "validPol := func(pol string) error {",
+	},
+	"purge.go": {
+		623:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
+		1107: "l = strings.TrimSpace(l)",
+	},
+	"rollback.go": {
+		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
+	},
+	"routes.go": {
+		460: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT",
+	},
+	"routes_netlink.go": {
+		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
+	},
+	"scripts/deploy-keenetic.sh": {
+		36: "# KGATE/P9 (архком 2026-12-29): mipsel вне поезда v1.19.6 — если go-ди",
+	},
+	"scripts/tests/mips-native.test.sh": {
+		329: "grep -q 'build-ipk-mipsel.sh' Makefile && fail \"Makefile: sed-костыль ",
+	},
+	"setup.go": {
+		1011: "func (s *setupRun) stepClientKit() error {",
+	},
+	"setup_revision.go": {
+		61:  "KgateUserName = decl.KgateUserName",
+		104: "var kgateKeysFile = decl.KgateKeysFile",
+	},
+	"ssh.go": {
+		45:  "if home, err := os.UserHomeDir(); err == nil {",
+		156: "keyPath := transportKeyPath(s.cfg.SSHKey)",
+	},
+	"stackhealth.go": {
+		27: "func StackHealth(c *model.Config) decl.StackHealth {",
+	},
+	"sysctls.go": {
+		65: "if iptablesApplyFailed(out) {",
+	},
+	"update.go": {
+		909: "for _, a := range rel.Assets {",
+		948: "// &&-дисциплина: прежняя",
+	},
+}
+
+// adrHistoricalCites — координаты, явно привязанные текстом ADR к старым
+// деревьям (main.go-обвязка/глаголы — состояние до F2; selfkey.go —
+// факт-база ADR-0004 HEAD f081b83 до рефакторинга волн C/E). С диска НЕ
+// резолвятся; чинить их «под current» без семантической сверки нельзя —
+// прецедент changelogHistoricalCites. Re-пин семантики selfkey- ranges —
+// docs-нога (KGATE/P28).
+var adrHistoricalCites = map[string]string{
+	"main.go:22":                    "до-F2 комментарий-шов в main (ныне на :22 — docstring configTemplate; шов-атрибуция — пакетный докстринг internal/deployer/deployer.go); ADR-0006 «Ссылки», ре-пин C17",
+	"main.go:711":                   "глагол-обвязка до F2 (ADR-0003 факт-база HEAD 4995d7e)",
+	"main.go:842":                   "обвязка до F2",
+	"main.go:846":                   "обвязка до F2 (ranged :846–848)",
+	"main.go:879":                   "SetStackHealthProbe-связка до F2 → internal/deployer/stages.go:286 (влит join-7)",
+	"main.go:1075":                  "deploy-глагол до F2 → семья internal/deployer/deployer.go (8 глаголов, состояние в «Ссылках»)",
+	"main.go:1096":                  "setup-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1160":                  "destroy-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1197":                  "purge-глагол до F2 → internal/deployer/deployer.go",
+	"main.go:1337":                  "OscSetAxes-связка до F2 → internal/deployer/deployer.go:311 (влит join-7)",
+	"selfkey.go:26":                 "ключевые примитивы по HEAD f081b83 (ADR-0004 :14); после рефакторинга волн C/E строка — import-секция; семантика — «25519 в чистом Go» (ныне generateKeyPair ~:97); re-пин docs-ногой (KGATE/P28)",
+	"selfkey.go:43":                 "факт-база f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
+	"selfkey.go:81":                 "У1–У8/keyboard-interactive-проверка по f081b83; ныне строка внутри ensureKeyPair — семантику сверяет docs-нога (KGATE/P28)",
+	"selfkey.go:85":                 "HostKeyCallback-дыра по f081b83; закрыта волной C (PasswordHostKeyCallback, hostkey.go/selfkey.go :162/:202) — исторично",
+	"selfkey.go:104":                "append-only установка (grep -qF) по f081b83; ныне скрипт-контур :226 — re-пин docs-ногой (KGATE/P28)",
+	"selfkey.go:147":                "never-clobber по f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой",
+	"internal/deploy/selfkey.go:26": "то же, path-форма (ADR-0004 :118)",
+}
+
+// adrLineCarries — резолв координаты ADR-цитаты по ls-files-скоупу:
+// ключ с «/» — путь от корня репо; basename — хотя бы один файл скоупа с
+// таким именем несёт want на строке n. Пустой want не легален (вакуум).
+func adrLineCarries(t *testing.T, base string, n int, want string) bool {
+	t.Helper()
+	if strings.TrimSpace(want) == "" {
+		return false
+	}
+	root := filepath.Join("..", "..")
+	wantRel := filepath.ToSlash(base)
+	wantBase := filepath.Base(wantRel)
+	found := false
+	for _, rel := range c16TrackedFiles(t, "*"+wantBase) {
+		if strings.Contains(wantRel, "/") {
+			if filepath.ToSlash(rel) != wantRel {
+				continue // path-форма — строго свой путь, не одноимённый двойник
+			}
+		} else if filepath.Base(filepath.ToSlash(rel)) != wantBase {
+			continue
+		}
+		found = true
+		raw, rerr := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if rerr != nil {
+			continue
+		}
+		ls := strings.Split(string(raw), "\n")
+		if n >= 1 && n <= len(ls) && strings.Contains(ls[n-1], want) {
+			return true
+		}
+	}
+	if !found {
+		t.Errorf("файл %s не найден в ls-files-скоупе — ADR-цитата указывает в пустоту", base)
+	}
+	return false
+}
+
+// TestAdrAnchorCitationsResolve_C17 — гейт живучести ADR-координат (круг 13
+// A22): краснеет на ЛЮБОМ дрейфе — цитата docs/adr/*.md не в таблице /
+// таблица не резолвится с диска / запись таблицы никем не цитируется /
+// historical-аннотация осиротела. Скоуп ADR-документов — тоже
+// ls-files-скоуп: свежий untracked ADR-файл виден гейту ДО коммита
+// (урок C16b). Регресс-пруфа внутренней синтетикой: заведомо ложная
+// ADR-координата не резолвится и не прячется таблицей/historical.
+func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
+	root := filepath.Join("..", "..")
+	var docs []string
+	for _, f := range c16TrackedFiles(t, "*.md") {
+		if strings.HasPrefix(f, "docs/adr/") {
+			docs = append(docs, f)
+		}
+	}
+	if len(docs) < 5 {
+		t.Fatalf("ADR-документов в скоупе %d (<5) — путь/расширение реестра изменились, обнови скан осознанно", len(docs))
+	}
+	dashRange := regexp.MustCompile(`[–—-]\d+`)
+	citeRE := regexp.MustCompile(`((?:[A-Za-z0-9_]+/)*[A-Za-z0-9._-]+\.(?:go|sh)):(\d+(?:/\d+)*)`)
+	seen := map[string]int{}
+	for _, doc := range docs {
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(doc)))
+		if err != nil {
+			t.Fatalf("%s не читается: %v", doc, err)
+		}
+		for _, l := range strings.Split(string(raw), "\n") {
+			for _, m := range citeRE.FindAllStringSubmatch(dashRange.ReplaceAllString(l, ""), -1) {
+				for _, num := range strings.Split(m[2], "/") {
+					key := m[1] + ":" + num
+					seen[key]++
+					if _, hist := adrHistoricalCites[key]; hist {
+						continue
+					}
+					want, ok := adrCitePin[m[1]][atoi(num)]
+					if !ok {
+						t.Errorf("ADR-цитата %s (%s) не запинена в adrCitePin и не объявлена historical — проверь диск: документ опередил таблицу или устарел; ре-пинь документ/таблицу ОДНИМ финальным актом (C17 A22)", key, doc)
+						continue
+					}
+					if !adrLineCarries(t, m[1], atoi(num), want) {
+						t.Errorf("ADR-цитата %s (%s) не резолвится: строка не несёт %q — код сдвинулся ПОСЛЕ репина таблицы, обнови таблицу и docs-хвост", key, doc, want)
+					}
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("ни одной .go/.sh-цитаты в docs/adr/*.md — скан слеп (формат цитат изменился?)")
+	}
+	for base, ls := range adrCitePin {
+		for n := range ls {
+			if seen[base+":"+strconv.Itoa(n)] == 0 {
+				t.Errorf("adrCitePin ждёт цитату %s:%d — в ADR-документах её нет (молча исчезла/переехала?)", base, n)
+			}
+		}
+	}
+	for key := range adrHistoricalCites {
+		if seen[key] == 0 {
+			t.Errorf("adrHistoricalCites: аннотация %s никем не цитируется — ADR-хвост переписан, убери запись осознанно", key)
+		}
+	}
+	// самовалидация таблицы: вакуумный пин (пустая подстрока) запрещён.
+	for base, ls := range adrCitePin {
+		for n, w := range ls {
+			if strings.TrimSpace(w) == "" {
+				t.Errorf("adrCitePin[%q][%d] — пустой токен (вакуум-грин класса helpdiff F2), впиши содержательную подстроку", base, n)
+			}
+		}
+	}
+	// Регресс-пруфа A22: ложная координата ловится, а не проходит зелёной.
+	synth := "см. `internal/deploy/deploy.go:999999` — синтетика C17"
+	m := citeRE.FindStringSubmatch(dashRange.ReplaceAllString(synth, ""))
+	if m == nil || m[1] != "internal/deploy/deploy.go" || m[2] != "999999" {
+		t.Fatalf("citeRE не поймал синтетическую ADR-координату: %v", m)
+	}
+	if _, ok := adrCitePin[m[1]][999999]; ok {
+		t.Fatal("заведомо ложная координата обнаружилась в adrCitePin — прufa битая")
+	}
+	if _, hist := adrHistoricalCites["internal/deploy/deploy.go:999999"]; hist {
+		t.Fatal("ложная координата спрятана в historical — прufa битая")
+	}
+	if adrLineCarries(t, "internal/deploy/deploy.go", 999999, "синтетика") {
+		t.Fatal("резолвер резолвит строку за EOF — вакуум-грин")
+	}
 }

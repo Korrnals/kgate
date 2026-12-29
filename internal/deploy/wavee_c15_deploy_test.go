@@ -30,13 +30,13 @@ func TestRotateEntryCoordination_C15(t *testing.T) {
 
 	// 1. отказ: ошибка наружу + журнал назвал останов до мутаций.
 	setupCoordinationFn = func(*model.Config) error {
-		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall — setup отказан ДО bootstrap/ревизии (тест-шов)")
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall — вход setup/rotate отказан ДО первой мутации (тест-шов)")
 	}
 	var buf strings.Builder
 	c := &model.Config{}
 	c.Host = "192.0.2.1"
 	s := &setupRun{out: &buf, j: newJournal(&buf, rotateStepNames()...), cfg: c}
-	if err := s.coordinationStep(rotStepCoordination, stopNote); err == nil || !strings.Contains(err.Error(), "setup отказан") {
+	if err := s.coordinationStep(rotStepCoordination, stopNote); err == nil || !strings.Contains(err.Error(), "отказан ДО первой мутации") {
 		t.Fatalf("гейт ротации не отдал отказ наружу: %v", err)
 	}
 	out := buf.String()

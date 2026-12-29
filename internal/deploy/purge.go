@@ -155,7 +155,7 @@ func purgeRegistry() []purgeItem {
 		{ID: "ndm-route-pins", Kind: purgeNdm, Path: "no ip route <kgate-IP> (ISP/GW/dev-формы; ТОЛЬКО из data-driven множества)", Source: "examples/ndm-commands.sh:50-87 + deploy.go:1365 (daemon-era /32)", Note: "мандат C7: blanket /32-свип запрещён — SNX-статики владельца не трогаются"},
 		{ID: "ndm-policies", Kind: purgeNdm, Path: "no ip policy VPN, NO-VPN (+legacy VPN-TV, VPN-Laptops-Phones, DIRECT-NOVPN)", Source: "examples/ndm-commands.sh:125-136,174 + deploy.go:1353-1358", Note: "вербы — data-driven по именам из снятого running-config (no-форма на отсутствующем имени = parse error[7405602], поле 28.12); нечитаемый running-config → полный доктринальный набор"},
 		{ID: "ndm-policy-bindings", Kind: purgeNdm, Path: "снятие ip hotspot привязок (декларация ∪ baseline)", Source: "internal/deploy/policies.go:626 (policiesUnbindScript)"},
-		{ID: "ndm-dns-hosts", Kind: purgeNdm, Path: "no ip host <fqdn> (декларация dns.hosts + Resolved подписки)", Source: "internal/deploy/dnshosts.go:103-119"},
+		{ID: "ndm-dns-hosts", Kind: purgeNdm, Path: "no ip host <fqdn> (декларация dns.hosts + Resolved подписки)", Source: "internal/deploy/dnshosts.go:82-98 (dnsUnbindScript; ре-пин C17: прежняя 103-119 указывала на dnsUpstreamsUnbindScript)"},
 		{ID: "ndm-dns-upstreams", Kind: purgeNdm, Path: "no ip name-server / no dns-proxy tls/https upstream (декларация)", Source: "internal/deploy/dnshosts.go:147-165"},
 		{ID: "ndm-dns-bridge", Kind: purgeNdm, Path: "no ip name-server <host>:5354 (структурный свип мостов dns-in)", Source: "internal/deploy/dnsupstreams.go:87-125"},
 		// --- kernel-артефакты демона ---

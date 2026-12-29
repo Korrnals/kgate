@@ -147,7 +147,7 @@ func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 // Носители: до волны F Phase 2 оба сеама жили в main.go; после F2 main.go —
 // 54 строки, швы переехали в internal/deployer, и пин ходил красным, читая
 // уже не тот файл (круг 11, бриф C15 п.11): имя и скан переведены на
-// ФАКТИЧЕСКИЙ носитель. Анти-регресс на возврат сеамов в main.go (круг 12
+// ФАКТИЧЕСКИЙ носитель (ре-пин C16). Анти-регресс на возврат сеамов в main.go (круг 12
 // C16 A3 — sub-check'и восстановлены, при переносе носителя их сняли без
 // test-change маркера): в main.go ноль ВСЕХ трёх surface-API — и верного
 // шва client.HealthSnapshot(, и голых osc.ParseSnapshot(/client.
@@ -180,7 +180,7 @@ func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
 	}
 	sm := string(m)
 	if n := strings.Count(sm, "client.HealthSnapshot("); n != 0 {
-		t.Fatalf("client.HealthSnapshot( в main.go = %d — после волны F Phase 2 сеамы живут в internal/deployer; возврат шва в корневой мейн требует ревизии пина и носителя осознанно", n)
+		t.Fatalf("client.HealthSnapshot( в main.go = %d — после F2 сеамы живут в internal/deployer; возврат шва в корневой мейн требует ревизии пина и носителя осознанно", n)
 	}
 	if n := strings.Count(sm, "osc.ParseSnapshot("); n != 0 {
 		t.Fatalf("osc.ParseSnapshot( в main.go = %d — голый парс на конверте терял оси молча (ловушка v1.19.5); сеам после F2 — в internal/deployer через client.HealthSnapshot", n)

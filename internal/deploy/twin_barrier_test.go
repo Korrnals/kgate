@@ -50,6 +50,13 @@ func TestTwinBarriers_ModelVsDeploy(t *testing.T) {
 		{"a_b.lab", false},   // underscore вне [a-z0-9-]
 		{"0a.lab", true},     // цифра первой метки — валидная форма
 		{"a%2e.lab", false},  // %-кодировка точки — не доменная форма
+		// Круг 13 C17: punycode-метка легальна charset'ом, потолок длины
+		// 253 (единый источник DNSFqdnOK), ведущая точка/IPv6-литерал — reject.
+		{"xn--80ak6aa92e.com", true},               // IDN в punycode — штатная метка
+		{".leading.lab", false},                    // ведущая точка (пустая первая метка)
+		{"::1", false},                             // IPv6-литерал — не fqdn
+		{strings.Repeat("a", 250) + ".lab", false}, // 254 > 253 — потолок C17
+		{strings.Repeat("a", 247) + ".lab", true},  // 251 ≤ 253 — позитив границы
 	}
 	for _, c := range fqdns {
 		if got := model.DNSFqdnOK(c.f); got != c.valid {

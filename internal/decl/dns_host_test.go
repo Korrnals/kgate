@@ -153,19 +153,23 @@ func TestAdoptDNSHostLine_NeighborIntact(t *testing.T) {
 func TestDNSHostWriterValidatorTwin_C16(t *testing.T) {
 	cases := []struct {
 		host  string
-		valid bool // dnsFqdnOK-форма (точка обязательна)
+		valid bool // dnsFqdnOK-форма (точка обязательна; с C17 — и потолок 253)
 	}{
 		{"nas.lan", true},
 		{"a.b.c.example", true},
 		{"0a.lab", true},
-		{"localhost", false}, // dotless single-label — класс находки
-		{"host", false},      // dotless
-		{"-lead.lan", false}, // и на token-уровне, и на fqdn
+		{"xn--80ak6aa92e.com", true}, // punycode — штатная метка (C17)
+		{"localhost", false},         // dotless single-label — класс находки
+		{"host", false},              // dotless
+		{"-lead.lan", false},         // и на token-уровне, и на fqdn
 		{"trail-.lan", false},
+		{".leading.lab", false}, // ведущая точка (C17)
+		{"::1", false},          // IPv6-литерал — не fqdn (C17)
 		{"a..b.lan", false},
 		{"a.b.", false},
 		{"$(touch.x).lan", false},
 		{"x.y'z", false},
+		{strings.Repeat("a", 250) + ".lab", false}, // 254 > 253 — потолок C17
 	}
 	for _, c := range cases {
 		p := writeHostYaml(t, "host: 192.0.2.1\n")

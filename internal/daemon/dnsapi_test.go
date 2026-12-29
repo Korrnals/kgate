@@ -345,4 +345,54 @@ func TestDNSHostsHandler_DotlessBarrier_C16(t *testing.T) {
 	if code := post(`{"host":"nas.lan","ip":"192.168.1.10"}`); code != 200 {
 		t.Fatalf("fqdn-pin после добавления барьера: HTTP %d, ждали 200", code)
 	}
+	// C17: punycode-метка — легальный fqdn (charset dnsFqdnOK), а >253 —
+	// reject (единый потолок барьера на границе).
+	if code := post(`{"host":"xn--80ak6aa92e.com","ip":"192.168.1.11"}`); code != 200 {
+		t.Fatalf("punycode-pin: HTTP %d, ждали 200", code)
+	}
+	if code := post(`{"host":"` + strings.Repeat("a", 250) + `.lab","ip":"192.168.1.12"}`); code != 400 {
+		t.Fatalf("pin с host 254 байта: HTTP %d, ждали 400 (потолок 253, C17)", code)
+	}
+}
+
+// TestDNSHostsHandler_RemoveWithStaleIP_C17 — A29 (круг 13): unpin с
+// застиранным ip в теле ({remove:true, ip:"…"}) не должен ПИСАТЬ значение в
+// декларацию: ndm-верб снятия + удаление из памяти сходились, а
+// decl-адопт получал непустой ip и заводил запись заново — тихий re-bind
+// снятого на следующем деплое (диск-память расходились). Граница
+// нормализует remove ⇒ ip=="" (клиент DNSUnpin пустоту шлёт всегда — дыра
+// была только на прямом API-контуре). КРАСНО на 73159c7 (декларация
+// содержала запись после remove).
+func TestDNSHostsHandler_RemoveWithStaleIP_C17(t *testing.T) {
+	d, _ := dnsAPITestDaemon(t, "ip host nas.lan 192.168.1.10\n")
+	mux := http.NewServeMux()
+	d.registerDNSHandlers(mux, func(string) {})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	code := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/v1/dns/hosts", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	// пин (декларация получает запись), затем снятие со stale-ip.
+	if c := code(`{"host":"nas.lan","ip":"192.168.1.10"}`); c != 200 {
+		t.Fatalf("pin: HTTP %d", c)
+	}
+	if c := code(`{"host":"nas.lan","ip":"192.168.1.10","remove":true}`); c != 200 {
+		t.Fatalf("remove+stale-ip: HTTP %d, ждали 200 (снятие легально)", c)
+	}
+	if _, ok := d.cfg.DNS.Hosts["nas.lan"]; ok {
+		t.Fatalf("память не зеркалит снятие: %+v", d.cfg.DNS.Hosts)
+	}
+	b, rerr := os.ReadFile(d.cfg.SourcePath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if strings.Contains(string(b), "nas.lan") {
+		t.Fatalf("remove:true со stale-ip воскресил запись в декларации (тихий re-bind на след. деплое):\n%s", b)
+	}
 }

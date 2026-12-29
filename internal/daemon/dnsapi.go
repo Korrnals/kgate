@@ -75,6 +75,14 @@ func (d *Daemon) registerDNSHandlers(mux *http.ServeMux, logger func(string)) {
 		}
 		ip := strings.TrimSpace(in.IP)
 		remove := in.Remove || ip == ""
+		if remove {
+			// A29 (круг 13): снятие нормализует ip — иначе {remove:true,
+			// ip:"…"} (прямый API-контур; клиент DNSUnpin пустоту шлёт
+			// всегда) проходил в decl-адопт с значением и ВОСКРЕШАЛ запись
+			// в декларации после ndm-снятия (тихий re-bind на след.
+			// деплое). Память/диск/ndm сходятся на «пусто = removal».
+			ip = ""
+		}
 		// C16 A11 (круг 12, security F-3-класс): граница единого барьера
 		// dns.hosts — pin требует dnsFqdnOK (точку), как Config.Validate и
 		// dnsUnbindScript; dotless-pin писал бы осиротевший redirect,
