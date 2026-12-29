@@ -416,7 +416,8 @@ func TestWaitOscAxesAPI_BackoffSequence(t *testing.T) {
 
 // ---- F4 (QA): старый путь — osc.taken=true при НЕподанном сеаме осей ----
 
-// Прод main.go всегда подаёт SetOscAxesFn; ветка защитная, но обязана
+// Прод-вход (internal/deployer/stages.go — re-пин F2; до F2 — main.go)
+// всегда подаёт SetOscAxesFn; ветка защитная, но обязана
 // остаться громкой и прежней по семантике: API-first ступени нет (daemonUp
 // ни разу не зван — короткое замыкание до пробы), oscGateAxes громко
 // пропускает оси, гейт решают proxy0+egress.

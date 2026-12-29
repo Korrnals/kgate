@@ -417,6 +417,7 @@ durable-штампы `/opt/etc/kgate/reinstall.window` (TTL 12 мин) и
 | `kgate purge` / `kgate destroy` | отказ (протухший crash-leftover ещё может выстрелить откатом гарда) | отказ (fail-closed) |
 | второй `kgate reinstall` | отказ | отказ; ошибка транспорта пробы — WARN и проход (recovery-операция не кирпичается) |
 | `kgate routes rollback` (локально на роутере) | strict с живым blue-материалом — отказ; нечитаемый blue-асайд (stat-ошибка ≠ ENOENT) — отказ (материал не доказан); доказанно пустой/LEGACY — пропуск с WARN | отказ (fail-closed); `--print` (read-only) не гейтится, но печатает WARNING в stderr: пайпнутое на роутер исполнение идёт мимо гейта |
+| `kgate setup --rotate` (координационный гейт входа; строка матрицы — круг 12 C16, гейт — круг 11 security P2-1) | пропуск с громким WARN (окно не живое) | нечитаемый/битый штамп — пропуск с WARN (fail-open: recovery-путь, тот же класс, что вход setup W10 design F-3; в отличие от fail-closed choke деплоя); ЖИВОЕ окно reinstall или доказанный BUSY purge-lease — отказ ДО генерации пары и выбора транспорта, ноль мутаций |
 
 Симметрично: живой `deploy.epoch` отказывает `kgate reinstall` до захвата
 lease и локальный `kgate routes rollback` (тот же вход

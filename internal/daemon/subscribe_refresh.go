@@ -286,7 +286,8 @@ func (d *Daemon) subRand() float64 {
 }
 
 // subURL — URL фетча: применённая подписка (state) приоритетнее, yaml —
-// фолбэк (приоритет зеркалит лаптопный subscribe update, main.go: state url → yaml).
+// фолбэк (приоритет зеркалит лаптопный subscribe update —
+// internal/deployer/deployer.go, re-пин F2; до F2 — main.go: state url → yaml).
 func (d *Daemon) subURL() string {
 	if st, err := subscribe.ReadRouterState(d.subStatePath()); err == nil && st != nil && st.URL != "" {
 		return st.URL

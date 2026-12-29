@@ -155,6 +155,14 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(raw)
+	// addendum A19 (круг 12): слайс от ТЕЛА runDeployStages — маркеры ищутся
+	// в проводе, а не в любом месте файла (дубликат-упоминание в чужой
+	// функции/секции не должен «зеркалить» порядок).
+	iFn := strings.Index(s, "func runDeployStages(")
+	if iFn < 0 {
+		t.Fatal("func runDeployStages( не найдена в stages.go — вход переехал/переименован, обнови пин осознанно")
+	}
+	body := s[iFn:]
 	type mark struct{ name, needle string }
 	marks := []mark{
 		{"stamp", "deployEpochStampFn(r)"},
@@ -166,25 +174,35 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 	prev := -2
 	prevName := ""
 	for _, m := range marks {
-		i := strings.Index(s, m.needle)
+		i := strings.Index(body, m.needle)
 		if i < 0 {
-			t.Fatalf("маркер %q (%s) не найден в stages.go — проводка переименована, обнови пин осознанно", m.name, m.needle)
+			t.Fatalf("маркер %q (%s) не найден в теле runDeployStages — проводка переименована, обнови пин осознанно", m.name, m.needle)
 		}
 		if prev >= 0 && i <= prev {
 			t.Fatalf("порядок хвоста нарушен: %s@%d идёт раньше/на месте %s@%d", m.name, i, prevName, prev)
 		}
 		prev, prevName = i, m.name
 	}
+	// A19: снятие — БЕЗУСЛОВНЫЙ вызов: до маркера в его строке только
+	// whitespace. `defer` на os.Exit вердикт-пути не исполнится (штамп
+	// протечёт до TTL), `if` — ветвит снятие по условию; оба превращают
+	// clear-on-done в «снятие на потом».
+	iClear := strings.Index(body, "r.ClearDeployEpoch()")
+	if ls := strings.LastIndex(body[:iClear], "\n"); ls >= 0 {
+		if pre := strings.TrimSpace(body[ls+1 : iClear]); pre != "" {
+			t.Fatalf("перед r.ClearDeployEpoch() в строке стоит %q — снятие обязано оставаться безусловным вызовом (ни defer, ни if — A19)", pre)
+		}
+	}
 	// снятие — до выноса вердикта (gateErr разбирается после ClearDeployEpoch)
 	// и до первого os.Exit (вердикт-пути не переносят снятие «на потом»).
-	if iGateErr := strings.Index(s, "if gateErr != nil {"); iGateErr < 0 {
+	if iGateErr := strings.Index(body, "if gateErr != nil {"); iGateErr < 0 {
 		t.Fatal("разбор gateErr не найден — форма выноса вердикта изменилась, обнови пин осознанно")
 	} else if iGateErr < prev {
 		// gateErr-разбор обязан стоять ПОСЛЕ osc-finally/clear — иначе вердикт
 		// выносится до снятия штампа.
 		t.Fatalf("gateErr-разбор@%d идёт до снятия/вердикт-хвоста@%d — clear-on-done нарушен", iGateErr, prev)
 	}
-	if iExit := strings.Index(s, "os.Exit(1)"); iExit < 0 || iExit < prev {
+	if iExit := strings.Index(body, "os.Exit(1)"); iExit < 0 || iExit < prev {
 		t.Fatalf("первый os.Exit(1)@%d обязан идти после снятия epoch и OscFinally@%d", iExit, prev)
 	}
 }

@@ -48,4 +48,23 @@ func TestParseHostRecordsCollisionContract_C15(t *testing.T) {
 	if len(plan) != 1 || plan[0].Cmd != "ip host X.kgate.example 1.1.1.1" {
 		t.Errorf("расхождение с last-wins-базой обязано порождать re-bind: %+v", plan)
 	}
+
+	// Регистровая пара на ПИСАТЕЛЕ (круг 12 design C16 A10): want строчный
+	// ключ при живом в running-config только верхнего (Тот же ip) — сверка
+	// exact-only, дельта НЕ сходится, план порождает bind-верб. Это
+	// зафиксированная семантика «вечный re-bind mixed-case» (декларация
+	// lower-case через decl-адопт; mixed-case keys = рукописный конфиг),
+	// а не дыра: тихий переход на EqualFold здесь изменил бы поведение
+	// deploy без ревизии — тот же класс находки, что first↔last.
+	plan = DNSHostsPlan("ip host A.casepair.example 3.3.3.3\n",
+		map[string]string{"a.casepair.example": "3.3.3.3"})
+	if len(plan) != 1 || plan[0].Cmd != "ip host a.casepair.example 3.3.3.3" {
+		t.Errorf("регистровая пара: писатель обязан сверять ТОЛЬКО exact-ключ (want строчный при живом верхнем = bind-верб), got %+v", plan)
+	}
+	// Зеркальный вектор: want верхний при живом строчном — тоже bind.
+	plan = DNSHostsPlan("ip host a.casepair.example 3.3.3.3\n",
+		map[string]string{"A.casepair.example": "3.3.3.3"})
+	if len(plan) != 1 || plan[0].Cmd != "ip host A.casepair.example 3.3.3.3" {
+		t.Errorf("зеркальная регистровая пара: exact-only сверка нарушена, got %+v", plan)
+	}
 }

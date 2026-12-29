@@ -303,7 +303,9 @@ func TestSetupCoordinationGate_C14(t *testing.T) {
 		window  string // ответ winprobe (маркерная строка добавляется ниже)
 		wantErr string
 	}{
-		{"живое окно reinstall", "PURGE_LEASE:FREE", liveWin + "\nREINSTALL_WINDOW:PRESENT", "setup отказан ДО bootstrap"},
+		// C16 A12: wording гейта обобщён по входу (setup и setup --rotate
+		// делят тело) — «вход setup/rotate … ДО первой мутации».
+		{"живое окно reinstall", "PURGE_LEASE:FREE", liveWin + "\nREINSTALL_WINDOW:PRESENT", "setup/rotate отказан ДО первой мутации"},
 		{"чужой purge-lease BUSY", "PURGE_LEASE:BUSY pid=4242", "REINSTALL_WINDOW:ABSENT", "идёт kgate purge"},
 		{"транспорт мёртв (fail-open)", "", "", ""},
 		{"битый штамп (fail-open)", "PURGE_LEASE:FREE", "opened=не-число\n", ""},

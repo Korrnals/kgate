@@ -2,12 +2,13 @@ package decl
 
 // stackhealth.go — вердикт пробы полного стека (шов F1, ADR-0006 Phase 1):
 // тип перенесён из internal/deploy/osc_deploy.go:119-172 без изменения
-// полей/семантики. Причина переезда: прод-замыкание main.go
+// полей/семантики. Причина переезда: прод-замыкание main.go (на момент
+// переезда; после F2 носитель — internal/deployer)
 // (SetStackHealthProbe(func() deploy.StackHealth { return client.StackHealth(c) }))
 // требовало client→deploy импорта, который транзитивно замыкал роутер-граф
 // на x/crypto/ssh. Здесь — единый авторитет контракта; deploy держит
 // алиас StackHealth = decl.StackHealth (то же имя, тот же набор методов),
-// main.go не меняется до Phase 2.
+// main.go не менялся до Phase 2 (Phase 2 влита мержем 494b4ca).
 
 import "strings"
 

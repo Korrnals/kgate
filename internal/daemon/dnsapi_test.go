@@ -306,3 +306,43 @@ func TestDNSHostsHandler_ShapeAndGuards(t *testing.T) {
 		t.Fatalf("ответ handler'а: %v", rep)
 	}
 }
+
+// TestDNSHostsHandler_DotlessBarrier_C16 — барьер входа /api/v1/dns/hosts
+// унифицирован на «dns.hosts требует dnsFqdnOK (точку)» (круг 12 security
+// F-3-класс / C16 A11; твин TestDNSHostWriterValidatorTwin_C16 в decl):
+// dotless-pin = осиротевший redirect, который dnsUnbindScript не снимает,
+// а следующий deploy краснеет на Config.Validate — reject на границе 400
+// ДО мутационного круга. Снятие dotless-наследия (remove/unpin) легально
+// и не кирпичится (cleanup-путь token-уровня). Тест КРАСЕН на базе
+// f2a7559 (dotless проходил как 200).
+func TestDNSHostsHandler_DotlessBarrier_C16(t *testing.T) {
+	d, fake := dnsAPITestDaemon(t, "")
+	mux := http.NewServeMux()
+	d.registerDNSHandlers(mux, func(string) {})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	post := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/v1/dns/hosts", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	// dotless-pin — 400 до вербов.
+	if code := post(`{"host":"localhost","ip":"192.168.1.99"}`); code != 400 {
+		t.Fatalf("dotless-pin: HTTP %d, ждали 400 (dns.hosts = fqdn с точкой, twin writer↔validator)", code)
+	}
+	if n := countMutations(fake.cmds); n != 0 {
+		t.Fatalf("dotless-pin всё-таки мутировал ndm (cmds=%d)", n)
+	}
+	// dotless-unpin — проходец (снятие пре-фиксного наследия): не 400.
+	if code := post(`{"host":"localhost","remove":true}`); code == 400 {
+		t.Fatal("dotless-unpin отбит барьером пина — dotless-наследие не вычистить с той же ручки; снятие обязано оставаться token-уровня")
+	}
+	// контроль: точечный пин живёт как прежде.
+	if code := post(`{"host":"nas.lan","ip":"192.168.1.10"}`); code != 200 {
+		t.Fatalf("fqdn-pin после добавления барьера: HTTP %d, ждали 200", code)
+	}
+}

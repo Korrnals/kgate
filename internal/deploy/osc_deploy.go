@@ -25,7 +25,7 @@ package deploy
 //	       откат); red→red база (egress был мёртв до деплоя) → громкий keep
 //	       с диагнозом, откат вернул бы причину (OSC-6);
 //	FIN  — снятие артефакта + громкий конверт osc.Envelope (§1.3) у
-//	       FINALLY-хвоста main.go.
+//	       FINALLY-хвоста деплой-входа (внутренний носитель — internal/deployer/stages.go, волна F Phase 2; до F2 — main.go).
 
 import (
 	"crypto/sha256"
@@ -71,8 +71,9 @@ printf '%s\n' "` + oscTailSplit + `"
 if [ -f /opt/etc/sing-box/config.json.bak ]; then echo "KGATE_OSC_BAK=present"; else echo "KGATE_OSC_BAK=absent"; fi
 if [ -f ` + rtStatePath + ` ]; then echo "KGATE_OSC_RT=present"; else echo "KGATE_OSC_RT=absent"; fi`
 
-// OscAxesFn — сеам осей финального PV деплоя (прод-замыкание в main.go:
-// GET /api/v1/health-snapshot демона — client.HealthSnapshot, разбор
+// OscAxesFn — сеам осей финального PV деплоя (прод-замыкание — у
+// носителя internal/deployer/stages.go с волны F Phase 2; до F2 жило в
+// main.go): GET /api/v1/health-snapshot демона — client.HealthSnapshot, разбор
 // КОНВЕРТА {schema, snapshot} через osc.ParseSnapshotEnvelope: чужая схема
 // и отсутствие ключа snapshot = fail-loud; моки в тестах). nil = оси не
 // поданы: гейт громко предупреждает и вердиктит только proxy0+egress
@@ -101,13 +102,15 @@ type oscState struct {
 // preAlive ApplyConfigWithGate): красная база = red→red keep (OSC-6).
 func (r *Runner) SetOscPreAlive(alive bool) { r.osc.preAlive = alive }
 
-// SetOscAxesFn — сеам осей финального PV (прод-замыкание main.go); ТЕМ ЖЕ
+// SetOscAxesFn — сеам осей финального PV (прод-замыкание в
+// internal/deployer/stages.go — re-пин F2; до F2 — main.go); ТЕМ ЖЕ
 // сеамом снимаются pre-оси (OscPreSnapshot → captureOscPreAxes) — вызывать
 // ДО OscPreSnapshot.
 func (r *Runner) SetOscAxesFn(fn OscAxesFn) { r.oscAxesFn = fn }
 
 // SetOscDaemonUp — сеам API-first пробы живости демона (полевой дефект #4
-// 27.12): прод-замыкание main.go = client.PingDaemon (mTLS GET /api/v1/status,
+// 27.12): прод-замыкание подаёт internal/deployer/stages.go (re-пин F2; до
+// F2 — main.go) = client.PingDaemon (mTLS GET /api/v1/status,
 // любой HTTP-ответ = жив/поднимается). Обслуживает pre-оси (OscPreSnapshot —
 // проба ПЕРЕД captureOscPreAxes) и пост-окно осей (PostDeployGate принимает
 // тот же сеам параметром).
@@ -121,11 +124,13 @@ func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
 // в internal/decl швом F1 (ADR-0006 Phase 1): контракт нужен клиентскому
 // stackhealth.go без зависимости client→deploy (транзитивное замыкание на
 // x/crypto). Алиас сохраняет прежнее имя и набор методов (OK/Why) — прод-
-// замыкание main.go (SetStackHealthProbe × client.StackHealth) не меняется.
+// замыкание не меняется по существу: с F2 его подаёт internal/deployer
+// (SetStackHealthProbe × client.StackHealth; до F2 — main.go).
 type StackHealth = decl.StackHealth
 
 // SetStackHealthProbe — сеам пробы ПОЛНОГО стека после отката (К7-A:
-// прод-замыкание main.go — client.StackHealth по mTLS status; моки в тестах).
+// прод-замыкание — internal/deployer/stages.go / internal/deployer/deployer.go
+// (re-пин F2; до F2 — main.go) — client.StackHealth по mTLS status; моки в тестах).
 // nil = старый вызывающий: верификация недоказуема честно (шаг-нота), вердикт
 // держится на стадиях + осях — как oscAxesFn==nil.
 func (r *Runner) SetStackHealthProbe(fn func() StackHealth) { r.stackHealthProbeF = fn }
@@ -155,10 +160,14 @@ func (p EgressPath) String() string {
 // SetOscEgressClassify — сеам классификации пути egress (К7-A): canary через
 // proxy0 vs прямой iface — ось знает, какой egress ожидаем на данном
 // полутакте (on-полутакт: pre жив → ожидаем tunnel; off-полутакт: pre не был
-// жив → ось suspended честной нотой, прямой путь ожидаем). Прод-замыкание
-// main.go: socks-проба через роутер + прямая проба ноутбука; nil = старый
-// вызывающий — ось живёт по bool-сеаму oscEgressProbeF (известная слепота к
-// прямому пути, класс поля Т-1А/Т-2).
+// жив → ось suspended честной нотой, прямой путь ожидаем). ЧЕСТНАЯ МАРКИРОВКА
+// (круг 12 C16 A18): это ТЕСТОВЫЙ шов (canary-класс) — прод-замыкания нет,
+// сеттер вызывается только из osc_egress_classify_v1193_test.go;
+// прежнему комментарию «прод-замыкание main.go: socks-проба через роутер +
+// прямая проба ноутбука» доверять нельзя (ложный claim прод-замыкания,
+// находка docs-ноги круга 12). nil = старый вызывающий — ось живёт по
+// bool-сеаму oscEgressProbeF (известная слепота к прямому пути, класс поля
+// Т-1А/Т-2).
 func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgressClassifyF = fn }
 
 // oscDeployGateBudget — ЧЕСТНЫЙ бюджет деплоя до вердикта (К7-A, лег A-2в:
@@ -177,7 +186,8 @@ func (r *Runner) SetOscEgressClassify(fn func() (EgressPath, string)) { r.oscEgr
 var oscDeployGateBudget = 600 * time.Second
 
 // OscDeployGateBudget — честный бюджет деплоя до вердикта (К7-A): печатается
-// main.go ДО гейта — полевой протокол видит ожидаемую длительность заранее
+// деплой-вход (internal/deployer/stages.go — re-пин F2; до F2 — main.go)
+// ДО гейта — полевой протокол видит ожидаемую длительность заранее
 // (класс rc=143: обрыв без вердикта); конверт несёт ту же величину (Budget).
 func OscDeployGateBudget() time.Duration { return oscDeployGateBudget }
 
@@ -659,7 +669,8 @@ var (
 // было/стало даёт то же распределение rollback/keep, что исчерпанное окно
 // (путь отката не менялся). Каждая ступень печатает громкую строку с её
 // именем — «какая ступень не дождалась» видна в полевом протоколе.
-// Прод-проба — daemonUp (client.PingDaemon, main.go: любой HTTP-ответ mTLS
+// Прод-проба — daemonUp (client.PingDaemon; сеам подаёт
+// internal/deployer/stages.go — re-пин F2, до F2 — main.go: любой HTTP-ответ mTLS
 // API = демон жив/поднимается; транспортный отказ = ещё бутится); nil =
 // старый вызывающий (гейт гарантирует не-nil, ветка защитная) — проба
 // пропущена громко, решает окно осей.
@@ -745,7 +756,8 @@ func (r *Runner) oscAxesNotReadyVerdict(why string) error {
 // вердиктов ("" | " после автотоггла"). nil = гейт зелёный по осям.
 func (r *Runner) oscAxesWindowOrVerdict(daemonUp func() bool, round string) error {
 	if r.oscAxesFn == nil {
-		// Старый вызывающий (прод main.go всегда подаёт сеам): API-first
+		// Старый вызывающий (прод-вход internal/deployer/stages.go всегда подаёт
+		// сеам — re-пин F2; до F2 — main.go): API-first
 		// ступени нет — oscGateAxes громко пропустит оси, решают
 		// proxy0+egress (конверт «✓ PV» без осей — прежняя семантика nil-пути).
 		ok, res := r.oscGateAxes()
@@ -1416,7 +1428,8 @@ func (r *Runner) oscBridgeHost() string {
 	return rest
 }
 
-// OscFinally — FINALLY-хвост (main.go рядом с ClearDeployEpoch): снятие
+// OscFinally — FINALLY-хвост (носитель хвоста — internal/deployer/stages.go
+// рядом с ClearDeployEpoch, re-пин F2; до F2 — main.go): снятие
 // артефакта osc-state + громкий конверт при зафиксированном вердикте
 // (зелёный = ровно одна «✓ PV», не-зелёный = блок; rc≠0 несёт существующий
 // путь DeployGateFailure).

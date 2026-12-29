@@ -75,6 +75,18 @@ func (d *Daemon) registerDNSHandlers(mux *http.ServeMux, logger func(string)) {
 		}
 		ip := strings.TrimSpace(in.IP)
 		remove := in.Remove || ip == ""
+		// C16 A11 (круг 12, security F-3-класс): граница единого барьера
+		// dns.hosts — pin требует dnsFqdnOK (точку), как Config.Validate и
+		// dnsUnbindScript; dotless-pin писал бы осиротевший redirect,
+		// который destroy не снимает, а следующий deploy краснеет на
+		// Validate. Унификация на месте 400 (до мутационного круга), твин —
+		// decl.AdoptDNSHostLine (writer) + TestDNSHostWriterValidatorTwin_C16.
+		// Снятие (remove/unpin) dotless-наследия остаётся легальным —
+		// cleanup пре-фиксных записей той же ручкой.
+		if !remove && !model.DNSFqdnOK(host) {
+			http.Error(w, "host: dns.hosts требует fqdn с точкой (тот же барьер, что валидация и destroy-unbind; снятие dotless-наследия — remove/unpin — легально): "+host, 400)
+			return
+		}
 		if !remove {
 			p := net.ParseIP(ip)
 			if p == nil || p.To4() == nil {

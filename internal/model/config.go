@@ -750,7 +750,8 @@ func (c *Config) Validate() error {
 		return err
 	}
 	// DNS-TUN мост: валидированный адрес роутера обязателен РАНЬШЕ запуска
-	// (демон стартует через Config.Validate — main.go) — иначе ndm-верб моста
+	// (демон стартует через Config.Validate — serve-вход, носитель —
+	// internal/cli после волны F Phase 2; до F2 — main.go) — иначе ndm-верб моста
 	// и bind dns-in не имеют адреса (fail-loud вместо тихой деградации LAN DNS)
 	if c.DNS.DetourMode() {
 		if _, err := c.DNSBridgeHost(); err != nil {

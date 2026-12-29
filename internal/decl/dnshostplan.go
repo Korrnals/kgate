@@ -44,7 +44,14 @@ var hostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
 //     регистром, сосуществуют отдельными записями; разбор такой пары —
 //     обязанность читателя (daemon.dnsHostCurrent): exact-match приоритет,
 //     иначе EqualFold по НАИМЕНЬШЕМУ (byte-lexicographic) ключу;
-//   - смена любого из трёх правил = ревизия обоих пинов в том же акте,
+//   - писатель (DNSHostsPlan) сверяется ТОЛЬКО exact-ключом: want «a.example»
+//     при живом в running-config только «A.example» (тот же ip) НЕ сходится
+//     и порождает bind-верб на каждом прогоне — вечный re-bind регистровой
+//     пары есть осознанное следствие case-sensitive keys, а не дефект сверки
+//     (сеансовое поведение ndm на дублях не верифицировано — KGATE/P20;
+//     декларация dns.hosts проходит через decl-адопт с принудительным
+//     lower-case, так что mixed-case keys в want — только рукописный конфиг);
+//   - смена любого из этих правил = ревизия обоих пинов в том же акте,
 //     молчаливый переворот порядка (first↔last) — класс этого находки.
 func ParseHostRecords(runCfg string) map[string]string {
 	out := map[string]string{}

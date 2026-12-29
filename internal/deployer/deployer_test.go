@@ -65,6 +65,25 @@ func TestSetupRotateFlagWired(t *testing.T) {
 			t.Errorf("help setup без %q", want)
 		}
 	}
+	// Круг 12 quality C16 A4 (класс recurrence F2 — именно так фразу и
+	// потеряли в cdc8a60: vacuum help-diff не заметил изъятие из Long, а
+	// man docs/kgate.1:77 осталась). Подстрока контрактная: код бэкает
+	// непустое прошлое на swap-out, справка обязана это называть.
+	const bakPhrase = "непустое прошлое — в .bak"
+	if !strings.Contains(cmd.Long, bakPhrase) {
+		t.Errorf("help setup без %q (F2-класс: recovery-семантика .bak снова молчит в справке)", bakPhrase)
+	}
+	// И в РЕНДЕЕРЕ help — поле Long живёт, но печататься может уже иначе
+	// (стиль пинов ReinstallOutageBannerLines: меряется напечатанное).
+	var hb strings.Builder
+	cmd.SetOut(&hb)
+	cmd.SetErr(&hb)
+	if herr := cmd.Help(); herr != nil {
+		t.Fatalf("рендер help setup: %v", herr)
+	}
+	if rendered := hb.String(); !strings.Contains(rendered, bakPhrase) {
+		t.Fatalf("kgate setup --help не печатает %q (релapse F2 проходит мимо golden-сверки):\n%s", bakPhrase, rendered)
+	}
 }
 
 // TestPurgeFlagWired — прежний сосед setup-теста в main_test.go: флаги и

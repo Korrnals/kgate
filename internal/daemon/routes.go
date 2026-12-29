@@ -1117,7 +1117,8 @@ func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 //   - живой deploy.epoch → отказ; мусор/протухший/нет → пропуск (паритет
 //     deployInFlight: мусорное тело = не окно).
 //
-// Вызывается ДО первой мутации (main.go: до netlink-очистки и sh-хвоста);
+// Вызывается ДО первой мутации (rollback-вход internal/deployer/deployer.go —
+// re-пин F2, до F2 — main.go: до netlink-очистки и sh-хвоста);
 // `--print` не гейтится — read-only вывод для оператора, НО с предупреждением
 // в stderr о том, что исполняемый по пайпу хвост идёт мимо этого гейта
 // (колесо 6 security P3-2).

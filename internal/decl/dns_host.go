@@ -21,6 +21,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"kgate/internal/model"
 	"kgate/internal/yamlx"
 )
 
@@ -29,6 +30,16 @@ import (
 // хвостовых дефисов, ≤253). Defense-in-depth: вызывающие валидируют тем же
 // барьером через model.ValidEntryToken, но decl сам себе дверь закрывает —
 // единый дом не доверяет разбору чужого файла.
+//
+// Круг 12 security F-3-класс (C16 A11): для НОВОЙ ЗАПИСИ (ip != "") этого
+// барьера мало — dns.hosts требует model.DNSFqdnOK (точку): dotless-форма
+// проходила писателя на token-уровне, валидация декларации (dnsFqdnRE) и
+// destroy-unbind её отвергали, и пин оставлял осиротевший redirect, который
+// снимается только ручным `no ip host`. Снятие записи (ip == "") остаётся
+// token-уровня — иначе dotless-наследие пре-фиксных конфигов не вычистить
+// той же ручкой. Твин барьеров запинен в dns_host_test
+// (TestDNSHostWriterValidatorTwin_C16), handler-граница — в daemon
+// (TestDNSHostsHandler_DotlessBarrier_C16).
 var dnsHostTokenRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
 
 // AdoptDNSHostLine — adopt строки dns.hosts в yaml по пути path. ip == ""
@@ -54,6 +65,11 @@ func adoptDNSHostLine(root *yaml.Node, host, ip string) (bool, error) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" || len(host) > 253 || !dnsHostTokenRE.MatchString(host) {
 		return false, fmt.Errorf("host %q вне hostname-токен-барьера (буквы/цифры/./-, метки без дефисов по краям)", host)
+	}
+	if ip != "" && !model.DNSFqdnOK(host) {
+		// C16 A11: dns.hosts = fqdn с точкой — тот же барьер, что
+		// Config.Validate и dnsUnbindScript (см. комментарий dnsHostTokenRE).
+		return false, fmt.Errorf("host %q: dns.hosts требует fqdn с точкой (барьер model.DNSFqdnOK, как валидация и destroy-unbind) — dotless-pin пишет осиротевший redirect; снятие dotless-записи легально (ip == \"\")", host)
 	}
 	if ip != "" {
 		p := net.ParseIP(strings.TrimSpace(ip))

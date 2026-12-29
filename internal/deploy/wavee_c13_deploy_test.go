@@ -23,8 +23,8 @@ package deploy
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -35,6 +35,34 @@ import (
 	"kgate/internal/engineguard"
 	"kgate/internal/model"
 )
+
+// c16TrackedFiles — ЕДИНЫЙ скоуп статических пинов этого файла (круг 12
+// quality C16 A5): ОТСЛЕЖИВАЕМЫЕ git-файлы репозитория. Прежний WalkDir от
+// корня дерева ловил СОСЕДНИЕ git-worktrees под wt/ (на этой машине — 52
+// копии hostRecordRE) и gitignored артефакты (lab/work/**/*.sh, build/,
+// dist/): из main-checkout пин краснел на чужих копиях, из изолированного
+// worktree был зелёным — ложнокрасный класс вместо настоящего дрейфа.
+// N-git окружение: пин краснеет честно (молчаливого фоллбека на полный обход
+// нет — CR-019; кластер и dev-машины гоняют тесты из git-checkout).
+func c16TrackedFiles(t *testing.T, patterns ...string) []string {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	args := append([]string{"-C", root, "ls-files", "-z"}, patterns...)
+	out, err := exec.Command("git", args...).Output()
+	if err != nil {
+		t.Fatalf("git ls-files по %s нечитаем (дерево вне git-checkout?): %v — скоуп пина определяется только отслеживаемыми файлами (C16 A5), тихий фоллбек на полный обход запрещён", root, err)
+	}
+	var files []string
+	for _, f := range strings.Split(string(out), "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		t.Fatal("git ls-files вернул пустой список — checkout пуст или паттерны разъехались, обнови скоуп осознанно")
+	}
+	return files
+}
 
 // ---- п.1: opkg-шаг под своим бюджетом ----
 
@@ -377,38 +405,28 @@ func TestPurge_AfterClearOnDonePasses_C13(t *testing.T) {
 //     obsolescent-формой examples/ (исключение ПОПОСТРОЧНОЕ и расходуемое:
 //     неиспользованное освобождение красит тест; снимается вместе с долгом
 //     examples, комментарий у строки-парсера).
+//
+// Круг 12 quality C16 A5: скоуп — отслеживаемые git-файлы (c16TrackedFiles),
+// тот же правила, что у TestHostRegexSingleSource_C15: прежний WalkDir от
+// корня ловил gitignored lab/work/**/*.sh и соседние worktrees под wt/ →
+// ложнокрасный из main-checkout при зелёном изолированном worktree.
 func TestHeadPortability_C13(t *testing.T) {
 	re := regexp.MustCompile(`head -\d`)
 	root := filepath.Join("..", "..")
 	var files []string
-	walk := func(dir string, accept func(name, path string) bool) {
-		t.Helper()
-		err := filepath.WalkDir(filepath.Join(root, dir), func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				if d.Name() == "testdata" || d.Name() == ".git" {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if accept(d.Name(), p) {
-				files = append(files, p)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
+	for _, f := range c16TrackedFiles(t, "*.go", "*.sh") {
+		switch {
+		case strings.HasPrefix(f, "internal/") && strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go"),
+			strings.HasPrefix(f, "scripts/") && strings.HasSuffix(f, ".sh"),
+			strings.HasPrefix(f, "lab/") && strings.HasSuffix(f, ".sh"),
+			// addendum A20 (круг 12): корневые неплейтестовые *.go и cmd/**
+			// — класс носителей роутерного шелла тот же (main.go держит
+			// embed-обвязку, cmd — будущие бинари).
+			!strings.Contains(f, "/") && strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go"),
+			strings.HasPrefix(f, "cmd/") && strings.HasSuffix(f, ".go"):
+			files = append(files, f)
 		}
 	}
-	walk("internal", func(name, _ string) bool {
-		return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
-	})
-	walk("scripts", func(name, _ string) bool { return strings.HasSuffix(name, ".sh") })
-	walk("lab", func(name, path string) bool {
-		return name == "run.sh" || strings.HasSuffix(path, ".sh")
-	})
 	if len(files) < 10 {
 		t.Fatalf("обход не накрыл класс (файлов %d) — структура дерева изменилась, обнови скоуп осознанно", len(files))
 	}
@@ -416,11 +434,14 @@ func TestHeadPortability_C13(t *testing.T) {
 	type exemption struct {
 		pathPart, lineNeedle string
 	}
-	exemptions := []exemption{{filepath.Join("scripts", "tests", "mips-native.test.sh"), "| head -1)"}}
+	// addendum A20: игла — полная sed-форма освобождения (не хвост «| head
+	// -1)»), иначе любая случайная строка с «| head -1)» расходовала бы
+	// исключение и прятала реальное нарушение.
+	exemptions := []exemption{{"scripts/tests/mips-native.test.sh", `| sed "s/' | head -1)\$//"`}}
 	used := make([]bool, len(exemptions))
 	hits := 0
 	for _, f := range files {
-		raw, rerr := os.ReadFile(f)
+		raw, rerr := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
@@ -430,7 +451,7 @@ func TestHeadPortability_C13(t *testing.T) {
 			}
 			excused := false
 			for ei, ex := range exemptions {
-				if strings.Contains(filepath.ToSlash(f), filepath.ToSlash(ex.pathPart)) && strings.Contains(line, ex.lineNeedle) {
+				if strings.Contains(f, ex.pathPart) && strings.Contains(line, ex.lineNeedle) {
 					used[ei] = true
 					excused = true
 					break
@@ -448,9 +469,14 @@ func TestHeadPortability_C13(t *testing.T) {
 			t.Errorf("освобождение %s более не расходуется (строка-парсер удалась/переименована?) — убери исключение осознанно", ex.pathPart)
 		}
 	}
+	// C16 A8: hits читается — итог по неосвобождённым попаданиям (освобождения
+	// исчерпаны; детали уже в Errorf выше).
+	if hits != 0 {
+		t.Fatalf("итого неосвобождённых попаданий head -N: %d — класс W9 P3-3 вернулся, см. строки Errorf выше", hits)
+	}
 }
 
-// TestHostRegexSingleSource_C15 — анти-ре-пингgrammar dns-hosts regex
+// TestHostRegexSingleSource_C15 — анти-ре-пинг grammar dns-hosts regex
 // (круг 11 quality Q11-P2-2 / QA P3-1 — дыра класса «drift-пин против
 // дрейфа, которого не существует»: копия в internal/daemon/dnsapi.go
 // жила до W10 quality П2-1, и до этого фикса ничто не мешало ей
@@ -458,50 +484,73 @@ func TestHeadPortability_C13(t *testing.T) {
 // — ровно одна на репозиторий, и стоит она в internal/decl (единый дом
 // шва F1, ADR-0006 Phase 1). Скан включает *_test.go: тестовая «временная»
 // копия — тот же класс дрейфа.
+//
+// Круг 12 quality C16: A5 — скоуп отслеживаемых git-файлов (c16TrackedFiles,
+// тот же, что у TestHeadPortability_C13: соседние worktrees под wt/ больше
+// не красят пин ложно); A6 — формы попадания расширены: package-`var`,
+// function-local `:=` и `const` (задел на будущее), плюс простая
+// ре-присваивающая форма `=` — прежний пин ловил только `=`-форму, и
+// копия `hostRecordRE := regexp.MustCompile(...)` в _test.go проходила
+// незамеченной.
 func TestHostRegexSingleSource_C15(t *testing.T) {
 	// (?i) — имя носителя дрейфует по регистру (decl: hostRecordRE;
 	// воскресшая копия из daemon-истории: dnsHostRecordRE); регистронезависимый
 	// класс имени — часть анти-ре-пинга, а не опечатка.
-	defRE := regexp.MustCompile(`(?mi)^\s*(?:var\s+)?(?:dns)?hostRecordRE\s*=\s*regexp\.MustCompile`)
+	defRE := regexp.MustCompile(`(?mi)^\s*(?:(?:var|const)\s+)?(?:dns)?hostRecordRE\s*:?=\s*regexp\.MustCompile`)
+	// Синтетика форм (C16 A6): без этих кейсов откат регулярки к `=`-версии
+	// зелён на живом дереве (таковых копий сейчас нет — пин против будущего
+	// дрейфа). Конкатенация разрывает литерал в исходнике, чтобы скан этого
+	// файла сам себя не поймал.
+	if !defRE.MatchString("func drill() {\n\thostRecordRE :" + "= regexp.MustCompile(`x`)\n}") {
+		t.Fatal("анти-ре-пинг упустил function-local форму `:=` (копия в _test.go прошла бы незамеченной — C16 A6)")
+	}
+	if !defRE.MatchString("const hostRec" + "ordRE = regexp.MustCompile(`x`)\n") {
+		t.Fatal("анти-ре-пинг упустил `const`-форму (задел C16 A6)")
+	}
+	// Нога ТЕЛА (addendum A14, круг 12): имя можно переименовать — тело
+	// грамматики переименовать нельзя. Любой regexp.MustCompile с литералом,
+	// содержащим маркер грамматики host-записей ndm, обязан стоять в доме
+	// internal/decl/dnshostplan.go. Ловит именованную копию под ДРУГИМ именем
+	// и inline-копию без именования вовсе (регулярка-литерал прямо в месте
+	// вызова) — мутант «переименованная копия в daemon» на имя-ноге проходил
+	// зелёным (находка круга 12). Примеры маркера в комментариях НЕ пишутся
+	// рядом с literal-вызовом: докстринг-жертва, пойманная собственной
+	// иглой, — уже воспроизведённый класс (осколок design-ноги, круг 12).
+	litRE := regexp.MustCompile("(?s)regexp\\.MustCompile\\(\\s*(`[^`]*`|\"(?:[^\"\\\\\\n]|\\\\.)*\")")
+	// Маркер собирается конкатенацией: собственный литерал/комментарий этого
+	// файла не должен попадать под его же скан (прецедент-ошибка осколка
+	// design-ноги: докстринг с примером кода красил гейт сам на себе).
+	grammarNeedle := "ip" + " host "
+	grammarHome := "internal/decl/dnshostplan.go"
+
 	root := filepath.Join("..", "..")
 	var found []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "testdata":
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".go") {
-			return nil
-		}
-		raw, rerr := os.ReadFile(p)
+	var gramHits []string
+	for _, f := range c16TrackedFiles(t, "*.go") {
+		raw, rerr := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
 		if rerr != nil {
-			return rerr
+			t.Fatal(rerr)
 		}
 		if defRE.Match(raw) {
-			found = append(found, p)
+			found = append(found, f)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+		if f == grammarHome {
+			continue
+		}
+		for _, m := range litRE.FindAllStringSubmatch(string(raw), -1) {
+			if strings.Contains(m[1], grammarNeedle) {
+				gramHits = append(gramHits, f)
+				break
+			}
+		}
 	}
 	if len(found) != 1 {
 		t.Fatalf("дефиниций host-record regex: %d (%v), want ровно 1 в internal/decl — воскресшая копия = дрейф-класс F1; единый дом: internal/decl/dnshostplan.go", len(found), found)
 	}
-	if !strings.Contains(filepath.ToSlash(found[0]), "internal/decl/") {
+	if !strings.Contains(found[0], "internal/decl/") {
 		t.Fatalf("единственная дефиниция вне единого дома decl: %s", found[0])
 	}
-}
-
-// snippetAt — окно ±60 байт вокруг попадания (читаемый диагноз).
-func snippetAt(s string, i int) string {
-	lo := max(i-60, 0)
-	hi := min(i+60, len(s))
-	return strings.ReplaceAll(strings.TrimSpace(s[lo:hi]), "\n", " ⏎ ")
+	if len(gramHits) != 0 {
+		t.Fatalf("грамматика host-записей (`ip`+` host ` внутри MustCompile) вне %s: %v — копия грамматики (именованная или inline, под любым именем) = дрейф-класс F1; перенеси её на decl.ParseHostRecords", grammarHome, gramHits)
+	}
 }

@@ -104,7 +104,10 @@ var changelogCitePin = map[string]map[int]string{
 	// (deploy.go 588->660, 726->798, 1611->1683 — +72 все три, вставки C4a
 	// выше зоны; engine_pin.go 266->364 — +98, проба/решение C4b выше
 	// стадии; purge.go 1387->1397 (+10), 1545->1555 (+10); purge.go:238,
-	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
+	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске. Круг 12 C16
+	// сдвинул +1: purge.go 1397->1398, 1555->1556; client.go 523->524; daemon/
+	// routes.go 1323->1324 (A17 свип-комментарии выше якорей) — ре-пины в
+	// таблице и docs-хвосте этим же актом) ----
 	"deploy.go": {
 		498:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
 		846:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
@@ -118,8 +121,8 @@ var changelogCitePin = map[string]map[int]string{
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
-		1397: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397]
-		1555: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555]
+		1398: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397; C16 +1 (A17 свип в purge.go выше)]
+		1556: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
 	},
 	"daemon.go": {
 		2469: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
@@ -146,7 +149,7 @@ var changelogCitePin = map[string]map[int]string{
 		648: "ОТКАТ НЕ ИСПОЛНЯЕТСЯ", // снятие владения будущим штампом без отката [wave-e C8a design-F1]
 	},
 	"client.go": {
-		523: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5]
+		524: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5; C16 +1 (A17 свип client.go выше)]
 	},
 	"doctor.go": {
 		492: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b]
@@ -168,7 +171,7 @@ var changelogCitePin = map[string]map[int]string{
 // C13 (на 5aa8d5e это 824–827/1494/1578/1627 — находка quality/docs ног) и
 // +34/+46 волной C14 (швы бюджета/гейты выше якорей) → факт финального
 // дерева: deploy.go:858–861/1528/1612/1661; routes.go/backup.go не
-// затронуты (1323/160/511/530 с диска). docs-хвост ре-пинит реестр по
+// затронуты; routes.go 1323->1324 C16 (1324/160/511/530 с диска). docs-хвост ре-пинит реестр по
 // таблице одним финальным актом ПОСЛЕ кода — порядок (не как в круге 10,
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
@@ -179,12 +182,20 @@ var proposalsCitePin = map[string]map[int]string{
 		1661: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
-		1323: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон)
+		1324: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше)
 	},
 	"backup.go": {
 		160: "backupStatePath",    // P17: digest-state .new публикация
 		511: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир)
 		530: `mv -f "$g.restore"`, // P17: .restore публикация (группы)
+	},
+	// Круг 12 addendum A13: после обобщения фильтра (был коридор P15–P18)
+	// в активный скан попали строки P4 и P26 — их координаты запинены здесь.
+	"internal/daemon/selfstop_stamps_c2_test.go": {
+		172: "func TestSelfStop_DeployInFlight_FailOpenPinned(t *testing.T) {", // P4: fail-open-пин штампа
+	},
+	"dns_tun_test.go": {
+		344: "проба detour-апстрима в прод-seam должна идти на", // P26: негерметичная цель детекта (KNOWN-LIMITS, KGATE/P26)
 	},
 }
 
@@ -194,24 +205,33 @@ var proposalsCitePin = map[string]map[int]string{
 // таблица ждёт цитату, которой в документе нет (молча исчезла). Legs:
 //  1. таблица→диск (самовалидация таблицы — работает всегда, независимо
 //     от свежести документа);
-//  2. документ→таблица (каждая file:line-цитата строк P15–P18 обязана
+//  2. документ→таблица (каждая file:line-цитата СТРОК РЕЕСТРА обязана
 //     стоять в таблице и резолвиться);
 //  3. обратная (каждая запись таблицы обязана цитироваться — класс
 //     «ре-пиннули документ, забыли таблицу»).
+//
+// Круг 12 addendum A13: фильтр был захардкожен коридором P15–P18 — из-за
+// этого уже существующая P19 (и новые P20+) были гейту НЕВИДИМЫ: ложная
+// go-координата в строке P19+ не красила. Скоуп обобщён до KGATE/P\d+
+// (обе ноги скана идут через тот же фильтр); P4/P9-цитаты ре-пиннуты
+// документом того же акта (main.go:22 из P9 выведена как историческая,
+// selfstop_stamps_c2_test.go:172 запинена); регресс-пруфа детектора — ниже
+// внутренней синтетикой (реальный реестр не трогается).
 func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
 	if err != nil {
 		t.Fatalf("docs/proposals-kgate.md не читается: %v", err)
 	}
+	// A13: любые строки реестра, не коридор.
+	pRowRE := regexp.MustCompile(`\| KGATE/P[0-9]+ \|`)
 	var lines []string
 	for _, l := range strings.Split(string(raw), "\n") {
-		if strings.Contains(l, "| KGATE/P15 |") || strings.Contains(l, "| KGATE/P16 |") ||
-			strings.Contains(l, "| KGATE/P17 |") || strings.Contains(l, "| KGATE/P18 |") {
+		if pRowRE.MatchString(l) {
 			lines = append(lines, l)
 		}
 	}
 	if len(lines) == 0 {
-		t.Fatal("ни одной строки KGATE/P15–P18 в реестре — гейт ослеп (формат реестра изменился, обнови скан)")
+		t.Fatal("ни одной строки KGATE/P\\d+ в реестре — гейт ослеп (формат реестра изменился, обнови скан)")
 	}
 	// «deploy.go:758–761/1428/1512/1561» — хвост диапазона (–NNNN) снимается
 	// до скана (резолвится якорь начала — прецедент ranged-цитаты
@@ -221,9 +241,33 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 	// Класс basename — [A-Za-z0-9._-] (круг 11 quality P3-4): дефисные и
 	// точечные имена файлов (scripts/build-feed.sh и т.п.) прежде молча
 	// сканировались как «feed.sh» — цитата резолвилась не на тот файл либо
-	// не резолвилась вовсе; каталожная часть остаётся без дефиса (пути репо
-	// их не носят, а расширение класса здесь ломало бы якорь «/»-разделителя).
+	// не резолвилась вовсе. Каталогная часть остаётся без дефиса: каталоги
+	// цитируемых .go/.sh дефисов не носят (дефисный каталог в репо есть —
+	// examples/etc/sing-box, — но он вне цитируемого класса .go/.sh);
+	// при появлении дефисного каталога в цитируемой зоне расширять нужно
+	// ОБЕ части класса осознанно, синхронно с синтетикой ниже.
 	citeRE := regexp.MustCompile(`((?:[A-Za-z0-9_]+/)*[A-Za-z0-9._-]+\.(?:go|sh)):(\d+(?:/\d+)*)`)
+	// C16 A9: в текущем корпусе P15–P18 дефисных цитат нет, поэтому откат
+	// basename-класса к [A-Za-z0-9._] был бы ЗЕЛЁНЫМ на живых данных.
+	// Синтетическая таблица пинит само поведение регулярной: дефисное имя
+	// обязано захватываться ПОЛНЫМ базнеймом (иначе «build-feed.sh:12»
+	// резолвится как «feed.sh:12» — та же дыра, что закрыта кругом 11).
+	for _, tc := range []struct {
+		line, path, num string
+	}{
+		{"scripts/build-feed.sh:12", "scripts/build-feed.sh", "12"},
+		{"scripts/build-ipk.sh:203/247", "scripts/build-ipk.sh", "203/247"},
+		{"internal/deploy/setup_rotate.go:568", "internal/deploy/setup_rotate.go", "568"},
+		{"docs-less.go:9", "docs-less.go", "9"},
+	} {
+		m := citeRE.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("citeRE не поймал синтетическую цитату %q", tc.line)
+		}
+		if m[1] != tc.path || m[2] != tc.num {
+			t.Fatalf("синтетика basename-класса разошлась: citeRE(%q) = (%q, %q), want (%q, %q) — класс [A-Za-z0-9._-] деградировал (дефис выпал из базнейма)", tc.line, m[1], m[2], tc.path, tc.num)
+		}
+	}
 	seen := map[string]int{}
 	for _, l := range lines {
 		n := dashRange.ReplaceAllString(l, "")
@@ -233,7 +277,7 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 				seen[key]++
 				want, ok := proposalsCitePin[m[1]][atoi(num)]
 				if !ok {
-					t.Errorf("цитата %s в P15–P18 не запинена в proposalsCitePin — проверь диск: документ опередил таблицу или устарел (класс P17 +66); ре-пинь документ/таблицу ОДНИМ финальным актом", key)
+					t.Errorf("цитата %s в строках реестра KGATE/P\\d+ не запинена в proposalsCitePin — проверь диск: документ опередил таблицу или устарел (класс P17 +66); ре-пинь документ/таблицу ОДНИМ финальным актом", key)
 					continue
 				}
 				if !proposalsLineCarries(t, m[1], atoi(num), want) {
@@ -255,14 +299,30 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 		for n := range ls {
 			key := base + ":" + strconv.Itoa(n)
 			if seen[key] == 0 {
-				t.Errorf("proposalsCitePin ждёт цитату %s — в строках P15–P18 реестра её нет (молча исчезла?)", key)
+				t.Errorf("proposalsCitePin ждёт цитату %s — ни в одной строке реестра KGATE/P\\d+ её нет (молча исчезла?)", key)
 			}
 		}
+	}
+
+	// A13 (addendum круга 12): регресс-пруфа детектора внутренней
+	// синтетикой — (а) расширенный фильтр видит строку P19+; (б) citeRE
+	// вытаскивает из неё координату; (в) заведомо неверный want НЕ
+	// резолвится (иначе гейт — вакуумная зелень, урок helpdiff из F2).
+	// Реальный реестр при этом не трогается.
+	synthRow := "| KGATE/P19 | 2026-12-29 | синтетика гейта | src | registered | backup.go:160 |"
+	if !pRowRE.MatchString(synthRow) {
+		t.Fatal("фильтр P\\d+ не видит синтетическую P19-строку — скан снова ослеп (A13)")
+	}
+	if mm := citeRE.FindStringSubmatch(synthRow); mm == nil || mm[1] != "backup.go" || mm[2] != "160" {
+		t.Fatalf("citeRE не поймал координату из синтетической P19-строки: %v", mm)
+	}
+	if proposalsLineCarries(t, "backup.go", 160, "заведомо-ложный-токен-A13-нет-на-диске") {
+		t.Fatal("детектор резолвит заведомо неверный want — регресс-пруфа A13 не работает (vacuum-green)")
 	}
 }
 
 // proposalsLineCarries — резолв координаты предложения: ключ с "/" — путь от
-// корня репо (цитата «internal/daemon/routes.go:1323»); basename — тот же
+// корня репо (цитата «internal/daemon/routes.go:1324»); basename — тот же
 // обход, что changelogLineCarries (прецедент).
 func proposalsLineCarries(t *testing.T, base string, n int, want string) bool {
 	t.Helper()

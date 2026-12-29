@@ -421,7 +421,8 @@ func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 // (osc.ParseSnapshotEnvelope). Голый ParseSnapshot на конверте — ловушка
 // «оси пустые» (v1.19.5): schema-чек проходил по верхнему полю конверта,
 // оси молча терялись в zero-value → ложный маркер OSC-2 с атрибуцией
-// «ndmc-таймаут». Потребитель: сеам осей деплоя (main.go), pre-оси там же.
+// «ndmc-таймаут». Потребитель: сеам осей деплоя (internal/deployer/stages.go —
+// re-пин F2; до F2 — main.go), pre-оси там же.
 func HealthSnapshot(c *model.Config) (osc.Snapshot, error) {
 	b, code, err := HealthSnapshotRaw(c)
 	if err != nil {

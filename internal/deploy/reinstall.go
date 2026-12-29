@@ -886,13 +886,16 @@ func (r *Runner) destroyDeployEpochRefusal() error {
 	return r.destructiveDeployEpochRefusal(destroyDeployEpochOp)
 }
 
-// setupCoordinationRefusal — координация ВХОДА setup (фикс-волна W10 design
-// F-3): bootstrap и ревизия (учётка/канал/ключ) мутируют роутер ДО choke'а
+// setupCoordinationRefusal — координация ВХОДА setup/rotate (фикс-волна W10
+// design F-3; с круга 11 ядро подключено и к RunRotate — setup_rotate.go,
+// где bootstrap/ревизии нет, поэтому тексты отказа entry-agnostic: «вход
+// setup/rotate … ДО первой мутации», C16 A12): bootstrap и ревизия
+// (учётка/канал/ключ) мутируют роутер ДО choke'а
 // runDeployStages — на setup-пути общего гейта не было вовсе. Дешёвые
 // read-only пробы, вердикт ГРОМКИЙ только на ДОКАЗАННЫХ параллелях: живой
 // reinstall.window и доказанный BUSY purge-lease. Политика транспорта —
 // fail-open (асимметрия с purge/destroy сознательная, по опасности
-// операции): setup — recovery-путь, он не сносит состояние, и кирпичить
+// операции): setup/rotate — recovery-путь, он не сносит состояние, и кирпичить
 // его flaky-чтением или мусорным штампом нельзя; протухший/битый штамп =
 // громкий WARN-проход (окно не живое). PurgeLeaseBusy сам fail-open
 // (прецедент там же).
@@ -902,26 +905,30 @@ func (r *Runner) setupCoordinationRefusal() error {
 	}
 	if r.PurgeLeaseBusy() {
 		r.failures++
-		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — setup отказан ДО bootstrap (две пары рук на одни файлы/ndm/passwd, зеркало гейтов purge/destroy-входов): дождись окончания purge")
+		// C16 A12: тело гейта общее для входов setup и setup --rotate
+		// (круг 11 подключил ядро к RunRotate, bootstrap/ревизии там нет) —
+		// wording обобщён до «вход setup/rotate … ДО первой мутации», чтобы
+		// ротация не видела чужой флоу.
+		return fmt.Errorf("на роутере идёт kgate purge (lease /opt/var/run/kgate-purge.lock, живой pid) — вход setup/rotate отказан ДО первой мутации (две пары рук на одни файлы/ndm/passwd, зеркало гейтов purge/destroy): дождись окончания purge")
 	}
 	f := r.readReinstallWindowGate()
 	if f.transportErr != nil {
-		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open: setup — recovery-путь и состояние не сносит, в отличие от fail-closed формы purgeWindowRefusal); параллельная операция недоказуема\n", r.warnMark(), f.transportErr)
+		fmt.Printf("  %s штамп окна reinstall не прочитан (%v) — координационная проверка пропущена (fail-open: setup/rotate — recovery-путь и состояние не сносит, в отличие от fail-closed формы purgeWindowRefusal); параллельная операция недоказуема\n", r.warnMark(), f.transportErr)
 		return nil
 	}
 	if f.absent {
 		return nil
 	}
 	if f.class == WindowClassBroken {
-		fmt.Printf("  %s на роутере НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — трактуется как не-окно (setup — recovery-путь, fail-open; разбери штамп осознанно, журнал сторожа /opt/etc/kgate/survivor.log)\n", r.warnMark(), reinstallWindowStampPath)
+		fmt.Printf("  %s на роутере НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — трактуется как не-окно (setup/rotate — recovery-путь, fail-open; разбери штамп осознанно, журнал сторожа /opt/etc/kgate/survivor.log)\n", r.warnMark(), reinstallWindowStampPath)
 		return nil
 	}
 	if f.age < ReinstallWindowTTL {
 		r.failures++
-		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm, setup отказан ДО bootstrap/ревизии (взаимное исключение setup↔reinstall, фикс-волна W10 design F-3, зеркало гейтов purge/destroy): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
+		return fmt.Errorf("на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s%s) — окно владеет файлами стека и ndm, вход setup/rotate отказан ДО первой мутации (взаимное исключение setup/rotate↔reinstall, фикс-волна W10 design F-3 + круг 11 security P2-1, зеркало гейтов purge/destroy): дождись закрытия окна (вердикт гейта ≤10 мин) или поглощения штампа сторожем",
 			reinstallWindowStampPath, f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
 	}
-	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, setup продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
+	fmt.Printf("  %s на роутере ПРОТУХШИЙ штамп окна reinstall (возраст %s > TTL %s%s) — окно не живое, вход setup/rotate продолжается; если reinstall всё ещё идёт — останови его, сторож может поглотить штамп своим тиком\n",
 		r.warnMark(), f.age.Round(time.Second), ReinstallWindowTTL, windowClassNote(f.class))
 	return nil
 }

@@ -68,7 +68,8 @@ type LintReport struct {
 // LintInput — вход lint: скелет + декларации yaml как есть, без
 // health-фильтрации (lint проверяет, что ЗАДЕКЛАРИРОВАННОЕ рендерится);
 // Upstreams — эффективное множество (декларация + ноги dns.fallback), как
-// его подаёт CLI (main.go) и как рендерит демон при живом туннеле.
+// его подаёт CLI (носитель глаголов — internal/cli + internal/deployer, волна
+// F Phase 2; до F2 — main.go) и как рендерит демон при живом туннеле.
 type LintInput struct {
 	Skeleton []byte
 	// Upstreams — ЭФФЕКТИВНОЕ множество апстримов (декларация + синтетические

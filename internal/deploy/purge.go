@@ -274,8 +274,9 @@ func PurgeConfirm(stdinTTY bool, in io.Reader) (bool, error) {
 	return true, nil
 }
 
-// PurgeProbeLive — живая проба состояния (read-only): используется main.go
-// для идемпотентного шортката «уже чисто» ДО запроса подтверждения. Кроме
+// PurgeProbeLive — живая проба состояния (read-only): используется входом
+// purge (носитель — internal/deployer/deployer.go, волна F Phase 2; до F2 —
+// main.go) для идемпотентного шортката «уже чисто» ДО запроса подтверждения. Кроме
 // файлового probe-скрипта читает running-config (pty-валидированно): файловая
 // проба слепа к ndm-хвостам — «файлы снесены вручную, ndm жив» обязан давать
 // HasWork=true (каскад P2-9). Ndm-счётчик — ТЕ ЖЕ классы, что проверяет

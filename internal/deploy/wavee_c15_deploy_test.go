@@ -82,10 +82,16 @@ func TestRotateEntryCoordination_C15(t *testing.T) {
 	}
 	body := string(raw)
 	iBody := strings.Index(body, "func RunRotate(o SetupOptions) error {")
-	iResolve := strings.Index(body[iBody:], "s.resolveTarget()")
-	iGate := strings.Index(body[iBody:], "s.coordinationStep(rotStepCoordination,")
-	iPair := strings.Index(body[iBody:], "generateKeyPair()")
-	iTr := strings.Index(body[iBody:], "pickRotateTransport(s,")
+	// C16 A7: guard ДО слайсинга — дрейф сигнатуры обязан давать явную
+	// подсказку «маркер не найден», а не панику body[-1:].
+	if iBody < 0 {
+		t.Fatalf("сигнатура `func RunRotate(o SetupOptions) error {` не найдена в setup_rotate.go — проводка переехала/переименована, обнови пин осознанно (маркер не найден, а не порядок нарушен)")
+	}
+	body = body[iBody:]
+	iResolve := strings.Index(body, "s.resolveTarget()")
+	iGate := strings.Index(body, "s.coordinationStep(rotStepCoordination,")
+	iPair := strings.Index(body, "generateKeyPair()")
+	iTr := strings.Index(body, "pickRotateTransport(s,")
 	if iResolve < 0 || iGate < 0 || iPair < 0 || iTr < 0 {
 		t.Fatalf("маркеры проводки RunRotate не найдены (resolve=%d gate=%d pair=%d transport=%d) — перенос/переименование, обнови пин осознанно", iResolve, iGate, iPair, iTr)
 	}
