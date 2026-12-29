@@ -21,24 +21,10 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/decl"
 	"kgate/internal/model"
 	"kgate/internal/policy"
 )
-
-// hostRecordRE выцепляет статические host-записи из running-config.
-// Якорь ^ без отступа: только top-level строки; indented `host <mac> policy`
-// внутри `ip hotspot` сюда не попадает по определению.
-var hostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
-
-// parseHostRecords парсит running-config в map(fqdn → ip). Вызывается
-// ТОЛЬКО на вычищенном (policy.StripANSI) тексте — ANSI-муусор ломает regex.
-func parseHostRecords(runCfg string) map[string]string {
-	out := map[string]string{}
-	for _, m := range hostRecordRE.FindAllStringSubmatch(runCfg, -1) {
-		out[m[1]] = m[2]
-	}
-	return out
-}
 
 // dnsVerb — один ndmc-верб дельты с человеческой подписью для консоли.
 type dnsVerb struct {
@@ -46,31 +32,24 @@ type dnsVerb struct {
 	cmd   string
 }
 
-// DNSHostsPlan возвращает дельту: только недостающие/расходящиеся bind-вербы.
-// fqdn есть, ip другой → re-bind той же формой (ndm перезапишет запись).
-// Ключи обходятся по отсортированным fqdn — план детерминирован (одинаковый
-// конфиг = одинаковый план, тестируемость и честный diff в логе). Уже
-// сходящиеся записи вербов не порождают (no-op при повторном apply).
+// DNSHostsPlan — контракт дельты dns.hosts уехал в internal/decl швом F1
+// (ADR-0006 Phase 1): клиентский doctor считает ту же дельту без импорта
+// deploy (иначе client→deploy→x/crypto замыкает роутер-граф). Здесь —
+// тонкий адаптер в deploy-внутренний dnsVerb: общий эксекьютор DNSHosts()
+// с DNSUpstreamsPlan (dnsupstreams.go, в шов не входит) и тестовый
+// dnsVerbsCmds не меняются. Логика плана — decl.DNSHostsPlan.
 func DNSHostsPlan(runCfg string, want map[string]string) []dnsVerb {
-	var plan []dnsVerb
-	fqdns := make([]string, 0, len(want))
-	for f := range want {
-		fqdns = append(fqdns, f)
+	dp := decl.DNSHostsPlan(runCfg, want)
+	out := make([]dnsVerb, len(dp))
+	for i, v := range dp {
+		out[i] = dnsVerb{label: v.Label, cmd: v.Cmd}
 	}
-	sort.Strings(fqdns)
-	current := parseHostRecords(runCfg)
-	for _, f := range fqdns {
-		ip := want[f]
-		if current[f] == ip {
-			continue // уже сходится — ndmc-записи не будет
-		}
-		plan = append(plan, dnsVerb{
-			label: fmt.Sprintf("dns-запись %s → %s", f, ip),
-			cmd:   fmt.Sprintf("ip host %s %s", f, ip), // truth table 12.11
-		})
-	}
-	return plan
+	return out
 }
+
+// parseHostRecords — ре-экспорт разбора running-config: единый дом
+// контракта — internal/decl (шов F1).
+func parseHostRecords(runCfg string) map[string]string { return decl.ParseHostRecords(runCfg) }
 
 // Барьеры билдеров unbind-скриптов — канонические обёртки model (каскад
 // волна-3, дрейф-класс): fqdn — model.DNSFqdnOK (беллист доменной формы),

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"kgate/internal/deploy"
+	"kgate/internal/decl"
 )
 
 func TestDoctor_U9_IpkOriginIsNA(t *testing.T) {
@@ -78,7 +78,7 @@ func TestDoctor_U9_EpochOriginAccountLostStaysFail(t *testing.T) {
 		if c, ok := f2[path]; ok {
 			return c, nil
 		}
-		for _, art := range deploy.KgateChannelArtifacts() {
+		for _, art := range decl.KgateChannelArtifacts() {
 			if path == art {
 				return "#!/bin/sh\n", nil
 			}
