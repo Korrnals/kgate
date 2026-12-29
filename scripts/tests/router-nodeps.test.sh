@@ -79,12 +79,22 @@ ok "go.mod root: x/crypto отсутствует на уровне require"
 # замороженном go1.24.13 валит релиз. Сравниваем по major.minor; пустая
 # GoVersion (модуль без директивы) пропускается — она ничего не требует.
 goviol() { awk '$2 != "" { split($2, v, "."); if (v[1]+0 > 1 || (v[1]+0 == 1 && v[2]+0 > 24)) printf "%s@%s ", $1, $2 }' "$1" | sed 's/ *$//'; }
-go list -m -f '{{.Path}} {{.GoVersion}}' all > "$D/mods.txt" 2>"$D/mods-err" \
-  || fail "go list -m all не резолвится (граф модулей root сломан): $(head -n 2 "$D/mods-err")"
-[ -s "$D/mods.txt" ] || fail "go list -m all дал пустой список — мера вырождается в вакуум-грин"
+# Мера — модули ГРАФА СБОРКИ (go list -deps ./...), НЕ `go list -m all`:
+# -m all тянет .info всех require-модулей, включая не компилируемые (cobra/doc
+# хвосты), которых нет в офлайн-прокси кластера → краснота окружения вместо
+# дефекта (урок первого кластерного прогона на 26fda50). Риск mipsel живёт
+# ровно в компилируемом графе.
+go list -deps -f '{{if .Module}}{{.Module.Path}}{{end}}' ./... | sort -u > "$D/graphmods.txt" \
+  || fail "go list -deps по модулям не резолвится (сборка root сломана)"
+# std/own вне меры; пути как есть ({{.Module.Path}} печатает путь без версии)
+grep -v '^kgate$\|^std$\|^$' "$D/graphmods.txt" | sort -u > "$D/modpaths.txt"
+[ -s "$D/modpaths.txt" ] || fail "граф сборки не содержит ни одного внешнего модуля — вакуум-грин меры C3 (проверь go list -deps)"
+go list -m -f '{{.Path}} {{.GoVersion}}' $(cat "$D/modpaths.txt") > "$D/mods.txt" 2>"$D/mods-err" \
+  || fail "go list -m по модулям графа сборки не резолвится: $(head -n 2 "$D/mods-err")"
+[ -s "$D/mods.txt" ] || fail "список модулей графа сборки пуст — мера вырождается в вакуум-грин"
 viol=$(goviol "$D/mods.txt")
-[ -z "$viol" ] || fail "модули DEPS root-графа с go-директивой >1.24: $viol — замороженный mipsel-тулчейн go1.24.13 их не соберёт (KGATE/P9): откати версии или выводи mipsel из поезда осознанно (ADR-0006)"
-ok "C3: go-директивы DEPS root-графа ($(grep -c . "$D/mods.txt") модулей, пустые пропущены) — все ≤1.24"
+[ -z "$viol" ] || fail "модули ГРАФА СБОРКИ root с go-директивой >1.24: $viol — замороженный mipsel-тулчейн go1.24.13 их не соберёт (KGATE/P9): откати версии или выводи mipsel из поезда осознанно (ADR-0006)"
+ok "C3: go-директивы модулей графа сборки ($(grep -c . "$D/mods.txt") модулей, пустые GoVersion пропущены) — все ≤1.24"
 
 # C3 self-validation (метод зафиксирован в pack: живой plant x/sys v0.47
 # требует перерешивания модуль-кэша — синтетический unit покрывает сам awk-мер
