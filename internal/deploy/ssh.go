@@ -298,25 +298,64 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			}
 		}
 		runErr = sess.Run(script)
-		// P2-1 (design, каскад-Е колесо-5): терминальная гигиена ПО ШВУ, а не
-		// по call-site'ам. Весь не-PTY вывод роутера (stdout+stderr конкатена-
-		// ция) единственный раз проходит stripRouterControl здесь: имена
-		// файлов с BEL/ESC/DEL/C1 из роутера (атакерские; stderr-ошибки
-		// shell'а, эхи find/ls)
-		// больше не доезжают до терминала ни через один fmt.Print пакета.
-		// Пер-сайтовые обёртки в purge.go остаются как идемпотентная вторая
-		// линия (санитайзер на чистом тексте = identity). Разбор вердиктов
-		// (rc — по runErr; LOCK:/PURGE_BACKUP=/BK_RETENTION=/EGSHA-/EGSOK/
-		// PURGE-MARKER:) не ломается: в легитимных значениях control-байтов
-		// нет, а \r из не-PTY потока — артефакт, а не данные (пин —
-		// TestSeamDoesNotBreakVerdictParsing_C9). PTY-ветку не трогаем: там
-		// CRLF легален (ndmc-рендер, rcTopLevelFields-пин).
+		// P2-1 (design, каскад-Е колесо-5; комментарий шва переписан C10 P2
+		// честно). Терминальная гигиена ПО ШВУ, а не по call-site'ам.
+		// Закрытые каналы роутер-вывода в терминал оператора:
+		//   - exec не-PTY: stdout+stderr конкатенация проходит
+		//     stripRouterControl единственный раз здесь — имена файлов с
+		//     BEL/ESC/DEL/C1 (stderr-ошибки shell'а, эхи find/ls) не едут
+		//     ни через один fmt.Print пакета;
+		//   - upload (cat > file): stderr БОЛЬШЕ не привязан к os.Stderr
+		//     напрямую — capped-буфер + strip при сборке ошибки (ниже);
+		//   - setup_rotate: строки роутера наружу только через %q;
+		//   - selfkey installMarkedKey: вывод в ошибке через
+		//     keyInstallErr → stripRouterControl (C10 P3);
+		//   - пер-сайтовые обёртки purge.go/printStepEcho — идемпотентная
+		//     вторая линия (санитайзер на чистом тексте = identity).
+		// Разбор вердиктов (rc — по runErr; LOCK:/PURGE_BACKUP=/
+		// BK_RETENTION=/EGSHA-/EGSOK/PURGE-MARKER:) не ломается: в легитимных
+		// значениях control-байтов нет, а \r из не-PTY потока — артефакт, а
+		// не данные (пин — TestSeamDoesNotBreakVerdictParsing_C9).
+		// PTY-ветка ТРАДИЦИОННО не тронута: там CRLF легален (ndmc-рендер,
+		// rcTopLevelFields-пин); печатающие сайты читают её через
+		// policy.StripANSI/ClassifyInterfaceRender (garbage-класс гейт) и
+		// printStepEcho. Полноценный stripRouterControlKeepCR на возврат
+		// ptyRun здесь НЕ введён: это C1-класс-резидуум PTY-ветки —
+		// кандидат C11/реестр (quality P3-6, бриф C10 п.10 «не раздувай»).
 		return stripRouterControl(buf.String() + errBuf.String()), runErr
 	}
 	if runErr != nil {
 		return "", fmt.Errorf("ssh session failed twice: %w", runErr)
 	}
 	return "", errors.New("ssh session failed twice")
+}
+
+// uploadStderrCap — размер терминального буфера stderr upload-сессии.
+// 8KB с запасом покрывает штатные отказы `cat > file` (No space left,
+// permission denied, путь-каталог); всё сверх — отбрасывается со счётчиком.
+const uploadStderrCap = 8192
+
+// cappedStderr — писатель с фиксированным потолком: первые uploadStderrCap
+// байт в буфер, остальное только в счётчик drop. Cap обязателен:
+// многмегабайтный спам stderr отказавшего `cat > file` не должен ложиться в
+// память деплоера, а прежняя прямая привязка к os.Stderr (резидуум P2-1,
+// находка security-ноги колеса-6) была каналом и объёма, и control-байтов
+// в обход шва.
+type cappedStderr struct {
+	buf  []byte
+	drop int
+}
+
+func (c *cappedStderr) Write(p []byte) (int, error) {
+	if room := uploadStderrCap - len(c.buf); len(p) > room {
+		if room > 0 {
+			c.buf = append(c.buf, p[:room]...)
+		}
+		c.drop += len(p) - max(room, 0)
+		return len(p), nil
+	}
+	c.buf = append(c.buf, p...)
+	return len(p), nil
 }
 
 // upload streams data to remoteCmd's stdin (the `cat > file` pattern).
@@ -341,9 +380,16 @@ func (s *sshRunner) upload(data []byte, remoteCmd string) error {
 		return err
 	}
 	defer sess.Close()
-	// remote stderr on failed cat>-uploads: without this the failure surfaces
-	// as a bare exit status with no cause (wave-1 review NIT)
-	sess.Stderr = os.Stderr
+	// Remote stderr on failed cat>-uploads: without capture the failure
+	// surfaces as a bare exit status with no cause (wave-1 review NIT).
+	// C10 P2 (закрытие P2-резидуума колеса-6): буфер capped (8KB) и
+	// санитизирован stripRouterControl при сборке ошибки — stderr БОЛЬШЕ не
+	// льётся в os.Stderr сырым потоком (OSC/BEL/C1 с роутера и объёмный спам
+	// в обход шва). При успехе — тишина (бывало и так, что warning-поток
+	// печатался на зелёном шаге; решение по err). Non-idempotent no-retry
+	// семантика после Start НЕ тронута.
+	errBuf := &cappedStderr{}
+	sess.Stderr = errBuf
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		return err
@@ -353,10 +399,28 @@ func (s *sshRunner) upload(data []byte, remoteCmd string) error {
 	}
 	if _, err := stdin.Write(data); err != nil {
 		stdin.Close()
-		return err
+		return uploadStderrError(err, errBuf)
 	}
 	if err := stdin.Close(); err != nil {
+		return uploadStderrError(err, errBuf)
+	}
+	if err := sess.Wait(); err != nil {
+		return uploadStderrError(err, errBuf)
+	}
+	return nil
+}
+
+// uploadStderrError — loud-причина отказа upload: забufferенный stderr
+// проходит stripRouterControl ЗДЕСЬ (на берегу шва), и Runner.upload/
+// uploadErr печатают его через стандартную красную строку %v. Пустой после
+// санитизации буфер не добавляет шума — остаётся голая ошибка транспорта.
+func uploadStderrError(err error, buf *cappedStderr) error {
+	cause := strings.TrimSpace(stripRouterControl(string(buf.buf)))
+	if cause == "" {
 		return err
 	}
-	return sess.Wait()
+	if buf.drop > 0 {
+		cause += fmt.Sprintf(" …(+%d байт stderr отброшено capped-буфером)", buf.drop)
+	}
+	return fmt.Errorf("%w: stderr: %s", err, cause)
 }

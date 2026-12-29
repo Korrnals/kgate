@@ -203,6 +203,13 @@ grep -q 'rm -rf "\$STOPSTAMP/\${STOPSTAMP##\*/}\.tmp"' "$S99" \
 if grep -q 'rm -rf "\$STOPSTAMP/self-stop\.tmp"' "$S99"; then
   fail "P3-4: inner-cleanup снова литерален basename 'self-stop' — не следует за STOPSTAMP"
 fi
+# C10 P3 (quality P3-7): повтор тройки в else-ветке обязан чистить и
+# TOCTOU inner-tmp (путь могли снова занять каталогом между rmdir и mv —
+# tmp уезжает ВНУТРЬ; прежний else снимал только внешний). Inner-cleanup
+# теперь в ДВУХ отказных ветках (первичная WARN + else повтора).
+N_INNER=$(grep -c 'rm -rf "\$STOPSTAMP/\${STOPSTAMP##\*/}\.tmp"' "$S99" || true)
+[ "${N_INNER:-0}" -eq 2 ] \
+  || fail "C10 P3-7: inner-cleanup не продублирован в else-ветку повтора (ожидаем 2 вхождения, найдено ${N_INNER:-0})"
 grep -q 'rmdir "\$STOPSTAMP" 2>/dev/null' "$S99" \
   || fail "design F-3: пустой путь-мишень не освобождается"
 grep -q 'занят каталогом' "$S99" || grep -q 'ls -ld' "$S99" \
@@ -391,7 +398,7 @@ ok "c4: stop верифицирован (pidfile вычищен, pidof пуст,
 # (WARN-rm его не доставал) — само-отравление: каждый stop WARN'ит, штамп
 # не публикуется никогда. Здесь каталог НЕпустой (keepme) — cleanup обязан
 # снять точное tmp-имя, НЕ снести законные данные, и оставить
-# непод removable путь с подсказкой ls -ld.
+# не removable путь с подсказкой ls -ld.
 assert_no_kgate "c4d"
 write_serve "$M1"
 mk_sandbox

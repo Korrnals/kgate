@@ -228,9 +228,19 @@ done
 echo key-installed`, line, pub)
 	out, err := sess.CombinedOutput(script)
 	if err != nil || !strings.Contains(string(out), "key-installed") {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		return keyInstallErr(err, out)
 	}
 	return nil
+}
+
+// keyInstallErr — ошибка установки ключа с роутер-эхом. C10 P3 (security
+// P3-6 хвост, задача 2 брифа): вывод ssh-сессии — данные с ЧУЖОЙ машины
+// (dropbear/shell могут вернуть BEL/ESC/DEL/C1), в error-строку (её печатает
+// CLI оператора) он попадает только через stripRouterControl: читаемая
+// причина сохраняется, способность управлять терминалом — нет.
+// Микротест — TestKeyInstallErr_Sanitized_C10.
+func keyInstallErr(err error, out []byte) error {
+	return fmt.Errorf("%v: %s", err, stripRouterControl(strings.TrimSpace(string(out))))
 }
 
 // bootstrapInstallKey — полный Д2-цикл через :222 (password session):

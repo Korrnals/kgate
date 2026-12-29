@@ -329,9 +329,9 @@ func TestEvidenceScript_C9LoudMvFail(t *testing.T) {
 	if err != nil {
 		t.Skip("sh недоступен")
 	}
-	if _, terr := exec.LookPath("timeout"); terr != nil {
-		t.Skip("timeout applet недоступен (evidenceScript использует `timeout 20 sha256sum`)")
-	}
+	// C10 P1: skip «timeout applet недоступен» снят — evidenceScript теперь
+	// гейтует бюджет через command -v и живёт без applet (поведенческий
+	// харнес отсутствующего applet: TestEvidenceScript_AppletAbsentPublishesC10).
 	s := evidenceScript("/opt/etc/kgate/engine-backup", c5Hex64("alien"))
 	// обе mv-ветки обязаны иметь ГРОМКУЮ ветку отказа (pre-fix: `mv && echo`
 	// при отказе mv молчит — улика не опубликована, ENOSPC не виден)
@@ -502,8 +502,11 @@ func TestBuildIpk_EvidenceParity_C9(t *testing.T) {
 		t.Fatalf("build-ipk.sh: %v", err)
 	}
 	s := string(ipk)
-	if !strings.Contains(s, ".ipk-sing-box-") || !strings.Contains(s, `EGCP=$(sha256sum "$EGP"`) {
-		t.Fatal("P3-1: ipk-улика пишется прямым cp -f без tmp + sha-ре-сверки (паритет с deploy-путём требовался)")
+	// C10 P1: sha-ре-сверка — под applet-гейтом EG_T (поле Netcraze:
+	// timeout нет в PATH; голого `$(timeout 20 sha256sum`/`$(sha256sum`
+	// быть не должно).
+	if !strings.Contains(s, ".ipk-sing-box-") || !strings.Contains(s, `EGCP=$($EG_T sha256sum "$EGP"`) {
+		t.Fatal("P3-1/C10-P1: ipk-улика пишется без tmp + sha-ре-сверки под EG_T (паритет с deploy-путём требовался)")
 	}
 	if !strings.Contains(s, `-unverified`) {
 		t.Fatal("P3-1: нет -unverified-суффикса при расхождении (форма как deploy)")
@@ -528,5 +531,55 @@ func TestBuildIpk_EvidenceParity_C9(t *testing.T) {
 	// /opt/etc/kgate/engine-backup/... — tmp-путь обязан остаться литералом
 	if !strings.Contains(s, `EGP=/opt/etc/kgate/engine-backup/.ipk-sing-box-`) {
 		t.Fatal("tmp-улика потеряла литеральный префикс (харнес mips-native не перепишет её в песочницу)")
+	}
+
+	// ---- C10 P2 (design D2): паритет атомарности пина/бэкапа ----
+	// pin-write: форма deploy-пинов (enginePinScript): echo → tmp.$$, mv,
+	// grep -qxF read-back; прямая запись в $EG_PIN запрещена.
+	for _, want := range []string{
+		`EG_PT="$EG_PIN.tmp.$$"`,
+		`mv -f "$EG_PT" "$EG_PIN"`,
+		`grep -qxF "version=$EG_DECL_VER sha256=$EG_DECL_SHA" "$EG_PIN"`,
+		`rm -f "$EG_PT" 2>/dev/null`,
+		`engine.pin НЕ опубликован`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("C10 P2: pin-write потерял форму tmp+mv+read-back (%q)", want)
+		}
+	}
+	if n := strings.Count(s, `EG_PT="$EG_PIN.tmp.$$"`); n != 2 {
+		t.Fatalf("C10 P2: атомарная запись пина обязательна на обеих write-ветках (accept/fresh), найдено %d", n)
+	}
+	if strings.Contains(s, `sha256=$EG_DECL_SHA" > "$EG_PIN"`) {
+		t.Fatal("C10 P2: прямой echo в $EG_PIN остался (неатомарная ветка)")
+	}
+	// backup-write (ENOSPC-класс design-5): cp → tmp, mv по успеху —
+	// refresh/seed в postinst (переменная EG_BAK) и seed в preinst (литерал).
+	for _, want := range []string{
+		`cp -f /opt/sbin/sing-box "$EG_BT" 2>/dev/null && mv -f "$EG_BT" "$EG_BAK"`,
+		`EG_BT=/opt/etc/kgate/engine-backup/sing-box.tmp.$$`,
+		`rm -f "$EG_BT" 2>/dev/null`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("C10 P2: backup-write не в форме tmp+mv (%q)", want)
+		}
+	}
+	// ---- C10 P3 (security P3-5): уборка .part поднята над всеми ветвями ----
+	// loud-цикл обязан СТОЯТЬ ДО tamper-гейта: accept/«бэкап не совпал» тоже
+	// чистят осиротевшие .part (до фикса висели до следующего sha-match).
+	iClean := strings.Index(s, `.ipk-sing-box-*.part; do if [ -e "$p" ]`)
+	iGate := strings.Index(s, `if [ -n "$EG_OLD_SHA" ]`)
+	if iClean < 0 || iGate < 0 || iClean > iGate {
+		t.Fatalf("C10 P3: уборка .part не поднята над tamper-гейтом (clean@%d gate@%d)", iClean, iGate)
+	}
+	// ---- C10 P1: eg-block живёт без applet timeout + не виснет на не-regular ----
+	if !strings.Contains(s, `EG_T=""; command -v timeout >/dev/null 2>&1 && EG_T="timeout 20"`) || !strings.Contains(s, `$EG_T sha256sum`) {
+		t.Fatal("C10 P1: eg-block не гейтует timeout-applet (голый timeout на роутере без него)")
+	}
+	if strings.Contains(s, "; timeout ") || strings.Contains(s, "=timeout ") {
+		t.Fatal("C10 P1: в eg-block остался голый вызов timeout")
+	}
+	if !strings.Contains(s, `[ -f /opt/sbin/sing-box ]`) || !strings.Contains(s, `НЕ regular-файл`) {
+		t.Fatal("C10 P1: eg-block потерял [ -f ] skip с ГРОМКОЙ строкой (postinst без Go-ctx, FIFO-ловушка)")
 	}
 }

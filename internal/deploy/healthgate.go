@@ -319,7 +319,7 @@ func (r *Runner) PostSwapHealthGate(daemonUp, waitUp, probe func() bool, preAliv
 //	                          кейс ротации — прежние креды и есть причина
 //	                          красной базы, откат вернул бы её (red→red keep
 //	                          subscribe-гейта 1.18.11 не сломан, увязан);
-//	иначе до истечения окна → повтор пробы; окно вышло без auth-вербa →
+//	иначе до истечения окна → повтор пробы; окно вышло без auth-верба →
 //	nil — вердикт остаётся boot-tolerant egress-циклу (консервативно:
 //	ложный откат рабочего поколения хуже молчания, board 7219a991).
 //
@@ -346,7 +346,7 @@ func (r *Runner) commitConfirm(confirm func() GateConfirm, preAlive bool) error 
 			return &GateFailure{Err: rerr, ConfigKept: kept}
 		}
 		if !confirmNow().Before(deadline) {
-			fmt.Printf("  %s commit-confirm: за %v нет ни живого handshake, ни auth-вербa — вердикт остаётся egress-окну (boot-tolerant)\n", r.warnMark(), subConfirmWindow)
+			fmt.Printf("  %s commit-confirm: за %v нет ни живого handshake, ни auth-верба — вердикт остаётся egress-окну (boot-tolerant)\n", r.warnMark(), subConfirmWindow)
 			return nil
 		}
 		time.Sleep(confirmGap)

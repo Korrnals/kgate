@@ -2008,7 +2008,7 @@ func (r *Runner) Purge() error {
 					if i >= 5 {
 						break
 					}
-					// F-2 (security, C6): строки rc — врайтего вывод ndmc;
+					// F-2 (security, C6): строки rc — атакерский вывод ndmc;
 					// C1/BEL/DEL не снимает StripANSI (rcBefore собран через
 					// неё) — эх в терминал только санитизированным
 					fmt.Printf("      ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО: %s\n", stripRouterControl(l))
@@ -2048,7 +2048,7 @@ func (r *Runner) Purge() error {
 		if strings.Contains(policy.StripANSI(out), "chan:ERR-no-netstat") {
 			fmt.Printf("  %s :2222 stop отправлен, не-слушание недоказуемо (нет net-tools): opkg install net-tools-netstat и перепрогони\n", r.mark(false))
 		} else {
-			// F-2 (security, C6): netstat-эх врайтего вывода идёт в терминал
+			// F-2 (security, C6): netstat-эх атакерского вывода идёт в терминал
 			// через тот же sanitizer, что step-эх (N3/C4)
 			fmt.Printf("  %s канал :2222 не остановлен/продолжает слушать (%v): %s\n", r.mark(false), err, stripRouterControl(strings.TrimSpace(out)))
 		}
@@ -2090,7 +2090,7 @@ func (r *Runner) Purge() error {
 	fmt.Println("→ purge: учётка kgate (passwd/group/home/spool)")
 	if out, err := r.ssh.run(purgeAccountScript()); err != nil || strings.Contains(out, "acct:ERR") {
 		r.failures++
-		// F-2 (security, C6): acct-ERR эхоит врайтего passwd-строки (тот же
+		// F-2 (security, C6): acct-ERR эхоит атакерской passwd-строки (тот же
 		// S6-класс, что restore-эх в backup.go) — только санитизированным
 		fmt.Printf("  %s удаление учётки провалено (%v): %s — чужие строки passwd защищены md5-инвариантом, файл не повреждён\n", r.mark(false), err, stripRouterControl(strings.TrimSpace(out)))
 		return fmt.Errorf("purge: учётка не удалена")

@@ -1361,7 +1361,7 @@ func TestGoldenConfig_RealSingBoxCheck(t *testing.T) {
 // выделенную relay-гранулу в голове матрицы и dns-in на LAN-хосте (мост
 // ndnproxy). По отдельности golden-пробы их не покрывали (сегменты без
 // detour / detour без сегментов) — здесь оба валидируются реальным check'ом
-// ОДНОЙ конфигурацией (одна доп. инвокация бинарa).
+// ОДНОЙ конфигурацией (одна доп. инвокация бинаря).
 func TestGoldenConfig_DetourMatrix_RealSingBoxCheck(t *testing.T) {
 	bin := os.Getenv("KGATE_SINGBOX_BIN")
 	if bin == "" {

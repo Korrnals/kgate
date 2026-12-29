@@ -160,13 +160,13 @@ subscription:
 }
 
 // F6 (security, каскад-Е): notice() кавотирует ключ — YAML-ключ с ESC/BEL
-// (врайтеый роутерный kgate.yaml) не печатает управляющие байты в терминал
+// (атакерский роутерный kgate.yaml) не печатает управляющие байты в терминал
 // оператора; String() остаётся чистой dot-формой (табличные пины выше).
 func TestYamlDeltaNotice_QuotesControlChars(t *testing.T) {
 	// YAML double-quoted key с escapes: при разборе даёт реальные ESC/BS в имени
 	deltas := removedRouterSections([]byte("host: 1.2.3.4\n\"own\\x1B\\x08X\": {a: 1}\n"), []byte("host: 1.2.3.4\n"))
 	if len(deltas) != 1 {
-		t.Fatalf("деликт на врайтеый ключ не найден: %+v", deltas)
+		t.Fatalf("деликт на атакерский ключ не найден: %+v", deltas)
 	}
 	n := deltas[0].notice()
 	if strings.Contains(n, "\x1b") || strings.Contains(n, "\n") {

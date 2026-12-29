@@ -784,7 +784,7 @@ func socksServerReply(r io.Reader) (net.IP, uint16, byte, error) {
 //     sing-box; ответы распаковываются и кадрируются обратно в TCP-поток
 //     (заголовок эхом: ровно тот, что прислал клиент).
 //
-// Демультиплекс ответов sing-box по transport-пeer'у: whichever транспорт
+// Демультиплекс ответов sing-box по transport-peer'у: whichever транспорт
 // клиент использовал первым, тот и получает ответы; второй — только вперёд.
 // FRAG>0 в RFC-пути дропается с логом. Якорь сессии: udpIdleTimeout молчания
 // при живом control-conn; закрытие control-conn переводит ассоциацию в

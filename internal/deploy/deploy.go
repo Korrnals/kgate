@@ -339,7 +339,7 @@ func (r *Runner) ndmOnce(script string, budget time.Duration) (out string, err e
 // printStepEcho — эх-страница вывода шага (общий рендер r.step/ndmStep/
 // ndmVerifyStandby: консоль стадии остаётся единой формы). N3 (security,
 // каскад-Е C4): строки санитизируются stripRouterControl ПЕРЕД печатью —
-// ранее r.step печатал вывод роутера сырым, и врайтего файлы (head -1
+// ранее r.step печатал вывод роутера сырым, и атакерские файлы (head -1
 // живого engine.pin, head -2 чужого `sing-box version`) несли ESC/OSC,
 // которыми подменный бинарь затирает или подделывает громкие строки
 // оператора («пин смещён вниз», «держим»). F6sec-доктрина (control-символы

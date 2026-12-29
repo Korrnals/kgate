@@ -133,7 +133,7 @@ func countLogLines(logs []string, subs ...string) int {
 	return n
 }
 
-// setLadder — временная смена сеамa лестницы (pin-test hygiene: restore on cleanup).
+// setLadder — временная смена сеама лестницы (pin-test hygiene: restore on cleanup).
 func setLadder(t *testing.T, k int) {
 	t.Helper()
 	old := bootDnsManageBadRetryRounds

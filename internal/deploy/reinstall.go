@@ -1436,7 +1436,7 @@ done`
 
 // reinstallCAPreflight — MustReuse-гейт (класс OscCAPreflight deploy.go:590-595,
 // но СТРОЖЕ: reinstall идёт по живому стеку — отсутствие роутерного комплекта
-// = отказ, а не «чистая установка»). ВЕТO-ТОЧКА: certs.Ensure (reuse/created)
+// = отказ, а не «чистая установка»). ВЕТО-ТОЧКА: certs.Ensure (reuse/created)
 // на пути reinstall НЕ вызывается НИКОГДА — расхождение/отсутствие = fail-loud
 // ДО любых записей; локальный комплект обязан существовать и совпадать отпечатком.
 func (r *Runner) reinstallCAPreflight(certDir string) error {

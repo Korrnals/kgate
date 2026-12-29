@@ -77,7 +77,7 @@ func TestDNSInboundBridge(t *testing.T) {
 	if DNSInboundPort < 1024 || DNSInboundPort > 65535 {
 		t.Fatalf("порт dns-in вне пользовательского диапазона: %d", DNSInboundPort)
 	}
-	// порт-исключения живого стекa: ndnproxy/AAAA-фильтр/ndm-стаби/кгейт
+	// порт-исключения живого стека: ndnproxy/AAAA-фильтр/ndm-стаби/кгейт
 	for _, taken := range []int{53, 1080, 1081, 1090, 5399, 40500, 40501, 8443, 9443, 9090, 5353} {
 		if DNSInboundPort == taken {
 			t.Fatalf("порт dns-in %d совпал с занятым стеком (%d)", DNSInboundPort, taken)

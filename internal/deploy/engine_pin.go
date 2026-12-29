@@ -62,7 +62,7 @@
 // deploy только что сам выложил payload — откатывать «свои же руки» скриптом
 // нельзя, в keep-ветке mismatch видит демон на тике гарда (шум intended,
 // restore-подсказка в loud-строке).
-// S1 (security, каскад-Е): old.Version из врайтего пина проходит ParsePin без
+// S1 (security, каскад-Е): old.Version из атакерского пина проходит ParsePin без
 // валидации — в Reason/echo/терминал он едет только через pinVerDisplay.
 
 package deploy
@@ -137,15 +137,19 @@ var engineProbeNonce = func() string {
 // движка + sha256 живого EnginePath (F-3, каскад-Е C4 — гейт подмены в
 // окне unpack→pin-step). S1 (C5): области nonce-маркированы — скрипт ПЕРВОЙ
 // командой печатает EGN-<nonce>, и все маркеры несут тот же nonce; вывод
-// движка (врайтего бинаря) идёт строго между закрытием области пина и
+// движка (атакерского бинаря) идёт строго между закрытием области пина и
 // легитимной sha-областью, поэтому статическая/чужоnonce-подделка областей
 // парсером не читается. EGPIN-* деляют область пина; вывод движка
 // best-effort (head -2) под бюджетом timeout 5 (F5, каскад-Е: чужой/битый
-// бинарь не вешает ssh-сессию деплоя; busybox timeout есть — семья
-// execEngineVersion ctx 5s). EGSHA-* — область sha: timeout 20 на само
+// бинарь не вешает ssh-сессию деплоя; семья execEngineVersion ctx 5s).
+// EGSHA-* — область sha: timeout 20 на само
 // измерение (sha256sum ~30MB на mipsel-классе железа не влезает в 5s-бюджет
 // версии; висячий /dev/zero-симлинг гасится тем же timeout; sha НЕ под
-// бюджетом версии — область пина и sha читаются всегда). head -1 —
+// бюджетом версии — область пина и sha читаются всегда). C10 P1: applet
+// timeout есть не на всех роутерах (Netcraze 29.12: его НЕТ в PATH) —
+// бюджеты гейтятся `command -v` в $T5/$T20; без applet команды идут
+// напрямую (FIFO-ловушка терпима, root-класс KGATE/P11; висячий вызов
+// рвёт Go-ctx транспорта). head -1 —
 // однофайловая проба, хвост-шум (чужой вывод из PATH) не нужен.
 // F-3 (C6, security S1-продолжение, колесо-4): C5 закрыл СТАТИЧЕСКИЕ форжи,
 // но подменный бинарь того же прогона читает nonce из argv shell'а
@@ -159,12 +163,24 @@ var engineProbeNonce = func() string {
 // (маркеры — целые строки, тело — не более одной строки: оба источника
 // head -1). Форж без будущего (скриптного) сентинела не проходит вовсе —
 // состояние «не измерено», fail-closed.
+//
+// C10 P1 (поле 29.12, Netcraze): applet `timeout` ОТСУТСТВУЕТ в PATH
+// роутера (`/opt/bin/sh: timeout: not found`) — голый `timeout N cmd`
+// давал rc127 с stderr-подавленной ПУСТОЙ областью → «не измерено» →
+// keep-ветка, и deploy-путь НИКОГДА не писал engine.pin (на поле файла нет).
+// Форма ниже: applet гейтуется `command -v` в переменные бюджета (гейт —
+// ПОСЛЕ закрытия pin-области и её EGPOK-сентинела: литералы бюджетов не
+// должны вставать перед сентинелом, пины c5/c8 индексов это и требуют);
+// T5/T20 — литералы, вызовы — $T5/$T20 БЕЗ кавычек; S1-инвариант
+// «данные — только в одинарной квоте» не затронут. Без applet
+// sha256sum/version идут напрямую: зависание на FIFO-ловушке терпимо
+// (root-класс KGATE/P11), Go-ctx транспорта отменяет ssh-вызов.
 func enginePinProbeScript() string {
-	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; echo "EGPOK-$N"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2; echo "EGSHA-$N-BEGIN"; timeout 20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -1; echo "EGSHA-$N-END"; echo "EGSOK-$N"`
+	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; echo "EGPOK-$N"; T5=""; T20=""; command -v timeout >/dev/null 2>&1 && { T5="timeout 5"; T20="timeout 20"; }; $T5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2; echo "EGSHA-$N-BEGIN"; $T20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -1; echo "EGSHA-$N-END"; echo "EGSOK-$N"`
 }
 
 // probeNonceRE — строка nonce пробы (первая команда скрипта). Первый
-// совпавший EGN — легитимный: врайтего содержимое (head -1 пина, вывод
+// совпавший EGN — легитимный: атакерское содержимое (head -1 пина, вывод
 // бинаря) появляется в потоке позже и не может встать перед ней;
 // 8 hex = ровно то, что генерирует engineProbeNonce.
 var probeNonceRE = regexp.MustCompile(`(?m)^EGN-([0-9a-f]{8})$`)
@@ -449,7 +465,8 @@ func evidenceRetentionLines(evDir string) string {
 // evdir/deploy-sing-box-<sha8> || true` — TOCTOU (живой файл подменяется
 // во время cp; копия молча отличалась от измеренной) + sha8-коллизии двух
 // чужих. Форма: cp → скрытый .part, sha256sum сохранённой копии (тот же
-// timeout 20), сравнение с sha пробы (значение пришло через pinSHA_RE —
+// бюджет timeout 20, C10 P1 — applet-гейт $T20), сравнение с sha пробы
+// (значение пришло через pinSHA_RE —
 // embed валидирован), mv по итогу: совпало → deploy-sing-box-<sha12>
 // («сверено»), иначе → -unverified + ГРОМКАЯ строка (улика остаётся, но
 // честно помечена); вывод sha256sum в echo не едет сырым — только
@@ -466,9 +483,15 @@ func evidenceScript(evDir, liveSHA string) string {
 	// первую улику (и retention keep-1 съедал её же). Суффикс mtime+$$
 	// делает unverified-имя уникальным на прогон (сверка при этом честно
 	// отсутствует — двойной дефис остаётся маркером «сверки нет»).
+	// C10 P1: тот же applet-гейт, что в пробе (Netcraze 29.12 — timeout нет в
+	// PATH роутера; без гейта E остался бы пуст, и сверка ушла бы в
+	// unverified-ветку с ложной этикеткой «движок менялся во время cp»).
+	// Без applet sha256sum идёт напрямую — Go-ctx транспорта отменяет
+	// зависание (FIFO-ловушка: root-класс KGATE/P11).
 	return evidenceRetentionLines(evDir) +
+		`T20=""; command -v timeout >/dev/null 2>&1 && T20="timeout 20"; ` +
 		`if cp -f ` + engineguard.EnginePath + ` "` + part + `" 2>/dev/null; then ` +
-		`E=$(timeout 20 sha256sum "` + part + `" 2>/dev/null | cut -d' ' -f1 | tr -cd 0-9a-f); ` +
+		`E=$($T20 sha256sum "` + part + `" 2>/dev/null | cut -d' ' -f1 | tr -cd 0-9a-f); ` +
 		`if [ "$E" = "` + liveSHA + `" ]; then ` +
 		`if mv -f "` + part + `" "` + ev + `" 2>/dev/null; then echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; else ` +
 		`EVN="` + evDir + `/deploy-sing-box-$(printf %s "$E" | cut -c1-12)-$(date +%s)-$$-unverified"; ` +
@@ -499,8 +522,13 @@ func backupSeedLines() string {
 }
 
 // enginePinScript — sh-исполнение вердикта. Line валидируется беллистами
-// (splitValidPinLine); S1 (каскад-Е): Reason embed-ится ТОЛЬКО через shQuote —
-// квота гасит $()/backtick, двойных кавычек в скрипте не остаётся.
+// (splitValidPinLine); S1 (каскад-Е, C10 P3-6 — формулировка сужена до
+// факта): ДАННЫЕ (Reason, строка пина) embed-ятся ТОЛЬКО через shQuote —
+// квота гасит $()/backtick; «двойных кавычек в скрипте не остаётся» было
+// шире правды: write-ветка с Substitute легально несёт двойные кавычки
+// вокруг Литералов и внутренних переменных ($E/$EVN/$part-путь улики) —
+// через них роутер-данные не едут; гейт
+// TestEnginePinScript_KeepReasonInjection проверяет именно это.
 // P3-3 (security, колесо-5): запись пина на всех write-ветках (first/same/
 // upgrade/downgrade) — tmp+mv+read-back; «пин записан» печатается только по
 // подтверждённому read-back (прежний `echo > pin` неатомарен и врал о
@@ -546,10 +574,14 @@ func enginePinScript(d enginePinDecision) string {
 		// read-back точной строкой, отказ — ГРОМКИЙ, прежнее значение на
 		// диске цело. tmp.$$: имя unique на вызов (две гонки не затирают
 		// друг друга), при осечке mv — снят, под пин не ложится.
+		// C10 P3-5 (security P3-5): PIN_MV разделяет «mv отказал» (tmp снят,
+		// дисковое значение ЦЕЛО) от «mv ок, read-back разошёлся» (прежний
+		// пин ЗАМЕНЁН неподтверждёнными байтами) — прежняя одна строка на оба
+		// случая врала про «значение не изменено» во второй.
 		pin := engineguard.FormatPin(ver, sha)
 		pinTmp := engineguard.PinPath + ".tmp.$$"
-		fmt.Fprintf(&b, "PIN_OK=0; if echo %s > %s 2>/dev/null && mv -f %s %s 2>/dev/null && grep -qxF %s %s 2>/dev/null; then PIN_OK=1; else rm -f %s 2>/dev/null; fi\n",
-			shQuote(pin), pinTmp, pinTmp, engineguard.PinPath, shQuote(pin), engineguard.PinPath, pinTmp)
+		fmt.Fprintf(&b, "PIN_MV=0; PIN_OK=0; if echo %s > %s 2>/dev/null && mv -f %s %s 2>/dev/null; then PIN_MV=1; else rm -f %s 2>/dev/null; fi; if [ $PIN_MV = 1 ] && grep -qxF %s %s 2>/dev/null; then PIN_OK=1; fi\n",
+			shQuote(pin), pinTmp, pinTmp, engineguard.PinPath, pinTmp, shQuote(pin), engineguard.PinPath)
 		switch {
 		case d.Substitute != "":
 			// первая/та же декларация пишется (гард не должен остаться слепым),
@@ -567,12 +599,17 @@ func enginePinScript(d enginePinDecision) string {
 			b.WriteString(backupSeedLines())
 		}
 		// P3-3: вердикт записи — по read-back (PIN_OK), не по пути к нему.
-		// $PIN_OK без кавычек: S1-инвариант «двойных кавычек в скрипте нет»
-		// (embed — только shQuote, пин TestEnginePinScript_KeepReasonInjection);
-		// значение — литерал 0/1 от первой команды блока, split нереализуем.
-		fmt.Fprintf(&b, "if [ $PIN_OK = 1 ]; then echo %s; else echo %s; fi\n",
+		// C10 P3-6: S1-инвариант формулируется как «данные — только в
+		// одинарной квоте»; $PIN_OK/$PIN_MV без кавычек — литералы 0/1 от
+		// первых команд блока, split нереализуем (гейт
+		// TestEnginePinScript_KeepReasonInjection).
+		// C10 P3-5: три исхода вместо двух — «mv отказал» и «mv ок, но
+		// read-back разошёлся» печатают РАЗНЫЕ строки (второй честно говорит,
+		// что прежнее значение ЗАМЕНЕНО неподтверждёнными байтами).
+		fmt.Fprintf(&b, "if [ $PIN_OK = 1 ]; then echo %s; elif [ $PIN_MV = 1 ]; then echo %s; else echo %s; fi\n",
 			shQuote("engine-guard: пин записан deploy-путём: "+pin+" ("+d.Reason+")"),
-			shQuote("engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp+mv или read-back отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"))
+			shQuote("engine-guard: ГРОМКИЙ WARN: mv temp-пина прошёл, но read-back разошёлся — содержимое пина НЕ подтверждено (проверь cat "+engineguard.PinPath+"); прежняя декларация перезаписана неподтверждёнными байтами"),
+			shQuote("engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp или mv отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"))
 		return b.String()
 	}
 	return ""
@@ -628,7 +665,7 @@ func (r *Runner) enginePinStep() {
 	// тихо сместить живой пин (тот же класс регресса, что upgrade-over-live)
 	// — пропускаем громко; следующий прогон/гард демона повторит картину.
 	// S1 (C5): проверка nonce-маркированная — статическая подделка маркеров
-	// из врайтего вывода больше не имитирует «полную пробу».
+	// из атакерского вывода больше не имитирует «полную пробу».
 	// F-3 (C6): полнота области пина = заслуживающая доверия форма из
 	// probeRegion (END до сентинела EGPOK-$N) — маркеры есть, но сентинел
 	// отрезан/подменён без будущего закрытия = та же «неизвестность»,

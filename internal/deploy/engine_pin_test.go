@@ -97,7 +97,7 @@ func TestPayloadEngineSHA(t *testing.T) {
 // ---- разбор пробы (пин + версия с роутера) ----
 
 func TestParseEngineProbe(t *testing.T) {
-	// C5 (S1): области nonce-маркированы; статические маркеры из врайтего
+	// C5 (S1): области nonce-маркированы; статические маркеры из атакерского
 	// вывода парсером не читаются (форж-кейсы — TestParseEngineProbe_C5NonceOnly).
 	// C8 (F-3): области несут trailing-сентинелы EGPOK/EGSOK (форма пробы C6).
 	const n = "aabbccdd"
@@ -488,31 +488,38 @@ func shSyntaxOK(t *testing.T, name, script string) {
 }
 
 // F5 (security, каскад-Е): проба `sing-box version` без бюджета — чужой/битый
-// бинарь на роутере вешает ssh-сессию деплоя. busybox timeout есть (поле);
-// бюджет 5с — семья execEngineVersion (daemon, ctx 5s). Ветка обрезанной
-// пробы (маркеры потеряны) остаётся — timeout режет ХВОСТ версии, не пин.
+// бинарь на роутере вешает ssh-сессию деплоя. Бюджет 5с — семья
+// execEngineVersion (daemon, ctx 5s). Ветка обрезанной пробы (маркеры
+// потеряны) остаётся — timeout режет ХВОСТ версии, не пин.
+// C10 P1 (переписаны ЛИТЕРАЛЬНЫЕ пины вызовов): на поле (Netcraze 29.12)
+// applet timeout нет в PATH — бюджеты живут в присваиваниях гейта
+// (`T5="timeout 5"`/`T20="timeout 20"`), вызовы идут через $T5/$T20.
+// Смысл пинов сохранён: бюджет над вызовом существует, чтение пина — вне
+// бюджета, sha-бюджет отдельный и щедрее.
 func TestEnginePinProbeScript_Budget(t *testing.T) {
 	probe := enginePinProbeScript()
-	if !strings.Contains(probe, "timeout 5 "+engineguard.EnginePath+" version") {
-		t.Fatalf("проба версии без timeout 5 (бюджет не выше демоновского ctx):\n%s", probe)
+	if !strings.Contains(probe, `T5="timeout 5"`) || !strings.Contains(probe, `$T5 `+engineguard.EnginePath+` version`) {
+		t.Fatalf("проба версии без бюджета timeout 5 (гейт/вызов $T5) — бюджет не выше демоновского ctx:\n%s", probe)
 	}
 	if !strings.Contains(probe, "| head -2") {
 		t.Fatal("best-effort хвост пробы потерян")
 	}
 	// маркеры пина — вне бюджета timeout: пин читается всегда (C5: маркеры
-	// nonce-развёрнутые, литерал в скрипте — $N)
-	if i := strings.Index(probe, "timeout 5"); i < strings.Index(probe, `EGPIN-$N-END`) {
-		t.Fatal("timeout поставлен ДО EGPIN-END — пин пробы под бюджетом")
+	// nonce-развёрнутые, литерал в скрипте — $N). Якорь — САМ ВЫЗОВ $T5
+	// (гейт-присваивание обязано стоять после EGPOK — TestEnginePinProbeScript_AppletGateC10).
+	if i := strings.Index(probe, "$T5 "); i < strings.Index(probe, `EGPIN-$N-END`) {
+		t.Fatal("вызов бюджета $T5 поставлен ДО EGPIN-END — пин пробы под бюджетом")
 	}
 	// F-3 (каскад-Е C4): sha живого EnginePath — часть пробы. Бюджет отдельный
 	// и щедрее версии (sha256sum ~30MB на мультисекундных CPU не влезает в
-	// 5s; висячий спец-файл гасится тем же timeout), область — за EGPIN-END
-	// (маркеры пина вне бюджетов), форма вывода — sha256sum + head -1.
+	// 5s; висячий спец-файл гасится тем же timeout — C10: когда applet есть),
+	// область — за EGPIN-END (маркеры пина вне бюджетов),
+	// форма вывода — sha256sum + head -1.
 	if !strings.Contains(probe, "sha256sum "+engineguard.EnginePath) {
 		t.Fatalf("проба не меряет sha256 живого EnginePath (гейт подмены F-3):\n%s", probe)
 	}
-	if !strings.Contains(probe, "timeout 20 sha256sum "+engineguard.EnginePath) {
-		t.Fatalf("sha256sum запущен без бюджета timeout 20 (висячий симлинг EnginePath вешает ssh-сессию):\n%s", probe)
+	if !strings.Contains(probe, `T20="timeout 20"`) || !strings.Contains(probe, `$T20 sha256sum `+engineguard.EnginePath) {
+		t.Fatalf("sha256sum не под бюджетом $T20 (timeout 20):\n%s", probe)
 	}
 	if i := strings.Index(probe, `EGSHA-$N-BEGIN`); i <= strings.Index(probe, `EGPIN-$N-END`) {
 		t.Fatal("EGSHA-маркер влез в область пина — форма разбора поедет")
@@ -528,13 +535,19 @@ func TestEnginePinFormatParityIPK(t *testing.T) {
 	if !regexp.MustCompile(`^version=1\.14\.10 sha256=[0-9a-f]{64}$`).MatchString(format) {
 		t.Fatalf("FormatPin вне канона ipk: %q", format)
 	}
-	// шаблон постинста: тот же порядок/разделители (читаем скрипт сборки)
+	// шаблон постинста: тот же порядок/разделители (читаем скрипт сборки).
+	// C10 P2 (design D2): публикация пина — через tmp+mv+read-back, но
+	// ШАБЛОН СТРОКИ неизменен и пишется в "$EG_PT" (обе write-ветки).
 	scr, err := os.ReadFile("../../scripts/build-ipk.sh")
 	if err != nil {
 		t.Fatalf("build-ipk.sh: %v", err)
 	}
-	if !strings.Contains(string(scr), `echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PIN"`) {
+	s := string(scr)
+	if !strings.Contains(s, `echo "version=$EG_DECL_VER sha256=$EG_DECL_SHA" > "$EG_PT"`) {
 		t.Fatal("шаблон pin-строки в build-ipk.sh изменился — синхронизируй FormatPin (канон близнецов)")
+	}
+	if strings.Contains(s, `sha256=$EG_DECL_SHA" > "$EG_PIN"`) {
+		t.Fatal("пин postinst снова пишется неатомарно (echo прямо в $EG_PIN)")
 	}
 }
 

@@ -615,7 +615,7 @@ func parseBackupFileRestore(out string) (restored int, dirs int, errs []string) 
 		}
 		if strings.HasPrefix(l, "BK_FILE=ERR-") {
 			// S6 (C5): ERR-строка печатается в консоль оператора — имя члена
-			// тара врайтего, control bytes (BEL/DEL/C1) через stripRouterControl.
+			// тара от атакера, control bytes (BEL/DEL/C1) через stripRouterControl.
 			errs = append(errs, stripRouterControl(l))
 		}
 	}
@@ -767,7 +767,7 @@ func (r *Runner) restoreBackupAccount(tar, digest string, members []string) erro
 	}
 	for _, l := range strings.Split(stripped, "\n") {
 		if strings.HasPrefix(l, "acct:") || strings.HasPrefix(l, "acct-restore:") {
-			// S6: acct-строки — вывод роутера (тар врайтего), эх через общий
+			// S6: acct-строки — вывод роутера (тар от атакера), эх через общий
 			// санитайзер терминала, а не только через StripANSI.
 			fmt.Printf("  %s\n", strings.TrimSpace(stripRouterControl(l)))
 		}

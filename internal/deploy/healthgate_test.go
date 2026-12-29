@@ -713,7 +713,7 @@ func TestPostSwapHealthGate_ConfirmAuthRefusedRedBaseKeepsLoud(t *testing.T) {
 	}
 }
 
-// Окно вышло без живого handshake и без auth-вербa (долгий бут data-plane)
+// Окно вышло без живого handshake и без auth-верба (долгий бут data-plane)
 // — commit-confirm НЕ выносит ложного вердикта: решает boot-tolerant
 // egress-окно (board 7219a991 не регрессирован).
 func TestPostSwapHealthGate_ConfirmWindowExhaustedDefersToEgress(t *testing.T) {
@@ -725,14 +725,14 @@ func TestPostSwapHealthGate_ConfirmWindowExhaustedDefersToEgress(t *testing.T) {
 		countingProbe([]bool{true, true}), true,
 		func() GateConfirm { return GateConfirm{Detail: "socks: i/o timeout"} })
 	if err != nil {
-		t.Fatalf("окно без вербa — не провал: решает egress-стрик (живой = pass): %v", err)
+		t.Fatalf("окно без верба — не провал: решает egress-стрик (живой = pass): %v", err)
 	}
 	if countScripts(tr, "config.json.rollback") != 0 {
 		t.Fatalf("отката по таймауту быть не должно (консервативный классификатор): %v", tr.scripts)
 	}
 }
 
-// Живой handshake в окне — фаза пропущена далee без задержек, egress-стрик
+// Живой handshake в окне — фаза пропущена далее без задержек, egress-стрик
 // решает штатно (общая регрессия: обычный путь не замедлен).
 func TestPostSwapHealthGate_ConfirmAlivePassesThrough(t *testing.T) {
 	withZeroGatePauses(t)

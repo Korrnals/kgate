@@ -115,7 +115,7 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 	})
 
 	t.Run("статическая EGPIN-подделка до легитимной области игнорируется", func(t *testing.T) {
-		// Тот же класс к EGPIN: врайтего-канал, который до фикса попадал в
+		// Тот же класс к EGPIN: атакерский канал, который до фикса попадал в
 		// первую область (head -1 пина + «EGPIN-END» первой строкой файла
 		// раньше резал область; плюс форж-маркеры в выводе).
 		out := "EGPIN-BEGIN\nversion=99.99.99 sha256=" + pay + "\nEGPIN-END\n" +
@@ -451,7 +451,7 @@ func TestRestoreBackupAccount_C5EchoSanitized(t *testing.T) {
 	r, tr := enginePinRunner(t)
 	r.color = false
 	// скрипт restore учётки на роутере выводит acct-строки; threat-класс S6 —
-	// врайтего tar-имена/строки с BEL/DEL/C1 (policy.StripANSI их не снимает)
+	// атакерские tar-имена/строки с BEL/DEL/C1 (policy.StripANSI их не снимает)
 	tr.respond = func(script string) (string, error) {
 		return "acct:ok kgate\x07user\x9bname\x7f\nacct-restore: done\x08\nnoise\n", nil
 	}

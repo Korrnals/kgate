@@ -112,9 +112,9 @@ var changelogCitePin = map[string]map[int]string{
 		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
-		162: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
-		611: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b 266->364; C6 F-3 364->510->578]
-		690: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
+		178: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
+		648: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b 266->364; C6 F-3 364->510->578]
+		727: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
@@ -136,7 +136,7 @@ var changelogCitePin = map[string]map[int]string{
 		332:  "func killProbeFamilies(out string) (f4, f6 string, ok4, ok6 bool) {",            // per-family rc пробы: нечитаемо≠снос [wave-e C1 F-1, сводка]
 		531:  "func (r ksRuleLine) key() string {",                                             // канон ключа под фактическую -S печать [wave-e C4a N1]
 		758:  "func ksFields(line string) (fields []string, quoted []bool, unbalanced bool) {", // backslash-экран кавычек xtables [wave-e C4a N2]
-		1042: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
+		1049: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
 	},
 	"tun_apply.go": {
 		536: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
