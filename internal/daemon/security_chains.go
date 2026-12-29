@@ -436,6 +436,15 @@ func ksTakeFamilyRC(section, mark string) (listing string, ok bool) {
 //     Печать обеих ветвей ЭЛИДИРУЕТ default семьи (hashlimit_mt_save /
 //     print-путь nft: «srcmask != dmask»), поэтому канон: отсутствие
 //     == default семьи (32 v4 / 128 v6, семья — по цепочке правила).
+//
+// C8 (колесо-4, security W4-1 + QA W4-1) — whitelist-слепота закрыта
+// полем `rs=`: всё, что разбор НЕ обработал (неразобранные токены
+// `-d`/`-f`/`--dport`/неизвестные опции модулей, висячие `!`), входит в
+// ключ отсортированным мультисетом после quoted-strip; значения
+// РАЗОБРАННЫХ опций в остаток не текут (volatile/canon-семантика
+// сохранена). `!` перед --clamp — neg-бит мультисета clamp (снятый
+// кламп читался present). Зонд QA на 5ceb2e3 (guard с `-d 127.0.0.1`
+// /`-f`: missing=[], good=true) теперь даёт drift по подменённой вербе.
 
 const (
 	// ksOccSep — разделитель вхождений мультисет-полей: значение control-
@@ -468,7 +477,10 @@ type ksRuleLine struct {
 	clAbove string // --connlimit-above
 	clMask  string // --connlimit-mask
 	rejWith string // --reject-with
-	clamp   bool   // --clamp-mss-to-pmtu
+	// clamp — C8 (security W4-1): мультисет --clamp-mss-to-pmtu с neg-битом
+	// ("!" при инверсии): булев бит терял знак — `! --clamp-mss-to-pmtu`
+	// (снятый кламп = PMTU-дыра) читался present.
+	clamp string // --clamp-mss-to-pmtu ("mss"; "!mss" — инверсное вхождение)
 	// C4 (QA Q-4): семантические значения опций (см. шапку блока).
 	tcpFlags string // --tcp-flags: "mask|cmp" (списки отсортированы)
 	ctstate  string // --ctstate (sorted CSV)
@@ -478,7 +490,16 @@ type ksRuleLine struct {
 	hlMode   string // --hashlimit-mode (sorted CSV)
 	hlSrc    string // --hashlimit-srcmask (канон: отсутствие = default семьи)
 	marks    string // --mark структура: "<инверсий>i/<всего>" (значения — volatile, вне ключа)
-	norm     string // строка после ksFields (для логов/missing-форм)
+	// resid — C8 (security W4-1 + QA W4-1): остаток НЕРАЗБРАННЫХ токенов
+	// после quoted-strip (sorted; мультисет через ksOccSep). Прежний whitelist
+	// разбора молча глотал всё вне ksFields: `-d 127.0.0.1`/`-f`/`--dport 53`/
+	// неизвестные опции модулей сузили guard-вербу до мёртвой, а ключ читал
+	// её present (red-проба QA-ноги на 5ceb2e3: missing=[] good=true).
+	// Значения РАЗОБРАННЫХ опций в остаток не попадают (mark-маска и
+	// rate-спеллинг остаются volatile/canon — иначе rs= вернул бы перма-flap,
+	// который лечила канонизация N1).
+	resid string
+	norm  string // строка после ksFields (для логов/missing-форм)
 }
 
 // ksOccAdd — добавить вхождение опции в мультисет-поле (neg — был ли токен
@@ -517,10 +538,10 @@ func (r ksRuleLine) key() string {
 		"j=" + r.target, "m=" + r.canonMods(), "hl=" + ksOccCanon(r.hlName),
 		"cl=" + ksOccCanon(r.clAbove) + "/" + ksOccCanon(r.clMask),
 		"rw=" + ksOccCanon(r.rejWith),
-		"clamp=" + strconv.FormatBool(r.clamp),
+		"clamp=" + ksOccCanon(r.clamp),
 		"tf=" + ksOccCanon(r.tcpFlags), "cs=" + ksOccCanon(r.ctstate), "ic=" + ksOccCanon(r.icmpType),
 		"ha=" + ksOccCanon(r.hlAbove), "hb=" + ksOccCanon(r.hlBurst), "hm=" + ksOccCanon(r.hlMode),
-		"hs=" + r.canonSrcMask(), "mk=" + r.marks,
+		"hs=" + r.canonSrcMask(), "mk=" + r.marks, "rs=" + r.resid,
 	}, " ")
 }
 
@@ -801,8 +822,29 @@ func ksParseRules(listing string) []ksRuleLine {
 		// C5 (S3): neg-бит снимается следующим опционным токеном; каждое
 		// кейдовое значение ложится в мультисет СВОИМ вхождением (префикс
 		// "!" при инверсии) — инверсия и кратность match'ей наблюдаемы.
+		// C8 (W4-1): токены, которые разбор ОБРАБОТАЛ (опция + её значения
+		// + применённый к обработанной опции "!"), помечаются consumed; всё
+		// остальное непустое/некавычное уходит в resid (rs=) — молчаливая
+		// whitelist-слепота к `-d`/`-f`/`--dport`/чужим опциям модулей
+		// стоила того, что сузилка guard-вербы читалась present.
 		neg := false
+		negIdx := -1
 		markTotal, markInv := 0, 0
+		consumed := make([]bool, len(f))
+		consumed[0], consumed[1] = true, true // verb, chain
+		mark := func(i, nvals int) {
+			consumed[i] = true
+			for k := 1; k <= nvals; k++ {
+				j := i + k
+				if j >= len(f) || q[j] {
+					break // кавычное/отсутствующее значение — не поле разобранной опции
+				}
+				consumed[j] = true
+			}
+			if neg && negIdx >= 0 {
+				consumed[negIdx] = true // "!" применён к обработанному токену
+			}
+		}
 		for i := 2; i < len(f); i++ {
 			if q[i] {
 				continue
@@ -810,6 +852,7 @@ func ksParseRules(listing string) []ksRuleLine {
 			tok := f[i]
 			if tok == "!" {
 				neg = true
+				negIdx = i
 				continue
 			}
 			negOf := func(v string) string {
@@ -823,61 +866,79 @@ func ksParseRules(listing string) []ksRuleLine {
 				if v, ok := val(i); ok {
 					r.in = negOf(v)
 				}
+				mark(i, 1)
 			case "-o":
 				if v, ok := val(i); ok {
 					r.out = negOf(v)
 				}
+				mark(i, 1)
 			case "-p":
 				if v, ok := val(i); ok {
 					r.proto, r.protoNeg = v, neg
 				}
+				mark(i, 1)
 			case "-s":
 				if v, ok := val(i); ok {
 					r.src = negOf(v)
 				}
+				mark(i, 1)
 			case "-j":
 				if v, ok := val(i); ok {
 					r.target = v
 				}
+				mark(i, 1)
 			case "-m":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.mods, neg, v)
 				}
+				mark(i, 1)
 			case "--hashlimit-name":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlName, neg, v)
 				}
+				mark(i, 1)
 			case "--connlimit-above":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.clAbove, neg, ksCanonInt(v))
 				}
+				mark(i, 1)
 			case "--connlimit-mask":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.clMask, neg, ksCanonInt(v))
 				}
+				mark(i, 1)
 			case "--reject-with":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.rejWith, neg, v)
 				}
+				mark(i, 1)
 			case "--clamp-mss-to-pmtu":
-				r.clamp = true
+				// C8 (W4-1): neg-бит — `! --clamp-mss-to-pmtu` ≠ «кламп есть».
+				ksOccAdd(&r.clamp, neg, "mss")
+				mark(i, 0)
 			case "--tcp-flags": // ДВА значения: маска проверяемых флагов + сравнение
 				if i+2 < len(f) && !q[i+1] && !q[i+2] {
 					ksOccAdd(&r.tcpFlags, neg, ksSortedCSV(f[i+1])+"|"+ksSortedCSV(f[i+2]))
+					mark(i, 2)
 					i += 2
+				} else {
+					mark(i, 0)
 				}
 			case "--ctstate":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.ctstate, neg, ksSortedCSV(v))
 				}
+				mark(i, 1)
 			case "--icmp-type":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, false))
 				}
+				mark(i, 1)
 			case "--icmpv6-type":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, true))
 				}
+				mark(i, 1)
 			case "--hashlimit-above", "--hashlimit-upto":
 				if v, ok := val(i); ok {
 					flag := "a"
@@ -886,32 +947,50 @@ func ksParseRules(listing string) []ksRuleLine {
 					}
 					ksOccAdd(&r.hlAbove, neg, flag+ksCanonicalRate(v))
 				}
+				mark(i, 1)
 			case "--hashlimit-burst":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlBurst, neg, ksCanonInt(v))
 				}
+				mark(i, 1)
 			case "--hashlimit-mode":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlMode, neg, strings.ToLower(ksSortedCSV(v)))
 				}
+				mark(i, 1)
 			case "--hashlimit-srcmask":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlSrc, neg, ksCanonInt(v))
 				}
+				mark(i, 1)
 			case "--mark":
 				// ЗНАЧЕНИЕ вне ключа (volatile-discovery, см. шапку
 				// блока), в ключе — пара счётчиков: всего `-m mark`-матчей
 				// и сколько из них инверсны (`!` = исключение-исключение vs
-				// совпадение — семантика kill-слоя наблюдаема).
+				// совпадение — семантика kill-слоя наблюдаема). Значение
+				// помечается consumed и в resid НЕ течёт (C8: иначе
+				// volatile-маска печати ломала бы сверку, TestC4_Key-
+				// VolatileMarkValue).
 				if _, ok := val(i); ok {
 					markTotal++
 					if neg {
 						markInv++
 					}
 				}
+				mark(i, 1)
 			}
 			neg = false
+			negIdx = -1
 		}
+		var res []string
+		for i := 2; i < len(f); i++ {
+			if consumed[i] || q[i] {
+				continue
+			}
+			res = append(res, f[i])
+		}
+		sort.Strings(res)
+		r.resid = strings.Join(res, ksOccSep)
 		r.marks = strconv.Itoa(markInv) + "i/" + strconv.Itoa(markTotal)
 		out = append(out, r)
 	}

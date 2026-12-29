@@ -182,6 +182,16 @@ func TestWindowProbeParityWithOperationWindowOwns(t *testing.T) {
 		{"strict часы вперёд + mtime>TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now+3600), reinstallSurvivorTTL + 2*time.Minute, true},
 		{"нечитаемый window DIR + mtime>TTL", "", "DIR", reinstallSurvivorTTL + 3*time.Minute, true},
 		{"протухший strict + mtime>TTL (паритет по телу)", "", wStale, reinstallSurvivorTTL + 2*time.Minute, true},
+		// C8 (design F-1, колесо-4): mtime ВПЕРЕДИ часов (отрицательный
+		// mtAge — «часы вперёд на записи, потом назад»). Прежняя таблица
+		// знала только просроченный mtime; симметричный коридор −TTL<mtAge<
+		// TTL на reader-стороне — тот же seam windowMTLive, и близнецы
+		// обязаны сходиться и здесь (иначе future-mtime ряд паритета слеп,
+		// как были слепы прежние «свежие» фикстуры к mtime-рядам).
+		{"strict часы вперёд + mtime впереди ≥TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now+3600), -(reinstallSurvivorTTL + 2*time.Minute), true},
+		{"strict часы вперёд + mtime впереди <TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\nblue=/opt/x\n", now+3600), -(reinstallSurvivorTTL - 3*time.Minute), true},
+		{"LEGACY часы вперёд + mtime впереди ≥TTL", "", fmt.Sprintf("opened=%d\nop=reinstall\n", now+3600), -(reinstallSurvivorTTL + 2*time.Minute), true},
+		{"битый window + mtime впереди ≥TTL", "", "total junk {{{", -(reinstallSurvivorTTL + 2*time.Minute), true},
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
