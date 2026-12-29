@@ -49,6 +49,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"kgate/internal/decl"
 	"kgate/internal/model"
 )
 
@@ -56,16 +57,19 @@ import (
 
 const (
 	// KgateUserName — SSH-логин клиента; демон остаётся root (ревизия 26.12).
-	KgateUserName = "kgate"
+	// Значение — в едином доме контрактов шва F1 (internal/decl).
+	KgateUserName = decl.KgateUserName
 	// kgateHomeDir — домашний каталог учётки (sshd chdir-цель), 0700.
 	kgateHomeDir = "/opt/home/kgate"
 	// kgateSSHDConfigPath — конфиг выделенного openssh-инстанса :2222
 	// (kgate-скоп: recovery восстанавливает его, владельческий
-	// /opt/etc/ssh/sshd_config не трогается никогда).
-	kgateSSHDConfigPath = "/opt/etc/kgate/sshd_config_kgate"
+	// /opt/etc/ssh/sshd_config не трогается никогда). Значение — decl
+	// (шов F1: тот же путь проверяет клиентский doctor У9).
+	kgateSSHDConfigPath = decl.KgateSSHDConfigPath
 	// kgateSSHDInitPath — init-скрипт автостарта канала (root-owned 0755:
 	// исполняемость — его функция; kgate-запись всё равно невозможна).
-	kgateSSHDInitPath = "/opt/etc/init.d/S45sshd-kgate"
+	// Значение — decl (шов F1).
+	kgateSSHDInitPath = decl.KgateSSHDInitPath
 	// kgatePidFile — pid-файл выделенного инстанса (не путать с основным).
 	kgatePidFile = "/opt/var/run/sshd_kgate.pid"
 	// kgateSpoolDir / kgateLogDir — ЕДИНСТВЕННЫЕ kgate-владения
@@ -82,16 +86,10 @@ const (
 	kgateProbePassword = "kgate-born-locked-probe"
 )
 
-// KgateChannelArtifacts — ФАКТИЧЕСКИЕ признаки эпохального канала учётки
-// (router-путь setup/deploy: выделенный sshd :2222 и его конфиг). doctor У9
-// различает по ним происхождение установки (E4-F5b, KN-1810 ipk-поле
-// 28.12): ipk-происхождение не создаёт ни одного артефакта, и отсутствие
-// учётки там — НЕ дефект; любой живой артефакт при пропавшей учётке —
-// эпоха с реальной потерей (FAIL с recovery-подсказкой). kgate_authorized_keys
-// — третий артефакт (kgateKeysFile ниже), включён в список.
-func KgateChannelArtifacts() []string {
-	return []string{kgateSSHDInitPath, kgateSSHDConfigPath, kgateKeysFile}
-}
+// KgateChannelArtifacts уехал в internal/decl швом F1 (ADR-0006 Phase 1):
+// список признаков эпохального канала читает клиентский doctor У9 без
+// импорта deploy; сами пути запинены здесь как алиасы decl-значений (см.
+// константы выше и kgateKeysFile ниже).
 
 // kgateChannelPort — порт выделенного канала учётки (утверждён владельцем
 // 26.12). Переменная — шов тестов (прецедент firmwareSSHPort).
@@ -101,8 +99,9 @@ var kgateChannelPort = 2222
 // украденный клиентский ключ не может дописать/стереть файл — ротация
 // дешевле, residual ревизии). Переменная — шов тестов SFTP-пути ротации C2
 // (настоящий pkg/sftp в тестах пишет временный файл; прецедент
-// kgateChannelPort/firmwareSSHPort).
-var kgateKeysFile = "/opt/etc/kgate/kgate_authorized_keys"
+// kgateChannelPort/firmwareSSHPort). Каноническое значение — decl
+// (KgateKeysFile, шов F1); ротация теста подменяет только эту var.
+var kgateKeysFile = decl.KgateKeysFile
 
 // ---- журнал-имена ревизионных шагов (план setup, router-путь) ----
 

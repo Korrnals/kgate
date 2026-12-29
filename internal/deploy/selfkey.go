@@ -31,13 +31,16 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"kgate/internal/decl"
 	"kgate/internal/model"
 )
 
 // KgateKeyMarker — маркер-комментарий строки kgate в authorized_keys (Д2:
 // монопольный маркер; удаление маркированной строки = самодостаточный откат,
-// отдельный бэкап-файл отвергнут альтернативами ADR).
-const KgateKeyMarker = "kgate-managed"
+// отдельный бэкап-файл отвергнут альтернативами ADR). Значение — в едином
+// доме контрактов шва F1 (internal/decl, kgate_channel.go): его же читает
+// клиентский doctor У9 без импорта deploy.
+const KgateKeyMarker = decl.KgateKeyMarker
 
 // kgateKeyOptions — опции строки ключа (Д2). ВАЖНО: no-pty ЗАПРЕЩЁН —
 // ndmc-чтения ходят через PTY (ptyRun); строка с no-pty ломает чтения

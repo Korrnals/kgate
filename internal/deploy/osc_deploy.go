@@ -35,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"kgate/internal/decl"
 	"kgate/internal/model"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
@@ -116,60 +117,12 @@ func (r *Runner) SetOscDaemonUp(fn func() bool) { r.oscDaemonUpF = fn }
 // D-5: прод-замыкание = тот же socks-пробник, что у гейта).
 func (r *Runner) SetOscEgressProbe(fn func() bool) { r.oscEgressProbeF = fn }
 
-// StackHealth — вердикт пробы ПОЛНОГО стека после отката (К7-A, P1: класс
-// подтверждён 2/2 эпизодами поля). Самоверификация осей vs PRE (D-5) не
-// видела смерть демона и деградацию стека: rollback-без-демона 24.12
-// (7 минут) и fallback-вступление 25.12 09:44-12:00 — откат отчитался
-// ROLLED BACK, поле тем временем деградировало. Ноги лега:
-// (а) демон жив (pid+API mTLS отвечает), (б) proxy0 up, (в) stack ≠ fallback
-// (kgate status stack: fallback = деградация), (г) dns отвечает.
-type StackHealth struct {
-	DaemonAlive bool   // (а) API демона отвечает (mTLS, любой HTTP-код)
-	Proxy0Up    bool   // (б) proxy0 state: up
-	StackMode   string // (в) поле stack статуса: proxy0 | fallback | "" (не доказано)
-	DNSOK       bool   // (г) dns отвечает (dns_state healthy/unmanaged)
-	DNSState    string // сырое поле dns_state (для человеческой причины)
-	Detail      string // человеческая причина деградации ("" при OK)
-}
-
-// OK — полный стек жив: ВСЕ четыре ноги лега. «Не доказано» (пустой
-// stack-поле старого демона) ≠ зелёное — fail-closed: вердикт DEGRADED громче
-// ложного ROLLED BACK (эпизоды поля — ровно про молчаливую деградацию).
-func (h StackHealth) OK() bool {
-	return h.DaemonAlive && h.Proxy0Up && h.StackMode == "proxy0" && h.DNSOK
-}
-
-// Why — человеческий перечень деградаций (Detail замещает, если проба несёт
-// свой текст).
-func (h StackHealth) Why() string {
-	if strings.TrimSpace(h.Detail) != "" {
-		return h.Detail
-	}
-	var legs []string
-	if !h.DaemonAlive {
-		legs = append(legs, "демон не ожил (API mTLS недоступен)")
-	}
-	if !h.Proxy0Up {
-		legs = append(legs, "proxy0 не поднялся")
-	}
-	switch {
-	case h.StackMode == "fallback":
-		legs = append(legs, "stack=fallback (деградация: туннель не несёт трафик)")
-	case h.StackMode == "":
-		legs = append(legs, "stack-поле статуса пусто (не доказано)")
-	}
-	if !h.DNSOK {
-		dns := h.DNSState
-		if strings.TrimSpace(dns) == "" {
-			dns = "нет данных"
-		}
-		legs = append(legs, "dns не отвечает (dns_state="+dns+")")
-	}
-	if len(legs) == 0 {
-		return "неизвестная деградация"
-	}
-	return strings.Join(legs, "; ")
-}
+// StackHealth — вердикт пробы ПОЛНОГО стека после отката (К7-A). Тип уехал
+// в internal/decl швом F1 (ADR-0006 Phase 1): контракт нужен клиентскому
+// stackhealth.go без зависимости client→deploy (транзитивное замыкание на
+// x/crypto). Алиас сохраняет прежнее имя и набор методов (OK/Why) — прод-
+// замыкание main.go (SetStackHealthProbe × client.StackHealth) не меняется.
+type StackHealth = decl.StackHealth
 
 // SetStackHealthProbe — сеам пробы ПОЛНОГО стека после отката (К7-A:
 // прод-замыкание main.go — client.StackHealth по mTLS status; моки в тестах).
