@@ -385,7 +385,12 @@ grep -q 'DEFIF-SCAN-FIELDS' examples/ndm-commands.sh \
 grep '^DEFIF=' examples/ndm-commands.sh | grep -q 'Proxy0' \
   || fail "ndm-commands.sh: DEFIF-парсер не отсекает tun-строку по Proxy0"
 # функциональная проба парсера гонит БОЕВОЙ awk из ndm-commands.sh (P3
-# quality-ревью 17.12: копия однострочника не ловит дрейф тела)
+# quality-ревью 17.12: копия однострочника не ловит дрейф тела). Литерал
+# ниже — НЕ вызов head, а sed-паттерн, байтово сверяемый с obsolescent-
+# формой «head» без ключа -n в examples/ndm-commands.sh (pinned-долг
+# KGATE/P15): конверсия ДО починки examples сломает извлечение; исключение
+# запинено в TestHeadPortability_C13 (круг 11 quality P3-4), снимается
+# вместе с долгом.
 DEFIF_AWK=$(sed -n "s/^DEFIF=.*| awk '//p" examples/ndm-commands.sh | sed "s/' | head -1)\$//")
 [ -n "$DEFIF_AWK" ] || fail "ndm-commands.sh: не извлёк DEFIF-awk (изменилась структура строки — синхронизируй тест)"
 parse_defif() { awk "$DEFIF_AWK"; }

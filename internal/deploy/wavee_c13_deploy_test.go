@@ -23,6 +23,7 @@ package deploy
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -363,28 +364,138 @@ func TestPurge_AfterClearOnDonePasses_C13(t *testing.T) {
 
 // ---- п.4: head -n статика ----
 
-// TestHeadPortability_C13 — весь генерируемый роутерный shell пакета на
-// portable-форме `head -n N` (head -N obsolescent; KGATE/P15). Статика по
-// нетестовым *.go internal/deploy: ни одного `head -<цифра>`. (Оставшийся
-// долг класса — examples/ndm-commands.sh, вне пакета; перечисление —
-// комментарий enginePinProbeScript.)
+// TestHeadPortability_C13 — portable-форма `head -n N` (head -N obsolescent;
+// KGATE/P15). Круг 11 quality P3-4: обход расширен с одного internal/deploy
+// на весь класс носителей: рекурсивно internal/** нетестовые *.go (генерируемый
+// роутерный shell живёт в строковых литералах) + scripts/**.sh (обвязка и
+// тест-риги) + lab/run.sh (конверт head -40→head -n 40 в том же акте, долг
+// круга 11 quality P3-3/QA P3-1). Исключения класса — ОБА данные, не вызовы:
+//   - examples/ndm-commands.sh — pinned-долг KGATE/P15 (перечисление —
+//     комментарий enginePinProbeScript в engine_pin.go); чинится отдельным
+//     актом вместе со снятием долга;
+//   - scripts/tests/mips-native.test.sh — sed-литерал, байтово сверяемый с
+//     obsolescent-формой examples/ (исключение ПОПОСТРОЧНОЕ и расходуемое:
+//     неиспользованное освобождение красит тест; снимается вместе с долгом
+//     examples, комментарий у строки-парсера).
 func TestHeadPortability_C13(t *testing.T) {
 	re := regexp.MustCompile(`head -\d`)
-	files, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range files {
-		if f.IsDir() || !strings.HasSuffix(f.Name(), ".go") || strings.HasSuffix(f.Name(), "_test.go") {
-			continue
+	root := filepath.Join("..", "..")
+	var files []string
+	walk := func(dir string, accept func(name, path string) bool) {
+		t.Helper()
+		err := filepath.WalkDir(filepath.Join(root, dir), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" || d.Name() == ".git" {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if accept(d.Name(), p) {
+				files = append(files, p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		raw, rerr := os.ReadFile(filepath.Join(".", f.Name()))
+	}
+	walk("internal", func(name, _ string) bool {
+		return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+	})
+	walk("scripts", func(name, _ string) bool { return strings.HasSuffix(name, ".sh") })
+	walk("lab", func(name, path string) bool {
+		return name == "run.sh" || strings.HasSuffix(path, ".sh")
+	})
+	if len(files) < 10 {
+		t.Fatalf("обход не накрыл класс (файлов %d) — структура дерева изменилась, обнови скоуп осознанно", len(files))
+	}
+	// Единственное попострочное освобождение — см. docstring теста.
+	type exemption struct {
+		pathPart, lineNeedle string
+	}
+	exemptions := []exemption{{filepath.Join("scripts", "tests", "mips-native.test.sh"), "| head -1)"}}
+	used := make([]bool, len(exemptions))
+	hits := 0
+	for _, f := range files {
+		raw, rerr := os.ReadFile(f)
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
-		if loc := re.FindIndex(raw); loc != nil {
-			t.Errorf("%s: obsolescent head -N на строке %.160q (W9 P3-3: роутерный shell — только head -n N)", f.Name(), snippetAt(string(raw), loc[0]))
+		for i, line := range strings.Split(string(raw), "\n") {
+			if !re.MatchString(line) {
+				continue
+			}
+			excused := false
+			for ei, ex := range exemptions {
+				if strings.Contains(filepath.ToSlash(f), filepath.ToSlash(ex.pathPart)) && strings.Contains(line, ex.lineNeedle) {
+					used[ei] = true
+					excused = true
+					break
+				}
+			}
+			if excused {
+				continue
+			}
+			hits++
+			t.Errorf("%s:%d: obsolescent head -N на строке %.160q (класс W9 P3-3 / круг 11 quality P3-4: только head -n N)", f, i+1, strings.TrimSpace(line))
 		}
+	}
+	for ei, ex := range exemptions {
+		if !used[ei] {
+			t.Errorf("освобождение %s более не расходуется (строка-парсер удалась/переименована?) — убери исключение осознанно", ex.pathPart)
+		}
+	}
+}
+
+// TestHostRegexSingleSource_C15 — анти-ре-пингgrammar dns-hosts regex
+// (круг 11 quality Q11-P2-2 / QA P3-1 — дыра класса «drift-пин против
+// дрейфа, которого не существует»: копия в internal/daemon/dnsapi.go
+// жила до W10 quality П2-1, и до этого фикса ничто не мешало ей
+// воскреснуть). Статика: дефиниция `(dns)?hostRecordRE = regexp.MustCompile`
+// — ровно одна на репозиторий, и стоит она в internal/decl (единый дом
+// шва F1, ADR-0006 Phase 1). Скан включает *_test.go: тестовая «временная»
+// копия — тот же класс дрейфа.
+func TestHostRegexSingleSource_C15(t *testing.T) {
+	// (?i) — имя носителя дрейфует по регистру (decl: hostRecordRE;
+	// воскресшая копия из daemon-истории: dnsHostRecordRE); регистронезависимый
+	// класс имени — часть анти-ре-пинга, а не опечатка.
+	defRE := regexp.MustCompile(`(?mi)^\s*(?:var\s+)?(?:dns)?hostRecordRE\s*=\s*regexp\.MustCompile`)
+	root := filepath.Join("..", "..")
+	var found []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "testdata":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		if defRE.Match(raw) {
+			found = append(found, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 {
+		t.Fatalf("дефиниций host-record regex: %d (%v), want ровно 1 в internal/decl — воскресшая копия = дрейф-класс F1; единый дом: internal/decl/dnshostplan.go", len(found), found)
+	}
+	if !strings.Contains(filepath.ToSlash(found[0]), "internal/decl/") {
+		t.Fatalf("единственная дефиниция вне единого дома decl: %s", found[0])
 	}
 }
 

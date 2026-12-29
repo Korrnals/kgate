@@ -200,7 +200,12 @@ func dnsHostCurrent(runCfg, host string) string {
 	}
 	// case-fold-ветка — поведение прежнего EqualFold-цикла по regex-матчам;
 	// обход по отсортированным ключам — детерминизм (map-порядок в
-	// потенциально дупличном по регистру конфиге не рондерит вердикт).
+	// потенциально дупличном по регистру конфиге не рондерит вердикт):
+	// exact-match приоритет, иначе EqualFold по наименьшему ключу. Полный
+	// контракт коллизий (last-wins дублей в decl, byte-lexicographic
+	// минимальный ключ здесь) запинен кругом 11 (quality Q11-P2-2/design
+	// F-7): TestDNSHostCurrentCollisionContract_C15 + комментарий
+	// ParseHostRecords, internal/decl/dnshostplan.go.
 	names := make([]string, 0, len(records))
 	for fqdn := range records {
 		names = append(names, fqdn)

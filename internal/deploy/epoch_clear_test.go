@@ -205,8 +205,8 @@ func TestClearDeployEpoch_Idempotent(t *testing.T) {
 }
 
 // Services() полного деплоя: штамп ставится и запоминается для снятия
-// (main.go вызывает ClearDeployEpoch после PostDeployGate по любому вердикту
-// автогейта); dry-run — не запоминается.
+// (носитель — internal/deployer/stages.go вызывает ClearDeployEpoch после
+// PostDeployGate по любому вердикту автогейта); dry-run — не запоминается.
 func TestServices_StampedForClearOnDone(t *testing.T) {
 	tr := &fakeTransport{}
 	r := ndmTestRunner(t, tr)

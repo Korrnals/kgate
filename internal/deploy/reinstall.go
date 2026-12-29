@@ -493,7 +493,7 @@ func (r *Runner) purgeWindowRefusal() error {
 // которого межкомандный lease не даёт (pid лока умирает вместе с
 // ssh-командой). Потребители: Runner.Reinstall (fail-open на транспорде) и
 // Runner.Purge (fail-closed, см. purgeWindowRefusal) — ОБА самогейтятся,
-// вызов из main.go больше не единственная линия защиты. Отказывают ОБА
+// вызов с choke'а internal/deployer/stages.go больше не единственная линия защиты. Отказывают ОБА
 // состояния окна: живой штамп (возраст < ReinstallWindowTTL) и протухший
 // crash-leftover — консервативное направление: протухший штамп может
 // вот-вот выстрелить откатом сторожа. Ошибка транспорта: fail-open для
@@ -589,7 +589,7 @@ func windowClassNote(class string) string {
 // (фикс-волна 4A, design P2-1; зеркало purgeWindowRefusal по форме
 // отказа): живой reinstall.window владеет файлами стека и ndm — deploy
 // (все мутирующие стадии; setup делегирует deploy — накрывается тем же
-// choke'ом main.go:runDeployStages) отказан ДО первой мутации. Чужая/битая
+// choke'ом internal/deployer/stages.go:runDeployStages) отказан ДО первой мутации. Чужая/битая
 // форма и нечитаемый штамп — отказ fail-closed («окно не доказано как
 // отсутствующее»); ПРОТУХШЕЕ окно — пропускается с громким WARN: в отличие
 // от purge-сноса, deploy-стадии совместимы с дозакрытием окна сторожем по
@@ -836,7 +836,7 @@ var (
 //   - протухший/мусорный штамп — НЕ отказ: паритет daemon.deployInFlight,
 //     иначе обрыв деплоера кирпичил бы снос до ручного rm штампа;
 //   - снос после УСПЕШНОГО deploy не блокируется ложно: штамп снимается
-//     clear-on-done по любому вердикту (healthgate defer / main.go finally,
+//     clear-on-done по любому вердикту (healthgate defer / хвост internal/deployer/stages.go,
 //     v1.19.0 leg-1) — при живом завершённом круге проба видит ABSENT.
 //
 // Оговорка будущего штампа (фикс-волна W10 security П3-1, честно про
@@ -869,8 +869,8 @@ func (r *Runner) destructiveDeployEpochRefusal(op deployEpochGateOp) error {
 
 // purgeDeployEpochRefusal — взаимный гейт деструктивного purge по штампу
 // деплоя (фикс-волна W9 security P3-5): закрывает пару purge↔живой деплой —
-// живое reinstall-окно и purge-lease мутирующие входы уже гейтят (main.go
-// runDeployStages/deployLeaseBusy, самогейты Purge/Reinstall), а живой
+// живое reinstall-окно и purge-lease мутирующие входы уже гейтят (носитель
+// — internal/deployer/stages.go: runDeployStages/deployLeaseBusy, самогейты Purge/Reinstall), а живой
 // deploy.epoch purge раньше НЕ видел. Политика и тексты — общее ядро
 // destructiveDeployEpochRefusal (W10 design F-2, пины C13 байтово живы).
 func (r *Runner) purgeDeployEpochRefusal() error {
@@ -977,7 +977,7 @@ Entware dropbear :222 (путь управления не рвётся ни од
 
 // ReinstallOutageBannerLines — строки banner громкого предупреждения confirm-пути
 // reinstall (сеам в духе PurgeOutageBannerLines, волна D P2 контракта ADR-0005).
-// Печатается main.go (reinstallConfirmGate) ВСЕГДА, включая --yes, ДО решения
+// Печатается internal/deployer (reinstallConfirmGate/stages.go) ВСЕГДА, включая --yes, ДО решения
 // гейта. Информационный: решение гейта, flow и rc не меняет (liveness-гейт:
 // recovery-путь операции не блокируется). Содержание честно для reinstall:
 // окно = переключение (цель ≤60с), blue жив до подтверждённого green, CA
@@ -1023,7 +1023,7 @@ func ReinstallConfirm(stdinTTY bool, in io.Reader) (bool, error) {
 
 // ---- опции / план прогона ----
 
-// ReinstallOptions — сеамы гейта (прод-замыкания main.go, моки тестов).
+// ReinstallOptions — сеамы гейта (прод-замыкания internal/deployer/deployer.go, моки тестов).
 // daemonUp/waitUp/probe ОБЯЗАТЕЛЬНЫ (nil = отказ ДО действий — тихий пропуск
 // гейта недопустим по построению; прецедент ApplyConfigWithGate). Сеам осей
 // OSC заводится вызывающим ДО Reinstall через Runner.SetOscAxesFn (тот же

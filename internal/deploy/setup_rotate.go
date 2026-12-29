@@ -69,9 +69,15 @@ const (
 	rotStepGuard     = "страж 4 пунктов после замены"
 )
 
+// rotStepCoordination — шаг координации входа для ротации (круг 11 security
+// P2-1: setup --rotate мутирует канал учётки, минуя гейт RunSetup; имя —
+// однострочный источник setupCoordinationStepName, расхождение плана и
+// регистрации недопустимо).
+const rotStepCoordination = setupCoordinationStepName
+
 func rotateStepNames() []string {
 	return []string{
-		rotStepTarget, rotStepKeyPair, rotStepPassword, rotStepTransport,
+		rotStepTarget, rotStepCoordination, rotStepKeyPair, rotStepPassword, rotStepTransport,
 		rotStepRead, rotStepStageIn, rotStepVerify, rotStepSwapOut, rotStepGuard,
 	}
 }
@@ -552,6 +558,17 @@ func RunRotate(o SetupOptions) error {
 		return terr
 	}
 	s.j.done(rotStepTarget, fmt.Sprintf("%s:%d (%s путь)", s.cfg.Host, s.cfg.SSHPort, s.path))
+
+	// 1.5. круг 11 security P2-1 (зеркало гейта RunSetup, W10 design F-3):
+	// --rotate — мутирующий вход (канал учётки), раньше проходил без
+	// координационного гейта. Те же read-only пробы, та же политика
+	// fail-open (setupCoordinationRefusal, reinstall.go), тот же шов
+	// setupCoordinationFn — отказ обязан быть ДО первой мутации (пара —
+	// ещё в памяти, транспорт — не выбран).
+	if cerr := s.coordinationStep(rotStepCoordination, "rotate остановлен ДО генерации пары и выбора транспорта (взаимное исключение операций на роутере, круг 11 security P2-1, зеркало гейта setup W10 design F-3) — никакой мутации не выпущено"); cerr != nil {
+		s.j.summary()
+		return cerr
+	}
 
 	// базовая линия root-канала ДО мутаций (анти-lockout дисциплина setup):
 	// в каноническом recovery-сценарии («украденный ключ, чистая машина»)

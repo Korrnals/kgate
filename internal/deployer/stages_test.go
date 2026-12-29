@@ -1,12 +1,15 @@
 package deployer
 
 // stages_test.go — wiring-пины choke-порядка runDeployStages (перенос из
-// main_test.go волны F Phase 2): lease → window → epoch → стадии. Сеамы
-// (deployLeaseBusyFn/deployWindowRefusalFn/deployEpochStampFn) и флаги-состояние
-// (dryRun/onlyStage) живут в этом пакете — тесты идут за кодом.
+// main_test.go волны F Phase 2): lease → window → epoch → стадии, и
+// хвостовой порядок clear-on-done (круг 11 security P3-1: CLI-обвязка
+// переехала из main.go без пина — восстановлен TestClearOnDoneOrderPin_C15).
+// Сеамы (deployLeaseBusyFn/deployWindowRefusalFn/deployEpochStampFn) и
+// флаги-состояние (dryRun/onlyStage) живут в этом пакете — тесты идут за кодом.
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -133,5 +136,55 @@ func TestDeployWindowStampRejectBeforeStages(t *testing.T) {
 	}
 	if len(stages) != 0 {
 		t.Fatalf("стадии начались при непринятом штампе epoch: %v", stages)
+	}
+}
+
+// TestClearOnDoneOrderPin_C15 — пин порядка хвоста runDeployStages (круг 11
+// security P3-1): взвод epoch → автогейт → FINALLY-снятие → ride-through
+// close → OscFinally; снятие обязано идти ДО выноса вердикта и до любого
+// os.Exit — «деплой кончился = тик свободен» (v1.19.0 leg-1, архком 23.12
+// п.3b; в main.go пин жил в старом round-тесте, после переезда в
+// internal/deployer его не восстановили — дыра анти-регрессии, а не кода:
+// порядок на диске верный). Source-order-форма — прецедент
+// TestRoutesRollbackWiring_GateBeforeMutations (сеам-методы Runner
+// подменить нельзя без прода-швов, а прода-швы для порядка не заводим:
+// порядок — статический инвариант тела).
+func TestClearOnDoneOrderPin_C15(t *testing.T) {
+	raw, err := os.ReadFile("stages.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	type mark struct{ name, needle string }
+	marks := []mark{
+		{"stamp", "deployEpochStampFn(r)"},
+		{"gate", "r.PostDeployGate("},
+		{"clear", "r.ClearDeployEpoch()"},
+		{"ridethrough-close", "r.RideThroughClose()"},
+		{"osc-finally", "r.OscFinally()"},
+	}
+	prev := -2
+	prevName := ""
+	for _, m := range marks {
+		i := strings.Index(s, m.needle)
+		if i < 0 {
+			t.Fatalf("маркер %q (%s) не найден в stages.go — проводка переименована, обнови пин осознанно", m.name, m.needle)
+		}
+		if prev >= 0 && i <= prev {
+			t.Fatalf("порядок хвоста нарушен: %s@%d идёт раньше/на месте %s@%d", m.name, i, prevName, prev)
+		}
+		prev, prevName = i, m.name
+	}
+	// снятие — до выноса вердикта (gateErr разбирается после ClearDeployEpoch)
+	// и до первого os.Exit (вердикт-пути не переносят снятие «на потом»).
+	if iGateErr := strings.Index(s, "if gateErr != nil {"); iGateErr < 0 {
+		t.Fatal("разбор gateErr не найден — форма выноса вердикта изменилась, обнови пин осознанно")
+	} else if iGateErr < prev {
+		// gateErr-разбор обязан стоять ПОСЛЕ osc-finally/clear — иначе вердикт
+		// выносится до снятия штампа.
+		t.Fatalf("gateErr-разбор@%d идёт до снятия/вердикт-хвоста@%d — clear-on-done нарушен", iGateErr, prev)
+	}
+	if iExit := strings.Index(s, "os.Exit(1)"); iExit < 0 || iExit < prev {
+		t.Fatalf("первый os.Exit(1)@%d обязан идти после снятия epoch и OscFinally@%d", iExit, prev)
 	}
 }

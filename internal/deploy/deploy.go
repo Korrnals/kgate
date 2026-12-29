@@ -1282,7 +1282,7 @@ func (r *Runner) Services() {
 # (колесо 8 design P3-1, nit-2 колеса 7): голая date>файл = truncate, обрыв
 # дозаполнения оставлял пустое тело = «не окно» = fail-open супервизора;
 # tmp+mv оставляет либо старое значение, либо новое. mkdir здесь не нужен —
-# каталог создан входным взводом (main.go deployEpochStampFn до стадий,
+# каталог создан входным взводом (internal/deployer/stages.go deployEpochStampFn до стадий,
 # вкл. --only services; провал взвода = отказ деплоя).
 ` + deployEpochRefreshScript + `
 /opt/etc/init.d/S99kgate stop >/dev/null 2>&1 || true; sleep 1
@@ -1302,7 +1302,7 @@ done
 	r.step("S99kgate stop + свежий движок + start + статус", servicesScript)
 	// clear-on-done (v1.19.0 leg-1, архком п.3b): штамп ставится не в dry,
 	// снятие — на выходе deploy-команды после автогейта, по любому вердикту
-	// (main.go); провал шага не отключает снятие — rm -f идемпотентен, а
+	// (носитель — internal/deployer/stages.go); провал шага не отключает снятие — rm -f идемпотентен, а
 	// зависший маркер при незакрытом окне дороже лишнего ssh-хопа.
 	if !r.dry {
 		r.deployEpochStamped = true
@@ -1342,7 +1342,7 @@ const deployEpochStampScript = `mkdir -p /opt/etc/kgate && date +%s > /opt/etc/k
 // оставляла ПУСТОЕ тело — «не окно» для супервизора, ровно тот fail-open,
 // против которого взвод и ставился; обрыв дозаполнения refresh-файла теперь
 // оставляет СТАРОЕ значение окна. Без mkdir: каталог гарантирован входным
-// взводом (Services — только после deployEpochStampFn в main.go, провал
+// взводом (Services — только после deployEpochStampFn в internal/deployer/stages.go, провал
 // взвода отказывает деплой до стадий; reinstall-круг штампует
 // deployEpochScript до стоп-скрипта). Read-back числом + FAILED/exit 1 —
 // шаг честен и под set -e (обе поверхности вызова), но вето на развилку
@@ -1356,7 +1356,7 @@ const deployEpochRefreshScript = `date +%s > /opt/etc/kgate/deploy.epoch.tmp.$$ 
 // только с момента Services. Провал взвода = деплой ОТКАЗАН до первой
 // мутации (незаложированный вход без координации опаснее отказа).
 // Снятие — без изменений: clear-on-done (ClearDeployEpoch по любому
-// вердикту, main.go) + TTL-зеркало демона как crash-fallback. Services
+// вердикту, internal/deployer/stages.go) + TTL-зеркало демона как crash-fallback. Services
 // перезабивает штамп перед рестартом движка (TTL-refresh: долгий деплой
 // не «протухает» в момент остановки стека).
 func (r *Runner) StampDeployEpoch() error {
@@ -1547,7 +1547,7 @@ const routerSubStatePath = "/opt/etc/kgate/subscribe-state.json"
 // в этой волне НЕ чинится): readState-ретрай покрывает только ПУСТОЙ вывод
 // (Entware-квирк), PARTIAL-тело маркер-протокол не ловит — обрезанное cat-ом
 // тело прошло бы как «present». Последствие ограничено: ParseRouterState в
-// main.go отвергает битый JSON → apply отменён ДО PushConfig (роутер не тронут;
+// internal/deployer/deployer.go (subscribe-вход) отвергает битый JSON → apply отменён ДО PushConfig (роутер не тронут;
 // деградация = доступность, не корректность — пины молча не теряются). Файл
 // состояния <1KB (вероятность обрыва в pty-канале ничтожна); честный фикс =
 // протокол целостности (хвостовой маркер/длина) в readState, общем на
@@ -1595,8 +1595,8 @@ fi`
 // (/opt/etc/kgate/subscribe-state.json, 0600, атомарная замена) — владение
 // прошлой подписки для daemon-side автообновления (v1.17.0): без него демон
 // не может отличить узлы прошлой подписки от операторских аутбаундов и
-// refresh навсегда откладывается (degraded bootstrap). Зовёт main.go ПОСЛЕ
-// подтверждённого PushConfig — порядок «конфиг сначала, состояние после»
+// refresh навсегда откладывается (degraded bootstrap). Зовёт
+// ApplyConfigWithGate (healthgate.go) ПОСЛЕ подтверждённого PushConfig — порядок «конфиг сначала, состояние после»
 // (push-first доктрина wave-1 MAJOR-4). Провал передачи подчищает .new и
 // возвращает ошибку — вызывающий решает (CLI: громкий WARN, apply не отмена).
 func (r *Runner) PushSubscriptionState(b []byte) error {
@@ -1674,7 +1674,7 @@ mv -f /opt/etc/sing-box/config.json.new /opt/etc/sing-box/config.json && echo sw
 }
 
 // Destroy undoes the deploy (the mechanical part — confirmation happens in
-// main.go): stop the service, remove the stack files, delete the ndm objects
+// the CLI verb, internal/deployer): stop the service, remove the stack files, delete the ndm objects
 // (Proxy0 interface AND scenario policies — no rudiments left behind) and
 // verify the running-config is clean.
 // platformIsOpenWrt classifies the remote platform-detect echo. Exact match

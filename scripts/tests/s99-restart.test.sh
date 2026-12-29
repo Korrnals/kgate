@@ -143,16 +143,16 @@ grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail
 # пины по ЯКОРЯМ ВЫЗОВОВ (строка вызова начинается с имени функции):
 # определения «name() {» и вызовы s8 с отступом не матчатся; маркерные
 # комментарии order:N остаются чистой документацией и в пины не входят
-L1=$(grep -n '^snapshot_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L2=$(grep -n '^drain_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L4=$(grep -n '^purge_tmp$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+L1=$(grep -n '^snapshot_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L2=$(grep -n '^drain_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L4=$(grep -n '^purge_tmp$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
 if [ -z "$L1" ] || [ -z "$L2" ] || [ -z "$L3" ] || [ -z "$L4" ]; then
   fail "якоря финальной секции не резолвятся (путь к харнесу?) — $SELF_H_ABS: ${L1:-?}/${L2:-?}/${L3:-?}/${L4:-?}"
 fi
 [ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ] || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
 # uniq-check (каскад BUG-S99 wave-9 п.1, предписан волной-8): дублированный
-# вызов якоря ревакуумизирует order-пин (head -1 берёт только первый)
+# вызов якоря ревакуумизирует order-пин (head -n 1 берёт только первый)
 for ANCHOR in snapshot_pids drain_pids self_check_no_tracked_sleep purge_tmp; do
   [ "$(grep -c "^$ANCHOR\$" "$SELF_H_ABS")" -eq 1 ] || fail "дублированный вызов $ANCHOR — order-пин ревакуумизируется"
 done
@@ -170,9 +170,9 @@ grep -q '^    echo "kgate daemon started"$' "$S99" \
 # C2 (security S2, каскад-Е): форма записи — АТОМАРНАЯ tmp+mv (прямой `> "$STOPSTAMP"`
 # запрещён: рваная запись даёт штамп битой формы, а вечное окно читателя закрыто
 # теперь только mtime-границей — атомарность снимает причину).
-L_STAMP=$(grep -n '> "\$STOPSTAMP\.tmp"' "$S99" | head -1 | cut -d: -f1 || true)
-L_MV=$(grep -n 'mv -f "\$STOPSTAMP\.tmp" "\$STOPSTAMP"' "$S99" | head -1 | cut -d: -f1 || true)
-L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -1 | cut -d: -f1 || true)
+L_STAMP=$(grep -n '> "\$STOPSTAMP\.tmp"' "$S99" | head -n 1 | cut -d: -f1 || true)
+L_MV=$(grep -n 'mv -f "\$STOPSTAMP\.tmp" "\$STOPSTAMP"' "$S99" | head -n 1 | cut -d: -f1 || true)
+L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -n 1 | cut -d: -f1 || true)
 [ -n "$L_STAMP" ] || fail "stop не пишет штамп self-stop через tmp (KN-1810: окно само-стопа не оставляемо)"
 [ -n "$L_MV" ] || fail "штамп self-stop не атомарен (нет mv -f tmp→STOPSTAMP) — класс рваной записи S2"
 [ -n "$L_DOWN" ] || fail "нет пиновемого ndm-down верба (харнес протух)"

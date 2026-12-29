@@ -92,7 +92,7 @@ func rollbackPlan() []string {
 // RollbackConfig — операторский одно-командный откат живого конфига движка
 // на config.json.bak: pre-probe → deploy-маркер → intent=up → restore →
 // верифицированный рестарт → verify-вердикт (слой проб deploy-автогейта).
-// daemonUp/waitUp/probe — обязательные сеамы verify (прод-замыкания main.go,
+// daemonUp/waitUp/probe — обязательные сеамы verify (прод-замыкания internal/deployer,
 // моки тестов; nil = отказ ДО действий — тихий пропуск verify недопустим).
 // dry-run печатает план и не исполняет ничего.
 func (r *Runner) RollbackConfig(daemonUp, waitUp, probe func() bool) error {

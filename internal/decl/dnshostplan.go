@@ -30,6 +30,22 @@ var hostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
 
 // ParseHostRecords парсит running-config в map(fqdn → ip). Вызывается
 // ТОЛЬКО на вычищенном (policy.StripANSI) тексте — ANSI-мусор ломает regex.
+//
+// Контракт коллизий (круг 11 quality Q11-P2-2 / design F-7 — ЗАПИНЕН
+// тестами TestParseHostRecordsCollisionContract_C15 (decl) и
+// TestDNSHostCurrentCollisionContract_C15 (daemon)). Допущение дублей
+// `ip host <fqdn>` ndm-доками НЕ подтверждено (design: needs verification),
+// поэтому разрешение коллизий — внутреннее детерминированное правило, а не
+// зеркало поведения ndm:
+//   - дубль ТОЧНОГО fqdn: побеждает ПОСЛЕДНЯЯ запись документа —
+//     map-присваивание идёт в порядке FindAll (позиция в running-config),
+//     поздняя строка перезатирает раннюю (last-wins);
+//   - регистр: ключи map РАЗЛИЧАЮТ регистр — fqdn, отличающиеся только
+//     регистром, сосуществуют отдельными записями; разбор такой пары —
+//     обязанность читателя (daemon.dnsHostCurrent): exact-match приоритет,
+//     иначе EqualFold по НАИМЕНЬШЕМУ (byte-lexicographic) ключу;
+//   - смена любого из трёх правил = ревизия обоих пинов в том же акте,
+//     молчаливый переворот порядка (first↔last) — класс этого находки.
 func ParseHostRecords(runCfg string) map[string]string {
 	out := map[string]string{}
 	for _, m := range hostRecordRE.FindAllStringSubmatch(runCfg, -1) {

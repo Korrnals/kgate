@@ -10,14 +10,14 @@ package deploy
 //
 // Семантика проб (зеркало post-swap health-gate, healthgate.go):
 //   - daemonUp — ОДНОРАЗОВАЯ проба доступности daemon mTLS API
-//     (client.PingDaemon из main.go; deploy не импортирует client — цикл
+//     (client.PingDaemon из internal/deployer; deploy не импортирует client — цикл
 //     импортов). Сеам окна бута демона (v1.18.10): живой API = демон
 //     поднимается, стадия services ИДЁТ — skip-вердикт «staged/partial»
 //     в этом окне недопустим (полевой deploy 3 23.12: connection refused
 //     в окне подъёма демона прочитан как staged — гейт пропущен, Proxy0
 //     остался down до ручного toggle);
 //   - waitUp — консультация через daemon mTLS API (client.WaitProxyUp из
-//     main.go). НЕДОСТУПНОСТЬ API вердиктом не является — решают ssh-пробы
+//     internal/deployer). НЕДОСТУПНОСТЬ API вердиктом не является — решают ssh-пробы
 //     ниже;
 //   - proxy0 — ssh PTY `show interface Proxy0` (show-чтение идёт через
 //     ptyRun — контракт ssh.go), РЕШАЮЩИЙ: up = маршрут устройств в туннель
@@ -28,7 +28,7 @@ package deploy
 //     поле 23.12) с v1.19.x — НЕ down: bounded-ретрай свежими PTY-сессиями,
 //     затем финальная сверка по egress, вердикт ГРОМКИЙ и с атрибуцией
 //     причины (fail-closed сохранён: зелёный egress-стрик обязателен);
-//   - probe — egress через роутерный socks5 (main.go даёт client.FetchExitIP),
+//   - probe — egress через роутерный socks5 (internal/deployer даёт client.FetchExitIP),
 //     РЕШАЮЩИЙ в fallback-режиме; 2 зелёных подряд, окно 4 попыток
 //     (гейты от единичного флапа — те же константы, что у health-gate).
 //
@@ -160,7 +160,7 @@ const (
 	// GateBootWait — граница окна ожидания API демона ПЕРЕД skip-вердиктом
 	// (v1.18.10, autogate-wait): подъём демона занимает десятки секунд, окно
 	// ~30-60с покрывает штатный бут с запасом. Экспортная: прод-замыкание
-	// daemonUp живёт в main.go, тесты сужают окно сеамами ниже.
+	// daemonUp живёт в internal/deployer, тесты сужают окно сеамами ниже.
 	GateBootWait = 45 * time.Second
 	// gateBootPollCap — потолок бэкоффа проб API (1s → 2s → 4s → cap).
 	gateBootPollCap = 8 * time.Second
@@ -200,7 +200,7 @@ func (r *Runner) waitDaemonBoot(daemonUp func() bool) bool {
 }
 
 // PostDeployGate — финальный автогейт деплоя. daemonUp/waitUp/probe —
-// обязательные сеамы (прод-замыкания в main.go, моки в тестах; nil = отказ
+// обязательные сеамы (прод-замыкания в internal/deployer, моки в тестах; nil = отказ
 // ДО действий — тихий пропуск гейта недопустим по построению). Skip без
 // вердикта: стек не несёт туннель И API демона не ожил за окно бута
 // (gateBootDeadline) — staged/partial ДОКАЗАН (движок мёртв ДО деплоя /

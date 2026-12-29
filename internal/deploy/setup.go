@@ -258,6 +258,9 @@ func RunSetup(o SetupOptions) error {
 	s.path = path
 	names := []string{
 		"цель: адрес роутера / локальный конфиг",
+		// Круг 11 security P3-4: шаг координации входа (W10 design F-3)
+		// исполнялся, но в плане журнала не стоял — план обязан его называть.
+		setupCoordinationStepName,
 		"preflight транспорта (:22 firmware / :222 Entware)",
 		"ssh-ключ клиента (генерация/переиспользование)",
 		"пароль (одноразовый, нигде не сохраняется)",
@@ -290,7 +293,8 @@ func RunSetup(o SetupOptions) error {
 	s.j.done("цель: адрес роутера / локальный конфиг", fmt.Sprintf("%s:%d (%s путь)", s.cfg.Host, s.cfg.SSHPort, s.path))
 
 	// 2.5. фикс-волна W10 design F-3: координация входа setup — bootstrap и
-	// ревизия мутируют роутер ДО choke'а runDeployStages (main.go), на
+	// ревизия мутируют роутер ДО choke'а runDeployStages (носитель —
+	// internal/deployer/stages.go, волна F Phase 2), на
 	// setup-пути общего гейта не было. Дешёвые read-only пробы: живой
 	// reinstall.window или доказанный BUSY purge-lease = ГРОМКИЙ отказ до
 	// первой мутации; ошибка транспорта/протухший/битый штамп = проход
@@ -606,9 +610,10 @@ func (s *setupRun) normalizeTarget() {
 // ---- preflight транспорта (ADR-0004: живой транспорт, инструкция вместо тихого фейла) ----
 
 // setupCoordinationFn — шов гейта координации входа setup (фикс-волна W10
-// design F-3; паттерн сеамов main.go deployLeaseBusyFn/deployWindowRefusalFn
-// и deployExitFn): прод — read-only пробы на живом транспорте через
-// Runner.setupCoordinationRefusal, тесты подменяют целиком.
+// design F-3; паттерн сеамов internal/deployer/stages.go
+// deployLeaseBusyFn/deployWindowRefusalFn и deployExitFn): прод — read-only
+// пробы на живом транспорте через Runner.setupCoordinationRefusal, тесты
+// подменяют целиком.
 var setupCoordinationFn = func(c *model.Config) error {
 	return New(c, false).setupCoordinationRefusal()
 }
@@ -617,11 +622,26 @@ var setupCoordinationFn = func(c *model.Config) error {
 // обязан быть ДО любой мутации (bootstrap/ревизия/preferred-порядок ADR-0004
 // не затронут: шаг стоит между «целью» и preflight транспорта).
 func (s *setupRun) stepCoordination() error {
-	name := "координация входа: нет живого окна reinstall / чужого purge-lease"
+	return s.coordinationStep(setupCoordinationStepName,
+		"setup остановлен ДО bootstrap/ревизии (взаимное исключение операций на роутере, W10 design F-3) — никакой мутации не выпущено")
+}
+
+// setupCoordinationStepName — имя шага координации входа (план журнала
+// RunSetup, RunRotate и фактическая регистрация шага — ОДНА строка-источник,
+// расхождение = журнал врёт плану).
+const setupCoordinationStepName = "координация входа: нет живого окна reinstall / чужого purge-lease"
+
+// coordinationStep — общее ядро гейта координации входа: RunSetup (W10
+// design F-3) и RunRotate (круг 11 security P2-1: setup --rotate мутирует
+// канал учётки, минуя RunSetup, и стоял без зеркала гейта). Политика
+// (fail-open на недоказанной параллели) — в setupCoordinationRefusal,
+// reinstall.go; шов — setupCoordinationFn (паттерн deployExitFn: тесты
+// подменяют целиком).
+func (s *setupRun) coordinationStep(name, stopNote string) error {
 	s.j.start(name)
 	if err := setupCoordinationFn(s.cfg); err != nil {
 		s.j.fail(name, err.Error())
-		s.j.line("setup остановлен ДО bootstrap/ревизии (взаимное исключение операций на роутере, W10 design F-3) — никакой мутации не выпущено")
+		s.j.line(stopNote)
 		return err
 	}
 	s.j.done(name, "живое reinstall-окно и BUSY purge-lease не доказаны")

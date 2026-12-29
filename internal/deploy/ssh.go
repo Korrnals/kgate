@@ -62,11 +62,11 @@ func routerTransportKeyPath() string    { return routerKitDir + "/purge-transpor
 func routerTransportKnownHosts() string { return routerKitDir + "/purge-transport-known_hosts" }
 
 // routerIptablesProbePath — seam тестов (тот же router-факт, что router-guard
-// rollback в main.go: /opt/sbin/iptables есть только на роутере).
+// rollback в internal/cli: /opt/sbin/iptables есть только на роутере).
 var routerIptablesProbePath = "/opt/sbin/iptables"
 
 // runningOnRouter — CLI исполняется на роутере (по факту файла, как
-// detectPathLocal setup.go и router-guard main.go).
+// detectPathLocal setup.go и router-guard internal/cli).
 func runningOnRouter() bool {
 	_, err := os.Stat(routerIptablesProbePath)
 	return err == nil

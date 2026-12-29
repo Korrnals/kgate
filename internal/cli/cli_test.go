@@ -212,7 +212,11 @@ func TestRoutesRollbackWiring_GateBeforeMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	iGate := strings.Index(s, "RoutesRollbackCoordinationRefusal")
+	// Круг 11 quality P3-4 (comment-якорь): скобка в хвосте иглы обязательна —
+	// первое вхождение ИДЕНТИФИКАТОРА стоит в комментарии :145
+	// («Daemon.RoutesRollbackCoordinationRefusal,») и пин молча якорился на
+	// него, а не на строку вызова; форма «Идентификатор(» — вызов.
+	iGate := strings.Index(s, "RoutesRollbackCoordinationRefusal(")
 	iNetlink := strings.Index(s, "daemon.RouteRollback(load()")
 	iSh := strings.Index(s, `exec.Command("/bin/sh", "-s")`)
 	if iGate < 0 || iNetlink < 0 || iSh < 0 {

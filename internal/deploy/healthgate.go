@@ -29,7 +29,7 @@ package deploy
 // (ApplyConfigWithGate).
 //
 // Зависимости: waitUp/probe — ОБЯЗАТЕЛЬНЫЕ сеамы, прод-замыкания подаёт
-// main.go (client.WaitProxyUp / client.FetchExitIP): client импортирует
+// internal/deployer (client.WaitProxyUp / client.FetchExitIP): client импортирует
 // deploy (doctor), обратная зависимость = цикл импортов, поэтому прод-ветки
 // живут у вызывающего, а deploy несёт чистую логику гейта/отката (тесты
 // подают моки тем же параметром).
@@ -42,8 +42,9 @@ import (
 
 const (
 	// GateWaitUpTimeout — потолок ожидания подтверждения подъёма (прецедент
-	// deploy-команды, main.go «ждём демона и подъём туннеля (до 90с)»);
-	// экспортный: прод-замыкание waitUp живёт в main.go.
+	// deploy-команды (носитель — internal/deployer/stages.go, waitUp-замыкание
+	// client.WaitProxyUp(c, GateWaitUpTimeout) «до 90с»);
+	// экспортный: прод-замыкание waitUp живёт в internal/deployer.
 	GateWaitUpTimeout = 90 * time.Second
 	// gateGreenStreak — зелёных egress-проб ПОДРЯД для вердикта «жив»
 	// (зеркало subAdoptGreenStreak демона: гейт от единичного флапа пробы).
@@ -77,7 +78,7 @@ var gateProbePause = 5 * time.Second
 
 // GateConfirm — вердикт одиночной handshake-пробы живого подключения в окне
 // подтверждения коммита. Для подписочной ноды достаточно socks/egress-пробы
-// (ратифицировано п.7) — прод-замыкание подаёт main.go, тесты моки.
+// (ратифицировано п.7) — прод-замыкание подаёт internal/deployer, тесты моки.
 // AuthRefused = сервер отверг учётку НОВОГО поколения (явный auth-верб);
 // Alive=false, AuthRefused=false — вердикта нет (бут data-plane/таймаут),
 // решение остаётся boot-tolerant egress-циклу.
@@ -164,7 +165,7 @@ const gateRemedy = "если туннель не поднялся — kgate togg
 // *GateFailure наружу (CLI отличает от отказа PushConfig «роутер не тронут»).
 // dry-run: ничего не применялось — гейт пропускается (90s ожидания и пробы на
 // живом роутере впустую), передача состояния печатается как прежде.
-// daemonUp/waitUp/probe — обязательные сеамы (прод-замыкания main.go / моки
+// daemonUp/waitUp/probe — обязательные сеамы (прод-замыкания internal/deployer / моки
 // тестов); nil = отказ ДО любых действий: тихий пропуск гейта недопустим по
 // построению.
 //

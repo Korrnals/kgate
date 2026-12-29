@@ -133,26 +133,47 @@ func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 	}
 }
 
-// Source-scan-pin (паттерн TestAPIReboot_NdmcBypassPin): сеам осей main.go
-// обязан идти через client.HealthSnapshot (разбор конверта); прямой
-// osc.ParseSnapshot / HealthSnapshotRaw в main.go = ловушка «оси пустые».
+// TestDeployerSeam_HealthSnapshotEnvelopePin_C15 — source-scan-pin (паттерн
+// TestAPIReboot_NdmcBypassPin): сеам осей обязан идти через
+// client.HealthSnapshot (разбор конверта); прямой osc.ParseSnapshot /
+// HealthSnapshotRaw в носителях сеама = ловушка «оси пустые» (v1.19.5).
 // Счётчик зажат на ровно 2 (волна D wave-2): deploy-гейт (сеам финального
-// PV осей, SetOscAxesFn) + reinstall-гейт (тот же конверт-контракт осей);
-// оба идут через разбор конверта health-snapshot. Третий вызов = новый
-// мутационный гейт — пин обязан потребовать ревизии, не молчаливый сдвиг.
-func TestMainSeam_HealthSnapshotEnvelopePin(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "main.go"))
+// PV осей, SetOscAxesFn) + reinstall-гейт (тот же конверт-контракт осей).
+// Носители: до волны F Phase 2 оба сеама жили в main.go; после F2 main.go —
+// 54 строки, швы переехали в internal/deployer (stages.go — deploy-гейт;
+// deployer.go — reinstall-гейт), и пин ходил красным, читая уже не тот файл
+// (круг 11, бриф C15 п.11): имя и скан переведены на ФАКТИЧЕСКИЙ носитель,
+// семантика счётчика не изменена. Третий вызов = новый мутационный гейт —
+// пин обязан потребовать ревизии, не молчаливый сдвиг. Анти-регресс на
+// возврат сеамов в main.go: ноль вызовов envelope-API там же.
+func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
+	carriers := []string{
+		filepath.Join("..", "deployer", "stages.go"),
+		filepath.Join("..", "deployer", "deployer.go"),
+	}
+	total := 0
+	for _, c := range carriers {
+		b, err := os.ReadFile(c)
+		if err != nil {
+			t.Fatalf("%s не читается: %v", c, err)
+		}
+		s := string(b)
+		total += strings.Count(s, "client.HealthSnapshot(")
+		if n := strings.Count(s, "osc.ParseSnapshot("); n != 0 {
+			t.Fatalf("osc.ParseSnapshot( в %s = %d — голый парс на конверте терял оси молча (ловушка v1.19.5); используй client.HealthSnapshot", c, n)
+		}
+		if n := strings.Count(s, "client.HealthSnapshotRaw("); n != 0 {
+			t.Fatalf("client.HealthSnapshotRaw( в %s = %d — сырые байты в сеаме оставляют разбор конверта вызывающему (та же ловушка); используй client.HealthSnapshot", c, n)
+		}
+	}
+	if total != 2 {
+		t.Fatalf("вызовов client.HealthSnapshot( в носителях (internal/deployer) = %d, want ровно 2 (deploy-гейт stages.go + reinstall-гейт deployer.go, оба через разбор конверта); третий вызов — новый мутационный гейт, ревизия пина обязательна", total)
+	}
+	m, err := os.ReadFile(filepath.Join("..", "..", "main.go"))
 	if err != nil {
 		t.Fatalf("main.go не читается: %v", err)
 	}
-	s := string(b)
-	if n := strings.Count(s, "client.HealthSnapshot("); n != 2 {
-		t.Fatalf("вызовов client.HealthSnapshot( в main.go = %d, want ровно 2 (deploy-гейт + reinstall-гейт, оба через разбор конверта); третий вызов — новый мутационный гейт, ревизия пина обязательна", n)
-	}
-	if n := strings.Count(s, "osc.ParseSnapshot("); n != 0 {
-		t.Fatalf("osc.ParseSnapshot( в main.go = %d — голый парс на конверте терял оси молча (ловушка v1.19.5); используй client.HealthSnapshot", n)
-	}
-	if n := strings.Count(s, "client.HealthSnapshotRaw("); n != 0 {
-		t.Fatalf("client.HealthSnapshotRaw( в main.go = %d — сырые байты в сеаме оставляют разбор конверта вызывающему (та же ловушка); используй client.HealthSnapshot", n)
+	if n := strings.Count(string(m), "client.HealthSnapshot("); n != 0 {
+		t.Fatalf("client.HealthSnapshot( в main.go = %d — после волны F Phase 2 сеамы живут в internal/deployer; возврат шва в корневой мейн требует ревизии пина и носителя осознанно", n)
 	}
 }

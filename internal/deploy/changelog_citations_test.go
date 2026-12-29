@@ -218,7 +218,12 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 	// changelog-гейта), продолжения «/NNNN» цитируют тот же файл и разбираются
 	// из той же группы.
 	dashRange := regexp.MustCompile(`[–—-]\d+`)
-	citeRE := regexp.MustCompile(`((?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.(?:go|sh)):(\d+(?:/\d+)*)`)
+	// Класс basename — [A-Za-z0-9._-] (круг 11 quality P3-4): дефисные и
+	// точечные имена файлов (scripts/build-feed.sh и т.п.) прежде молча
+	// сканировались как «feed.sh» — цитата резолвилась не на тот файл либо
+	// не резолвилась вовсе; каталожная часть остаётся без дефиса (пути репо
+	// их не носят, а расширение класса здесь ломало бы якорь «/»-разделителя).
+	citeRE := regexp.MustCompile(`((?:[A-Za-z0-9_]+/)*[A-Za-z0-9._-]+\.(?:go|sh)):(\d+(?:/\d+)*)`)
 	seen := map[string]int{}
 	for _, l := range lines {
 		n := dashRange.ReplaceAllString(l, "")

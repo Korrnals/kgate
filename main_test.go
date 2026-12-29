@@ -56,6 +56,29 @@ func dumpCommandTree(root *cobra.Command) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+// TestCommandRegistryGolden — golden (testdata/golden_commands.txt) ЗАМОРОЖЕН:
+// тест сверяет 1:1 и никогда не обновляет файл сам. Рецепт снятия нового
+// golden (круг 11 quality P3-1: provenance был описан, а regen-пути не было):
+//  1. git worktree add wt/golden-regen <BASE> — BASE есть утверждённое дерево,
+//     на котором реестр должен быть ровно новым (обычно — база волны правок;
+//     для текущего golden это 5aa8d5e);
+//  2. в ЭТОМ worktree — временный golden_regen_test.go (package main) поверх
+//     существующего main_test.go:
+//     func TestGoldenRegen(t *testing.T) {
+//     os.WriteFile("golden.new.txt", []byte(dumpCommandTree(buildRoot())), 0o644)
+//     }
+//     (на базе до волны F вместо buildRoot() — newRootCmd(); если на старой
+//     базе нет самого dumpCommandTree, копируется helper из текущего
+//     main_test.go — формат снимка фиксирован: «kgate <путь>|aliases=…|
+//     flags=…|run=…», всё сортировано, менять его = переснять golden);
+//  3. go test -run TestGoldenRegen . — golden.new.txt сверяется с текущим
+//     golden (cmp); отличия — только осознанные изменения реестра, дрейфа
+//     быть не должно;
+//  4. осознанное изменение: golden.new.txt переносится в основной tree как
+//     testdata/golden_commands.txt, временный тест удаляется, на финальном
+//     дереве перепрогоняются TestCommandRegistryGolden и
+//     TestAllCommandsResolveAndHelp;
+//  5. worktree снимается (git worktree remove — гигиена CR-037).
 func TestCommandRegistryGolden(t *testing.T) {
 	want, err := os.ReadFile("testdata/golden_commands.txt")
 	if err != nil {
