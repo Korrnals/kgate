@@ -135,9 +135,11 @@ clean:
 # posture), решение на M1. С ноги C6-deps (x/crypto v0.56.0 ради зелёного
 # security-гейта) go.mod поднят до 1.26.0: заморозка go1.24.13 больше НЕ
 # собирает модуль (go: go.mod requires go >= 1.26.0) — build/kgate-mipsle и
-# ipk-mipsel красны на этом SHA; судьба legacy-линии (отдельный модуль со
-# старыми пинами vs закрытие платформы) — решение вне мейна, не молчать при
-# сборке релиза.
+# ipk-mipsel красны на этом SHA. РЕШЕНИЕ архкома 2026-12-29 (KGATE/P9, комбо
+# В→А): mipsel вне поезда v1.19.6 (before-hook в .goreleaser.yaml выключён с
+# причиной; KN-1810 остаётся на v1.19.6-test.1), возврат — волна F: корень =
+# роутер-модуль go ≤1.24 без ssh-замыкания (daemon→client→deploy), вложенный
+# ./deployer ≥1.26 — см. docs/adr/0006-build-topology-router-deployer.md.
 # sing-box-mipsle: НАТИВНЫЙ путь — запиненный релиз SagerNet (старое убеждение
 # «готовых mipsle-бинарей не существует» исправлено 2026-12-15: ассет
 # linux-mipsle-softfloat существует, имя и sha256 сверены с GitHub API, sha256
