@@ -1,8 +1,11 @@
-package main
+package deployer
 
 // Тесты потока kgate certs (К3, guard инцидента x509): отказ = НОЛЬ файлов
 // в каталоге, --offline генерирует, переиспользование не минтит. probe —
 // сеам (ни одного ssh-вызова); фикстурные значения — вымышленные.
+// Перенос из main_certs_test.go (волна F Phase 2): certs едет в deployer по
+// факту — RunE дёргает deploy.Runner.ProbeRouterCA (ADR-0006 п.3,
+// перенос строго по факту обращений).
 
 import (
 	"os"

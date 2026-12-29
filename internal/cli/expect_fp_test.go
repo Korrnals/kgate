@@ -1,14 +1,15 @@
-package main
+package cli
 
 // expect_fp_test — CLI `kgate ru on --from FILE --expect-fp <bare>,<auth>`
 // (урок 97c7481b: двухфазная выдача секретов; применяем только материал,
 // сошедшийся с ОБОИМИ fp формального ready-верба провайдера). Механика
 // проверена до записи: несовпадение = отказ, роутер не тронут.
+// Перенос из root-пакета (волна F Phase 2); TestEgressAuthRefused уехал в
+// internal/deployer (классификатор belongs subscribe-пути).
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"strings"
 	"testing"
 )
@@ -74,7 +75,7 @@ func TestCheckRUExpectFp_EncodedColon(t *testing.T) {
 }
 
 func TestRUOnExpectFpFlagWired(t *testing.T) {
-	root := newRootCmd()
+	root := NewRootCmd(Assets{})
 	cmd, _, err := root.Find([]string{"ru", "on"})
 	if err != nil || cmd == nil || cmd.RunE == nil {
 		t.Fatalf("kgate ru on отсутствует: %v", err)
@@ -84,14 +85,5 @@ func TestRUOnExpectFpFlagWired(t *testing.T) {
 	}
 	if !strings.Contains(cmd.Parent().Long+cmd.Flags().Lookup("expect-fp").Usage, "ready-верб") {
 		t.Fatal("help обязан объяснять происхождение fp (ready-верб провайдера)")
-	}
-}
-
-func TestEgressAuthRefused(t *testing.T) {
-	if !egressAuthRefused(errors.New("socks5: remote error: authentication required")) {
-		t.Fatal("явный auth-верб обязан классифицироваться")
-	}
-	if egressAuthRefused(errors.New("socks: connection refused")) || egressAuthRefused(nil) {
-		t.Fatal("обычные ошибки — НЕ auth-вердикт (консервативный классификатор, board 7219a991)")
 	}
 }

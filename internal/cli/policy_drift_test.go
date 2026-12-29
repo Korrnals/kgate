@@ -1,8 +1,12 @@
-package main
+package cli
 
-// area-6 (Т-1Б): структурный тест регистрации `kgate policy drift` —
-// подкоманда существует, исполняема, help её называет. Дерево команд
-// (cobra-корень) не задевает deploy-FINALLY (main.go ~700-730).
+// policy_drift_test.go — area-6 (Т-1Б): структурный тест регистрации
+// `kgate policy drift` — подкоманда существует, исполняема, help её
+// называет. Перенос из main_policy_drift_test.go (волна F Phase 2):
+// policy — роутерный глагол (висит на internal/client, не на deploy);
+// упоминание deploy-FINALLY в шапке прежнего файла указывало на диапазон
+// строк main.go (~700-730) — после экстракции тело deploy живёт в
+// internal/deployer/stages.go.
 
 import (
 	"strings"
@@ -10,7 +14,7 @@ import (
 )
 
 func TestPolicyDriftCommandRegistered(t *testing.T) {
-	root := newRootCmd()
+	root := NewRootCmd(Assets{})
 	cmd, _, err := root.Find([]string{"policy", "drift"})
 	if err != nil || cmd == nil {
 		t.Fatalf("команда kgate policy drift не зарегистрирована: %v", err)
