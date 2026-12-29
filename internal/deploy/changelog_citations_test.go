@@ -107,14 +107,14 @@ var changelogCitePin = map[string]map[int]string{
 	// client.go:523, doctor.go:492 — без дрейфа, сверено на диске) ----
 	"deploy.go": {
 		348:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		695:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		833:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		695:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660, C5b (мерж 273094f) 660->695]
+		833:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798, C5b (мерж 273094f) 798->833]
+		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683, C5b (мерж 273094f) 1683->1718]
 	},
 	"engine_pin.go": {
 		147: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func, сдвиг 96->147]
-		510: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b сдвинул 266->364]
-		585: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка]
+		510: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b сдвинул 266->364, C5b (мерж 273094f) 364->510]
+		585: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C5b (мерж 273094f) 435->585]
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]

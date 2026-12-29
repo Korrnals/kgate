@@ -33,6 +33,14 @@ CFG="${KGATE_CONFIG:-$HOME/.kgate/kgate.yaml}"
 [ -f "$CFG" ] || { echo "нет конфига $CFG — сделай kgate config create"; exit 1; }
 
 if [ "$SKIP_BUILD" != "1" ] && { [ "$ONLY" = "all" ] || [ "$ONLY" = "build" ]; }; then
+  # KGATE/P9 (архком 2026-12-29): mipsel вне поезда v1.19.6 — если go-директива
+  # go.mod выше замороженного mipsle-тулчейна (go1.24.13, Makefile), сборка на этом
+  # дереве невозможна; выходим с причиной вместо падения посреди рецепта.
+  gominor=$(sed -n 's/^go 1\.\([0-9][0-9]*\).*/\1/p' go.mod 2>/dev/null)
+  if [ -n "$gominor" ] && [ "$gominor" -ge 25 ]; then
+    echo "mipsel-сборка недоступна на этом дереве: go.mod требует go >= 1.$gominor, mipsle-тулчейн заморожен на go1.24.13 (KGATE/P9, архком 29.12; возврат — волна F, ADR-0006). Готовые пре-C6 артефакты — --skip-build." >&2
+    exit 1
+  fi
   echo "=== [1/3] сборка mipsle-стека ==="
   make -s build-mipsel
   echo "=== артефакты ==="
