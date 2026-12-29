@@ -163,6 +163,21 @@
   (clear-on-done по любому вердикту, TTL — crash-fallback).
 
 ### Fixed
+- **Волна F F3b — env-robust статических пинов в не-git распаковке** (регресс
+  чистого кластера, маскировавшийся локальными git-worktree): `git archive`
+  pretag'а не несёт `.git`, и две точки перечисления через `git ls-files`
+  падали fail-closed (exit 128) — `TestDeployerSeam_HealthSnapshotEnvelopePin_C15`
+  (internal/osc) и весь consumer-клуб `c16TrackedFiles` (carrier sweep,
+  координационный каталог, цитатное трио). Фоллбек анонсирован (t.Logf), не
+  молчаливый: вне git скоуп берётся из фикс-каталога носителей / файлового
+  обхода корня со служебными исключениями (.git, wt, vendor, node_modules,
+  build, dist, local) — для git-архива это эквивалент tracked+unignored;
+  в git-окружении путь побайтно прежний. Все ассерты сохранены без ослабления:
+  count==1 на носитель, нули голых surface-API, known-состав из двух файлов,
+  main.go==0, анти-вакуум (пустой список = красный). Негит-plant'ы: третий
+  носитель через glob-путь красит, копия dnsFqdnRE в файловом скоупе красит.
+  Попутно non-git-прогон вскрыл реальное нарушение класса W9 P3-3 в риге
+  F4 (`head -N` → `head -n N`) — TestHeadPortability_C13 ловит его штатно.
 
 - **Дрейф после purge: post-purge маркер переключает авто-дефолт с keep на
   enforce декларации (E3-A, поле 28.12)** — `kgate deploy --yes` вне tty

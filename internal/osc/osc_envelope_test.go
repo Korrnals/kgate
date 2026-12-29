@@ -163,17 +163,35 @@ func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
 	// актом; ожидаемый состав зафиксирован явно, расширение — осознанный
 	// ре-пин пина.
 	var list []string
+	var gitErr error
 	for _, sub := range [][]string{{"ls-files", "-z", "deployer/internal/deployer/*.go"},
 		{"ls-files", "--others", "--exclude-standard", "-z", "deployer/internal/deployer/*.go"}} {
 		args := append([]string{"-C", filepath.Join("..", "..")}, sub...)
 		out, err := exec.Command("git", args...).Output()
 		if err != nil {
-			t.Fatalf("git %v нечитаем (дерево вне git-checkout?): %v", sub, err)
+			gitErr = err
+			break
 		}
 		for _, f := range strings.Split(string(out), "\x00") {
 			if f != "" {
 				list = append(list, f)
 			}
+		}
+	}
+	if gitErr != nil {
+		// F3b (волна F): кластерный pretag — распаковка `git archive` без .git,
+		// где прежний fail-loud красил пин exit 128. Фолбэк эквивалентен по
+		// силе: фикс-каталог носителей (скоуп уже scoped — wt/build слепых зон
+		// в нём нет), анонсирован громко (t.Logf, не t.Skip), ассерты ниже не
+		// тронуты: пустой/чужой состав по-прежнему краснит (known-состав +
+		// анти-вакуум len(carriers)!=2). В git-окружении путь прежний.
+		t.Logf("git ls-files нечитаем (%v) — F3b: перечисление носителей через filepath.Glob фикс-каталога", gitErr)
+		g, gerr := filepath.Glob(filepath.Join("..", "..", "deployer", "internal", "deployer", "*.go"))
+		if gerr != nil {
+			t.Fatalf("glob фикс-каталога носителей не удался: %v", gerr)
+		}
+		for _, f := range g {
+			list = append(list, "deployer/internal/deployer/"+filepath.Base(f))
 		}
 	}
 	seen := map[string]bool{}

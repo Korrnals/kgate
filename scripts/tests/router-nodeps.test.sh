@@ -31,16 +31,16 @@ D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 
 # ---------- 1. deps-гейт: роутерная цель и весь root-модуль ----------
 go list -deps . > "$D/deps-main.txt" 2>"$D/list-err" \
-  || fail "go list -deps . не резолвится (граф root-модуля сломан): $(head -2 "$D/list-err")"
+  || fail "go list -deps . не резолвится (граф root-модуля сломан): $(head -n 2 "$D/list-err")"
 go list -deps ./... > "$D/deps-all.txt" 2>>"$D/list-err" \
-  || fail "go list -deps ./... не резолвится: $(head -2 "$D/list-err")"
+  || fail "go list -deps ./... не резолвится: $(head -n 2 "$D/list-err")"
 
 n=$(wc -l < "$D/deps-main.txt")
 [ "$n" -ge 150 ] || fail "список deps цели пуст/обрезан ($n строк) — гейт деградирует в вакуум-грин"
 vh=$(vendor_hits "$D/deps-main.txt")
 [ "$vh" -ge 1 ] || fail "в deps нет ни одной vendor-копии stdlib (^vendor/golang.org/x/crypto) — список подозрительно пуст, проверка неинформативна"
 bad=$(external_hits "$D/deps-main.txt")
-[ "$bad" -eq 0 ] || { echo "внешние хиты:"; grep -E '^golang.org/x/crypto' "$D/deps-main.txt" | head -5 >&2; fail "роутерная цель линкует внешний модуль golang.org/x/crypto ($bad строк deps) — mipsel/go1.24.13 ломается (KGATE/P9)"; }
+[ "$bad" -eq 0 ] || { echo "внешние хиты:"; grep -E '^golang.org/x/crypto' "$D/deps-main.txt" | head -n 5 >&2; fail "роутерная цель линкует внешний модуль golang.org/x/crypto ($bad строк deps) — mipsel/go1.24.13 ломается (KGATE/P9)"; }
 ok "deps(.): $n строк, vendor stdlib-копий $vh (легально), внешнего x/crypto 0"
 
 badall=$(external_hits "$D/deps-all.txt")

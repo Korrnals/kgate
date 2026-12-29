@@ -46,32 +46,88 @@ import (
 // C16b: гейт не видел СОБСТВЕННЫЙ свежий тест-файл до коммита и рапортовал
 // ложное «зелено». A5-защита при этом сохраняется ignore-механикой: wt/
 // игнорируется (.gitignore), вложенные worktree-дерева — тоже.
-// N-git окружение: пин краснеет честно (молчаливого фоллбека на полный обход
-// нет — CR-019; кластер и dev-машины гоняют тесты из git-checkout).
+// N-git окружение (ре-пин волны F F3b): кластерный pretag = `git archive`
+// БЕЗ .git, где прежний fail-loud красил все consumer-пины (exit 128). Это НЕ
+// ослабление: в архиве лежат ровно отслеживаемые+неигнорируемые файлы (git
+// archive выкидывает и ignored, и служебные слоты), поэтому файловый обход с
+// тем же паттерн-матчинг эквивалентен ls-files-скоупу; фолбэк анонсируется
+// громко (t.Logf), анти-вакуум (пустой список = красный) сохранён, и в
+// git-окружении поведение побайтно прежнее. Обход отсекает только служебные
+// каталоги-соседи (.git/wt/vendor/node_modules/build/dist/local) — source-дерева
+// это не касается.
 func c16TrackedFiles(t *testing.T, patterns ...string) []string {
 	t.Helper()
 	root := filepath.Join("..", "..", "..")
-	run := func(extra ...string) []byte {
+	gitReadable := true
+	run := func(extra ...string) ([]byte, bool) {
 		args := append([]string{"-C", root, "ls-files", "-z"}, extra...)
 		args = append(args, patterns...)
 		out, err := exec.Command("git", args...).Output()
 		if err != nil {
-			t.Fatalf("git ls-files (%s) по %s нечитаем (дерево вне git-checkout?): %v — скоуп пина — отслеживаемые+неигнорируемые файлы (C16 A5/C17 A24), тихий фоллбек на полный обход запрещён", strings.Join(extra, " "), root, err)
+			gitReadable = false
+			return nil, false
 		}
-		return out
+		return out, true
 	}
 	seen := map[string]bool{}
 	var files []string
-	for _, out := range [][]byte{run(), run("--others", "--exclude-standard")} {
-		for _, f := range strings.Split(string(out), "\x00") {
-			if f != "" && !seen[f] {
-				seen[f] = true
-				files = append(files, f)
+	if out, ok := run(); ok {
+		if out2, ok2 := run("--others", "--exclude-standard"); ok2 {
+			for _, o := range [][]byte{out, out2} {
+				for _, f := range strings.Split(string(o), "\x00") {
+					if f != "" && !seen[f] {
+						seen[f] = true
+						files = append(files, f)
+					}
+				}
 			}
 		}
 	}
+	if !gitReadable {
+		t.Logf("c16TrackedFiles: git нечитаем (дерево вне git-checkout — F3b) — скоуп taken-из-файловой-системы %s (эквивалент ls-files для git-archive), служебные каталоги исключены", root)
+		if werr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", "wt", "vendor", "node_modules", "build", "dist", "local":
+					if p != root {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				return rerr
+			}
+			rel = filepath.ToSlash(rel)
+			for _, pat := range patterns {
+				m := false
+				if strings.Contains(pat, "/") {
+					m, _ = filepath.Match(pat, rel)
+					if !m && !strings.ContainsAny(pat, "*?[") {
+						m = rel == pat
+					}
+				} else {
+					m, _ = filepath.Match(pat, filepath.Base(rel))
+				}
+				if m {
+					if !seen[rel] {
+						seen[rel] = true
+						files = append(files, rel)
+					}
+					break
+				}
+			}
+			return nil
+		}); werr != nil {
+			t.Fatalf("файловый скоуп (вне git) не обошёл дерево: %v", werr)
+		}
+	}
 	if len(files) == 0 {
-		t.Fatal("git ls-files вернул пустой список — checkout пуст или паттерны разъехались, обнови скоуп осознанно")
+		t.Fatal("скоуп пуст (git ls-files или файловый обход) — checkout пуст или паттерны разъехались, обнови скоуп осознанно")
 	}
 	return files
 }
