@@ -382,7 +382,8 @@ var changelogHistoricalCites = map[string]string{
 	"pty_test.go:209":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; TestPtyRunFdMonotonic)",
 	"converge.go:172":  "цитата цикла v1.19.x-train (frozen в [1.19.1]; pre-decode %3A userinfo)",
 	"relay.go:203":     "цитата цикла v1.19.x-train (frozen в [1.19.1]; udpCloseReason-классификатор)",
-	"tun_apply.go:182": "цитата [1.19.1] (нога E1 сдвинула номер 170→182, +12 — шапка tun_apply.go); после перехода скана на [Unreleased] (нога E4) цитата остаётся замороженной в релизной секции — из активной таблицы выведена, на диске не резолвится (прецедент de17032/quad)",
+	// C19-3: "tun_apply.go:182" удалён — orphan: в CHANGELOG целиком живёт только форма :170/:185,
+	// историчность без цитаты не бывает живой (нога orphan ниже).
 	// ---- переход цикла v1.19.x-train -> волна B (нога B1 wave-b-quiet 26.12,
 	// rebirth-гвард + тихое логирование relay): буллеты B1 в [Unreleased]
 	// БЕЗ цитат .go:N (по прецеденту К6 — без новых активных пинов), скан
@@ -662,6 +663,31 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 		for n, w := range ls {
 			if strings.TrimSpace(w) == "" {
 				t.Errorf("changelogCitePin[%q][%d] пуст — вакуум-грин (C18 P2-6)", base, n)
+			}
+		}
+	}
+	// C19-3: симметрия с adrHistoricalCites — historical-записи CHANGELOG
+	// обязаны нести provenance-маркер (HEAD/@sha, релизная секция [N.N.N],
+	// волна/раунд, до/после-F2, KGATE/PN), цитироваться в CHANGELOG целиком
+	// и не ссылаться на несуществующие id реестра. Plant «живой пин ->
+	// historical без объяснения» красит именно здесь.
+	histNote := regexp.MustCompile(`(?i)(HEAD [0-9a-f]{7,40}|@ ?[0-9a-f]{7,40}|release/v|\[\d+\.\d+\.\d+|волны[- ]?\d+|раунда[- ]?\d+|до[- ]?F2|после[- ]?F2|KGATE/P\d+|историче|заморожен|frozen|переход цикла|жизненный цикл)`)
+	kgateRef := regexp.MustCompile(`(?i)KGATE/P\d+`)
+	regRaw, rgerr := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	if rgerr != nil {
+		t.Fatalf("docs/proposals-kgate.md не читается: %v", rgerr)
+	}
+	regAll := string(regRaw)
+	for key, note := range changelogHistoricalCites {
+		if !histNote.MatchString(note) {
+			t.Errorf("changelogHistoricalCites[%s]: аннотация без provenance-маркера (@sha/секция [N.N.N]/волна/раунд/до-F2/KGATE/PN) — живой пин нельзя спасать переездом в historical (C19-3)", key)
+		}
+		if !strings.Contains(text, key) {
+			t.Errorf("changelogHistoricalCites[%s] не цитируется в CHANGELOG целиком — orphan-аннотация, убери осознанно (C19-3)", key)
+		}
+		for _, pm := range kgateRef.FindAllString(note, -1) {
+			if !strings.Contains(regAll, "| "+pm+" |") {
+				t.Errorf("changelogHistoricalCites[%s] ссылается на %s, которого нет в реестре — надуманная отсылка (C19-3)", key, pm)
 			}
 		}
 	}
@@ -1033,6 +1059,10 @@ func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
 		}
 	}
 	histNote := regexp.MustCompile(`(?i)(HEAD [0-9a-f]{7,40}|до[- ]?F2|после[- ]?F2|KGATE/P\d+)`)
+	regAdr, arerr := os.ReadFile(filepath.Join("..", "..", "docs", "proposals-kgate.md"))
+	if arerr != nil {
+		t.Fatalf("docs/proposals-kgate.md не читается: %v", arerr)
+	}
 	for key, note := range adrHistoricalCites {
 		if seen[key] == 0 {
 			t.Errorf("adrHistoricalCites: аннотация %s никем не цитируется — ADR-хвост переписан, убери запись осознанно", key)
@@ -1041,6 +1071,13 @@ func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
 		// переездом в historical без provenance-маркера (HEAD-хэш/до-F2/P-id).
 		if !histNote.MatchString(note) {
 			t.Errorf("adrHistoricalCites[%s]: аннотация без provenance-маркера (HEAD <sha>/до-F2/KGATE/PN) — историчность не обоснована (C18 P3)", key)
+		}
+		// C19-3: симметрия с changelog-ногой — KGATE/PN из аннотации обязан
+		// жить в реестре.
+		for _, pm := range regexp.MustCompile(`(?i)KGATE/P\d+`).FindAllString(note, -1) {
+			if !strings.Contains(string(regAdr), "| "+pm+" |") {
+				t.Errorf("adrHistoricalCites[%s] ссылается на %s, которого нет в реестре — надуманная отсылка (C19-3)", key, pm)
+			}
 		}
 	}
 	// самовалидация таблицы: вакуумный пин (пустая подстрока) запрещён.

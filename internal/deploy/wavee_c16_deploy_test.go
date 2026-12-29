@@ -230,16 +230,16 @@ func TestSetupGateWiring_C16(t *testing.T) {
 // c16CoordinationSeamMarkers — узнаваемые вызовы координационного шва/гейта
 // (символ-уровень, не строки-прозы: устойчиво к переезду тела в Phase 3).
 var c16CoordinationSeamMarkers = []string{
-	"stepCoordination(",                 // RunSetup (W10 design F-3)
-	"coordinationStep(",                 // RunRotate (круг 11 security P2-1)
-	"setupCoordinationFn(",              // прямой шов (зеркало на будущих входах)
-	"deployWindowRefusalFn(",            // deploy-choke (strict reinstall.window)
-	"deployLeaseBusyFn(",                // deploy-choke (purge-lease)
-	"ReinstallWindowRefusal",            // strict-гейт пары
-	"purgeWindowRefusal",                // fail-closed гейт purge
-	"destroyDeployEpochRefusal(",        // гейт destroy
-	"purgeDeployEpochRefusal(",          // гейт purge
-	"RoutesRollbackCoordinationRefusal", // гейт routes rollback
+	"stepCoordination(",                  // RunSetup (W10 design F-3)
+	"coordinationStep(",                  // RunRotate (круг 11 security P2-1)
+	"setupCoordinationFn(",               // прямой шов (зеркало на будущих входах)
+	"deployWindowRefusalFn(",             // deploy-choke (strict reinstall.window)
+	"deployLeaseBusyFn(",                 // deploy-choke (purge-lease)
+	"ReinstallWindowRefusal(",            // strict-гейт пары (вызовная форма, C19-2)
+	"purgeWindowRefusal(",                // fail-closed гейт purge (вызовная форма, C19-2)
+	"destroyDeployEpochRefusal(",         // гейт destroy
+	"purgeDeployEpochRefusal(",           // гейт purge
+	"RoutesRollbackCoordinationRefusal(", // гейт routes rollback (вызовная форма, C19-2)
 }
 
 // c16ExemptMarker — явная exemption-строка: вход без гейта обязан НОСИТЬ её
@@ -571,10 +571,14 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 			`\blink(?:s|ed)?\b`, `\bimports?\b`,
 		}, "|") + `)(?:$|[\s.,:!?)"'` + "`" + `/,;:\-—])`)
 	// Маркеры прошлого/документированной конвенции. Круг 13 A21: present-state
-	// лексемы («остается/остаётся», «не меняется», «был/была/было», «после
-	// волны F», «до main») из списка УБРАНЫ — это перефраз мёртвого якоря, а
-	// не историчность: форма «шов остаётся в main.go» обязана краснеть (ре-пин C17).
-	historical := regexp.MustCompile(`(?i)(раньше|прежн|до[- ]?F2|после[- ]?F2|до[- ]?волны|до[- ]?Phase|до[- ]?фазы|до[- ]?main|до[- ]?cli-экстракции|перенос|переез|переех|жил|ушли|висели|мёртв|мертв|ре-пин|смещ|заморожен|верен дате|состояние до|на момент|вышел из|убрана|убит|истор)`)
+	// лексемы («остается/остаётся», «не меняется», «был/была/было») из списка
+	// УБРАНЫ — это перефраз мёртвого якоря, а не историчность: форма «шов
+	// остаётся в main.go» обязана краснеть. Круг 14 C18 их случайно вернул
+	// вместе с дефисными формами; круг 15 находка C19-1: «до[- ]?main» и
+	// «до[- ]?cli-экстракции» УДАЛЕНЫ окончательно (escape вида «доходит до»
+	// + координата мейна) — регресс-пруфа ниже. Сайтов, опирающихся на
+	// удалённые альтернативы, в репозитории нет (grep сверен на акте C19).
+	historical := regexp.MustCompile(`(?i)(раньше|прежн|до[- ]?F2|после[- ]?F2|до[- ]?волны|до[- ]?Phase|до[- ]?фазы|перенос|переез|переех|жил|ушли|висели|мёртв|мертв|ре-пин|смещ|заморожен|верен дате|состояние до|на момент|вышел из|убрана|убит|истор)`)
 	norm := func(s string) string { return strings.Join(strings.Fields(strings.TrimSpace(s)), " ") }
 	// allow — ПОЛНЫЕ trimmed-строки (круг 13 A21): подстрока-соседство больше
 	// не экземпирует. Ключ собран конкатенацией, чтобы литерал не ловился
@@ -608,6 +612,8 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 		{"C18 P2-4: EOL без хвостового пробела", "// носитель main." + "go"},
 		{"C18 P2-4: EN resides", "// the mutation seam resides in main." + "go"},
 		{"C18 P2-4: EN carrier", "// main." + "go — carrier of the deploy seam"},
+		{"C19 P2-1: escape «до main» возвращён в список быть не может",
+			"// вызов шва доходит до main." + "go"},
 	} {
 		if !claimLine(synth.line) {
 			t.Fatalf("классификатор пропустил регресс «%s»: %q (C17 A21/A26)", synth.desc, synth.line)
