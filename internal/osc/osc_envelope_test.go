@@ -10,6 +10,7 @@ package osc
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -154,16 +155,43 @@ func TestSnapshotLooksEmpty_RealSnapshotNotFlagged(t *testing.T) {
 // HealthSnapshotRaw(: возврат «голого парса» в корневой мейн краснит, а не
 // только «не тот шов». Финальный набор СТРОЖЕ базы f2a7559.
 func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
-	carriers := []string{
-		filepath.Join("..", "deployer", "stages.go"),
-		filepath.Join("..", "deployer", "deployer.go"),
+	// C18 P3 (круг 14): носители ЭНУМЕРИРУЮТСЯ по ls-files-скоупу
+	// (отслеживаемые+неигнорируемые .go в internal/deployer), а не
+	// хардкод-списком из двух файлов: третий файл с client.HealthSnapshot(
+	// (новый мутационный гейт) не может пройти мимо count==1-проверки —
+	// он красит либо составом, либо своей единицей. Ожидаемый состав
+	// зафиксирован явно; расширение — осознанный ре-пин пина.
+	var list []string
+	for _, sub := range [][]string{{"ls-files", "-z", "internal/deployer/*.go"},
+		{"ls-files", "--others", "--exclude-standard", "-z", "internal/deployer/*.go"}} {
+		args := append([]string{"-C", filepath.Join("..", "..")}, sub...)
+		out, err := exec.Command("git", args...).Output()
+		if err != nil {
+			t.Fatalf("git %v нечитаем (дерево вне git-checkout?): %v", sub, err)
+		}
+		for _, f := range strings.Split(string(out), "\x00") {
+			if f != "" {
+				list = append(list, f)
+			}
+		}
 	}
-	for _, c := range carriers {
+	seen := map[string]bool{}
+	carriers := []string{}
+	for _, rel := range list {
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		c := filepath.Join("..", "..", filepath.FromSlash(rel))
 		b, err := os.ReadFile(c)
 		if err != nil {
 			t.Fatalf("%s не читается: %v", c, err)
 		}
 		s := string(b)
+		if n0 := strings.Count(s, "client.HealthSnapshot("); n0 == 0 {
+			continue // файл не носитель сеама
+		}
+		carriers = append(carriers, filepath.ToSlash(rel))
 		if n := strings.Count(s, "client.HealthSnapshot("); n != 1 {
 			t.Fatalf("вызовов client.HealthSnapshot( в %s = %d, want ровно 1 (один мутационный гейт на носитель; больше — новый гейт, ревизия пина обязательна, меньше — сеам пропал)", c, n)
 		}
@@ -172,6 +200,17 @@ func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
 		}
 		if n := strings.Count(s, "client.HealthSnapshotRaw("); n != 0 {
 			t.Fatalf("client.HealthSnapshotRaw( в %s = %d — сырые байты в сеаме оставляют разбор конверта вызывающему (та же ловушка); используй client.HealthSnapshot", c, n)
+		}
+	}
+	// Состав носителем фиксирован явно (C18 P3): ровно два известных файла;
+	// третий носитель или исчезнувший сеам — красный с направлением ревизии.
+	known := map[string]bool{"internal/deployer/stages.go": true, "internal/deployer/deployer.go": true}
+	if len(carriers) != len(known) {
+		t.Fatalf("носителей client.HealthSnapshot( в internal/deployer = %v, want ровно [deployer.go stages.go] — новый мутационный гейт/исчезнувший сеам, ревизия пина обязательна (C18 P3)", carriers)
+	}
+	for _, c := range carriers {
+		if !known[c] {
+			t.Fatalf("неожиданный носитель сеама %s — вне зафиксированного состава [deployer.go stages.go] (C18 P3)", c)
 		}
 	}
 	m, err := os.ReadFile(filepath.Join("..", "..", "main.go"))

@@ -246,6 +246,69 @@ var c16CoordinationSeamMarkers = []string{
 // при себе (иначе «забытый гейт» молча зелён — класс находки A15).
 const c16ExemptMarker = "// coordination: exempt —"
 
+// c18Scrub — length-preserving зачистка СОДЕРЖИМОГО строковых литералов
+// ("…", `…`, '…' → пробелы; кавычки сохранены). Комментарии не трогает
+// (для каталога они уже зачищены c17GoFuncSpan; композиция даёт code-only).
+// Копия механики c18CleanGo из internal/deployer/stages_test.go (тестовый
+// код через пакетные границы не импортируется).
+func c18Scrub(src string) string {
+	var b []byte
+	for j := 0; j < len(src); j++ {
+		c := src[j]
+		switch {
+		case c == '`':
+			b = append(b, '`')
+			j++
+			for j < len(src) && src[j] != '`' {
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, '`')
+		case c == '"':
+			b = append(b, '"')
+			j++
+			for j < len(src) && src[j] != '"' {
+				if src[j] == '\\' {
+					b = append(b, ' ')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, '"')
+		case c == '\'':
+			b = append(b, '\'')
+			j++
+			for j < len(src) && src[j] != '\'' {
+				if src[j] == '\\' {
+					b = append(b, ' ')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				b = append(b, ' ')
+				j++
+			}
+			b = append(b, '\'')
+		default:
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
 // c16CoordinationCatalog — мутирующие входы, требующие координации
 // (функции и методы; поиск по определению с receiver-формой). Следующие
 // слоты — wave-F embed (роутер-бинарь без деплой-семьи после фаз 3–5); при
@@ -449,20 +512,30 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 		if foundIn == "" {
 			t.Fatalf("мутирующий вход %q (%s) не найден среди отслеживаемых internal/** non-test .go — переехал/переименован/удалён: каталог (и координация) требуют ревизии осознанно", e.fn, e.why)
 		}
+		// C18 P2-5 (круг 14): seam ищется по КОДУ БЕЗ СТРОК (c18Scrub —
+		// комментарии уже пусты в codeBody, теперь гасятся и содержимые
+		// литералов): `_ = "purgeWindowRefusal()"` в строковом литерале
+		// больше не засчитывается как вызов. Exemption-маркер, наоборот,
+		// обязан жить в комментарий-сегменте: присутствует в rawBody, но
+		// отсутствует в codeBody (который без комментариев) — строковый
+		// литерал с маркером не спасает.
 		seam := ""
+		codeOnly := c18Scrub(codeBody)
 		for _, m := range c16CoordinationSeamMarkers {
-			if strings.Contains(codeBody, m) {
+			if strings.Contains(codeOnly, m) {
 				seam = m
 				break
 			}
 		}
-		if seam == "" && !strings.Contains(rawBody, c16ExemptMarker) {
-			t.Fatalf("вход %s (%s) не вызывает координационный шов и не несёт %q — класс «забытый гейт» (A15/C17): либо прикрути гейт, либо подпиши exempt с причиной", e.fn, foundIn, c16ExemptMarker)
+		exemptInComment := strings.Contains(rawBody, c16ExemptMarker) && !strings.Contains(codeBody, c16ExemptMarker)
+		if seam == "" && !exemptInComment {
+			t.Fatalf("вход %s (%s) не вызывает координационный шов (в коде, не в литерале) и не несёт %q в комментарии — класс «забытый гейт» (A15/C18): либо прикрути гейт, либо подпиши exempt с причиной", e.fn, foundIn, c16ExemptMarker)
 		}
 	}
 }
 
-// ---- A17 (addendum круга 12): ноль present-tense carrier-утверждений про main.go ----
+// ---- A17 (addendum круга 12; границы усилены в круге 14): ноль present-tense
+// carrier-форм про main.go — ре-пин C18 (заголовок секции) ----
 
 // TestMainGoCarrierSweep_C16 — недобитый свип F2 (addendum A17). Ловит
 // строки, претендующие, будто в НАСТОЯЩЕМ времени мутирующий шов/глагол/
@@ -480,21 +553,28 @@ func TestCoordinationCatalog_C16(t *testing.T) {
 // намеренно без carrier-форм.
 func TestMainGoCarrierSweep_C16(t *testing.T) {
 	root := filepath.Join("..", "..")
-	// Глаголы-претенденты И именные формы (круг 13 A26: «носител[ьяеем]+» —
-	// «носител: main.go» тоже carrier-утверждение) с пробельной границей
-	// (составное слово без хвостовой границы не токен; дефисное начало «прод-шов» — токен).
-	carrier := regexp.MustCompile(`(?i)[\s("»«'` + "`" + `\-,;:](` +
+	// Глаголы-претенденты, именные формы и EN-носители (круг 13 A26; круг 14
+	// C18 P2-4: граница начала/конца строки, префикс-слэш, resides/lives/
+	// carrier/holds/hosts/links/imports). Иллюстративная именная форма
+	// (ре-пин C18) «носител… [main.go]» — тоже утверждение; составное
+	// слово без хвостовой границы
+	// не токен; дефисное начало («прод-шов») — токен.
+	carrier := regexp.MustCompile(`(?mi)(?:^|[\s("»«'` + "`" + `\-,;:/*#])(` +
 		strings.Join([]string{
-			"носител[а-яё]+", "носит", "несёт", "несут", "живёт", "живет", "живут",
+			"носител[а-яё]*", "носит", "несёт", "несут", "живёт", "живет", "живут",
 			"линкует", "импортирует", "вызывает", "печатает", "печатается",
 			"подаёт", "подает", "используется", "замыкание", "замыкания", "замыканием",
 			"шов", "швы", "шва", "стоит", "стоят", "рядом с", "вызывающий",
-		}, "|") + `)[\s.,:!?)"'` + "`]")
+			// C18 P2-4: EN carrier-формы (plant «the mutation seam resides in
+			// main.go», «main.go — carrier»).
+			`\bresides?\b`, `\bliv(?:e|es)\b`, `\bcarrier\b`, `\bhold(?:s)?\b`, `\bhost(?:s)?\b`,
+			`\blink(?:s|ed)?\b`, `\bimports?\b`,
+		}, "|") + `)(?:$|[\s.,:!?)"'` + "`" + `/,;:\-—])`)
 	// Маркеры прошлого/документированной конвенции. Круг 13 A21: present-state
 	// лексемы («остается/остаётся», «не меняется», «был/была/было», «после
 	// волны F», «до main») из списка УБРАНЫ — это перефраз мёртвого якоря, а
 	// не историчность: форма «шов остаётся в main.go» обязана краснеть (ре-пин C17).
-	historical := regexp.MustCompile(`(?i)(раньше|прежн|до F2|после F2|до волны|до Phase|до фазы|перенос|переез|переех|жил|ушли|висели|мёртв|мертв|ре-пин|смещ|заморожен|верен дате|состояние до|на момент|вышел из|убрана|убит|истор)`)
+	historical := regexp.MustCompile(`(?i)(раньше|прежн|до[- ]?F2|после[- ]?F2|до[- ]?волны|до[- ]?Phase|до[- ]?фазы|до[- ]?main|до[- ]?cli-экстракции|перенос|переез|переех|жил|ушли|висели|мёртв|мертв|ре-пин|смещ|заморожен|верен дате|состояние до|на момент|вышел из|убрана|убит|истор)`)
 	norm := func(s string) string { return strings.Join(strings.Fields(strings.TrimSpace(s)), " ") }
 	// allow — ПОЛНЫЕ trimmed-строки (круг 13 A21): подстрока-соседство больше
 	// не экземпирует. Ключ собран конкатенацией, чтобы литерал не ловился
@@ -523,6 +603,11 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 		{"A21: allow-запись в одной строке с ложным claim не спасает",
 			"// cli.NewRootCmd (main." + "go вызывает обязательно — иначе бинарь теряет" +
 				" // плюс ложный: баннер печатается main." + "go всегда"},
+		{"C18 P2-4: «//носител» без пробела (префикс-слэш)", "//носител: main." + "go"},
+		{"C18 P2-4: col-0 в block-comment", "*носит шов в себе main." + "go"},
+		{"C18 P2-4: EOL без хвостового пробела", "// носитель main." + "go"},
+		{"C18 P2-4: EN resides", "// the mutation seam resides in main." + "go"},
+		{"C18 P2-4: EN carrier", "// main." + "go — carrier of the deploy seam"},
 	} {
 		if !claimLine(synth.line) {
 			t.Fatalf("классификатор пропустил регресс «%s»: %q (C17 A21/A26)", synth.desc, synth.line)
@@ -536,6 +621,7 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 		t.Fatal("легальная allow-строка не экземпирована — allow-матчинг сломан (A21)")
 	}
 	hits := 0
+	allowUsed := map[string]bool{}
 	for _, rel := range c16TrackedFiles(t, "*.go") {
 		// Круг 13 (унификация с A20): скоуп — internal/**, корневые *.go и cmd/**.
 		if !(strings.HasPrefix(rel, "internal/") || !strings.Contains(rel, "/") || strings.HasPrefix(rel, "cmd/")) {
@@ -546,14 +632,26 @@ func TestMainGoCarrierSweep_C16(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
+			// P3 (круг 14): учёт расхода allow-карты — прецедент расходуемых
+			// освобождений TestHeadPortability_C13.
+			if strings.Contains(line, "main.go") && carrier.MatchString(line) && // ре-пин C18: self-строка
+				// (счёт расхода allow, не claim).
+				!historical.MatchString(line) && allow[norm(line)] {
+				allowUsed[norm(line)] = true
+			}
 			if !claimLine(line) {
 				continue
 			}
 			hits++
-			t.Errorf("%s:%d: present-tense carrier-утверждение про main.go без ре-пина (класс F2-свипа, A17) — назови фактический пакет (internal/deployer|internal/cli) или подпиши историчность: %.140q", rel, i+1, strings.TrimSpace(line))
+			t.Errorf("%s:%d: present-tense утверждение-носительство про main.go без ре-пина (класс F2-свипа, A17) — назови фактический пакет (internal/deployer|internal/cli) или подпиши историчность: %.140q", rel, i+1, strings.TrimSpace(line))
 		}
 	}
 	if hits != 0 {
-		t.Fatalf("недобитых carrier-утверждений про main.go: %d — свип F2 incomplete (A17)", hits)
+		t.Fatalf("недобитых утверждений-носительства про main.go: %d — свип F2 incomplete (A17, ре-пин C18)", hits)
+	}
+	for k := range allow {
+		if !allowUsed[k] {
+			t.Errorf("allow-запись свипа более не расходуется (%.80q…) — сайт переписан/переехал, убери экземпцию осознанно (C18 P3)", k)
+		}
 	}
 }

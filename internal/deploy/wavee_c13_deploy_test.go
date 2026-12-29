@@ -538,9 +538,12 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 	// канона dns.hosts-формы (dnsFqdnRE). Дом литерала — internal/model/
 	// config.go; копия чарсета под любым именем вне дома = дрейф барьера
 	// (класс twin-расхождения writer/validator/unbind, закрытый C16-A11).
-	// Игла — префикс литерала регулярки; конкатенация разрывает его в
-	// исходнике этого файла, runtime-строка полна.
-	fqdnNeedle := "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(" + "(\\."
+	// Игла — префикс литерала регулярки ДОМА, байт-в-байт с production
+	// (config.go: `…)?(\.` — одна скобка перед слэшем; круг 14 C18 P2-2:
+	// прежняя склейка давала «((\.» и нога не ловила ни точную копию, ни
+	// дом). Конкатенация разрывает иглу в исходнике этого файла, runtime-
+	// строка полна и сверяется с диском ниже — не круговой синтетикой.
+	fqdnNeedle := "^[a-z0-9]([a-z0-9-]*[a-z0-9])?" + "(\\."
 	fqdnHome := "internal/model/config.go"
 
 	root := filepath.Join("..", "..")
@@ -572,24 +575,28 @@ func TestHostRegexSingleSource_C15(t *testing.T) {
 			}
 		}
 	}
-	// Живучесть fqdn-иглы (прецедент A9/A13-синтетики): аргумент MustCompile
-	// с синтетической копией ловится; конкатенационный байпас — НЕТ
-	// (честная граница litRE, вынесена в KGATE/P29).
-	synthLine := "re := regexp.MustCompile(\"" + fqdnNeedle + "[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$\")"
-	caught := false
-	for _, m := range litRE.FindAllStringSubmatch(synthLine, -1) {
+	// Живучесть fqdn-иглы (C18 P2-2): проба читает ЛИТЕРАЛ ДОМА с диска —
+	// прежняя синтетика собиралась из самой иглы (круговая) и маскировала
+	// рассинхрон с production-литералом. Конкатенационный байпас — НЕТ
+	// (честная граница litRE, KGATE/P27).
+	homeRaw, herr := os.ReadFile(filepath.Join(root, filepath.FromSlash(fqdnHome)))
+	if herr != nil {
+		t.Fatalf("%s не читается: %v", fqdnHome, herr)
+	}
+	diskHit := false
+	for _, m := range litRE.FindAllStringSubmatch(string(homeRaw), -1) {
 		if strings.Contains(m[1], fqdnNeedle) {
-			caught = true
+			diskHit = true
 			break
 		}
 	}
-	if !caught {
-		t.Fatal("fqdn-игла не ловит синтетическую копию канона — нога мертва")
+	if !diskHit {
+		t.Fatalf("fqdn-игла %q не матчит литерал дома %s — нога мертва (C18 P2-2)", fqdnNeedle, fqdnHome)
 	}
-	bypass := "re := regexp.MustCompile(\"^\" + \"" + "[a-z0-9]([a-z0-9-]*[a-z0-9])?(" + "(\\." + "\")"
+	bypass := "re := regexp.MustCompile(\"^\" + \"" + "[a-z0-9]([a-z0-9-]*[a-z0-9])?" + "(\\." + "\")"
 	for _, m := range litRE.FindAllStringSubmatch(bypass, -1) {
 		if strings.Contains(m[1], fqdnNeedle) {
-			t.Fatal("конкатенация НЕ байпасит litRE — аннотацию KGATE/P29 пора пересматривать осознанно")
+			t.Fatal("конкатенация НЕ байпасит litRE — аннотацию KGATE/P27 пора пересматривать осознанно")
 		}
 	}
 	if len(found) != 1 {

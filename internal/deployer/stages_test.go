@@ -155,14 +155,22 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(raw)
+	// C18 P2-3 (круг 14): маркерные индексы — по ЗАЧИЩЕННОМУ коду
+	// (c18CleanGo: комментарии и содержимое строковых литералов → пробелы,
+	// длина байт-в-байт сохранена, индексы бьют по обоим текстам).
+	// Прежний поиск по raw читал ПЕРВОЕ СЫРОЕ вхождение: декои
+	// `/* … r.ClearDeployEpoch() … */` или raw-string с маркером до
+	// реального вызова давали ложно-зелёно (порядок/префикс/глубина
+	// считались по декою).
+	clean := c18CleanGo(s)
 	// addendum A19 (круг 12): слайс от ТЕЛА runDeployStages — маркеры ищутся
 	// в проводе, а не в любом месте файла (дубликат-упоминание в чужой
 	// функции/секции не должен «зеркалить» порядок).
-	iFn := strings.Index(s, "func runDeployStages(")
+	iFn := strings.Index(clean, "func runDeployStages(")
 	if iFn < 0 {
 		t.Fatal("func runDeployStages( не найдена в stages.go — вход переехал/переименован, обнови пин осознанно")
 	}
-	body := s[iFn:]
+	bodyC := clean[iFn:]
 	type mark struct{ name, needle string }
 	marks := []mark{
 		{"stamp", "deployEpochStampFn(r)"},
@@ -174,9 +182,9 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 	prev := -2
 	prevName := ""
 	for _, m := range marks {
-		i := strings.Index(body, m.needle)
+		i := strings.Index(bodyC, m.needle)
 		if i < 0 {
-			t.Fatalf("маркер %q (%s) не найден в теле runDeployStages — проводка переименована, обнови пин осознанно", m.name, m.needle)
+			t.Fatalf("маркер %q (%s) не найден в коде тела runDeployStages (комментарии/литералы зачищены) — проводка переименована/сокрыта, обнови пин осознанно", m.name, m.needle)
 		}
 		if prev >= 0 && i <= prev {
 			t.Fatalf("порядок хвоста нарушен: %s@%d идёт раньше/на месте %s@%d", m.name, i, prevName, prev)
@@ -187,36 +195,130 @@ func TestClearOnDoneOrderPin_C15(t *testing.T) {
 	// whitespace. `defer` на os.Exit вердикт-пути не исполнится (штамп
 	// протечёт до TTL), `if` — ветвит снятие по условию; оба превращают
 	// clear-on-done в «снятие на потом».
-	iClear := strings.Index(body, "r.ClearDeployEpoch()")
-	if ls := strings.LastIndex(body[:iClear], "\n"); ls >= 0 {
-		if pre := strings.TrimSpace(body[ls+1 : iClear]); pre != "" {
+	iClear := strings.Index(bodyC, "r.ClearDeployEpoch()")
+	if ls := strings.LastIndex(bodyC[:iClear], "\n"); ls >= 0 {
+		if pre := strings.TrimSpace(bodyC[ls+1 : iClear]); pre != "" {
 			t.Fatalf("перед r.ClearDeployEpoch() в строке стоит %q — снятие обязано оставаться безусловным вызовом (ни defer, ни if — A19)", pre)
 		}
 	}
-	// A27 (круг 13): блочная форма обходила строчную проверку —
+	// A27 (круг 13, усиление C18): проверяются ВСЕ вхождения снятия в
+	// реальном коде — глубина открытых скобок от начала runDeployStages на
+	// уровне каждого обязана быть 1 (тело функции). Блочная форма
 	// `if cond {\n\tr.ClearDeployEpoch()\n}` оставляет строку вызова
-	// чистой, но снятие становится условным. Глубина открытых скобок от
-	// начала runDeployStages на уровне маркера обязана быть 1 (тело
-	// функции), строки/комментарии пропускаются сканером.
-	depth, dok := c17DepthAt(s, iFn, iFn+iClear)
-	if !dok {
-		t.Fatal("скобочный скан не добрался до маркера снятия — обнови пин осознанно (A27)")
-	}
-	if depth != 1 {
-		t.Fatalf("глубина скобок на уровне r.ClearDeployEpoch() = %d, want 1 — снятие уехало в условный блок/замыкание (A27: блочный if-обход красен)", depth)
+	// чистой, но даёт глубину 2 — красна; деко-вхождение не спрячется за
+	// «первым» (первое больше не единственный источник истины).
+	for off := 0; ; {
+		k := strings.Index(bodyC[off:], "r.ClearDeployEpoch()")
+		if k < 0 {
+			break
+		}
+		depth, dok := c17DepthAt(s, iFn, iFn+off+k)
+		if !dok {
+			t.Fatal("скобочный скан не добрался до вхождения маркера снятия — обнови пин осознанно (A27)")
+		}
+		if depth != 1 {
+			t.Fatalf("вхождение r.ClearDeployEpoch()@+%d: глубина скобок %d, want 1 — снятие уехало в условный блок/замыкание (A27/C18: блочный if-обход красен)", off+k, depth)
+		}
+		off += k + 1
 	}
 	// снятие — до выноса вердикта (gateErr разбирается после ClearDeployEpoch)
 	// и до первого os.Exit (вердикт-пути не переносят снятие «на потом»).
-	if iGateErr := strings.Index(body, "if gateErr != nil {"); iGateErr < 0 {
+	if iGateErr := strings.Index(bodyC, "if gateErr != nil {"); iGateErr < 0 {
 		t.Fatal("разбор gateErr не найден — форма выноса вердикта изменилась, обнови пин осознанно")
 	} else if iGateErr < prev {
 		// gateErr-разбор обязан стоять ПОСЛЕ osc-finally/clear — иначе вердикт
 		// выносится до снятия штампа.
 		t.Fatalf("gateErr-разбор@%d идёт до снятия/вердикт-хвоста@%d — clear-on-done нарушен", iGateErr, prev)
 	}
-	if iExit := strings.Index(body, "os.Exit(1)"); iExit < 0 || iExit < prev {
+	if iExit := strings.Index(bodyC, "os.Exit(1)"); iExit < 0 || iExit < prev {
 		t.Fatalf("первый os.Exit(1)@%d обязан идти после снятия epoch и OscFinally@%d", iExit, prev)
 	}
+}
+
+// c18CleanGo — length-preserving зачистка Go-исходника: комментарии
+// (// …, /* … */) и содержимое строковых литералов ("…", `…`, '…') →
+// пробелы (переводы строк сохраняются). Кавычки/решётки остаются на месте.
+// Назначение (C18 P2-3): искать маркеры только в РЕАЛЬНОМ коде — декои в
+// комментариях и шелл-литералах не дают ни индексов, ни ложной зелени.
+// Локальная копия механики c17GoFuncSpan из internal/deploy (тестовый код
+// через пакетные границы не импортируется).
+func c18CleanGo(src string) string {
+	var b []byte
+	for j := 0; j < len(src); j++ {
+		c := src[j]
+		switch {
+		case c == '/' && j+1 < len(src) && src[j+1] == '/':
+			for j < len(src) && src[j] != '\n' {
+				b = append(b, ' ')
+				j++
+			}
+			if j < len(src) {
+				b = append(b, '\n')
+			}
+		case c == '/' && j+1 < len(src) && src[j+1] == '*':
+			b = append(b, ' ', ' ')
+			j += 2
+			for j+1 < len(src) && !(src[j] == '*' && src[j+1] == '/') {
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, ' ', ' ')
+			j++ // закрывающий '/'
+		case c == '`':
+			b = append(b, '`')
+			j++
+			for j < len(src) && src[j] != '`' {
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, '`')
+		case c == '"':
+			b = append(b, '"')
+			j++
+			for j < len(src) && src[j] != '"' {
+				if src[j] == '\\' {
+					b = append(b, ' ')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				if src[j] == '\n' {
+					b = append(b, '\n')
+				} else {
+					b = append(b, ' ')
+				}
+				j++
+			}
+			b = append(b, '"')
+		case c == '\'':
+			b = append(b, '\'')
+			j++
+			for j < len(src) && src[j] != '\'' {
+				if src[j] == '\\' {
+					b = append(b, ' ')
+					j++
+					if j >= len(src) {
+						break
+					}
+				}
+				b = append(b, ' ')
+				j++
+			}
+			b = append(b, '\'')
+		default:
+			b = append(b, c)
+		}
+	}
+	return string(b)
 }
 
 // c17DepthAt — глубина открытых фигурных скобок на индексе target, считая

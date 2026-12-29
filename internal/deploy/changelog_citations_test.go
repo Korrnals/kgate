@@ -48,6 +48,9 @@ import (
 // аннотация цикла): класс «цитата молча устарела» остаётся защищённым на
 // живой поверхности — весь текущий цикл запинен и резолвится с диска.
 var changelogCitePin = map[string]map[int]string{
+	"config.go": {
+		1579: "if c.SSHPort == 0 {", // C18: ssh_port default (bullet круга 14)
+	},
 	// ---- цикл v1.19.x-train (union ног pty-robust-v119x + obs-cli-v119x +
 	// route-loop-v119x; абсолютные номера пересверены финализатором поезда с
 	// финального дерева accept/v119x-train; переход цикла: v1.19.0-набор ->
@@ -303,6 +306,14 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 		}
 	}
 
+	// C18 P2-6: самовалидация proposalsCitePin — пустой токен запрещён.
+	for base, ls := range proposalsCitePin {
+		for n, w := range ls {
+			if strings.TrimSpace(w) == "" {
+				t.Errorf("proposalsCitePin[%q][%d] пуст — вакуум-грин (C18 P2-6)", base, n)
+			}
+		}
+	}
 	// A13 (addendum круга 12): регресс-пруфа детектора внутренней
 	// синтетикой — (а) расширенный фильтр видит строку P19+; (б) citeRE
 	// вытаскивает из неё координату; (в) заведомо неверный want НЕ
@@ -325,10 +336,27 @@ func TestProposalsGoLineCitationsResolve_C14(t *testing.T) {
 // обход, что changelogLineCarries (прецедент).
 func proposalsLineCarries(t *testing.T, base string, n int, want string) bool {
 	t.Helper()
+	if strings.TrimSpace(want) == "" {
+		return false // C18 P2-6: вакуум-грин запрещён
+	}
 	if !strings.Contains(base, "/") {
 		return changelogLineCarries(t, base, n, want)
 	}
-	raw, err := os.ReadFile(filepath.Join("..", "..", base))
+	// C18 P3: path-форма тоже обязана жить в ls-files-скоупе (pre-commit
+	// untracked-обманщик по точному пути не должен спасать цитату;
+	// единообразие с adrLineCarries).
+	inScope := false
+	for _, rel := range c16TrackedFiles(t, base) {
+		if filepath.ToSlash(rel) == filepath.ToSlash(base) {
+			inScope = true
+			break
+		}
+	}
+	if !inScope {
+		t.Errorf("%s вне ls-files-скоупа — реестровая цитата указывает в неигнорируемый/неотслеживаемый файл", base)
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(base)))
 	if err != nil {
 		t.Errorf("%s не читается: %v", base, err)
 		return false
@@ -628,6 +656,15 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 	if len(seen) == 0 {
 		t.Fatal("цитат имя.go:N не найдено ни в [Unreleased], ни в младшей релизной секции — скан слеп (регресс формата)")
 	}
+	// C18 P2-6: самовалидация таблицы — вакуумный (пустой) токен запрещён
+	// и в changelogCitePin (прецедент adrCitePin self-validation).
+	for base, ls := range changelogCitePin {
+		for n, w := range ls {
+			if strings.TrimSpace(w) == "" {
+				t.Errorf("changelogCitePin[%q][%d] пуст — вакуум-грин (C18 P2-6)", base, n)
+			}
+		}
+	}
 	// обратная нога: каждая не-историческая запись таблицы обязана
 	// реально цитироваться (молча исчезнувшая цитата = дрейф буллета)
 	for base, lines := range changelogCitePin {
@@ -649,6 +686,11 @@ func TestChangelogGoLineCitationsResolve(t *testing.T) {
 // скоуп = git ls-files, wt/ к которому игнор-закрыт (.gitignore).
 func changelogLineCarries(t *testing.T, base string, n int, want string) bool {
 	t.Helper()
+	// C18 P2-6: пустой want запрещён (contains("") == true на любой строке —
+	// вакуум-грин класса helpdiff F2); тот же guard, что adrLineCarries.
+	if strings.TrimSpace(want) == "" {
+		return false
+	}
 	root := filepath.Join("..", "..")
 	found := false
 	for _, rel := range c16TrackedFiles(t, "*"+base) {
@@ -734,12 +776,8 @@ var adrCitePin = map[string]map[int]string{
 	"certs.go": {
 		19: "// создаётся ТОЛЬКО если его нет — существующий корень НИКОГДА не пере",
 	},
-	"client.go": {
-		26: "// (демон возьмёт уже записанную). Содержимое не печатается.",
-		32: "if err != nil {",
-	},
 	"config.go": {
-		1557: "if pi < 5*time.Second {",
+		1579: "if c.SSHPort == 0 {",
 	},
 	"configgen.go": {
 		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
@@ -763,6 +801,9 @@ var adrCitePin = map[string]map[int]string{
 	},
 	"internal/bindings/bindings.go": {
 		199: "return r.Class != ClassC0 && r.Class != ClassC1",
+	},
+	"internal/cli/load.go": {
+		26: "Запустите `kgate setup`", // ADR-0004 п.6 прецедент (ре-пин C18: был client.go:32-40 по старому дереву)
 	},
 	"internal/client/client.go": {
 		26: "func httpc(c *model.Config) *http.Client {",
@@ -810,7 +851,7 @@ var adrCitePin = map[string]map[int]string{
 	},
 	"internal/model/config.go": {
 		341:  "PrivateThrows []string `yaml:\"private_throws,omitempty\"`",
-		1557: "if pi < 5*time.Second {",
+		1579: "if c.SSHPort == 0 {",
 	},
 	"internal/update/update.go": {
 		948: "// &&-дисциплина: прежняя",
@@ -887,12 +928,12 @@ var adrHistoricalCites = map[string]string{
 	"main.go:1197":                  "purge-глагол до F2 → internal/deployer/deployer.go",
 	"main.go:1337":                  "OscSetAxes-связка до F2 → internal/deployer/deployer.go:311 (влит join-7)",
 	"selfkey.go:26":                 "ключевые примитивы по HEAD f081b83 (ADR-0004 :14); после рефакторинга волн C/E строка — import-секция; семантика — «25519 в чистом Go» (ныне generateKeyPair ~:97); re-пин docs-ногой (KGATE/P28)",
-	"selfkey.go:43":                 "факт-база f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
+	"selfkey.go:43":                 "факт-база HEAD f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
 	"selfkey.go:81":                 "У1–У8/keyboard-interactive-проверка по f081b83; ныне строка внутри ensureKeyPair — семантику сверяет docs-нога (KGATE/P28)",
-	"selfkey.go:85":                 "HostKeyCallback-дыра по f081b83; закрыта волной C (PasswordHostKeyCallback, hostkey.go/selfkey.go :162/:202) — исторично",
+	"selfkey.go:85":                 "HostKeyCallback-дыра по HEAD f081b83; закрыта волной C (PasswordHostKeyCallback, hostkey.go/selfkey.go :162/:202) — исторично",
 	"selfkey.go:104":                "append-only установка (grep -qF) по f081b83; ныне скрипт-контур :226 — re-пин docs-ногой (KGATE/P28)",
-	"selfkey.go:147":                "never-clobber по f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой",
-	"internal/deploy/selfkey.go:26": "то же, path-форма (ADR-0004 :118)",
+	"selfkey.go:147":                "never-clobber по HEAD f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой (KGATE/P28)",
+	"internal/deploy/selfkey.go:26": "то же, path-форма ADR-0004 :118; факт-база HEAD f081b83 (26.12), ре-пин семантики — KGATE/P28",
 }
 
 // adrLineCarries — резолв координаты ADR-цитаты по ls-files-скоупу:
@@ -934,7 +975,11 @@ func adrLineCarries(t *testing.T, base string, n int, want string) bool {
 // TestAdrAnchorCitationsResolve_C17 — гейт живучести ADR-координат (круг 13
 // A22): краснеет на ЛЮБОМ дрейфе — цитата docs/adr/*.md не в таблице /
 // таблица не резолвится с диска / запись таблицы никем не цитируется /
-// historical-аннотация осиротела. Скоуп ADR-документов — тоже
+// historical-аннотация осиротела. Дисциплина (C18 P2-7): сдвиг якоря без
+// сверки «утверждение документа ↔ содержимое нового сайта» запрещён —
+// механическая живучесть строки не делает цитату истинной (прецедент
+// config.go:1557 «ssh_port»: строка резолвилась, утверждение — нет).
+// Скоуп ADR-документов — тоже
 // ls-files-скоуп: свежий untracked ADR-файл виден гейту ДО коммита
 // (урок C16b). Регресс-пруфа внутренней синтетикой: заведомо ложная
 // ADR-координата не резолвится и не прячется таблицей/historical.
@@ -987,9 +1032,15 @@ func TestAdrAnchorCitationsResolve_C17(t *testing.T) {
 			}
 		}
 	}
-	for key := range adrHistoricalCites {
+	histNote := regexp.MustCompile(`(?i)(HEAD [0-9a-f]{7,40}|до[- ]?F2|после[- ]?F2|KGATE/P\d+)`)
+	for key, note := range adrHistoricalCites {
 		if seen[key] == 0 {
 			t.Errorf("adrHistoricalCites: аннотация %s никем не цитируется — ADR-хвост переписан, убери запись осознанно", key)
+		}
+		// C18 P3 (plant A22-p3): формат-кламп — «живой» пин нельзя спасти
+		// переездом в historical без provenance-маркера (HEAD-хэш/до-F2/P-id).
+		if !histNote.MatchString(note) {
+			t.Errorf("adrHistoricalCites[%s]: аннотация без provenance-маркера (HEAD <sha>/до-F2/KGATE/PN) — историчность не обоснована (C18 P3)", key)
 		}
 	}
 	// самовалидация таблицы: вакуумный пин (пустая подстрока) запрещён.

@@ -396,3 +396,41 @@ func TestDNSHostsHandler_RemoveWithStaleIP_C17(t *testing.T) {
 		t.Fatalf("remove:true со stale-ip воскресил запись в декларации (тихий re-bind на след. деплое):\n%s", b)
 	}
 }
+
+// TestDNSHostsSet_UnpinStaleDeclaration_C18 — P2-1 (круг 14): unpin записи,
+// которая есть в декларации, но уже отсутствует в running-config (ручной
+// `no ip host` на роутере / сброс ndm / оборванный деплой). ndm-верб и
+// policySave пропускаются (already:true честен), НО декларация и память
+// обязаны сойтись: прежний ранний return оставлял запись в kgate.yaml, и
+// следующий деплой тихо re-bind-ил снятый redirect. Plant-вектор
+// TestDNSHostsSet_PinIdempotentUnpin step4 (ghost.lan absent в обоих) этот
+// случай НЕ покрывал.
+func TestDNSHostsSet_UnpinStaleDeclaration_C18(t *testing.T) {
+	d, fake := dnsAPITestDaemon(t, "") // running-config без записей
+	if err := os.WriteFile(d.cfg.SourcePath,
+		[]byte("host: 192.0.2.1\nserver_ip: 203.0.113.10\ndns:\n  hosts:\n    nas.lan: 192.168.1.10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.DNS.Hosts = map[string]string{"nas.lan": "192.168.1.10"}
+	before := countMutations(fake.cmds)
+	rep, err := d.dnsHostsSet(func(string) {}, "nas.lan", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep["already"] != true {
+		t.Fatalf("записи нет в ndm — already обязан быть проставлен: %v", rep)
+	}
+	if countMutations(fake.cmds) != before {
+		t.Fatalf("под пустым running-config ушёл ndm-верб: %v", fake.cmds)
+	}
+	if _, ok := d.cfg.DNS.Hosts["nas.lan"]; ok {
+		t.Fatalf("unpin не снял запись из памяти: %+v", d.cfg.DNS.Hosts)
+	}
+	b, rerr := os.ReadFile(d.cfg.SourcePath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if strings.Contains(string(b), "nas.lan") {
+		t.Fatalf("unpin не снял запись из декларации — тихий re-bind на следующем деплое (C18 P2-1):\n%s", b)
+	}
+}

@@ -269,12 +269,18 @@ func (d *Daemon) dnsHostsSet(logger func(string), host, ip string, remove bool) 
 	}
 	cur := dnsHostCurrent(runCfg, host)
 	if remove && cur == "" {
-		out["ndmc"] = "(записи нет — ndmc-вербов не было)"
+		// C18 P2-1 (product-edge, круг 14): записи может не быть в
+		// running-config, но она ещё живёт в декларации (kgate.yaml) —
+		// ручной `no ip host` на роутере, сброс ndm, оборванный деплой.
+		// Ранний return ДО adopt оставлял декларацию нетронутой: unpin
+		// отвечал already:true, а следующий деплой ТИХО re-bind-ил снятый
+		// redirect. Легально пропускать только ndm-верб и policySave;
+		// декларация+память сходятся обычным путём (writer
+		// decl.AdoptDNSHostLine честно no-опит на отсутствующей записи).
+		out["ndmc"] = "(записи нет в running-config — ndmc-вербов не было; декларация и память сверяются)"
 		out["already"] = true
 		out["save"] = ""
-		return out, nil
-	}
-	if !remove && cur == ip {
+	} else if !remove && cur == ip {
 		out["ndmc"] = "(уже та же A-запись — ndmc-вербов не было)"
 		out["already"] = true
 	} else {
