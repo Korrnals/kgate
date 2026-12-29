@@ -132,8 +132,34 @@ if [ -n "$EG_OLD_SHA" ] && [ -n "$EG_SHA" ] && [ "$EG_OLD_SHA" != "$EG_SHA" ]; t
     EG_BAK_SHA=$(sha256sum "$EG_BAK" 2>/dev/null | awk '{print $1}')
     if [ -n "$EG_BAK_SHA" ] && [ "$EG_BAK_SHA" = "$EG_OLD_SHA" ]; then
       # F-7 (design, каскад-Е C6): sha8 сталкивался у двух чужих (улики
-      # затирали друг друга) — суффикс 12, паритет с deploy-путём (C5 S8)
-      cp -f /opt/sbin/sing-box "/opt/etc/kgate/engine-backup/ipk-sing-box-$(echo "$EG_SHA" | cut -c1-12)" 2>/dev/null
+      # затирали друг друга) — суффикс 12. P3-1 (security, колесо-5): форма
+      # паритета с deploy-путём (engine_pin.go evidenceScript): cp → скрытый
+      # .part, sha256sum-ре-сверка сохранённой копии, mv по итогу (совпало →
+      # сверенное имя; иначе → -unverified с mtime/pid; mv-отказ ГРОМКИЙ с
+      # остатком .part). Прежний прямой cp -f при TOCTOU давал молчащую
+      # «улику без сверки» и не ротировался (семья росла без границ).
+      # Ротация keep-1-предыдущий, построчный read — без word-split.
+      EV=/opt/etc/kgate/engine-backup/ipk-sing-box-$(echo "$EG_SHA" | cut -c1-12)
+      EGP=/opt/etc/kgate/engine-backup/.ipk-sing-box-$(printf %s "$EG_SHA" | tr -cd 0-9a-f | cut -c1-12).part
+      for p in /opt/etc/kgate/engine-backup/.ipk-sing-box-*.part; do if [ -e "$p" ]; then echo "engine-guard:   ГРОМКИЙ: предыдущая улика не опубликована до конца (остался .part): $p — снимается ротацией"; fi; done
+      rm -f /opt/etc/kgate/engine-backup/.ipk-sing-box-*.part 2>/dev/null
+      ls -t /opt/etc/kgate/engine-backup/ipk-sing-box-* 2>/dev/null | tail -n +2 | while IFS= read -r f; do rm -f "$f" 2>/dev/null; done
+      cp -f /opt/sbin/sing-box "$EGP" 2>/dev/null
+      EGCP=$(sha256sum "$EGP" 2>/dev/null | awk '{print $1}' | tr -cd 0-9a-f)
+      if [ "$EGCP" = "$EG_SHA" ]; then
+        if mv -f "$EGP" "$EV" 2>/dev/null; then
+          echo "engine-guard: сохранённый чужой бинарь — $EV (sha256 копии сверен с замером)"
+        else
+          echo "engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся $EGP"
+        fi
+      else
+        EGU=/opt/etc/kgate/engine-backup/ipk-sing-box-$(printf %s "$EGCP" | cut -c1-12)-$(date +%s)-$$-unverified
+        if mv -f "$EGP" "$EGU" 2>/dev/null; then
+          echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с замером — движок менялся во время cp (улика помечена, sha копии в имени): $EGU"
+        else
+          echo "engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся $EGP"
+        fi
+      fi
       if cp -f "$EG_BAK" /opt/sbin/sing-box; then
         echo "engine-guard: полевой движок ВОССТАНОВЛЕН из бэкапа kgate (движок цел; пин остался на ${EG_OLD_VER:-unknown}; чужой бинарь сохранён в engine-backup/ipk-sing-box-*)"
       else

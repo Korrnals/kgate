@@ -48,11 +48,13 @@
 // живым файлом владеет атакующий (TOCTOU), а суффикс sha8 сталкивался у
 // двух разных чужих (затирали друг друга) → sha12 + loud-строка сверки;
 // семья deploy-sing-box-* ротируется (держать 1 предыдущий — ~30МБ на
-// флешь роутера; ipk-sing-box-* в build-ipk.sh закрыт тем же rules в C6
-// design F-7: суффикс 12). F-4 (security, C6): unverified-имя с mtime+$$
+// флешь роутера; ipk-sing-box-* в build-ipk.sh: C6 design F-7 выровнял
+// ТОЛЬКО ширину суффикса (12), форма паритета — tmp+.part, sha256sum-
+// ре-сверка, mv с ГРОМКИМ отказом, -unverified и ротация keep-1 —
+// закрыта в C9 (security P3-1, колесо-5)). F-4 (security, C6): unverified-имя с mtime+$$
 // (пустой E был коллизионен), ротация — построчный read без word-splitting.
 // design-5 (C5): refresh/write-once бэкапа — cp в tmp+mv (атомарно после
-// .prev-ротации): cp -f на ENOSPC оставлял ТРАНКАТЫЙ backup, который
+// .prev-ротации): cp -f на ENOSPC оставлял обрезанный (truncated) backup, который
 // считался хорошим; при отказе — ГРОМКАЯ строка с hint на .prev. Бюджет
 // записи не вырос: один полновесный cp + два rename (rename однофайловые,
 // на том же fs — /opt/etc/kgate).
@@ -422,15 +424,23 @@ func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA, liveSHA st
 // разборы инцидентов идут парами «было/стало»); имена файлов — фиксированный
 // префикс + hex-срез (метасимволов нет по построению), glob-утилизация
 // безопасна; служебный .part скрыт точкой и в glob не попадает.
-// F-4 (security, C6 колесо-4): прежний `for f in $(ls -t ...)` word-splitting-ил
-// врайтех имена (семья glob читается с файловой системы): файл
+// F-4 (security, C6 колесо-4): прежний `for f in $(ls -t ...)` разрезал
+// пословами (word-splitting) attackerские имена с роутера (семья glob
+// читается с файловой системы): файл
 // "deploy-sing-box-z victim" резался на два аргумента rm, второй —
 // произвольный относительный путь (rm-примитив). Форма ниже: ls -t
 // (mtime-порядок), tail -n +2 (keep 1), построчный IFS= read -r — имя с
 // пробелами доходит до rm целым; имена с переводом строки разбиваются в
 // несуществующие пути (молчаливый пропуск вместо чужого удаления).
+// P3-3 (security, колесо-5): висячий .part — след ОБОРВАННОЙ публикации
+// (cp прошёл, mv нет: ENOSPC/обрыв соединения) — раньше сносился молча, и
+// улика терялась без единой строки. Теперь сначала ГРОМКАЯ пометка (имя
+// печатается как есть; attackerские control-байты из него не едут — шов
+// sshRunner.exec, P2-1), затем снятие. if-[ -e ]-страховка: не-expand
+// глоба оставляет литерал, ложной пометки нет.
 func evidenceRetentionLines(evDir string) string {
-	return "rm -f " + evDir + "/.deploy-sing-box-*.part 2>/dev/null\n" +
+	return `for p in ` + evDir + `/.deploy-sing-box-*.part; do if [ -e "$p" ]; then echo "engine-guard:   ГРОМКИЙ: предыдущая улика не опубликована до конца (остался .part): $p — снимается ротацией"; fi; done` + "\n" +
+		"rm -f " + evDir + "/.deploy-sing-box-*.part 2>/dev/null\n" +
 		"ls -t " + evDir + `/deploy-sing-box-* 2>/dev/null | tail -n +2 | while IFS= read -r f; do rm -f "$f" 2>/dev/null; done` + "\n"
 }
 
@@ -443,7 +453,9 @@ func evidenceRetentionLines(evDir string) string {
 // embed валидирован), mv по итогу: совпало → deploy-sing-box-<sha12>
 // («сверено»), иначе → -unverified + ГРОМКАЯ строка (улика остаётся, но
 // честно помечена); вывод sha256sum в echo не едет сырым — только
-// tr-очищенный 12-срез.
+// tr-очищенный 12-срез. P3-3 (security, колесо-5): обе mv-ветки — через
+// if/then/else: прежняя `mv && echo` МОЛЧАЛА при отказе mv (ENOSPC/обрыв),
+// улика терялась без строки; теперь отказ ГРОМКИЙ с точным остатком .part.
 func evidenceScript(evDir, liveSHA string) string {
 	ev := evDir + "/deploy-sing-box-" + liveSHA[:12]
 	part := evDir + "/.deploy-sing-box-" + liveSHA[:12] + ".part"
@@ -458,16 +470,16 @@ func evidenceScript(evDir, liveSHA string) string {
 		`if cp -f ` + engineguard.EnginePath + ` "` + part + `" 2>/dev/null; then ` +
 		`E=$(timeout 20 sha256sum "` + part + `" 2>/dev/null | cut -d' ' -f1 | tr -cd 0-9a-f); ` +
 		`if [ "$E" = "` + liveSHA + `" ]; then ` +
-		`mv -f "` + part + `" "` + ev + `" && echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else ` +
+		`if mv -f "` + part + `" "` + ev + `" 2>/dev/null; then echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; else ` +
 		`EVN="` + evDir + `/deploy-sing-box-$(printf %s "$E" | cut -c1-12)-$(date +%s)-$$-unverified"; ` +
-		`mv -f "` + part + `" "$EVN" && echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с sha пробы — живой движок менялся во время cp (улика помечена, sha копии в имени): $EVN"; fi; ` +
+		`if mv -f "` + part + `" "$EVN" 2>/dev/null; then echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с sha пробы — живой движок менялся во время cp (улика помечена, sha копии в имени): $EVN"; else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика не опубликована (mv отказал — ENOSPC?), остаётся "+part) + `; fi; fi; ` +
 		`else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика НЕ сохранена (cp живого EnginePath не прошёл — пустой/FIFO-ловушка?) — разбор подмены по файлу не выйдет") + `; fi` + "\n"
 }
 
 // backupRefreshLines — design-5 (C5): refresh бэкапа принятых upgrade/
 // downgrade. .prev-ротация теперь на ОБЕИХ ветках (pre-Fix жёг последний
 // хороший материал на upgrade), публикация — cp в tmp + mv: прямой
-// cp -f на ENOSPC оставлял ТРАНКАТЫЙ engine-backup как «хороший»
+// cp -f на ENOSPC оставлял обрезанный (truncated) engine-backup как «хороший»
 // restore-источник; при отказе — tmp снесён, ГРОМКАЯ строка ведёт на .prev.
 func backupRefreshLines() string {
 	b := engineguard.BackupPath
@@ -489,6 +501,10 @@ func backupSeedLines() string {
 // enginePinScript — sh-исполнение вердикта. Line валидируется беллистами
 // (splitValidPinLine); S1 (каскад-Е): Reason embed-ится ТОЛЬКО через shQuote —
 // квота гасит $()/backtick, двойных кавычек в скрипте не остаётся.
+// P3-3 (security, колесо-5): запись пина на всех write-ветках (first/same/
+// upgrade/downgrade) — tmp+mv+read-back; «пин записан» печатается только по
+// подтверждённому read-back (прежний `echo > pin` неатомарен и врал о
+// результате при ENOSPC).
 // F-3 (каскад-Е C4): при Substitute (доказанная подмена) байты живого
 // EnginePath в backup НЕ едут ни на одной ветке; чужой сохраняется уликой
 // в engine-backup/deploy-sing-box-<liveSha12> — та же форма, что у ipk
@@ -522,7 +538,18 @@ func enginePinScript(d enginePinDecision) string {
 		if !ok {
 			return "echo " + shQuote("engine-guard: ГРОМКИЙ WARN: форма пина вне беллиста — пин НЕ записан ("+d.Reason+")") + "\n"
 		}
-		fmt.Fprintf(&b, "echo %s > %s\n", shQuote(engineguard.FormatPin(ver, sha)), engineguard.PinPath)
+		// P3-3 (security, колесо-5): запись пина — tmp+mv+read-back (форма
+		// deployEpochStampScript, deploy.go): прежний `echo > engine.pin`
+		// неатомарен (truncate-then-write: наблюдатель/демон на тике гарда
+		// ловит ПУСТОЕ тело в окне перезаписи; обрыв = рваный пин). PIN_OK
+		// решает и итоговую строку: «пин записан» печатается ТОЛЬКО по
+		// read-back точной строкой, отказ — ГРОМКИЙ, прежнее значение на
+		// диске цело. tmp.$$: имя unique на вызов (две гонки не затирают
+		// друг друга), при осечке mv — снят, под пин не ложится.
+		pin := engineguard.FormatPin(ver, sha)
+		pinTmp := engineguard.PinPath + ".tmp.$$"
+		fmt.Fprintf(&b, "PIN_OK=0; if echo %s > %s 2>/dev/null && mv -f %s %s 2>/dev/null && grep -qxF %s %s 2>/dev/null; then PIN_OK=1; else rm -f %s 2>/dev/null; fi\n",
+			shQuote(pin), pinTmp, pinTmp, engineguard.PinPath, shQuote(pin), engineguard.PinPath, pinTmp)
 		switch {
 		case d.Substitute != "":
 			// первая/та же декларация пишется (гард не должен остаться слепым),
@@ -539,7 +566,13 @@ func enginePinScript(d enginePinDecision) string {
 			// write-once (preinst-семантика ipk): существующий restore-исходник не сжигаем
 			b.WriteString(backupSeedLines())
 		}
-		fmt.Fprintf(&b, "echo %s\n", shQuote("engine-guard: пин записан deploy-путём: "+engineguard.FormatPin(ver, sha)+" ("+d.Reason+")"))
+		// P3-3: вердикт записи — по read-back (PIN_OK), не по пути к нему.
+		// $PIN_OK без кавычек: S1-инвариант «двойных кавычек в скрипте нет»
+		// (embed — только shQuote, пин TestEnginePinScript_KeepReasonInjection);
+		// значение — литерал 0/1 от первой команды блока, split нереализуем.
+		fmt.Fprintf(&b, "if [ $PIN_OK = 1 ]; then echo %s; else echo %s; fi\n",
+			shQuote("engine-guard: пин записан deploy-путём: "+pin+" ("+d.Reason+")"),
+			shQuote("engine-guard: ГРОМКИЙ WARN: пин НЕ записан (tmp+mv или read-back отказали — ENOSPC/flash read-only?) — дисковое значение не изменено, гард остаётся на прежнем пине"))
 		return b.String()
 	}
 	return ""

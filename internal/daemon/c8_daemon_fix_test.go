@@ -12,7 +12,7 @@ package daemon
 // При «часы вперёд → назад» гард досиживал до своего мнимого дедлайна и
 // выстреливал auto-rollback'ом по машине, которую читатели уже отпустили
 // (двойные руки, ADR-0005 zero-outage). Фикс — симметричная граница общим
-// seam windowMTLive; при mtAge≤−TTL — ГРОМКОЕ снятие владения БЕЗ откатa.
+// seam windowMTLive; при mtAge≤−TTL — ГРОМКОЕ снятие владения БЕЗ отката.
 //
 // W4-1 [P3] key() слеп к неразобранным токенам: `-d`/`-f`/`--dport`/неизвестные
 // опции модулей и `!` перед --clamp не попадали в ключ — сузилка guard-вербы
@@ -44,7 +44,7 @@ import (
 // Читатели (readWindowStamp) объявляют окно мёртвым в СЕЙ ЖЕ МОМЕНТ; гард
 // до фикса молчал и ждал wall=mtime+TTL, потом стрелял откатом по уже
 // перенятой машине. После фикса: снятие владения ГРОМКОЙ строкой с
-// отдельной причиной, штамп потреблён БЕЗ откатa (запуск restore не
+// отдельной причиной, штамп потреблён БЕЗ отката (запуск restore не
 // исполнялся даже при живом материале отката в асайде).
 func TestC8_Survivor_FutureOpened_MtimeAheadRevokes(t *testing.T) {
 	h := newSurvHarness(t)
@@ -352,12 +352,22 @@ func TestC8_V6KillApplicable_NilSnapshot_Table(t *testing.T) {
 			t.Errorf("global=%q bind=%q: v6KillApplicable=%v, хочу %v", r.global, r.bind, got, r.want)
 		}
 	}
-	// снимок сильнее конфига: live-segs без tunnel при tunnel-биндинге в cfg
-	// — снимок последнего УСПЕШНОГО резолва есть факт тика, cfg не перекрывает.
+	// C9 (design P3-2) ПЕРЕВЁРНУТЫЙ пин прежней формулировки «снимок сильнее
+	// конфига»: предикат обязан быть OR двух источников — факт (снимок) НЕ
+	// перекрывает намерение (cfg-декларацию). Непустой stale-снимок без
+	// tunnel при tunnel-биндинге в cfg → v6-ось применима (консервативно к
+	// применимости гарда, fail-toward-applicable; тест-ряд —
+	// TestC9_V6KillApplicable_StaleSnapshot_FailTowardApplicable).
 	d := mk(model.IPv6Block, model.IPv6Tunnel)
 	d.tunKsSegs = []tunSegmentInput{{Name: "Guest", IPv6: model.IPv6Block}}
-	if d.v6KillApplicable() {
-		t.Error("непустой снимок обязан решать по сегментам, не по cfg (cfg-фолбэк — только на пустом снимке)")
+	if !d.v6KillApplicable() {
+		t.Error("cfg-декларированный tunnel обязан делать v6-ось применимой и при непустом снимке без tunnel (design P3-2)")
+	}
+	// факт-ось никуда не делась: снимок с tunnel при пустом cfg — применима.
+	d3 := mk("", "")
+	d3.tunKsSegs = []tunSegmentInput{{Name: "Guest", IPv6: model.IPv6Tunnel}}
+	if !d3.v6KillApplicable() {
+		t.Error("тunnel в снимке обязан решать сам по себе (пустой cfg не глушит факт)")
 	}
 }
 

@@ -112,9 +112,9 @@ var changelogCitePin = map[string]map[int]string{
 		1718: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
-		160: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
-		578: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b 266->364; C6 F-3 364->510->578]
-		657: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
+		162: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
+		611: "func (r *Runner) enginePinStep() {",    // стадия пина: sha из payload + проба + решение [wave-e E4-F1; C4b 266->364; C6 F-3 364->510->578]
+		690: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
 		238:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
@@ -122,13 +122,13 @@ var changelogCitePin = map[string]map[int]string{
 		1555: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555]
 	},
 	"daemon.go": {
-		2451: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
+		2469: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
 		2155: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1]
 		2388: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1]
 		818:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка]
 		2103: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2]
 		2402: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1]
-		3641: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5]
+		3671: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5]
 	},
 	"security_chains.go": {
 		582:  "func (r ksRuleLine) ksDerivedMod(mod string) bool {",                            // модуль из опций вербы, печатный алиас незначим [wave-e C5a print-canon]
@@ -136,14 +136,14 @@ var changelogCitePin = map[string]map[int]string{
 		332:  "func killProbeFamilies(out string) (f4, f6 string, ok4, ok6 bool) {",            // per-family rc пробы: нечитаемо≠снос [wave-e C1 F-1, сводка]
 		531:  "func (r ksRuleLine) key() string {",                                             // канон ключа под фактическую -S печать [wave-e C4a N1]
 		758:  "func ksFields(line string) (fields []string, quoted []bool, unbalanced bool) {", // backslash-экран кавычек xtables [wave-e C4a N2]
-		1039: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
+		1042: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
 	},
 	"tun_apply.go": {
 		536: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
 		380: "d.ksClearWarn(\"sig-unknown\")",                                 // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7]
 	},
 	"reinstall_survivor.go": {
-		648: "ОТКАТ НЕ ИСПОЛНЯЕТСЯ", // снятие владения будущим штампом без откатa [wave-e C8a design-F1]
+		648: "ОТКАТ НЕ ИСПОЛНЯЕТСЯ", // снятие владения будущим штампом без отката [wave-e C8a design-F1]
 	},
 	"client.go": {
 		523: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5]

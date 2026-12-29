@@ -345,7 +345,7 @@ func TestEnginePinScript_C5RotationAtomic(t *testing.T) {
 			t.Fatalf("%v: нет .prev-ротации перед refresh (на upgrade до фикса последний хороший материал сжигался)", act)
 		}
 		if iTmp < 0 || iPub < 0 || iTmp > iPub {
-			t.Fatalf("%v: refresh не tmp+mv (cp -f на ENOSPC оставляет ТРАНКАТЫЙ backup как «хороший»):\n%s", act, wr)
+			t.Fatalf("%v: refresh не tmp+mv (cp -f на ENOSPC оставляет обрезанный (truncated) backup как «хороший»):\n%s", act, wr)
 		}
 		if !strings.Contains(wr, "ГРОМКИЙ") || iHint < 0 {
 			t.Fatalf("%v: при отказе cp/mv нет громкой строки с hint на .prev:\n%s", act, wr)
@@ -488,7 +488,7 @@ func TestFiles_EnginePin_UnmeasuredSHADoesNotShiftPin(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("upgrade записан при НЕИЗМЕРЕННОМ sha живого движка — S2 fail-open")
 	}
 	if !strings.Contains(out, "НЕ ИЗМЕРЕН") || !strings.Contains(out, "подмена") {
@@ -530,7 +530,7 @@ func TestFiles_EnginePin_StaticForgeIgnoredEndToEnd(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("форж static-EGSHA сместил пин (upgrade по version чужого бинаря) — S1 жив")
 	}
 	if !strings.Contains(out, "подмена") || !strings.Contains(out, alienSHA[:12]) {

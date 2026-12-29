@@ -298,7 +298,20 @@ func (s *sshRunner) exec(script string, pty bool) (string, error) {
 			}
 		}
 		runErr = sess.Run(script)
-		return buf.String() + errBuf.String(), runErr
+		// P2-1 (design, каскад-Е колесо-5): терминальная гигиена ПО ШВУ, а не
+		// по call-site'ам. Весь не-PTY вывод роутера (stdout+stderr конкатена-
+		// ция) единственный раз проходит stripRouterControl здесь: имена
+		// файлов с BEL/ESC/DEL/C1 из роутера (атакерские; stderr-ошибки
+		// shell'а, эхи find/ls)
+		// больше не доезжают до терминала ни через один fmt.Print пакета.
+		// Пер-сайтовые обёртки в purge.go остаются как идемпотентная вторая
+		// линия (санитайзер на чистом тексте = identity). Разбор вердиктов
+		// (rc — по runErr; LOCK:/PURGE_BACKUP=/BK_RETENTION=/EGSHA-/EGSOK/
+		// PURGE-MARKER:) не ломается: в легитимных значениях control-байтов
+		// нет, а \r из не-PTY потока — артефакт, а не данные (пин —
+		// TestSeamDoesNotBreakVerdictParsing_C9). PTY-ветку не трогаем: там
+		// CRLF легален (ndmc-рендер, rcTopLevelFields-пин).
+		return stripRouterControl(buf.String() + errBuf.String()), runErr
 	}
 	if runErr != nil {
 		return "", fmt.Errorf("ssh session failed twice: %w", runErr)

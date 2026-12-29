@@ -64,25 +64,33 @@ type purgeRouter struct {
 	installed           []string // opkg list-installed (имена)
 	listening2222       bool
 	failBackup          bool
-	failBackupIntegrity bool            // tar -tzf провален (каскад P2-6)
-	failStack           bool            // процессы пережили killall (каскад P2-17)
-	failChanStop        bool            // :2222 продолжает слушать (каскад P2-17)
-	chanStopRaw         string          // C8 F-2: сырое эхо стоп-фазы с control bytes (FAIL-ветка)
-	acctErrRaw          string          // C8 F-2: сырое эхо acct-фазы с passwd-мусором (ERR-ветка)
-	failOpkgRemove      bool            // opkg remove openssh-server провален (каскад P2-13)
-	failKgateRemove     bool            // opkg remove kgate провален (волна-2 P2-4)
-	failPurgeMarker     bool            // E3-A: запись post-purge маркера отказала (громкий warn, purge НЕ краснеет)
-	crashAccountMv      bool            // обрыв посреди атомарной записи passwd (волна-2 P3-13)
-	refuseDnsUnbind     bool            // ndm не отпустил :5354-мост — строка живёт после ревербов (волна-2 P2-1)
-	noNetstat           bool            // netstat отсутствует на роутере (волна-2 P3-11, fail-closed)
-	noPidof             bool            // pidof отсутствует на роутере (поле 27.12: смерть недоказуема, fail-closed)
-	dropOwnerRCLine     bool            // владельческая строка исчезает из rc (каскад P1-3)
-	dropOwnerKeyOnChan  bool            // ключ владельца исчезает посреди прогона (каскад P2-8)
-	yamlErr             bool            // роутерный yaml не читается (каскад P2-10)
-	detectOut           string          // эхо детекта платформы ("" = non-openwrt)
-	redirectPorts       []string        // порты OUTPUT REDIRECT (зеркало purgeRedirectPorts: роутер ∪ локальный)
-	rcUnslung           int             // kgate-строки в rc.unslung (0 = чисто)
-	noRm                map[string]bool // пути, сопротивляющиеся удалению (свип-фейк)
+	failBackupIntegrity bool   // tar -tzf провален (каскад P2-6)
+	failStack           bool   // процессы пережили killall (каскад P2-17)
+	failChanStop        bool   // :2222 продолжает слушать (каскад P2-17)
+	chanStopRaw         string // C8 F-2: сырое эхо стоп-фазы с control bytes (FAIL-ветка)
+	acctErrRaw          string // C8 F-2: сырое эхо acct-фазы с passwd-мусором (ERR-ветка)
+	// C9 P2-1 (каскад-Е колесо-5): сайтовые регресс-сиды — сырой эхо с
+	// control bytes (ESC/OSC/BEL/DEL/C1) на сайтах purge-отчёта, не покрытых
+	// C8 (lock-отказ, бэкап-провал, бэкап-успех tar-имя/retention, маркер).
+	lockErrRaw         string          // lease refusal → эх «purge не начат»
+	backupErrRaw       string          // backup creation fail → эх «бэкап не создан»
+	backupRawName      string          // атакерский фрагмент имени тара → эх PURGE_BACKUP= + отчёт БЭКАП:
+	backupRawRetention string          // атакерский хвост строки BK_RETENTION → эх «инвентарь тара»
+	markerErrRaw       string          // эх записи post-purge маркера без PURGE-MARKER:OK
+	failOpkgRemove     bool            // opkg remove openssh-server провален (каскад P2-13)
+	failKgateRemove    bool            // opkg remove kgate провален (волна-2 P2-4)
+	failPurgeMarker    bool            // E3-A: запись post-purge маркера отказала (громкий warn, purge НЕ краснеет)
+	crashAccountMv     bool            // обрыв посреди атомарной записи passwd (волна-2 P3-13)
+	refuseDnsUnbind    bool            // ndm не отпустил :5354-мост — строка живёт после ревербов (волна-2 P2-1)
+	noNetstat          bool            // netstat отсутствует на роутере (волна-2 P3-11, fail-closed)
+	noPidof            bool            // pidof отсутствует на роутере (поле 27.12: смерть недоказуема, fail-closed)
+	dropOwnerRCLine    bool            // владельческая строка исчезает из rc (каскад P1-3)
+	dropOwnerKeyOnChan bool            // ключ владельца исчезает посреди прогона (каскад P2-8)
+	yamlErr            bool            // роутерный yaml не читается (каскад P2-10)
+	detectOut          string          // эхо детекта платформы ("" = non-openwrt)
+	redirectPorts      []string        // порты OUTPUT REDIRECT (зеркало purgeRedirectPorts: роутер ∪ локальный)
+	rcUnslung          int             // kgate-строки в rc.unslung (0 = чисто)
+	noRm               map[string]bool // пути, сопротивляющиеся удалению (свип-фейк)
 	// --- P4 персистентный бэкап (backup.go; фейк-тар — Go-зеркало эффектов) ---
 	backups            map[string]*fakeBackupTar // flash-модель таров (путь → члены/контент)
 	staleBackupPaths   []string                  // «просроченные lifetime» тары — retention сносит
@@ -652,6 +660,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return rr.probeOutput(), nil
 
 	case strings.Contains(script, purgePhaseMarker+"lock"):
+		if rr.lockErrRaw != "" {
+			// C9 P2-1: отказ lease с атакерские control bytes из роутера в эхо
+			rr.event("lock-busy")
+			return rr.lockErrRaw, fmt.Errorf("busy")
+		}
 		if pid, ok := rr.files["/opt/var/run/kgate-purge.lock"]; ok {
 			if rr.pidAlive(strings.TrimSpace(pid)) {
 				rr.event("lock-busy")
@@ -768,6 +781,10 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 
 	case strings.Contains(script, purgePhaseMarker+"backup"):
 		rr.event("backup")
+		if rr.backupErrRaw != "" {
+			// C9 P2-1: провал создания с атакерское эхо роутера (abort до разрушений)
+			return rr.backupErrRaw, fmt.Errorf("tar failed")
+		}
 		if rr.failBackup {
 			// create-then-trim (волна-2 F2): провал создания — retention НЕ
 			// исполнялся, старые тары и стейт целы (abort до сноса)
@@ -793,7 +810,9 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			return "PURGE_BACKUP=NONE (нечего бэкапить)", nil
 		}
 		members, data := snapshotBackupInventory(rr)
-		bk := backupPersistentDir + "/kgate-backup-20261227-000000.tar.gz"
+		// C9 P2-1: backupRawName — атакерский фрагмент (control bytes) в имени
+		// тара: едет в эх PURGE_BACKUP= и в итоговый отчёт БЭКАП:
+		bk := backupPersistentDir + "/kgate-backup-20261227-000000" + rr.backupRawName + ".tar.gz"
 		rr.dirs[backupPersistentDir] = true
 		rr.backups[bk] = &fakeBackupTar{Members: members, Data: data}
 		digest := fakeTarDigest(rr.backups[bk])
@@ -828,7 +847,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			}
 		}
 		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
-		line += fmt.Sprintf("\nBK_RETENTION=kept=%d removed=%d expired=%d", kept, removed, expired)
+		line += fmt.Sprintf("\nBK_RETENTION=kept=%d removed=%d expired=%d", kept, removed, expired) + rr.backupRawRetention
 		return line, nil
 
 	case strings.Contains(script, purgePhaseMarker+"account"):
@@ -915,6 +934,11 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return "files removed", nil
 
 	case strings.Contains(script, "phase:kgate-purge-marker"):
+		if rr.markerErrRaw != "" {
+			// C9 P2-1: громкая строка отказа с атакерское эхо роутера (OK-маркер нет)
+			rr.event("purge-marker-failed")
+			return rr.markerErrRaw, nil
+		}
 		// E3-A: запись post-purge маркера (чистый свип). Симуляция честная:
 		// read-back grep часть скрипта, но вердикт симулятора — по флагу
 		// отказа (PURGE-MARKER:FAILED без записи файла).

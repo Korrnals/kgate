@@ -217,7 +217,7 @@ case "$1" in
     fi
     # База tail-окна ДО спавна (cascade wave-2 P1: база после спавна гонится с
     # boot-строками демона, который пишет их через ~1.5-3с после exec). boot.log
-    # append-only от запускa демона: прирост [SIZE0+1..EOF] — строки ИМЕННО
+    # append-only от запуска демона: прирост [SIZE0+1..EOF] — строки ИМЕННО
     # этого запуска (никаких счётчиков по 26-466MB — wc/tail дешевле grep).
     SIZE0=$(wc -c < "$BOOTLOG" 2>/dev/null) || SIZE0=0
     [ -n "$SIZE0" ] || SIZE0=0
@@ -302,7 +302,34 @@ case "$1" in
     # (внешние + тот, что уехал внутрь каталога) и rmdir пустого пути-мишени
     # (непустой законный каталог не сносится — остаётся подсказка ls -ld;
     # следующий stop после освобождения публикует штамп сам — self-heal).
-    date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null || { rm -f "$STOPSTAMP.tmp" "$STOPSTAMP.tmp.$$" 2>/dev/null; [ -d "$STOPSTAMP" ] && rm -rf "$STOPSTAMP/self-stop.tmp"; [ -d "$STOPSTAMP" ] && rmdir "$STOPSTAMP" 2>/dev/null; [ -d "$STOPSTAMP" ] && echo "kgate: WARNING: путь $STOPSTAMP занят каталогом: ls -ld $STOPSTAMP — уберите лишний каталог (self-stop — файл)" >&2; echo "kgate: WARNING: self-stop штамп не записан/не подтверждён ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2; }
+    # P3-4 (design, колесо-5): inner-cleanup был литерален basename'у
+    # STOPSTAMP ("$STOPSTAMP/self-stop.tmp"), а inner-имя задаётся РЕАЛЬНЫМ
+    # basename — при любом другом STOPSTAMP (seam харнеса, рука оператора)
+    # WARN-rm мимо, c4d-вектор жив. Форма "$STOPSTAMP/${STOPSTAMP##*/}.tmp"
+    # — чистый POSIX, без связи с литералом.
+    # P3-5 (design, колесо-5): само-излечение больше не ждёт СЛЕДУЮЩЕГО
+    # stop: если rmdir освободил путь в этом же, тройка (date>tmp, mv,
+    # read-back) повторяется ОДИН раз здесь (флаг PUB). WARN-ветки текстово
+    # не тронуты и остаются по ИТОГУ публикации: не опубликовано (c4d:
+    # каталог с данными непод removable — повтор даже не исполняется, PUB
+    # остаётся 0) → WARN; освобождено и опубликовано повтором (c4g) → без
+    # ложной тревоги. В окне stop→start без штампа супервизор угонал intent
+    # ещё один круг — это и закрывает finding.
+    if ! { date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null; }; then
+      PUB=0
+      rm -f "$STOPSTAMP.tmp" "$STOPSTAMP.tmp.$$" 2>/dev/null
+      [ -d "$STOPSTAMP" ] && rm -rf "$STOPSTAMP/${STOPSTAMP##*/}.tmp"
+      [ -d "$STOPSTAMP" ] && rmdir "$STOPSTAMP" 2>/dev/null
+      [ -d "$STOPSTAMP" ] && echo "kgate: WARNING: путь $STOPSTAMP занят каталогом: ls -ld $STOPSTAMP — уберите лишний каталог (self-stop — файл)" >&2
+      if [ ! -d "$STOPSTAMP" ] && { date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null; }; then
+        PUB=1
+      else
+        rm -f "$STOPSTAMP.tmp" 2>/dev/null
+      fi
+      if [ $PUB = 0 ]; then
+        echo "kgate: WARNING: self-stop штамп не записан/не подтверждён ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2
+      fi
+    fi
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1

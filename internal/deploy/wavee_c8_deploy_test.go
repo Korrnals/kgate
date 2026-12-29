@@ -19,7 +19,8 @@ package deploy
 //   F-4 [security, колесо-4]: улики — пустой $E (sha-applet мёртв) давал
 //     коллизионное имя deploy-sing-box--unverified (вторая подмена
 //     затирала первую улику) — имя теперь с mtime+$$; ротация семьи
-//     `for f in $(ls -t ...)` word-splitting-ила врайтех имена (файл
+//     `for f in $(ls -t ...)` разрезал пословами (word-splitting)
+//     атакерские имена (файл
 //     "deploy-sing-box-x /abs/path" = rm-примитив по произвольному пути) —
 //     построчный IFS= read -r без splitting, mtime-порядок сохранён.
 //   F-2 [security, колесо-4]: сырые эхи purge (netstat-канал, acct-ошибки
@@ -146,6 +147,20 @@ func TestParseEngineProbe_C8LiveNonceForge(t *testing.T) {
 			t.Fatalf("форж пина после сентинела прочитан: (%q,%v,%q)", pin, hasPin, sha)
 		}
 	})
+
+	// QA P3-1 (колесо-5): ряд запинен — pinBody с EGPOK-nonce ПЕРВОЙ строкой
+	// тела. Первый EGPOK оказывается ВНУТРИ области (закрытие раньше конца
+	// области), «область перед первым сентинелом» не находится — pin/sentinel
+	// НЕ читается вовсе (fail-closed: состояние «не измерено», а не «закрыто
+	// досрочно»). Фикса не потребовало — поведение проверено и запинено.
+	t.Run("pinBody с EGPOK-nonce первой строкой — пин не читается (fail-closed)", func(t *testing.T) {
+		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\nEGPOK-" + n + "\nEGPIN-" + n + "-END\nEGPOK-" + n + "\n" +
+			c8ShaRegion(n, alien+"  /opt/sbin/sing-box")
+		pin, hasPin, ver, sha := parseEngineProbe(out)
+		if pin != "" || hasPin || ver != "" || sha != "" {
+			t.Fatalf("форжевое закрытие ряда принято за легитимное: (%q,%v,%q,%q) — fail-closed ряд нарушен:\n%s", pin, hasPin, ver, sha, out)
+		}
+	})
 }
 
 // ---- F-3: форма скрипта пробы — trailing-сентинелы ----
@@ -171,7 +186,10 @@ func TestEnginePinProbeScript_C8SentinelForm(t *testing.T) {
 
 // ---- F-3: files-level end-to-end живонonce-форжа ----
 
-func TestFiles_EnginePin_LiveNonceForgeEndToEnd(t *testing.T) {
+// TestFiles_EnginePin_C8LiveNonceForgeEndToEnd — имя содержит маркер C8
+// (QA P3-1, колесо-5): прежний порядок слов не ловился `-run C8`, e2e-гард
+// живонonce-форжа выпадал из целевого прогона ноги.
+func TestFiles_EnginePin_C8LiveNonceForgeEndToEnd(t *testing.T) {
 	// Порт зонда probe2new на уровень стадии: подменный бинарь (живой nonce
 	// из /proc shell'а) печатает в бюджете head -2 свою EGSHA-область со sha
 	// payload + «version» upgrade--age (форж закрывается ворованным
@@ -201,7 +219,7 @@ func TestFiles_EnginePin_LiveNonceForgeEndToEnd(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("КРАСНОЕ-ДО: live-nonce форж сместил пин (upgrade по version ворованной области) — F-3 жив")
 	}
 	if !strings.Contains(out, "подмена") || !strings.Contains(out, alienSHA[:12]) {
@@ -222,7 +240,7 @@ func TestEnginePinScript_C8EvidenceUniqAndRotation(t *testing.T) {
 
 	// word-splitting-вектор: for-цикл по неразэкранированному $(ls ...)
 	if strings.Contains(scr, "for f in $(ls") {
-		t.Fatalf("ротация семьи осталась на word-split $(ls) — врайтех имя = rm-примитив по произвольному пути (F-4):\n%s", scr)
+		t.Fatalf("ротация семьи осталась на word-split $(ls) — атакерское имя = rm-примитив по произвольному пути (F-4):\n%s", scr)
 	}
 	if !strings.Contains(scr, `| while IFS= read -r f; do rm -f "$f"`) {
 		t.Fatalf("нет построчного IFS= read -r в ротации (mtime-порядок обязан сохраниться без splitting):\n%s", scr)
@@ -240,7 +258,7 @@ func TestEnginePinScript_C8EvidenceUniqAndRotation(t *testing.T) {
 	shSyntaxOK(t, "evidence-c8", scr)
 }
 
-// Поведенческий пин F-4: на живом sh врайтех имя семьи не должно
+// Поведенческий пин F-4: на живом sh атакерское имя семьи не должно
 // превращаться в rm по произвольному пути; легитимная ротация keep-1
 // (по mtime) обязана работать.
 func TestEvidenceRetention_C8WordSplitSurvival(t *testing.T) {
@@ -270,7 +288,7 @@ func TestEvidenceRetention_C8WordSplitSurvival(t *testing.T) {
 		t.Fatal(err)
 	}
 	// fresh остаётся на now-time: ls -t обязан держать его как последний
-	// врайтех имя «deploy-sing-box-z victim»: `for f in $(ls ...)` резал
+	// атакерское имя «deploy-sing-box-z victim»: `for f in $(ls ...)` резал
 	// ls-строку на два аргумента — "evDir/deploy-sing-box-z" (нет такого) и
 	// "victim" (ОТНОСИТЕЛЬНЫЙ путь от CWD прогона) → rm по жертве. Слэш в
 	// имя файла нельзя, поэтому жертва лежит в CWD.
@@ -296,7 +314,7 @@ func TestEvidenceRetention_C8WordSplitSurvival(t *testing.T) {
 		t.Fatalf("ротация на sh: %v\n%s", err, out)
 	}
 	if _, err := os.Stat(victim); err != nil {
-		t.Fatal("F-4 word-splitting: ротация снесла файл по произвольному пути из врайтех имени семьи")
+		t.Fatal("F-4 word-splitting: ротация снесла файл по произвольному пути из атакерского имени семьи")
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("keep-1 нарушен: свежая улика удалена (ls -t mtime-порядок?): %v", err)
@@ -342,36 +360,16 @@ func TestPurge_RouterEchoSanitized_C8(t *testing.T) {
 	defer func() { purgeTCPAlive = savedAlive }()
 
 	// \x07/\x9b/\x7f — класс, который policy.StripANSI НЕ снимает (S6).
-	// Проверка — ФИКСКАЯ ТОЧКА санитайзера на всём терминал-потоке:
-	// изолированные C0/C1/DEL в захвате не живут, легальная кириллица
-	// (continuation-байты 0x80–0x9F в валидных последовательностях) —
-	// санитайзер её сохраняет, так что false positive на «л»=D0 9B нет.
-	c8NoCtrl := func(t *testing.T, tag, out string) {
-		t.Helper()
-		if got := stripRouterControl(out); got != out {
-			i := 0
-			for i < len(got) && i < len(out) && got[i] == out[i] {
-				i++
-			}
-			lo := i - 40
-			if lo < 0 {
-				lo = 0
-			}
-			hi := i + 40
-			if hi > len(out) {
-				hi = len(out)
-			}
-			t.Fatalf("%s: control byte 0x%02x протёк в терминал-поток (F-2), позиция %d, контекст: …%q…", tag, out[i], i, out[lo:min(hi, len(out))])
-		}
-	}
-
+	// Проверка — ФИКСКАЯ ТОЧКА санитайзера на всём терминал-потоке
+	// (c9NoCtrl — общий хелпер, поднят из этого замыкания в колесе-5,
+	// сайты C8 и C9 ловят один ассерт).
 	t.Run("netstat-канал :2222", func(t *testing.T) {
 		rr := newPurgeRouter(t)
 		rr.seedInstalled()
 		rr.chanStopRaw = "chan:ERR-still-listening netstat\x9b tcp:2222\x07 pid\x7f 4242\n"
 		r := newPurgeTestRunner(t, rr, seedClientConfig())
 		out := captureStdout(t, func() { _ = r.Purge() })
-		c8NoCtrl(t, "эх netstat-канала", out)
+		c9NoCtrl(t, "эх netstat-канала", out)
 		if !strings.Contains(out, "chan:ERR-still-listening") || !strings.Contains(out, "tcp:2222") || !strings.Contains(out, "pid 4242") {
 			t.Fatalf("эх канала потерял содержимое (dropout обязан оставлять читаемое):\n%q", out)
 		}
@@ -383,7 +381,7 @@ func TestPurge_RouterEchoSanitized_C8(t *testing.T) {
 		rr.acctErrRaw = "acct:ERR-mv kgate:x\x07500:\x9b500:/home/kgate\x7f:/bin/sh\n"
 		r := newPurgeTestRunner(t, rr, seedClientConfig())
 		out := captureStdout(t, func() { _ = r.Purge() })
-		c8NoCtrl(t, "эх acct-ошибки", out)
+		c9NoCtrl(t, "эх acct-ошибки", out)
 		if !strings.Contains(out, "kgate:x500:500:/home/kgate:/bin/sh") {
 			t.Fatalf("acct-строка испорчена вместо санитизации:\n%q", out)
 		}
@@ -394,7 +392,7 @@ func TestPurge_RouterEchoSanitized_C8(t *testing.T) {
 		rr.seedInstalled()
 		for i, l := range rr.runningCfg {
 			if strings.Contains(l, "ip name-server 8.8.8.8") {
-				// врайтех владельческая строка с C1/BEL/DEL (StripANSI их
+				// атакерская владельческая строка с C1/BEL/DEL (StripANSI их
 				// не снимает — S6-класс)
 				rr.runningCfg[i] = l + "\x07owner\x9bhost\x7f"
 			}
@@ -405,7 +403,7 @@ func TestPurge_RouterEchoSanitized_C8(t *testing.T) {
 		if !strings.Contains(out, "ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО") {
 			t.Fatalf("кейс не состоялся: вердикт ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО непечатается (харнес деградировал):\n%s", out)
 		}
-		c8NoCtrl(t, "эх «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО»", out)
+		c9NoCtrl(t, "эх «ВЛАДЕЛЬЧЕСКОЕ ИСЧЕЗЛО»", out)
 		if !strings.Contains(out, "8.8.8.8ownerhost") {
 			t.Fatalf("владельческая строка потеряла содержимое вместо санитизации:\n%q", out)
 		}
@@ -452,22 +450,40 @@ func TestS99_ReadBackNoEREIntervals_C8(t *testing.T) {
 // F-3 (design): WARN-ветка обязана вычищать tmp-остатки, включая tmp ВНУТРИ
 // каталога-мишени (c4d-вектор: mv-в-каталог клал файл внутрь, прежний
 // WARN-rm его не доставал → само-отравление: каждый stop WARN'ит).
+// Колесо-5 (design P3-4/P3-5): inner-имя — basename-эквивалент
+// ${STOPSTAMP##*/} (литерал «self-stop» не следовал за STOPSTAMP), и
+// освобождённый в этом stop путь публикует штамп ЭТИМ ЖЕ stop (один повтор
+// тройки; тексты WARN не тронуты).
 func TestS99_SelfStopTmpCleanup_C8(t *testing.T) {
 	text := readS99ForC8(t)
-	warn := text[strings.Index(text, `date +%s > "$STOPSTAMP.tmp"`):]
-	if nl := strings.Index(warn, "\n"); nl >= 0 {
-		warn = warn[:nl]
+	start := strings.Index(text, `date +%s > "$STOPSTAMP.tmp"`)
+	if start < 0 {
+		t.Fatal("stop не пишет штамп self-stop через tmp (литера харнеса пропала)")
 	}
+	end := strings.Index(text, `ndmc -c "interface Proxy0 down"`)
+	if end <= start {
+		t.Fatal("блок штампа не предшествует ndm-down (порядок KN-1810 развален)")
+	}
+	warn := text[start:end]
 	for _, want := range []string{
 		`rm -f "$STOPSTAMP.tmp" "$STOPSTAMP.tmp.$$"`,
-		`rm -rf "$STOPSTAMP/self-stop.tmp"`,
+		`rm -rf "$STOPSTAMP/${STOPSTAMP##*/}.tmp"`,
 		`rmdir "$STOPSTAMP"`,
 		`занят каталогом`,
 		`ls -ld`,
 	} {
 		if !strings.Contains(warn, want) {
-			t.Fatalf("WARN-ветка штампа не содержит %s (F-3 self-heal/cleanup):\n%s", want, warn)
+			t.Fatalf("WARN-ветка штампа не содержит %s (F-3 self-heal/cleanup, P3-4):\n%s", want, warn)
 		}
+	}
+	if strings.Contains(warn, `rm -rf "$STOPSTAMP/self-stop.tmp"`) {
+		t.Fatal("P3-4: inner-cleanup снова литерален basename 'self-stop' (дегенерирует при другом STOPSTAMP)")
+	}
+	if n := strings.Count(warn, `date +%s > "$STOPSTAMP.tmp"`); n != 2 {
+		t.Fatalf("P3-5: ожидалось ровно 2 тройки штампа в stop (первичная + один повтор после освобождения), найдено %d:\n%s", n, warn)
+	}
+	if n := strings.Count(warn, `grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP"`); n != 2 {
+		t.Fatalf("P3-5: read-back должен стоять на обеих тройках (не на одной!), найдено %d", n)
 	}
 }
 

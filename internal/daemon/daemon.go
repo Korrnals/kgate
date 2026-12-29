@@ -2218,7 +2218,7 @@ func windowTextsReinstall(ttl time.Duration) windowTexts {
 // собственные first-seen/grace-щеколды, не owns/dead. С C8 (design F-1)
 // граница future-ветки — тот же seam windowMTLive, что и здесь, а не
 // текстовая копия условия: при mtAge≤−TTL гард объявляет окно мёртвым и
-// снимает владение БЕЗ откатa (перенятая читателями машина — не его рука).
+// снимает владение БЕЗ отката (перенятая читателями машина — не его рука).
 func readReinstallWindow(path string) windowStampRead {
 	return readWindowStamp(path, reinstallSurvivorTTL, windowBodyReinstall,
 		func(err error) string {
@@ -2404,6 +2404,13 @@ func (d *Daemon) armQuietSkipRecheck(logger func(string)) {
 }
 
 func (d *Daemon) armQuietSkipRecheckAt(logger func(string), attempt int) {
+	// C9 (design P3-1б): arm-путь закрыт после stopping — «после
+	// quietRecheckHalt вооружение невозможно» есть инвариант, а не гонка
+	// halt против re-arm: прежний замыкание-перевзвод (:recheckRearm*) мог
+	// вооружить таймер после снятия — вердикт печатался после shutdown-вербов.
+	if d.stopping.Load() {
+		return
+	}
 	rem := d.windowRemaining()
 	if rem < time.Second {
 		rem = time.Second // floor: сверка не в той же миллисекунде, где stamp мог перезаармиться
@@ -2429,6 +2436,12 @@ func (d *Daemon) armQuietSkipRecheckAt(logger func(string), attempt int) {
 			// (б) серия исчерпана, conclusive-вердикт не собран — тихий
 			// абандон запрещён: честная ГРОМКАЯ строка (окно на живость
 			// смотрел quietRecheckFire перед тем, как вернуть unknown).
+			// C9 (design P3-1а): re-check stopping прямо перед печатью —
+			// колбэк, начатый до сигнала, не смеет выносить вердикт после
+			// начала shutdown (remedy-ветка гейтится так же внутри fire).
+			if d.stopping.Load() {
+				return
+			}
 			logger(quietRecheckInconclusiveLine())
 		}
 	})
@@ -2447,7 +2460,12 @@ const (
 // пути останова (gracefulRestore — единый funnel SIGTERM/SIGINT). Без этого
 // выстрел в зазоре «сигнал → os.Exit» печатал E6-remedy строку ПОСЛЕ
 // shutdown-вербов (гарантией был побочный эффект os.Exit, а не код —
-// находка quality-ноги колеса-4). Возврат = был ли pending-таймер.
+// находка quality-ноги колеса-4).
+// C9 (design P3-1в): возврат осмыслен — gracefulRestore называет снятие
+// pending-таймера строкой в shutdown-логе. Stop()==false = pending-таймер не
+// снят: его не было, либо выстрел уже в полёте — начатый вызов этой гонкой не
+// отменяется, ms-гонка логов сознательно вне гейта; re-check d.stopping перед
+// каждой печатью-вердиктом (fire/замыкание) закрывает окно до самой строки.
 func (d *Daemon) quietRecheckHalt() bool {
 	d.quietRecheckMu.Lock()
 	defer d.quietRecheckMu.Unlock()
@@ -2464,6 +2482,12 @@ func (d *Daemon) quietRecheckHalt() bool {
 // C8 (W4q-2, второй рубеж): после stopping демон машиной не владеет —
 // вердикт не выносится и перевзвод не вооружается (закрывающий Stop в
 // gracefulRestore снимает pending, инвэйл-выстрел гасит этот гейт).
+// C9 (design P3-1а): входной гейт НЕ покрывает уже начатый колбэк — между
+// ним и печатью вердикта лежат ndmc-пробы (секунды), сигнал может встать
+// там; поэтому перед каждой logger-печатью — собственный re-check
+// d.stopping. Остаточная гонка сознательная и не латается (quality P3-1
+// хвост): строка, для которой logger() уже вызван, невыносима назад — в
+// худшем случае начатая печать проскочит между shutdown-вербами на ms.
 func (d *Daemon) quietRecheckFire(logger func(string)) quietRecheckOutcome {
 	if d.stopping.Load() {
 		return recheckSettled
@@ -2477,6 +2501,12 @@ func (d *Daemon) quietRecheckFire(logger func(string)) quietRecheckOutcome {
 	ps := d.proxyState()
 	switch {
 	case strings.Contains(ps, "state: down"):
+		// C9 (design P3-1а): re-check как можно ближе к печати — stopping
+		// мог встать во время proxyState; вердикт принадлежал бы демону,
+		// который машиной уже не владеет.
+		if d.stopping.Load() {
+			return recheckSettled
+		}
 		logger(selfStopE6RemedyLine())
 		return recheckSettled
 	case strings.Contains(ps, "state: unknown"):
@@ -4783,7 +4813,12 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	// шов, что у вооружения — под quietRecheckMu): выстрел в зазоре сигнала и
 	// os.Exit печатал remedy-строку внутри gracefulRestore; инвэйл-выстрел
 	// гасит stopping-гейт quietRecheckFire.
-	d.quietRecheckHalt()
+	// C9 (design P3-1в): возврат = «pending-таймер был и снят» — озвучивается
+	// в shutdown-логе; false здесь также означает «выстрел в полёте», печать
+	// гасит re-check stopping в quietRecheckFire/замыкании (P3-1а), не этот вызов.
+	if d.quietRecheckHalt() {
+		logger("autoup: при остановке снят таймер отложенной сверки quiet-skip")
+	}
 	// route-engine: stopping-гейт + mu-wait (волна 2 P3) — in-flight rebuild
 	// отменяется/завершается ДО restore; после Stop новые apply невозможны,
 	// SIGTERM посреди rebuild не укладывает правила 7850/7900/8000 после

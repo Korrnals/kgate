@@ -826,7 +826,10 @@ func ksParseRules(listing string) []ksRuleLine {
 		// + применённый к обработанной опции "!"), помечаются consumed; всё
 		// остальное непустое/некавычное уходит в resid (rs=) — молчаливая
 		// whitelist-слепота к `-d`/`-f`/`--dport`/чужим опциям модулей
-		// стоила того, что сузилка guard-вербы читалась present.
+		// стоила того, что сузилка guard-вербы читалась present. C9 (quality
+		// P3-2): «обработан» = опция плюс ПРОЧИТАННОЕ значение — mark вызывается
+		// только внутри успеха val(), висячий хвост (`-p` в конце вербы без
+		// значения) течёт в rs= целым токеном вместе со своим `!`.
 		neg := false
 		negIdx := -1
 		markTotal, markInv := 0, 0
@@ -865,53 +868,53 @@ func ksParseRules(listing string) []ksRuleLine {
 			case "-i":
 				if v, ok := val(i); ok {
 					r.in = negOf(v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "-o":
 				if v, ok := val(i); ok {
 					r.out = negOf(v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "-p":
 				if v, ok := val(i); ok {
 					r.proto, r.protoNeg = v, neg
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "-s":
 				if v, ok := val(i); ok {
 					r.src = negOf(v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "-j":
 				if v, ok := val(i); ok {
 					r.target = v
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "-m":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.mods, neg, v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--hashlimit-name":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlName, neg, v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--connlimit-above":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.clAbove, neg, ksCanonInt(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--connlimit-mask":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.clMask, neg, ksCanonInt(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--reject-with":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.rejWith, neg, v)
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--clamp-mss-to-pmtu":
 				// C8 (W4-1): neg-бит — `! --clamp-mss-to-pmtu` ≠ «кламп есть».
 				ksOccAdd(&r.clamp, neg, "mss")
@@ -927,18 +930,18 @@ func ksParseRules(listing string) []ksRuleLine {
 			case "--ctstate":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.ctstate, neg, ksSortedCSV(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--icmp-type":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, false))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--icmpv6-type":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.icmpType, neg, ksCanonicalIcmpType(v, true))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--hashlimit-above", "--hashlimit-upto":
 				if v, ok := val(i); ok {
 					flag := "a"
@@ -946,23 +949,23 @@ func ksParseRules(listing string) []ksRuleLine {
 						flag = "u"
 					}
 					ksOccAdd(&r.hlAbove, neg, flag+ksCanonicalRate(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--hashlimit-burst":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlBurst, neg, ksCanonInt(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--hashlimit-mode":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlMode, neg, strings.ToLower(ksSortedCSV(v)))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--hashlimit-srcmask":
 				if v, ok := val(i); ok {
 					ksOccAdd(&r.hlSrc, neg, ksCanonInt(v))
+					mark(i, 1)
 				}
-				mark(i, 1)
 			case "--mark":
 				// ЗНАЧЕНИЕ вне ключа (volatile-discovery, см. шапку
 				// блока), в ключе — пара счётчиков: всего `-m mark`-матчей
@@ -976,8 +979,8 @@ func ksParseRules(listing string) []ksRuleLine {
 					if neg {
 						markInv++
 					}
+					mark(i, 1)
 				}
-				mark(i, 1)
 			}
 			neg = false
 			negIdx = -1

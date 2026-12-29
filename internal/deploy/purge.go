@@ -1889,7 +1889,7 @@ func (r *Runner) Purge() error {
 	lockOut, lerr := r.ssh.run(purgeLeaseAcquireScript())
 	if lerr != nil || !strings.Contains(lockOut, "LOCK:ACQUIRED") {
 		r.failures++
-		fmt.Printf("  %s purge не начат: %s (%v) — на роутере уже идёт purge или lock невалиден\n", r.mark(false), strings.TrimSpace(lockOut), lerr)
+		fmt.Printf("  %s purge не начат: %s (%v) — на роутере уже идёт purge или lock невалиден\n", r.mark(false), stripRouterControl(strings.TrimSpace(lockOut)), lerr)
 		return fmt.Errorf("purge: параллельный прогон (lease не захвачен)")
 	}
 	defer func() {
@@ -1919,12 +1919,15 @@ func (r *Runner) Purge() error {
 	bkLine := ""
 	for _, l := range strings.Split(bkOut, "\n") {
 		if strings.HasPrefix(l, "PURGE_BACKUP=") {
-			bkLine = strings.TrimSpace(l)
+			// P2-1 (колесо-5): санитайзер на присваивании — bkLine едет не
+			// только в эх шага (ниже), но и в итоговый отчёт «БЭКАП:»
+			// (purgeSweep→backupLine), где отдельного сайтового хука нет.
+			bkLine = stripRouterControl(strings.TrimSpace(l))
 		}
 	}
 	if bkErr != nil || strings.Contains(bkOut, "PURGE_BACKUP=FAILED") || strings.Contains(bkOut, "PURGE_BACKUP=EMPTY") || strings.Contains(bkOut, "PURGE_BACKUP=INTEGRITY") {
 		r.failures++
-		fmt.Printf("  %s бэкап не создан (%v): %s — purge ОТМЕНЕН до стопа стека и ndm-ревербов (fail-loud: без бэкапа разрушения не начинаются; P1: abort на этой позиции безопасен — ничего ещё не снесено)\n", r.mark(false), bkErr, strings.TrimSpace(bkOut))
+		fmt.Printf("  %s бэкап не создан (%v): %s — purge ОТМЕНЕН до стопа стека и ndm-ревербов (fail-loud: без бэкапа разрушения не начинаются; P1: abort на этой позиции безопасен — ничего ещё не снесено)\n", r.mark(false), bkErr, stripRouterControl(strings.TrimSpace(bkOut)))
 		return fmt.Errorf("purge: бэкап не создан")
 	}
 	if bkLine == "PURGE_BACKUP=NONE (нечего бэкапить)" {
@@ -1936,7 +1939,7 @@ func (r *Runner) Purge() error {
 		// успешного digest+state нового; квота 2 + lifetime 30д) честно
 		// отчитается сносом
 		if ret := parseBackupRetentionLine(bkOut); ret != "" {
-			fmt.Printf("  %s инвентарь тара: %s — персистентный каталог %s (переживает ребут; lifetime 30 дней, квота «новый + новейший предыдущий»; снос старых — здесь)\n", r.mark(true), ret, backupPersistentDir)
+			fmt.Printf("  %s инвентарь тара: %s — персистентный каталог %s (переживает ребут; lifetime 30 дней, квота «новый + новейший предыдущий»; снос старых — здесь)\n", r.mark(true), stripRouterControl(ret), backupPersistentDir)
 		}
 	}
 
@@ -2246,7 +2249,7 @@ func (r *Runner) writePurgeMarker() {
 	out, err := r.ssh.run(purgeMarkerWriteScript(stamp))
 	if err != nil || !strings.Contains(policy.StripANSI(out), "PURGE-MARKER:OK") {
 		fmt.Printf("  %s post-purge маркер НЕ записан (%v: %s) — первый deploy после purge сохранит keep-дефолт (прежнее поведение): декларации применяй явно kgate deploy --enforce-declaration\n",
-			r.mark(false), err, strings.TrimSpace(out))
+			r.mark(false), err, stripRouterControl(strings.TrimSpace(out)))
 		return
 	}
 	fmt.Printf("  %s post-purge маркер: %s (TTL %v, читается ОДИН раз стадией Policies следующего deploy) — пустое живое состояние после purge не будет принято за «ручное»\n",

@@ -563,30 +563,33 @@ func oldestBadSince(a, b time.Time) time.Time {
 // (пишется тиковой горутиной до свёрки). C8 (quality W4q-1): пустой/nil
 // снимок — НЕ «только глобальная декларация», а cfg-фолбэк по EffectiveIPv6
 // сегментных биндингов (boot-race до первого успешного резолва).
+// C9 (design P3-2): cfg-сторона больше НЕ «фолбэк на пустом снимке» — ось
+// смешивала источник-факт и источник-намерения: сегмент, добавленный/
+// переведённый в tunnel ПОСЛЕ последнего успешного резолва (или при мёртвом
+// ndm на stale-ветке), непустым снимком перекрывался, и обязательный по
+// намерению v6-гард выпадал из применимости — тот же W3q-1-класс, но на
+// stale, а не nil, снимке. Семантика — OR двух независимых источников
+// (fail-toward-applicable, консервативно к применимости гарда). Ложного
+// удвоения нет: пустой cfg ничего не добавляет к снимку (обязанность =
+// tunnel где-либо в одном из источников), sig-unknown/«обязан»-потребители
+// (ksUnknownApplicable, scopeV4Only) остаются warn-once на эпизод.
 func (d *Daemon) v6KillApplicable() bool {
-	if d.cfg != nil && d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel {
-		return true
-	}
-	segs := d.tunKsSegs
-	if len(segs) == 0 && d.cfg != nil && len(d.cfg.Policies.SegmentBindings) > 0 {
-		// C8 (quality W4q-1): boot-race — снимка ещё нет (первые тики при
-		// мёртвом ndm / до успешного резолва). Прежний nil-путь решал только
-		// по глобальной оси: сегментный tunnel из конфига был декларирован, а
-		// observed подавал 5-ю scope-форму («v6 off/undeclared») и
-		// sig-unknown молчал — обязательный гард отсутствовал необнаружимо
-		// ровно в момент флапа (тот же W3q-1-класс, но ДО первого снимка).
-		// Фолбэк — чистая конфиг-деривация через тот же seam
-		// Policies.EffectiveIPv6 (model/config.go): живая валидация
-		// inherit-цепочки, хост-таблица не нужна. Непустой снимок решает
-		// снимок (cfg его не перекрывает — факт последнего резолва).
+	if d.cfg != nil {
+		// источник-намерение: глобальная ось или сегментный EffectiveIPv6
+		// (живая inherit-цепочка Policies.EffectiveIPv6, model/config.go —
+		// хост-таблица не нужна; C8/W4q-1 ряд никуда не делся, просто
+		// применяется при любом снимке).
+		if d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel {
+			return true
+		}
 		for name := range d.cfg.Policies.SegmentBindings {
 			if d.cfg.Policies.EffectiveIPv6(name) == model.IPv6Tunnel {
 				return true
 			}
 		}
-		return false
 	}
-	for _, s := range segs {
+	// источник-факт: снимок последнего успешного резолва.
+	for _, s := range d.tunKsSegs {
 		if s.IPv6 == model.IPv6Tunnel {
 			return true
 		}

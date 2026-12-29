@@ -115,6 +115,7 @@ awk '/# ---- engine-guard \(v1.19.4 P1-2\)/{flag=1} /# ---- restart-required/{fl
   || fail "engine-guard: eg-блок не извлечён из postinst"
 sed -e "s|/opt/etc/kgate/engine.pin|$T/sbx/engine.pin|g" \
     -e "s|/opt/etc/kgate/engine-backup/sing-box|$T/sbx/engine-backup/sing-box|g" \
+    -e "s|/opt/etc/kgate/engine-backup/.ipk-sing-box-|$T/sbx/engine-backup/.ipk-sing-box-|g" \
     -e "s|/opt/etc/kgate/engine-backup/ipk-sing-box-|$T/sbx/engine-backup/ipk-sing-box-|g" \
     -e "s|/opt/sbin/sing-box|$T/sbx/sing-box|g" \
     "$T/eg-block.sh" > "$T/eg-postinst.sh"
@@ -140,7 +141,7 @@ grep -q 'ВОССТАНОВЛЕН из бэкапа' "$T/eg2.log" || fail "forei
 [ "$(cat "$T/sbx/sing-box")" = "FOREIGN ipk engine" ] && fail "foreign: движок НЕ восстановлен из бэкапа"
 ls "$T/sbx/engine-backup/"ipk-sing-box-* >/dev/null 2>&1 || fail "foreign: чужой бинарь не сохранён для осознанного adoption"
 # F-7 (design, колесо-Е C6): суффикс улики — ровно 12 hex (паритет с
-# deploy-путём C5 S8: sha8 сталкивался у двух чужих, уликитирали друг друга)
+# deploy-путём C5 S8: sha8 сталкивался у двух чужих, затирали друг друга)
 EGBASE=$(basename "$(ls "$T/sbx/engine-backup/"ipk-sing-box-* | head -n 1)")
 case "$EGBASE" in
   ipk-sing-box-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;

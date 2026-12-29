@@ -374,7 +374,7 @@ func TestEnginePinScript_LiveShaGateOnDowngrade(t *testing.T) {
 		t.Fatalf("ожидался pinKeep+Substitute, получено %v/%q", d.Action, d.Substitute)
 	}
 	scr := enginePinScript(d)
-	if strings.Contains(scr, "> "+engineguard.PinPath) {
+	if strings.Contains(scr, engineguard.PinPath+".tmp") {
 		t.Fatalf("keep-ветка подмены пишет пин:\n%s", scr)
 	}
 	if strings.Contains(scr, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
@@ -636,7 +636,7 @@ func TestFiles_EnginePin_DowngradeWritesLoud(t *testing.T) {
 	out := filesQuiet(t, r)
 
 	joined := strings.Join(tr.scripts, "\n")
-	if !strings.Contains(joined, "> "+engineguard.PinPath) {
+	if !strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("downgrade deploy-путём не сместил пин — mismatch «движок≠пин» вечен (D-F3)")
 	}
 	if !strings.Contains(joined, "version=1.14.10 sha256="+wantEngineSHA([]byte("older-engine"))) {
@@ -675,7 +675,7 @@ func TestFiles_EnginePin_TamperKeepsPin(t *testing.T) {
 	out := filesQuiet(t, r)
 
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("deploy перезаписал пин движком РАВНОЙ версии с другими байтами — tamper не замечен")
 	}
 	if !strings.Contains(out, "ГРОМКИЙ") {
@@ -702,7 +702,7 @@ func TestFiles_EnginePin_IdempotentSameEngine(t *testing.T) {
 	}
 	filesQuiet(t, r)
 	for _, s := range tr.scripts {
-		if strings.Contains(s, "> "+engineguard.PinPath) && !strings.Contains(s, "sha256="+sha) {
+		if strings.Contains(s, engineguard.PinPath+".tmp") && !strings.Contains(s, "sha256="+sha) {
 			t.Fatalf("идемпотентный deploy пишет ДРУГУЮ строку пина: %s", s)
 		}
 	}
@@ -728,7 +728,7 @@ func TestFiles_EnginePin_TruncatedProbeSkips(t *testing.T) {
 	}
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("по обрезанной пробе записан пин — возможный регресс живого пина")
 	}
 	if !strings.Contains(out, "пропуск") && !strings.Contains(out, "пропущен") {

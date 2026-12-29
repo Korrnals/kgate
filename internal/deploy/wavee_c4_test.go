@@ -114,7 +114,7 @@ func TestFiles_EnginePin_LiveShaGateOnDowngrade(t *testing.T) {
 	out := filesQuiet(t, r)
 
 	joined := strings.Join(tr.scripts, "\n")
-	if strings.Contains(joined, "> "+engineguard.PinPath) {
+	if strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("подмена сместила пин ВНИЗ по версии чужого бинаря — live sha не гейтит запись (D-F3/F-3)")
 	}
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
@@ -187,7 +187,7 @@ func TestFiles_EnginePin_SubstitutionFirstWriteSeedsNoBackup(t *testing.T) {
 	out := filesQuiet(t, r)
 	joined := strings.Join(tr.scripts, "\n")
 
-	if !strings.Contains(joined, "> "+engineguard.PinPath) {
+	if !strings.Contains(joined, engineguard.PinPath+".tmp") {
 		t.Fatal("подмена на первой записи оставила гард слепым — пин(payload) писать обязан (контракт v1.19.6)")
 	}
 	if strings.Contains(joined, "cp -f "+engineguard.EnginePath+" "+engineguard.BackupPath) {
@@ -226,18 +226,34 @@ func TestS99Stop_DirTargetPublishCheck(t *testing.T) {
 	if iRB < iMV {
 		t.Fatal("read-back стоит ДО mv — публикуемый файл ещё не на месте, проверка бессмысленна")
 	}
-	// та же &&-цепочка до `|| {` (WARN-ветка), а не отдельная команда:
-	// иначе read-back вне ветки «или» и ложный успех mv проглатывается
-	line := text[iMV:]
+	// Колесо-5 (design P3-5): форма группы стала `if ! { date>tmp && mv &&
+	// read-back; }; then <cleanup+повтор+WARN>` — семантика прежняя
+	// (read-back ВНУТРИ условия, ложный успех mv в него не проглатывается),
+	// ноliteral'а `|| {` больше нет. Пин: вся первичная тройка — на ОДНОЙ
+	// строке, порядок date → mv → grep, `; }; then` за read-back; WARN-текст
+	// — внутри then-блока отказа (до конца stop-секции).
+	iHead := strings.Index(text, `if ! { date +%s > "$STOPSTAMP.tmp"`)
+	if iHead < 0 {
+		t.Fatal("первичная тройка штампа не оформлена как if ! { …; }; then (P3-5-форма потеряна?)")
+	}
+	line := text[iHead:]
 	if nl := strings.Index(line, "\n"); nl >= 0 {
 		line = line[:nl]
 	}
-	iOr := strings.Index(line, "||")
-	if iOr < 0 || strings.Index(line, "grep -q") > iOr {
-		t.Fatalf("read-back не в WARN-цепочке (mv && read-back || WARN):\n%s", line)
+	iDate := strings.Index(line, `date +%s > "$STOPSTAMP.tmp"`)
+	iMVl := strings.Index(line, `mv -f "$STOPSTAMP.tmp" "$STOPSTAMP"`)
+	iRBl := strings.Index(line, `grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP"`)
+	iThen := strings.Index(line, "; }; then")
+	if iMVl < 0 || iRBl < 0 || iThen < 0 || !(iDate < iMVl && iMVl < iRBl && iRBl < iThen) {
+		t.Fatalf("read-back не внутри WARN-условия (порядок date→mv→grep→then нарушен):\n%s", line)
 	}
-	// WARN-текст сохраняет префикс, спиненный харнесом/парой читателя
-	if !strings.Contains(line, "self-stop штамп не записан") {
+	// WARN-текст сохраняет префикс, спиненный харнесом/парой читателя;
+	// в колесе-5 он gated повтором тройки — ищем по всему stop-блоку
+	warnBlock := text[iHead:]
+	if end := strings.Index(warnBlock, "ndmc -c \"interface Proxy0 down\""); end >= 0 {
+		warnBlock = warnBlock[:end]
+	}
+	if !strings.Contains(warnBlock, "self-stop штамп не записан") {
 		t.Fatal("WARN-формулировка потеряла пин-префикс KN-1810")
 	}
 }

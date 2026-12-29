@@ -59,7 +59,7 @@ git pull && make build             # в каталоге клона репози
 | `kgate_<ver>_linux_arm64.tar.gz` | демон/клиент на роутере (внутри — бинарь `kgate` + `kgate.1`, man-исходник) |
 | `kgate_<ver>_linux_amd64.tar.gz` | CLI оператора (то же содержимое) |
 | `kgate_<ver>-1_aarch64-3.10.ipk` | установка через `opkg install`; самодостаточен: `kgate` + `sing-box` + init/ndm-скрипты + шаблоны конфигов + rulesets + CA-пул |
-| `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` | то же для legacy mipsel (KN-1810 / MT7621, Entware mipselsf-k3.4) |
+| `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` | то же для legacy mipsel (KN-1810 / MT7621, Entware mipselsf-k3.4); **кроме v1.19.6** — платформа вне поезда (go-директива 1.26 против тулчейн-пина go1.24.13; архком 2026-12-29, KGATE/P9, возврат волной F / ADR-0006) |
 | `checksums-sha256.txt` | sha256 всех артефактов; `kgate update` проверяет по нему и отказывается ставить несовпавший архив |
 | `sbom.spdx.json` | SBOM релиза (SPDX) |
 | `<архив>.sig`, `<архив>.asc` | подписи конвейера для каждого архива |
