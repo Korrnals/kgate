@@ -596,10 +596,10 @@ func TestEvidenceRetention_TmpSweep_C11(t *testing.T) {
 	).Replace(tmpSweepLines())
 	// позитив: мусор есть — снесён, тишина по ложным строкам нет
 	names := []string{
-		pinFile + ".tmp.999",
-		filepath.Join(evDir, "sing-box.tmp.997"),
-		filepath.Join(evDir, "sing-box.seed.999"),
-		filepath.Join(evDir, "sing-box.refresh.998"),
+		pinFile + ".tmp.999999901",
+		filepath.Join(evDir, "sing-box.tmp.999999902"),
+		filepath.Join(evDir, "sing-box.seed.999999903"),
+		filepath.Join(evDir, "sing-box.refresh.999999904"),
 	}
 	for _, name := range names {
 		if err := os.WriteFile(name, []byte("stale"), 0o600); err != nil {

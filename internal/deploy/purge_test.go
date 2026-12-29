@@ -102,6 +102,9 @@ type purgeRouter struct {
 	// --- волна 3B security P3-2: самогейт Runner.Purge по штампу окна reinstall ---
 	windowStampBody string // тело reinstall.window, видимое пробе ("" = ABSENT)
 	failWinprobe    bool   // ошибка транспорта пробы штампа (fail-closed пин design P3-4)
+	// --- W9 security P3-5: второй самогейт Runner.Purge — живой штамп deploy.epoch ---
+	deployEpochBody string // тело deploy.epoch, видимое пробе ("" = ABSENT)
+	failEpochprobe  bool   // ошибка транспорта пробы штампа деплоя (fail-closed)
 }
 
 // fakeBackupTar — in-memory тар: листинг + контент членов. digest считается
@@ -655,6 +658,18 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			return rr.windowStampBody + "\nREINSTALL_WINDOW:PRESENT", nil
 		}
 		return "REINSTALL_WINDOW:ABSENT", nil
+
+	// W9 security P3-5: проба штампа деплоя (второй самогейт Runner.Purge,
+	// сразу за reinstall-гейтом) — зеркало ветки reinstallRouter.
+	case strings.Contains(script, reinstallPhaseMarker+"epochprobe"):
+		rr.event("epoch-probe")
+		if rr.failEpochprobe {
+			return "", fmt.Errorf("transport broken")
+		}
+		if rr.deployEpochBody != "" {
+			return rr.deployEpochBody + "\nDEPLOY_EPOCH:PRESENT", nil
+		}
+		return "DEPLOY_EPOCH:ABSENT", nil
 
 	case strings.Contains(script, purgePhaseMarker+"probe"):
 		return rr.probeOutput(), nil

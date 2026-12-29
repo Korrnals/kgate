@@ -20,6 +20,7 @@ package deploy
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -279,7 +280,13 @@ func TestBudgetKillClosesClient_C12(t *testing.T) {
 
 // ---- п.2: KGATE_SSH_STEP_BUDGET (кламп + обе ветки, W8 quality P3-3) ----
 
-// c12CaptureStderr — перехват os.Stderr на время fn.
+// c12CaptureStderr — перехват os.Stderr на время fn. W9 quality P3-4:
+// defer-страховка восстановления os.Stderr и закрытия писателя на ВЕТКЕ
+// ПАНИКИ (прежде fn с паникой оставлял os.Stderr указывающим в мёртвый
+// пайп — весь дальнейший вывод теста терялся, и класс «panic в fn» ещё и
+// вешал копировщик на не закрытом wr); читающий конец закрывает сам
+// копировщик после EOF, двойной Close идемпотентен (ошибки глушатся —
+// это харнесс).
 func c12CaptureStderr(t *testing.T, fn func()) string {
 	t.Helper()
 	orig := os.Stderr
@@ -292,7 +299,12 @@ func c12CaptureStderr(t *testing.T, fn func()) string {
 	go func() {
 		var sb strings.Builder
 		_, _ = io.Copy(&sb, rd)
+		_ = rd.Close()
 		done <- sb.String()
+	}()
+	defer func() {
+		_ = wr.Close()
+		os.Stderr = orig
 	}()
 	fn()
 	_ = wr.Close()
@@ -310,13 +322,13 @@ func TestStepBudgetFromEnv_C12(t *testing.T) {
 		{"валидный", "60", 60 * time.Second, false},
 		{"граница 1", "1", 1 * time.Second, false},
 		{"граница 86400", "86400", 86400 * time.Second, false},
-		{"ноль", "0", 5 * time.Minute, true},
-		{"отрицательное", "-5", 5 * time.Minute, true},
-		{"переполнение Duration", "9223372037", 5 * time.Minute, true},
-		{"переполнение int", "99999999999999999999", 5 * time.Minute, true},
-		{"выше клампа", "86401", 5 * time.Minute, true},
-		{"не число", "abc", 5 * time.Minute, true},
-		{"пусто (unset-легально)", "   ", 5 * time.Minute, false},
+		{"ноль", "0", defaultStepExecBudget, true},
+		{"отрицательное", "-5", defaultStepExecBudget, true},
+		{"переполнение Duration", "9223372037", defaultStepExecBudget, true},
+		{"переполнение int", "99999999999999999999", defaultStepExecBudget, true},
+		{"выше клампа", "86401", defaultStepExecBudget, true},
+		{"не число", "abc", defaultStepExecBudget, true},
+		{"пусто (unset-легально)", "   ", defaultStepExecBudget, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -329,6 +341,12 @@ func TestStepBudgetFromEnv_C12(t *testing.T) {
 			if hasWarn := strings.Contains(warn, "KGATE_SSH_STEP_BUDGET"); hasWarn != c.wantWarn {
 				t.Fatalf("warn для %q: %v, want %v (текст: %q)", c.val, hasWarn, c.wantWarn, warn)
 			}
+			// W9 quality: warn обязан называть дефолт из константы, а не
+			// хардкод-литерал «300» (дрейф строки↔значения — тот класс,
+			// для которого существует этот поезд).
+			if c.wantWarn && !strings.Contains(warn, fmt.Sprintf("дефолт %d", int(defaultStepExecBudget/time.Second))) {
+				t.Fatalf("warn не называет defaultStepExecBudget: %q", warn)
+			}
 		})
 	}
 	// unset — вообще без шума и без предупреждения
@@ -336,7 +354,7 @@ func TestStepBudgetFromEnv_C12(t *testing.T) {
 		t.Setenv("KGATE_SSH_STEP_BUDGET", "")
 		got := ""
 		warn := c12CaptureStderr(t, func() {
-			if d := stepBudgetFromEnv(); d != 5*time.Minute {
+			if d := stepBudgetFromEnv(); d != defaultStepExecBudget {
 				got = d.String()
 			}
 		})
@@ -480,10 +498,10 @@ func TestEnginePinScript_TmpSweepTop_C12(t *testing.T) {
 	pinFile := filepath.Join(dir, "engine.pin")
 	scr := c12SweepReplacer(pinFile, evDir).Replace(keep)
 	planted := []string{
-		pinFile + ".tmp.987654",
-		filepath.Join(evDir, "sing-box.tmp.987653"),
-		filepath.Join(evDir, "sing-box.seed.987652"),
-		filepath.Join(evDir, "sing-box.refresh.987651"),
+		pinFile + ".tmp.9987654",
+		filepath.Join(evDir, "sing-box.tmp.9987653"),
+		filepath.Join(evDir, "sing-box.seed.9987652"),
+		filepath.Join(evDir, "sing-box.refresh.9987651"),
 	}
 	for _, f := range planted {
 		if err := os.WriteFile(f, []byte("stale"), 0o600); err != nil {
@@ -504,13 +522,13 @@ func TestEnginePinScript_TmpSweepTop_C12(t *testing.T) {
 	// кавычки — $$ раскрывается, в отличие от single-quote литерала) и тут
 	// же гонит свип (перестановка-устойчивость инварианта tmp.$$, комментарий
 	// enginePinScript write-ветки).
-	scrSelf := "touch \"" + pinFile + ".tmp.$$\" \"" + pinFile + ".tmp.987650\"\n" +
+	scrSelf := "touch \"" + pinFile + ".tmp.$$\" \"" + pinFile + ".tmp.9987650\"\n" +
 		c12SweepReplacer(pinFile, evDir).Replace(sweep)
 	out2 := c11FakeFS(t, dir, scrSelf, nil)
 	if strings.TrimSpace(out2) != "" {
 		t.Fatalf("свип со своим $$ не тихий:\n%s", out2)
 	}
-	if _, err := os.Stat(pinFile + ".tmp.987650"); err == nil {
+	if _, err := os.Stat(pinFile + ".tmp.9987650"); err == nil {
 		t.Fatal("чужой осколок пережил свип")
 	}
 	matches, err := filepath.Glob(pinFile + ".tmp.*")

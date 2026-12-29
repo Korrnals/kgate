@@ -234,10 +234,13 @@ mkdir "$T/sbx/sing-box"   # состояние сценария 6: не-regular 
 # ГРОМКО скипается (cp на такой источник виснет на open — opkg без ctx).
 rm -rf "$T/sbx/engine.pin"
 rm -f "$T/sbx/engine-backup/sing-box"   # seed-ветка обязана сработать заново
-touch "$T/sbx/engine.pin.tmp.666" "$T/sbx/engine-backup/sing-box.tmp.666"
+# W9 quality: суффикс-шим за пределом pid_max (был .666 — штатный живая pid;
+# при совпадении с $$ постинста исключение «свой tmp.$$» пощадило бы осколок
+# и сценарий покраснел бы ложно).
+touch "$T/sbx/engine.pin.tmp.999999901" "$T/sbx/engine-backup/sing-box.tmp.999999901"
 sh "$T/eg-postinst.sh" > "$T/eg6.log" 2>&1 || fail "tmp-sweep: rc!=0"
-[ ! -e "$T/sbx/engine.pin.tmp.666" ] || fail "W7 F-7: осколок engine.pin.tmp.* не снесён свипом"
-[ ! -e "$T/sbx/engine-backup/sing-box.tmp.666" ] || fail "W7 F-7: осколок sing-box.tmp.* не снесён свипом"
+[ ! -e "$T/sbx/engine.pin.tmp.999999901" ] || fail "W7 F-7: осколок engine.pin.tmp.* не снесён свипом"
+[ ! -e "$T/sbx/engine-backup/sing-box.tmp.999999901" ] || fail "W7 F-7: осколок sing-box.tmp.* не снесён свипом"
 grep -q 'НЕ посеян (cp на' "$T/eg6.log" || fail "W7 F-1: seed-cp на не-regular источник не скипнут ГРОМКО: $(cat "$T/eg6.log")"
 rm -rf "$T/sbx/sing-box"   # cleanup: следующие сценарии строят движок заново
 ok "W7 F-7/F-1: tmp-свип над ветвлениями + loud-skip seed на не-regular источник"

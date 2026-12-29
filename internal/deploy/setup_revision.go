@@ -139,7 +139,7 @@ func kgateAccountScript() string {
 	return fmt.Sprintf(`p=/opt/etc/passwd
 g=/opt/etc/group
 if grep -q '^%[1]s:' "$p" 2>/dev/null; then
-  fld=$(grep '^%[1]s:' "$p" 2>/dev/null | head -1 | cut -d: -f2)
+  fld=$(grep '^%[1]s:' "$p" 2>/dev/null | head -n 1 | cut -d: -f2)
   case "$fld" in
     \!* ) echo "acct:present-locked" ;;
     * )
@@ -315,8 +315,8 @@ netstat -tln 2>/dev/null | grep -q ':%[3]d ' && echo "chan:listening" || { echo 
 // требует LAN-bind; молча слушать все интерфейсы нельзя).
 func resolveLanAddress(run func(script string) (string, error)) (string, error) {
 	probes := []string{
-		`ip -4 addr show dev br0 2>/dev/null | grep 'inet ' | head -1 | cut -d' ' -f2 | cut -d/ -f1`,
-		`ip -4 addr show 2>/dev/null | grep 'inet ' | grep -v '127.0.0.1' | head -1 | cut -d' ' -f2 | cut -d/ -f1`,
+		`ip -4 addr show dev br0 2>/dev/null | grep 'inet ' | head -n 1 | cut -d' ' -f2 | cut -d/ -f1`,
+		`ip -4 addr show 2>/dev/null | grep 'inet ' | grep -v '127.0.0.1' | head -n 1 | cut -d' ' -f2 | cut -d/ -f1`,
 	}
 	for _, p := range probes {
 		out, err := run(p)
@@ -421,7 +421,7 @@ func kgatePasswordRejected(host string, knownPath string) (bool, error) {
 func kgateU9ProbeScript() string {
 	return fmt.Sprintf(`o=$(grep -c '^%[1]s:' /opt/etc/passwd 2>/dev/null)
 w=$(grep -c '^%[1]s:' /etc/passwd 2>/dev/null)
-f=$(grep '^%[1]s:' /opt/etc/passwd 2>/dev/null | head -1 | cut -d: -f2)
+f=$(grep '^%[1]s:' /opt/etc/passwd 2>/dev/null | head -n 1 | cut -d: -f2)
 echo "u9:opt=$o fw=$w field=$f"
 `, KgateUserName)
 }

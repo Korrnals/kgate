@@ -154,12 +154,23 @@ func (r *Runner) warnMark() string {
 // failure the script output is indented under the mark and failures counter
 // grows.
 func (r *Runner) step(name, script string) string {
+	return r.stepBudget(name, script, 0)
+}
+
+// stepBudget — тот же консольный рендер step (mark/длительность/failures++/
+// printStepEcho), но не-PTY вызов транспорта идёт с СВОИМ бюджетом
+// (W9 design P2-3, контракт C12 рукопожатия): budget>0 и транспорт знает
+// runWithBudget — шаг под ним, floor stepExecBudget его НЕ рубит; budget<=0 —
+// plain run (floor внутри exec, семантика step без изменений). Фоллбэк на
+// plain run — для фиков транспорта без шва (тот же паттерн, что ndmCall;
+// hang-семантика на таком фике проверяется его blockRun).
+func (r *Runner) stepBudget(name, script string, budget time.Duration) string {
 	if r.dry {
 		fmt.Printf("  %s %s (dry-run, скрипт пропущен)\n", r.mark(true), name)
 		return ""
 	}
 	t0 := time.Now()
-	out, err := r.ssh.run(script)
+	out, err := r.runTransport(script, budget)
 	d := time.Since(t0).Round(100 * time.Millisecond)
 	if err != nil {
 		r.failures++
@@ -286,6 +297,35 @@ const (
 	ndmSaveBudget   = 90 * time.Second  // system configuration save (1 вызов)
 )
 
+// opkgStepBudget — собственный бюджет opkg-шага Files() (W9 design P2-3):
+// единственный легитимно долгоживущий НЕ-PTY шаг вне ndm-контура —
+// `opkg update` + установка iptables/openssh-server зависят от WAN: на
+// 3G/satellite-линках (полевой класс подключений kgate, preparation.md)
+// докачка списков пакетов и тел — штатные десятки минут, на ethernet —
+// секунды-минуты. Floor stepExecBudget (300s) рубил их красной строкой
+// шага, не отличая медленный линк от клина — ровно тот же класс, что C12
+// снял для ndm-пути рукопожатием. 1800s (30 мин): покрывает худший
+// поддерживаемый линк с запасом; дальше — клин/мёртвый DNS, который и
+// floor не лечил. Grace не нужен: своего caller-таймера у шага нет,
+// транспортный watchdog = бюджет (runTransport → runWithBudget). Полевой
+// замер 3G/satellite — кандидат тест.2 (tc-netem-пробник не в счёт).
+// const (по брифу): тесты пинят и бюджет, и скрипт — значение в одном
+// месте, без дубля 1800 в ассерте.
+const opkgStepBudget = 1800 * time.Second
+
+// opkgDepsScript — скрипт opkg-зависимостей (извлечён из строки Files():
+// пин формата head -n + behavioral-тест бюджета шага). head -n 2 — W9 P3-3
+// (портативность, KGATE/P15-класс закрыт на этом сайте).
+const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -n 2`
+
+// opkgDepsStep — стадия Files(): opkg-зависимости под СВОИМ бюджетом
+// (см. opkgStepBudget). step-семантика без изменений: красная строка при
+// превышении, failures++, деплой продолжается (зависимости best-effort —
+// iptables/openssh уже стоят на штатном Entware в большинстве прогонов).
+func (r *Runner) opkgDepsStep() {
+	r.stepBudget("opkg-зависимости (iptables, openssh-server)", opkgDepsScript, opkgStepBudget)
+}
+
 // ndmStep — шаг NDM-стадии с per-call watchdog и ретраем на зависание.
 // Консольная механика продовая (mark/длительность/вывод/счётчик failures —
 // зеркало r.step); отличие: зависание дольше budget НЕ молчит вечно, а
@@ -376,6 +416,32 @@ func (r *Runner) ndmCall(script string, execBudget time.Duration) (string, error
 	}
 	return r.ssh.run(script)
 }
+
+// runTransport — вызов не-PTY транспорта с опциональным per-call бюджетом
+// (шов stepBudget; W9 design P2-3). budget<=0 или фик без runWithBudget —
+// plain run (floor stepExecBudget внутри exec; см. контракт C12, ssh.go).
+func (r *Runner) runTransport(script string, budget time.Duration) (string, error) {
+	if budget > 0 {
+		if bt, ok := r.ssh.(interface {
+			runWithBudget(script string, budget time.Duration) (string, error)
+		}); ok {
+			return bt.runWithBudget(script, budget)
+		}
+	}
+	return r.ssh.run(script)
+}
+
+// Компиляционный assert (W9 security P3-2): прод-транспорт ОБЯЗАН нести оба
+// optional-шва бюджетного контура. Без него рефакторинг ssh.go (переименование/
+// смена сигнатуры runWithBudget или discardTransport) молча превращает
+// type-assert'ы ndmCall/ndmDiscardTransport/runTransport в вечный no-op —
+// лестница C12 деградирует до «r.ssh.run + floor» (hung недостижим, kill-таймер
+// прошлой попытки задалбливает следующую), и ловить это придётся полевой
+// регрессией вместо сборки.
+var _ interface {
+	runWithBudget(script string, budget time.Duration) (string, error)
+	discardTransport()
+} = (*sshRunner)(nil)
 
 // ndmDiscardTransport — смена транспорта между попытками ndm-лестницы
 // (W8 design D1, см. ndmStep/ndmVerifyStandby): sshRunner реализует
@@ -739,7 +805,7 @@ func (r *Runner) Files() {
 	if err := r.stepErr("распаковка и раскладка (бинари, S99, ndm, конфиг, rulesets)", filesUntarScript()); err != nil {
 		r.fatal(fmt.Sprintf("распаковка/раскладка провалена (%v) — деплой прерван: стек недокомплектован, правила могли остаться без rule_sets (fail-loud)", err))
 	}
-	r.step("opkg-зависимости (iptables, openssh-server)", `opkg update >/dev/null 2>&1; for p in iptables openssh-server; do opkg list-installed | grep -q "^$p " || opkg install $p; done; opkg list-installed | grep -E "^(iptables|openssh-server) " | head -2`)
+	r.opkgDepsStep()
 	// engine-guard (E4-F1, поле Netcraze 28.12): пин движка пишется и на
 	// deploy-пути — прежний ipk-only postinst оставлял деплой-установку без
 	// объявления, и чек подмены молчал «легаси-инсталляция» (engine_pin.go).
@@ -816,7 +882,7 @@ rm -rf /tmp/px /tmp/payload.tgz
 # version-evidence БЕЗ съеденного exit-кода (wave-1 B1): head в пайпе маскировал
 # бы падение самого бинаря
 v=$(/opt/sbin/kgate version) || { echo "kgate version FAILED"; exit 1; }
-echo "$v" | head -1`
+echo "$v" | head -n 1`
 }
 
 func (r *Runner) Migrate() {
@@ -1138,7 +1204,7 @@ func (r *Runner) NDM() {
 	// дублировал бы механику окна в обход её же fail-closed дисциплины.
 	if !proxy0Missing(probe) {
 		fmt.Printf("  %s ndm-компонент «Клиент прокси» не перевыставляется: Proxy0 есть — install/commit при живом Proxy0 реактивирует компонент и сносит host-биндинги (поле 23.12)\n", r.mark(true))
-	} else if _, err := r.ndmStep("ndm-компонент «Клиент прокси» (best-effort, Proxy0 отсутствует)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -2; ndmc -c "components commit" 2>&1 | head -2; echo "commit issued (докачка фоном, применяется при ребуте)"`, ndmCompBudget); err != nil {
+	} else if _, err := r.ndmStep("ndm-компонент «Клиент прокси» (best-effort, Proxy0 отсутствует)", `ndmc -c "components check" >/dev/null 2>&1; ndmc -c "components install proxy" 2>&1 | head -n 2; ndmc -c "components commit" 2>&1 | head -n 2; echo "commit issued (докачка фоном, применяется при ребуте)"`, ndmCompBudget); err != nil {
 		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
 	}
 

@@ -1871,6 +1871,13 @@ func (r *Runner) Purge() error {
 	if err := r.purgeWindowRefusal(); err != nil {
 		return err
 	}
+	// W9 security P3-5: второй самогейт — живой штамп деплоя (deploy.epoch)
+	// отказывает purge ДО фаз (purge↔deploy, зеркало гейта reinstall;
+	// fail-closed-политика и обоснование против «purge после успешного
+	// deploy» — в purgeDeployEpochRefusal, reinstall.go).
+	if err := r.purgeDeployEpochRefusal(); err != nil {
+		return err
+	}
 	// --- фаза 0a: платформа (OpenWrt → честный отказ; прецедент destroy
 	// deploy.go:1236-1247 — rm /opt/* на OpenWrt идёт мимо симлинков) ---
 	out := r.step("детект платформы (OpenWrt → честный отказ)", `[ -f /etc/openwrt_release ] && echo openwrt || echo non-openwrt`)

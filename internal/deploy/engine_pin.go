@@ -181,10 +181,14 @@ var engineProbeNonce = func() string {
 // бюджетом шага транспорта ssh.exec, не ctx).
 // W7 design F-8 (портативность генерируемого shell): `head -N` —
 // obsolescent-форма (POSIX снимает с поддержки; старые busybox/dash
-// вариативны), `head -n N` — в генераторах engine-семьи (проба/пин/evidence,
-// postinst/preinst). Голые `head -1/-2` вне engine-семьи (opkg-зависимости,
-// sing-box version в reinstall/setup-комплекте, examples/ndm-commands.sh) —
-// класс-долг KGATE/P15, скоуп утверждения сужен W8 quality P3-4.
+// вариативны), `head -n N` — во ВСЕХ генерируемых роутерных shell пакета
+// (engine-семья проба/пин/evidence + postinst/preinst; W9 design P3-3
+// закрыл оставшиеся сайты-долги: opkg-зависимости, version-evidence
+// раскладки и components-хвост в deploy.go, reinstallProbeScript,
+// kgateAccountScript/resolveLanAddress/kgateU9ProbeScript в
+// setup_revision.go). В классе-долге KGATE/P15 остался единственный сайт:
+// examples/ndm-commands.sh (payload-скрипт вне internal/deploy; харнес
+// mips-native:386 пинует его литерал — правка только вместе с харнесом).
 func enginePinProbeScript() string {
 	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -n 1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; echo "EGPOK-$N"; T5=""; T20=""; command -v timeout >/dev/null 2>&1 && { T5="timeout 5"; T20="timeout 20"; }; [ -f ` + engineguard.EnginePath + ` ] && $T5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -n 2; echo "EGSHA-$N-BEGIN"; [ -f ` + engineguard.EnginePath + ` ] && $T20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -n 1; echo "EGSHA-$N-END"; echo "EGSOK-$N"`
 }
@@ -770,6 +774,20 @@ func (r *Runner) enginePinStep() {
 	d := decideEnginePin(old, oldOK, ver, sha, liveSHA)
 	if hasPin && !oldOK && d.Action == pinWriteFirst {
 		d.Reason = "живой пин нечитаем — " + d.Reason
+	}
+	// W9 security P3-1 (Go-зеркало ipk write-ветки, build-ipk.sh «sha движка
+	// НЕ замерен …»): неизмеренная sha живого движка на WRITE-клетках
+	// deploy-пути (первая запись / та же декларация) больше не молчит в
+	// консоли: пин пишется декларацией payload (гард без него слеп — это
+	// осознанный fail-open), но детект подмены слеп, и write-once seed
+	// бэкапа берётся из непроверенных байров. Стиль строки — зеркало ipk
+	// (причины тем же перечнем), НЕ гром-keep: keep-ветка печатает свою
+	// форму ниже. Это консоль step-контура (fmt.Printf), не генерируемый
+	// скрипт: множество pin-write loud-строк enginePinScript↔postinst
+	// (гейт TestBuildIpk_EvidenceParity_C9) не затронут.
+	if (d.Action == pinWriteFirst || d.Action == pinWriteSame) && !pinSHA_RE.MatchString(liveSHA) {
+		fmt.Printf("  %s engine-guard: ГРОМКИЙ: sha живого движка не замерена ([ -f ] гейт / нет applet sha256sum / обрезка timeout пробы) — детект чужого не работоспособен; пин пишется декларацией payload (deploy-путь), сверь руками: sha256sum %s и cat %s\n",
+			r.warnMark(), engineguard.EnginePath, engineguard.PinPath)
 	}
 	name := "engine-guard: engine.pin (version+sha256, формат ipk)"
 	if d.Substitute != "" && d.Action != pinKeep {

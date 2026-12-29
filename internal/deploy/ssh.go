@@ -242,6 +242,11 @@ func readTTYPassword(prompt string) ([]byte, error) {
 	return b, nil
 }
 
+// defaultStepExecBudget — пакетный дефолт floor'а (W9 quality: warn-строка
+// и want'ы C12 выводятся из НЕЁ — литерал «300» в сообщении и тесте больше
+// не дублирует значение, класс «заглушка разошлась с константой»).
+const defaultStepExecBudget = 5 * time.Minute
+
 // stepExecBudget — floor-бюджет не-PTY ветки exec для вызовов БЕЗ своего
 // бюджета (W7 design F-1 + security P3-1; контракт C12 — ниже). Прежняя
 // атрибуция «висячий вызов рвёт Go-ctx транспорта» была ложью: у exec нет ни
@@ -264,7 +269,11 @@ func readTTYPassword(prompt string) ([]byte, error) {
 // 300s < ndmScriptBudget 600s рубил живую ndm-команду раньше caller-таймера,
 // ndmOnce получал ОШИБКУ вместо hung, ndmStep глотал её (failures++, nil),
 // и фатал-лестница 3×budget была мертва). stepExecBudget остаётся floor'ом
-// для вызовов без бюджета (r.step/probe/evidence — штатные минуты работы).
+// для вызовов без бюджета (r.step/probe/evidence; КРОМЕ opkg-шага — у него
+// свой бюджет opkgStepBudget (deploy.go, W9 design P2-3): WAN-зависимые
+// update/install под floor жили бы вечно-красно). Замеры sha/cp — секунды-
+// десятки даже без timeout-applet; штатные «минуты» на floor остаются за
+// единичными раскладочными шагами, которым свой бюджет не задан намеренно.
 // upload (`cat > file`) под бюджет НЕ подведён НАМЕРЕННО: сотни МБ на слабой
 // флешь — легитимные минуты, а не клин; класс «заблокированный cat>-upload-
 // шейл» — кандидат activity-deadline KGATE/P16 (волна F), сейчас рвётся
@@ -284,16 +293,17 @@ var stepExecBudget = stepBudgetFromEnv()
 // число секунд в (0, 86400]; всё остальное (нечисло, ноль/отрицательное,
 // переполнение int64 у n*time.Second — при n>~9.23e9 Duration оборачивается
 // в отрицательный и убивал бы КАЖДЫЙ шаг мгновенно, W8 security P3) — ГРОМКИЙ
-// warn + дефолт 300s. Верхняя граница 86400 = сутки: осмысленный максимум
+// warn + дефолт defaultStepExecBudget (число в warn — из константы, не
+// литерал). Верхняя граница 86400 = сутки: осмысленный максимум
 // одного шага деплоера; дальше ручка явно применена вне смысла.
 func stepBudgetFromEnv() time.Duration {
-	const def = 5 * time.Minute
+	const def = defaultStepExecBudget
 	const maxS = 86400 // сутки, сек
 	if v := strings.TrimSpace(os.Getenv("KGATE_SSH_STEP_BUDGET")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxS {
 			return time.Duration(n) * time.Second
 		}
-		fmt.Fprintf(os.Stderr, "kgate: KGATE_SSH_STEP_BUDGET=%q — не число секунд в (0, %d], используется дефолт 300\n", v, maxS)
+		fmt.Fprintf(os.Stderr, "kgate: KGATE_SSH_STEP_BUDGET=%q — не число секунд в (0, %d], используется дефолт %d\n", v, maxS, int(def/time.Second))
 	}
 	return def
 }

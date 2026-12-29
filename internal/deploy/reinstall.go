@@ -752,18 +752,48 @@ func ParseDeployEpochBody(body string) (int64, error) {
 // штамп и ошибка транспорта — НЕ отказ: зеркало fail-open семантики
 // deployInFlight (мусор = не окно) и координационного прецедента
 // ReinstallWindowRefusal (recovery-операции не кирпичатся от flaky-чтения).
+// Чтение штампа — общий конвейер readDeployEpochGate (фикс-волна W9
+// security P3-5, конвейер перестал быть одноразовым: у гейта purge своя
+// политика вердикта); тексты вердиктов байтово сохранены (пины 4A и
+// deploy_window_gate живы).
 func (r *Runner) DeployEpochRefusal() error {
 	if r.dry {
 		return nil
 	}
+	f := r.readDeployEpochGate()
+	if f.transportErr != nil {
+		fmt.Printf("  %s штамп деплоя deploy.epoch не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент ReinstallWindowRefusal); параллельный деплой недоказуем\n", r.warnMark(), f.transportErr)
+		return nil
+	}
+	if f.live {
+		r.failures++
+		return fmt.Errorf("на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, возраст %s из TTL %s) — деплой владеет файлами стека и ndm, reinstall отказан (симметричное взаимное исключение, фикс-волна 4A design P2-1): дождись снятия маркера (clear-on-done) или истечения TTL",
+			f.age.Round(time.Second), DeployInFlightTTL)
+	}
+	return nil
+}
+
+// deployEpochFacts — результат ОБЩЕГО read-only конвейера пробы deploy.epoch
+// (тот же класс, что windowGateFacts; фикс-волна W9 security P3-5):
+// transportErr — ошибка транспорта пробы (решение о вердикте у семьи своё);
+// live — тело распарсилось целым И возраст < DeployInFlightTTL; age — возраст
+// живого штампа. ABSENT и мусорное/непарсящееся тело = НЕ окно (не live) —
+// паритет daemon.deployInFlight: «мусор/истёкшее = не окно», parse-error не
+// latch'ит (мусор живёт в ведении супервизора, клиенты штампа не судят).
+type deployEpochFacts struct {
+	transportErr error
+	age          time.Duration
+	live         bool
+}
+
+func (r *Runner) readDeployEpochGate() deployEpochFacts {
 	out, err := r.ssh.run(deployEpochProbeScript())
 	if err != nil {
-		fmt.Printf("  %s штамп деплоя deploy.epoch не прочитан (%v) — координационная проверка пропущена (fail-open, прецедент ReinstallWindowRefusal); параллельный деплой недоказуем\n", r.warnMark(), err)
-		return nil
+		return deployEpochFacts{transportErr: err}
 	}
 	stripped := policyStrip(out)
 	if strings.Contains(stripped, "DEPLOY_EPOCH:ABSENT") {
-		return nil
+		return deployEpochFacts{}
 	}
 	body, present := deployEpochBodyFromProbe(stripped)
 	if !present {
@@ -771,14 +801,50 @@ func (r *Runner) DeployEpochRefusal() error {
 	}
 	epoch, perr := ParseDeployEpochBody(body)
 	if perr != nil {
-		// мусорное тело = НЕ окно (паритет deployInFlight: parse-error не
-		// latch'ит); живёт это в ведении супервизора, reinstall не судит
+		return deployEpochFacts{}
+	}
+	age := time.Since(time.Unix(epoch, 0))
+	return deployEpochFacts{age: age, live: age < DeployInFlightTTL}
+}
+
+// purgeDeployEpochRefusal — взаимный гейт деструктивного purge по штампу
+// деплоя (фикс-волна W9 security P3-5): живой deploy.epoch = деплой/
+// мутирующий круг владеет файлами стека и ndm, а purge сносит /opt/etc/kgate
+// вместе с маркером чужого окна — «идёт deploy — purge отложен» ДО фаз.
+// Закрывает пару purge↔живой деплой: живое reinstall-окно и purge-lease
+// мутирующие входы уже гейтят (main.go runDeployStages/deployLeaseBusy,
+// самогейты Purge/Reinstall), а живой deploy.epoch purge раньше НЕ видел.
+// Форма —
+// зеркало DeployEpochRefusal, ПОЛИТИКА транспорта — purgeWindowRefusal (тот
+// же danger-класс, прецедент волны 3B security P3-2):
+//   - ошибка транспорта — ОТКАЗ (fail-closed): «отсутствие окна деплоя не
+//     доказано» при битом транспорте не даёт зелёного сноса; reinstall как
+//     recovery-операция остаётся на fail-open — асимметрия по опасности
+//     операции, не по месту вызова;
+//   - протухший/мусорный штамп — НЕ отказ: паритет daemon.deployInFlight,
+//     иначе обрыв деплоера кирпичил бы purge до ручного rm штампа;
+//   - purge после УСПЕШНОГО deploy не блокируется ложно: штамп снимается
+//     clear-on-done по любому вердикту (healthgate defer / main.go finally,
+//     v1.19.0 leg-1) — при живом завершённом круге проба видит ABSENT.
+//
+// --force у purge НЕТ (CLI-семантика проверена на дереве: флаги — только
+// --yes/--dry-run); --yes — подавление ПОДТВЕРЖДЕНИЯ, не оверрайд инварианта
+// взаимного исключения (тот же класс, что reinstall.window-гейт под --yes):
+// обход открыл бы ровно «две пары рук», ради закрытия которых гейт введён,
+// а окно короткое (≤TTL 270 с) — ложного ожидания от гейта нет.
+func (r *Runner) purgeDeployEpochRefusal() error {
+	if r.dry {
 		return nil
 	}
-	if age := time.Since(time.Unix(epoch, 0)); age < DeployInFlightTTL {
+	f := r.readDeployEpochGate()
+	if f.transportErr != nil {
 		r.failures++
-		return fmt.Errorf("на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, возраст %s из TTL %s) — деплой владеет файлами стека и ndm, reinstall отказан (симметричное взаимное исключение, фикс-волна 4A design P2-1): дождись снятия маркера (clear-on-done) или истечения TTL",
-			age.Round(time.Second), DeployInFlightTTL)
+		return fmt.Errorf("штамп деплоя deploy.epoch на роутере не прочитан (%v) — отсутствие окна деплоя НЕ доказано, деструктивный purge отказан (fail-closed, форма purgeWindowRefusal: роутер нужен purge-фазам в любом случае — ложного кирпича не будет): повтори kgate purge после восстановления транспорта", f.transportErr)
+	}
+	if f.live {
+		r.failures++
+		return fmt.Errorf("идёт deploy — purge отложен (окно ≤TTL): на роутере ЖИВОЙ штамп deploy.epoch (возраст %s из TTL %s) — деплой/мутирующий круг владеет файлами стека и ndm (взаимное исключение purge↔deploy, зеркало гейта reinstall): дождись снятия маркера (clear-on-done по вердикту) или истечения TTL",
+			f.age.Round(time.Second), DeployInFlightTTL)
 	}
 	return nil
 }
@@ -1349,8 +1415,8 @@ func (r *Runner) reinstallReport(plan *reinstallPlan) {
 func reinstallProbeScript() string {
 	return `echo "` + reinstallPhaseMarker + `probe"
 if [ -f /opt/etc/sing-box/config.json ] && ps w | grep -q "[s]ing-box"; then echo "KGATE_STACK=up"; else echo "KGATE_STACK=down"; fi
-v=$(/opt/sbin/kgate version 2>/dev/null | head -1); echo "KGATE_VERSION=${v:-unknown}"
-echo "SB_VERSION=$(/opt/sbin/sing-box version 2>/dev/null | head -1)"
+v=$(/opt/sbin/kgate version 2>/dev/null | head -n 1); echo "KGATE_VERSION=${v:-unknown}"
+echo "SB_VERSION=$(/opt/sbin/sing-box version 2>/dev/null | head -n 1)"
 df -k /tmp /opt 2>/dev/null`
 }
 
