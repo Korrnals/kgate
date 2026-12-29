@@ -29,6 +29,17 @@ vendor_hits()   { grep -cE '^vendor/golang.org/x/crypto' "$1" 2>/dev/null || tru
 
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 
+# ---------- 0. B1 (R16): fail-closed гейт сборки ПЕРЕД deps-мерой ----------
+# На синтакс-битом main.go `go list -deps` возвращает СТАЛЕЙНЫЙ граф с rc=0
+# (репродукции R16: build rc=1 при list rc=0 / 240 строк — риг ALL PASS на
+# сломанном дереве; leader-S0, security F4-a, leaf#3). В конвейере порядок
+# 20-verify→30-test-scripts это прикрывает, но standalone-запуск рига красить
+# обязан: `go build ./...` — точная и достаточная мера цели (ловит parse- и
+# type-ошибки всего root-модуля; gofmt -e ловил бы только parse).
+go build ./... > "$D/build-assert" 2>&1 \
+  || fail "go build ./... не прошёл — граф root-модуля некомпелируем, deps-мера по нему ненадёжна: $(head -n 2 "$D/build-assert")"
+ok "B1: go build ./... зелёный — deps-гейт идёт по живому графу"
+
 # ---------- 1. deps-гейт: роутерная цель и весь root-модуль ----------
 go list -deps . > "$D/deps-main.txt" 2>"$D/list-err" \
   || fail "go list -deps . не резолвится (граф root-модуля сломан): $(head -n 2 "$D/list-err")"
@@ -60,6 +71,36 @@ ok "go-директива root: $godir (≤1.24), toolchain-директивы �
 grep -qE 'golang.org/x/crypto' go.mod \
   && fail "go.mod root содержит golang.org/x/crypto (require/indirect) — модуль должен жить ТОЛЬКО в deployer/go.mod (ADR-0006 Phase 3)"
 ok "go.mod root: x/crypto отсутствует на уровне require"
+
+# ---------- 2b. C3 (R16, design P2-3): go-директивы DEPS root-графа ≤1.24 ----------
+# Тихий bump транзитивной зависимости (пример: x/sys v0.41.0=go1.24.0 легален,
+# v0.47.0=go1.25.0 — нет) проходит root-директиву и `make verify`
+# (GOTOOLCHAIN=go1.27.5), а goreleaser before-hook `make ipk-mipsel` на
+# замороженном go1.24.13 валит релиз. Сравниваем по major.minor; пустая
+# GoVersion (модуль без директивы) пропускается — она ничего не требует.
+goviol() { awk '$2 != "" { split($2, v, "."); if (v[1]+0 > 1 || (v[1]+0 == 1 && v[2]+0 > 24)) printf "%s@%s ", $1, $2 }' "$1" | sed 's/ *$//'; }
+go list -m -f '{{.Path}} {{.GoVersion}}' all > "$D/mods.txt" 2>"$D/mods-err" \
+  || fail "go list -m all не резолвится (граф модулей root сломан): $(head -n 2 "$D/mods-err")"
+[ -s "$D/mods.txt" ] || fail "go list -m all дал пустой список — мера вырождается в вакуум-грин"
+viol=$(goviol "$D/mods.txt")
+[ -z "$viol" ] || fail "модули DEPS root-графа с go-директивой >1.24: $viol — замороженный mipsel-тулчейн go1.24.13 их не соберёт (KGATE/P9): откати версии или выводи mipsel из поезда осознанно (ADR-0006)"
+ok "C3: go-директивы DEPS root-графа ($(grep -c . "$D/mods.txt") модулей, пустые пропущены) — все ≤1.24"
+
+# C3 self-validation (метод зафиксирован в pack: живой plant x/sys v0.47
+# требует перерешивания модуль-кэша — синтетический unit покрывает сам awk-мер
+# дешевле и детерминированнее): три класса — ≤1.24 легально, >1.24 по minor и
+# по major красны, пустая GoVersion пропущена.
+cat > "$D/fake-mods.txt" <<'LIST'
+kgate 1.24.0
+golang.org/x/sys 1.24.0
+golang.org/x/net
+example.com/mod 1.25.0
+example.com/other 2.1
+LIST
+uviol=$(goviol "$D/fake-mods.txt")
+[ "$uviol" = "example.com/mod@1.25.0 example.com/other@2.1" ] \
+  || fail "C3 self-validation: компаратор не пойман на синтетике (got: '$uviol', want ровно 1.25.0+2.1 хиты) — мера вырождена (вакуум-грин или ложный red)"
+ok "C3 self-validation: компаратор ≤1.24 (major/minor/пустые) на синтетике корректен"
 
 # ---------- 3. целостность сплита (обратная регрессия не легальна) ----------
 dgo=$(awk '/^go /{print $2; exit}' deployer/go.mod)

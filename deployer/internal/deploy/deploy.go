@@ -719,7 +719,7 @@ func (r *Runner) Files() {
 	}
 	fmt.Println("→ deploy: files")
 	r.upload(Payload, `cat > /tmp/payload.tgz`, "передача payload на роутер")
-	// режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
+	// coordination: exempt — embed-носитель (upload go:embed Payload выше): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
 	// ТОЛЬКО при активной подписке (состояние subscribe.json существует) и
 	// валидном JSON. Протухшая копия после subscribe remove больше не
 	// воскресает подписку (wave-1 review MAJOR-6/MINOR-1); fallback на файл

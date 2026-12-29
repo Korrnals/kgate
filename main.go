@@ -46,12 +46,12 @@ func buildRoot() *cobra.Command {
 			Aliases: splitAliases(v.aliases),
 			Short:   v.short,
 			Long: fmt.Sprintf(`Заглушка роутерного бинаря: глагол %q вместе с ssh-механикой вынесен
-в ноутбучный kgate-deployer (волна F Phase 3, ADR-0006). Роутерный артефакт
+в ноутбучный комплект (модуль ./deployer; волна F Phase 3, ADR-0006). Роутерный артефакт
 не линкует деплой-семью — это цель разнесения модулей (mipsel-линия,
-импорт-гейт). На ноутбуке установите комплект kgate-deployer (goreleaser
+импорт-гейт). На ноутбуке установите релизный бинарь kgate (goreleaser
 архив kgate_<ver>_linux_{amd64,arm64}) и выполните ту же команду там.`, v.use),
 			RunE: func(*cobra.Command, []string) error {
-				return fmt.Errorf("%s: в роутерном бинаре недоступен — выполните на ноутбуке бинарём kgate-deployer (ADR-0006 Phase 3)", v.use)
+				return fmt.Errorf("%s: в роутерном бинаре недоступен — выполните на ноутбуке релизным бинарем kgate (модуль ./deployer, ADR-0006 Phase 3)", v.use)
 			},
 		}
 		cmd.SilenceUsage = true

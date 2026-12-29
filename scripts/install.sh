@@ -29,7 +29,8 @@ set -eu
 
 REPO="Korrnals/kgate"
 DEST="${KGATE_DEST:-$HOME/.local/bin}"
-SINGBOX_VER=1.14.11   # pinned in the Makefile too; keep in sync
+SINGBOX_VER=1.14.11   # Makefile pins the same version (SINGBOX_VER) and since R16 C1 the same
+                      # arm64-musl tarball digest (SB_SHA256, cross-checked in scripts/tests); keep in sync
 # pinned sha256 of the sing-box tarballs (supply-chain, wave-1 B6; source:
 # https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/… —
 # recompute with sha256sum when bumping SINGBOX_VER). Pins must match the

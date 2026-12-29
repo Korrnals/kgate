@@ -163,36 +163,58 @@ func TestDeployerSeam_HealthSnapshotEnvelopePin_C15(t *testing.T) {
 	// актом; ожидаемый состав зафиксирован явно, расширение — осознанный
 	// ре-пин пина.
 	var list []string
-	var gitErr error
-	for _, sub := range [][]string{{"ls-files", "-z", "deployer/internal/deployer/*.go"},
-		{"ls-files", "--others", "--exclude-standard", "-z", "deployer/internal/deployer/*.go"}} {
-		args := append([]string{"-C", filepath.Join("..", "..")}, sub...)
-		out, err := exec.Command("git", args...).Output()
-		if err != nil {
-			gitErr = err
-			break
-		}
-		for _, f := range strings.Split(string(out), "\x00") {
-			if f != "" {
-				list = append(list, f)
+	scoped := filepath.Join("..", "..")
+	pat := "deployer/internal/deployer/*.go"
+	tracked, terr := exec.Command("git", "-C", scoped, "ls-files", "-z", pat).Output()
+	others, oerr := exec.Command("git", "-C", scoped, "ls-files", "--others", "--exclude-standard", "-z", pat).Output()
+	switch {
+	case terr == nil && oerr == nil:
+		for _, out := range [][]byte{tracked, others} {
+			for _, f := range strings.Split(string(out), "\x00") {
+				if f != "" {
+					list = append(list, f)
+				}
 			}
 		}
-	}
-	if gitErr != nil {
-		// F3b (волна F): кластерный pretag — распаковка `git archive` без .git,
-		// где прежний fail-loud красил пин exit 128. Фолбэк эквивалентен по
-		// силе: фикс-каталог носителей (скоуп уже scoped — wt/build слепых зон
-		// в нём нет), анонсирован громко (t.Logf, не t.Skip), ассерты ниже не
-		// тронуты: пустой/чужой состав по-прежнему краснит (known-состав +
-		// анти-вакуум len(carriers)!=2). В git-окружении путь прежний.
-		t.Logf("git ls-files нечитаем (%v) — F3b: перечисление носителей через filepath.Glob фикс-каталога", gitErr)
-		g, gerr := filepath.Glob(filepath.Join("..", "..", "deployer", "internal", "deployer", "*.go"))
-		if gerr != nil {
-			t.Fatalf("glob фикс-каталога носителей не удался: %v", gerr)
+	case terr != nil && oerr != nil:
+		// F3b (волна F; сила фолбэка поправлена R16 A2/A3): кластерный pretag
+		// — распаковка `git archive` без .git, где прежний fail-loud красил пин
+		// exit 128. R16 A2: прежний filepath.Glob был ПЛОСКИМ и молчал на
+		// вложенном носителе скоупа (git-pathspec `*` матчит `/`, Glob — нет;
+		// вложенный пакет компилируется и был бы замечен в git-режиме). Теперь
+		// фолбэк = WalkDir того же фикс-каталога носителей на всю глубину:
+		// множество совпадает с git-скоупом (проверка R16: comm ls-files↔find
+		// по *.go в скоупе пуст). Фолбэк анонсирован громко (t.Logf, не t.Skip),
+		// ассерты ниже не тронуты: пустой/чужой состав по-прежнему краснит
+		// (known-состав + анти-вакуум len(carriers)!=2). В git-окружении путь
+		// прежний; эквивалентность фолбэка гарантирована для чистого
+		// archive-дерева (ignored-носитель глубже скоупа — лишним материалом,
+		// его красит known-состав, а не молчит).
+		t.Logf("git ls-files нечитаем (tracked=%v; others=%v) — вне git-checkout (F3b): перечисление носителей файловым WalkDir фикс-каталога deployer/internal/deployer (R16 A2: не плоский glob)", terr, oerr)
+		dir := filepath.Join(scoped, "deployer", "internal", "deployer")
+		if werr := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") {
+				return nil
+			}
+			rel, rerr := filepath.Rel(scoped, p)
+			if rerr != nil {
+				return rerr
+			}
+			list = append(list, filepath.ToSlash(rel))
+			return nil
+		}); werr != nil {
+			t.Fatalf("WalkDir фикс-каталога носителей (вне git) не удался: %v — сбой чтения дерева, а не пустой/чужой состав", werr)
 		}
-		for _, f := range g {
-			list = append(list, "deployer/internal/deployer/"+filepath.Base(f))
-		}
+	default:
+		// A3/R16: частичный сбой git — отдельный текст, не «скоуп пуст» и не
+		// анонс F3b: archive-окружении нечитаемы ОБА вызова.
+		t.Fatalf("частичный сбой git ls-files (tracked err=%v; --others err=%v): это НЕ окружение git-archive (там нечитаемы оба вызова) — почини git-окружение; молча заменять его файловым обходом нельзя", terr, oerr)
 	}
 	seen := map[string]bool{}
 	carriers := []string{}

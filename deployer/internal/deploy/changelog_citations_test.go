@@ -199,6 +199,18 @@ var proposalsCitePin = map[string]map[int]string{
 	"dns_tun_test.go": {
 		344: "проба detour-апстрима в прод-seam должна идти на", // P26: негерметичная цель детекта (KNOWN-LIMITS, KGATE/P26)
 	},
+	// R16 (D4-арбитраж TL в S6): строка реестра KGATE/P31 (docs/proposals-kgate.md)
+	// цитирует сайты живого ребра deployer→cli — таблица догоняет документ
+	// ЭТИМ же актом («ре-пинь документ/таблицу ОДНИМ финальным актом»).
+	"deployer/main.go": {
+		20: `"kgate/internal/cli"`, // P31: сайт ребра deployer→cli (импорт)
+	},
+	"deployer/internal/deployer/stages.go": {
+		19: `"kgate/internal/cli"`, // P31: сайт ребра (stages)
+	},
+	"deployer/internal/deployer/deployer.go": {
+		27: `"kgate/internal/cli"`, // P31: сайт ребра (deployer)
+	},
 }
 
 // TestProposalsGoLineCitationsResolve_C14 — механический гейт координат
@@ -821,6 +833,14 @@ var adrCitePin = map[string]map[int]string{
 		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
 		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
+	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
+	// жива, цитаты сайтов запинены тем же актом, что и правка ADR (нога X2).
+	"deployer/main.go": {
+		20: `"kgate/internal/cli"`, // ADR-0006 F3-строка: сайт ребра (импорт)
+	},
+	"examples/assets.go": {
+		10: "//go:embed kgate.yaml.example", // ADR-0006:112: embed-носитель шаблона после F3
+	},
 	"doctor.go": {
 		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
 		493: "for _, art := range decl.KgateChannelArtifacts() {",
@@ -870,9 +890,11 @@ var adrCitePin = map[string]map[int]string{
 		45: "if home, err := os.UserHomeDir(); err == nil {",
 	},
 	"deployer/internal/deployer/deployer.go": {
+		27:  `"kgate/internal/cli"`, // ADR-0006 F3-строка (R16): сайт ребра deployer→cli (импорт)
 		311: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
 	},
 	"deployer/internal/deployer/stages.go": {
+		19:  `"kgate/internal/cli"`, // ADR-0006 F3-строка (R16): сайт ребра deployer→cli (импорт)
 		286: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
 	},
 	"internal/model/config.go": {

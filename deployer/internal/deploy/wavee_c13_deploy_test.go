@@ -46,53 +46,81 @@ import (
 // C16b: гейт не видел СОБСТВЕННЫЙ свежий тест-файл до коммита и рапортовал
 // ложное «зелено». A5-защита при этом сохраняется ignore-механикой: wt/
 // игнорируется (.gitignore), вложенные worktree-дерева — тоже.
-// N-git окружение (ре-пин волны F F3b): кластерный pretag = `git archive`
-// БЕЗ .git, где прежний fail-loud красил все consumer-пины (exit 128). Это НЕ
-// ослабление: в архиве лежат ровно отслеживаемые+неигнорируемые файлы (git
-// archive выкидывает и ignored, и служебные слоты), поэтому файловый обход с
-// тем же паттерн-матчинг эквивалентен ls-files-скоупу; фолбэк анонсируется
-// громко (t.Logf), анти-вакуум (пустой список = красный) сохранён, и в
-// git-окружении поведение побайтно прежнее. Обход отсекает только служебные
-// каталоги-соседи (.git/wt/vendor/node_modules/build/dist/local) — source-дерева
-// это не касается.
+// N-git окружение (ре-пин волны F F3b; скоуп и режимы отказов поправлены
+// R16 A1/A3): кластерный pretag = `git archive` БЕЗ .git, где прежний
+// fail-loud красил все consumer-пины (exit 128). Область эквивалентности —
+// git-archive-дерево: в нём лежат ровно отслеживаемые+неигнорируемые файлы
+// (git archive выкидывает и ignored, и служебные слоты), поэтому полный
+// файловый обход с тем же паттерн-матчинг даёт то же множество (проверка
+// R16: comm ls-files↔walk на *.go+*.sh пуст, 397=397). Это НЕ ослабление:
+// фолбэк анонсируется громко (t.Logf), анти-вакуум (пустой список =
+// красный) сохранён, и в git-окружении поведение побайтно прежнее.
+// A1/R16: обход отсекает служебные каталоги (.git/wt/vendor/node_modules/
+// build/dist/local) ТОЛЬКО на первом уровне от root. Прежняя резка по имени
+// на любой глубине выкидывала source-носители: tracked
+// internal/build/version.go выпадал из не-git скоупа молча (plant R16 A1:
+// нарушение в нём → non-git зелёный / git красный). Граница честности: в
+// ГРЯЗНОЙ копии (cp -a, не архив) ignored-деревья глубже первого уровня
+// (класс lab/work) попадают в скоуп лишним материалом — consumer-ассерты
+// (known-состав/floor) красят такой рассинх с направлением, побайтовая
+// эквивалентность ls-files гарантирована только для archive-окружения.
+// A3/R16: режимы отказов разнесены — git нечитаем целиком (вне checkout) =
+// легитимный fallback; ЧАСТИЧНЫЙ сбой ls-files (одна нога читается, другая
+// нет) = отдельный красный с своей причиной (это не F3b-окружение, молча
+// прятать его под fallback нельзя); ошибка самого обхода = третий текст.
 func c16TrackedFiles(t *testing.T, patterns ...string) []string {
 	t.Helper()
 	root := filepath.Join("..", "..", "..")
-	gitReadable := true
-	run := func(extra ...string) ([]byte, bool) {
+	run := func(extra ...string) ([]byte, error) {
 		args := append([]string{"-C", root, "ls-files", "-z"}, extra...)
 		args = append(args, patterns...)
-		out, err := exec.Command("git", args...).Output()
-		if err != nil {
-			gitReadable = false
-			return nil, false
-		}
-		return out, true
+		return exec.Command("git", args...).Output()
 	}
 	seen := map[string]bool{}
 	var files []string
-	if out, ok := run(); ok {
-		if out2, ok2 := run("--others", "--exclude-standard"); ok2 {
-			for _, o := range [][]byte{out, out2} {
-				for _, f := range strings.Split(string(o), "\x00") {
-					if f != "" && !seen[f] {
-						seen[f] = true
-						files = append(files, f)
-					}
-				}
+	add := func(out []byte) {
+		for _, f := range strings.Split(string(out), "\x00") {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				files = append(files, f)
 			}
 		}
 	}
-	if !gitReadable {
-		t.Logf("c16TrackedFiles: git нечитаем (дерево вне git-checkout — F3b) — скоуп taken-из-файловой-системы %s (эквивалент ls-files для git-archive), служебные каталоги исключены", root)
+	tracked, terr := run()
+	others, oerr := run("--others", "--exclude-standard")
+	fallback := false
+	switch {
+	case terr == nil && oerr == nil:
+		add(tracked)
+		add(others)
+	case terr != nil && oerr != nil:
+		// Оба вызова нечитаемы — окружение без git-checkout (git-archive
+		// pretag / git отсутствует): легитимный F3b-фолбэк.
+		fallback = true
+		t.Logf("c16TrackedFiles: git нечитаем (оба ls-files: tracked=%v; others=%v) — дерево вне git-checkout (F3b), файловый обход %s; область эквивалентности — git-archive-дерево (см. docstring)", terr, oerr, root)
+	default:
+		// Одна нога читается — это НЕ archive-окружение; частичный сбой
+		// git обязан быть назван своей строкой, а не спрятан под
+		// «вне checkout» или «скоуп пуст» (A3/R16).
+		t.Fatalf("частичный сбой git ls-files (tracked err=%v, --others err=%v): индекс/дерево частично читаемы — это НЕ окружение git-archive (там нечитаемы ОБА вызова); почини git-окружение, молча заменять его файловым обходом нельзя", terr, oerr)
+	}
+	if fallback {
 		if werr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if d.IsDir() {
-				switch d.Name() {
-				case ".git", "wt", "vendor", "node_modules", "build", "dist", "local":
-					if p != root {
+				// A1/R16: исключения якорятся к depth-1 от root.
+				if p == root {
+					return nil
+				}
+				top, trerr := filepath.Rel(root, p)
+				if trerr != nil {
+					return trerr
+				}
+				if !strings.ContainsRune(top, os.PathSeparator) {
+					switch d.Name() {
+					case ".git", "wt", "vendor", "node_modules", "build", "dist", "local":
 						return filepath.SkipDir
 					}
 				}
@@ -123,11 +151,14 @@ func c16TrackedFiles(t *testing.T, patterns ...string) []string {
 			}
 			return nil
 		}); werr != nil {
-			t.Fatalf("файловый скоуп (вне git) не обошёл дерево: %v", werr)
+			t.Fatalf("файловый обход (вне git) не смог пройти дерево: %v — это сбой чтения, а не «скоуп пуст»/частичный сбой git", werr)
 		}
 	}
 	if len(files) == 0 {
-		t.Fatal("скоуп пуст (git ls-files или файловый обход) — checkout пуст или паттерны разъехались, обнови скоуп осознанно")
+		if fallback {
+			t.Fatalf("скоуп пуст: файловый обход (вне git) не дал ни одного файла по паттернам %v — checkout пуст или паттерны разъехались, обнови скоуп осознанно", patterns)
+		}
+		t.Fatalf("скоуп пуст: git ls-files (tracked+others) не дал ни одного файла по паттернам %v — паттерны разъехались, обнови скоуп осознанно", patterns)
 	}
 	return files
 }

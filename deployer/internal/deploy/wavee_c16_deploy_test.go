@@ -310,9 +310,10 @@ func c18Scrub(src string) string {
 }
 
 // c16CoordinationCatalog — мутирующие входы, требующие координации
-// (функции и методы; поиск по определению с receiver-формой). Следующие
-// слоты — wave-F embed (роутер-бинарь без деплой-семьи после фаз 3–5); при
-// появлении нового мутирующего входа запись добавляется ЭТИМ же коммитом.
+// (функции и методы; поиск по определению с receiver-формой). Слот wave-F
+// embed закрыт в R16 D9 записью Files (payload embed после фазы 3 живёт в
+// kgate/deployer); при появлении нового мутирующего входа запись
+// добавляется ЭТИМ же коммитом (гейт exempt-или-шов ниже).
 var c16CoordinationCatalog = []struct {
 	fn  string // имя функции/метода-входа (определение ищется сканом)
 	why string
@@ -323,8 +324,11 @@ var c16CoordinationCatalog = []struct {
 	{"Purge", "purge (снос состояния; гейты окна/lease/epoch)"},
 	{"Destroy", "destroy (rm -rf /opt/etc/kgate + ndm-снос)"},
 	{"Reinstall", "reinstall (overlap-окно ADR-0005)"},
-	// TODO(wave-F Phase 3): embed-носитель роутер-бинаря — слот следующего
-	// мутирующего входа; при открытии — запись в каталог + гейт exempt-или-шов.
+	// R16 D9 (design P2-6): TODO(wave-F Phase 3) закрыт ЭТИМ актом — payload
+	// embed после фазы 3 живёт в kgate/deployer (deploy_real.go:14 /
+	// deploy_stub.go:12, go:embed), мутирующий вход-носитель — Files()
+	// (upload Payload на роутер). Формат записи прежний: exempt-или-шов.
+	{"Files", "embed-носитель: upload go:embed payload (payload.tgz/payload.embed.tgz) на роутер; только из-под choke'а runDeployStages (lease→window→epoch, deployer/stages.go:177-190), отдельным глаголом не открыт — exempt в теле Files"},
 }
 
 // c17GoFuncSpan — скобочный скан Go-исходника от индекса «func»: индекс

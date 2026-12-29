@@ -15,6 +15,13 @@
 SINGBOX_VER := 1.14.11
 # MUSL static: Keenetic lacks a glibc loader (field 2026-11-11: dynamic binary = "not found")
 SB_URL := https://github.com/SagerNet/sing-box/releases/download/v$(SINGBOX_VER)/sing-box-$(SINGBOX_VER)-linux-arm64-musl.tar.gz
+# Пин arm64-движка (трекает SINGBOX_VER; R16 C1 / security SC-1): ассет и sha256
+# сверены ОФИЦИАЛЬНЫМ скачиванием SB_URL 2026-12-30 (build/sb.tgz → sha256sum до
+# распаковки) и кросс-подтверждены тем же значением SINGBOX_SHA256_arm64 в
+# scripts/install.sh:40 (GitHub API digest, re-verified 2026-12-25). При бампе
+# SINGBOX_VER — пересчитать и обновить ЗДЕСЬ и в install.sh (см.
+# docs/admin/requirements.md; форма зеркала mipsle-блока ниже).
+SB_SHA256 := e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a
 VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0-dev)
 # Пин тулчейна: runner release-pipeline несёт go1.25.12 c GOTOOLCHAIN=local,
 # а stdlib содержит called-уязвимости: волна 1.27.4 (GO-2026-6611..6617,
@@ -49,10 +56,12 @@ UPX := $(shell command -v upx 2>/dev/null)
 build/sing-box:
 	@mkdir -p build
 	@if [ -f build/sing-box.local ]; then cp -f build/sing-box.local build/sing-box; \
-	  echo "sing-box: локальный файл (offline-сборка)"; else \
+	  echo "WARN: sing-box: активирован build/sing-box.local — SB_SHA256 НЕ проверен (сознательный offline-escape; сверь движок руками; INC-1712 ELF-гейт ниже не снимается)"; \
+	  echo "sing-box: sha256 локального файла (для сверки): $$(sha256sum build/sing-box | cut -d' ' -f1)"; else \
 	  curl -sSL --retry 3 -o build/sb.tgz "$(SB_URL)" && \
+	  echo "$(SB_SHA256)  build/sb.tgz" | sha256sum -c - || { rm -f build/sb.tgz; echo "FATAL: sing-box: sha256-пин SB_SHA256 не совпал (или скачивание оборвалось) — артефакт удалён, supply-chain гейт R16 C1"; exit 1; }; \
 	  tar -xzf build/sb.tgz -C build --strip-components=1 --wildcards '*/sing-box' && \
-	  rm -f build/sb.tgz; fi
+	  rm -f build/sb.tgz && echo "sing-box: v$(SINGBOX_VER) linux-arm64-musl (sha256 ok)"; fi
 	@chmod +x build/sing-box
 	@od -A n -t u1 -j 4 -N 2 build/sing-box | awk '{exit !($$1==2 && $$2==1)}' \
 	  && od -A n -t u1 -j 18 -N 2 build/sing-box | awk '{exit !($$1==183 && $$2==0)}' \
@@ -130,9 +139,10 @@ lint: ensure-empty ## gofmt + go vet (оба модуля; gofmt -l . рекур
 test: ensure-empty ## go test ./... (root) + ./... (kgate/deployer)
 	go test ./...
 	cd deployer && go test ./...
-test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты; + F4: артефактный гейт root-без-x/crypto и пины сплита
+test-scripts: ## shell-тесты mips/legacy пути: ipk control (aarch64/mipsle), пины, структурные ассерты; + F4: артефактный гейт root-без-x/crypto и пины сплита; + R16 D6: парити деплой-глаголов (stubs↔RegisterCommands↔тест-реестр)
 	bash scripts/tests/mips-native.test.sh
 	bash scripts/tests/router-nodeps.test.sh
+	bash scripts/tests/verbs-parity.test.sh
 security: ## govulncheck на запиненном тулчейне: go run собирает analyzer тем же GOTOOLCHAIN —
 ## преbuilt-бинарь другой эпохи (напр. go1.25 на runner'е) не читает stdlib 1.26+
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
@@ -163,8 +173,11 @@ clean:
 # источника перекрёстно подтверждён — тот же API-digest совпал с уже
 # запиненным arm64-musl в scripts/install.sh; дополнительно сверено реальным
 # скачиванием). Переопределения: build/sing-box-mipsle.local (приоритет —
-# проверенный движок), SB_SRC=<dir> — source-сборка без QUIC, только как
-# offline-fallback при неудаче скачивания (checksum-пин не обходится никогда).
+# проверенный движок) и SB_SRC=<dir> — source-сборка без QUIC, только как
+# offline-fallback при неудаче скачивания. ЧЕСТНО (R16 C2/SC-2): это осознанные
+# offline-escape — на этих путях checksum-пин НЕ исполняется (печатается громкий
+# echo с посчитанным sha256 для ручной сверки); гарантию пина даёт только
+# скачанный tarball (SB_MIPSLE_SHA256 ниже; arm64-цель — SB_SHA256 выше).
 # Член payload'а называется kgate-arm64 (deploy Files() ждёт это имя) —
 # mipsle-бинарь кладётся в payload под ним.
 MIPSLE_ENV := CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat
@@ -183,7 +196,8 @@ build/kgate-mipsle: ensure-empty
 build/sing-box-mipsle:
 	@mkdir -p build
 	@if [ -f build/sing-box-mipsle.local ]; then cp -f build/sing-box-mipsle.local build/sing-box-mipsle; \
-	  echo "sing-box-mipsle: локальный .local (проверенный движок — override)"; else \
+	  echo "WARN: sing-box-mipsle: активирован build/sing-box-mipsle.local — SB_MIPSLE_SHA256 НЕ проверен (сознательный offline-escape; сверь движок руками; INC-1712 ELF-гейт ниже не снимается)"; \
+	  echo "sing-box-mipsle: sha256 локального файла (для сверки): $$(sha256sum build/sing-box-mipsle | cut -d' ' -f1)"; else \
 	  if ! curl -sSL --retry 3 -o build/sb-mipsle.tgz "$(SB_MIPSLE_URL)"; then \
 	    if [ -n "$(SB_SRC)" ] && [ -d "$(SB_SRC)" ]; then \
 	      (cd "$(SB_SRC)" && GOTOOLCHAIN=go1.25.6 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \

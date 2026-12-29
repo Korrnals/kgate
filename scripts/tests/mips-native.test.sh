@@ -331,6 +331,20 @@ grep -q 'scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-bo
   || fail "Makefile: ipk-mipsel не передаёт mipsel-3.4 в build-ipk.sh"
 ok "ipk-mipsel: sed-костыль удалён, ARCH передаётся аргументом"
 
+# R16 C1 (security SC-1): arm64-линия обязана нести свой 64-hex пин tarball'а и
+# исполнять его в build/sing-box до распаковки (форма — зеркало mipsle); пин
+# кросс-сверен с install.sh SINGBOX_SHA256_arm64 (тот же linux-arm64-musl ассет).
+# Размещено ПОСЛЕ цитируемой ADR-0006 строки 329 (class «код сдвинулся после
+# репина» — анкор не должен двигать запиненные docs-координаты).
+SB_SHA_A=$(sed -n 's/^SB_SHA256 := \([0-9a-f]\{64\}\)$/\1/p' Makefile)
+[ -n "$SB_SHA_A" ] || fail "Makefile: нет SB_SHA256 (64-hex пин linux-arm64-musl tarball) — supply-chain гейт R16 C1 потерян"
+grep -Fq '"$(SB_SHA256)  build/sb.tgz" | sha256sum -c -' Makefile \
+  || fail "Makefile: build/sing-box не верифицирует скачанный tarball по SB_SHA256 (sha256sum -c до tar) — R16 C1"
+INST_SHA_A=$(sed -n 's/^SINGBOX_SHA256_arm64="\([0-9a-f]\{64\}\)".*/\1/p' scripts/install.sh)
+[ "$SB_SHA_A" = "$INST_SHA_A" ] \
+  || fail "SB_SHA256 (Makefile) != SINGBOX_SHA256_arm64 (install.sh) — один ассет, пины рассинхронизированы (R16 C1)"
+ok "R16 C1: SB_SHA256 (arm64-musl tarball) запинен, исполняется в цели, == install.sh pin"
+
 # F-7 (design, колесо-Е C6): все deploy-sing-box-/ipk-sing-box- суффиксы —
 # 12 hex; в build-ipk.sh не должно остаться 8-среза (тот же антиколлизия-
 # аргумент, что C5 S8 на deploy-пути; Go-зеркало гейта —

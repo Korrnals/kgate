@@ -46,8 +46,14 @@ func TestRouterStubRegistry_C19F3(t *testing.T) {
 			t.Errorf("заглушка %q вернула nil — отказ пропал", v.use)
 			continue
 		}
-		if !strings.Contains(err.Error(), "kgate-deployer") {
-			t.Errorf("отказ %q не направляет в kgate-deployer: %v", v.use, err)
+		// D10/R16 (coupling с текстом main.go): релизное имя бинаря —
+		// kgate (.goreleaser.yaml builds id=kgate, binary: kgate);
+		// «kgate-deployer» — не релизное имя, отказ обязан направлять
+		// в него, а не в несуществующий артефакт. Вторая нога пина
+		// держит возврат к старому тексту (substring «kgate» внутри
+		// «kgate-deployer» иначе проходил бы зелёным).
+		if !strings.Contains(err.Error(), "бинарем kgate") || strings.Contains(err.Error(), "kgate-deployer") {
+			t.Errorf("отказ %q не направляет в релизный бинарь kgate (модуль ./deployer): %v", v.use, err)
 		}
 		if !cmd.SilenceUsage {
 			t.Errorf("заглушка %q печатает usage поверх отказа (SilenceUsage=false)", v.use)
