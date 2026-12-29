@@ -139,6 +139,13 @@ grep -q 'ГРОМКИЙ WARN' "$T/eg2.log" || fail "foreign: нет ГРОМКО
 grep -q 'ВОССТАНОВЛЕН из бэкапа' "$T/eg2.log" || fail "foreign: нет строки восстановления"
 [ "$(cat "$T/sbx/sing-box")" = "FOREIGN ipk engine" ] && fail "foreign: движок НЕ восстановлен из бэкапа"
 ls "$T/sbx/engine-backup/"ipk-sing-box-* >/dev/null 2>&1 || fail "foreign: чужой бинарь не сохранён для осознанного adoption"
+# F-7 (design, колесо-Е C6): суффикс улики — ровно 12 hex (паритет с
+# deploy-путём C5 S8: sha8 сталкивался у двух чужих, уликитирали друг друга)
+EGBASE=$(basename "$(ls "$T/sbx/engine-backup/"ipk-sing-box-* | head -n 1)")
+case "$EGBASE" in
+  ipk-sing-box-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) fail "F-7: суффикс ipk-sing-box-* не 12 hex: $EGBASE" ;;
+esac
 grep -q 'version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "foreign: пин переписан чужим ipk"
 [ "$(cat "$T/sbx/sing-box")" = "ipk engine first" ] || fail "foreign: восстановлен не тот движок"
 ok "engine-guard foreign: WARN + auto-restore + пин цел + чужой сохранён"
@@ -239,6 +246,17 @@ grep -q 'build-ipk-mipsel.sh' Makefile && fail "Makefile: sed-костыль bui
 grep -q 'scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4' Makefile \
   || fail "Makefile: ipk-mipsel не передаёт mipsel-3.4 в build-ipk.sh"
 ok "ipk-mipsel: sed-костыль удалён, ARCH передаётся аргументом"
+
+# F-7 (design, колесо-Е C6): все deploy-sing-box-/ipk-sing-box- суффиксы —
+# 12 hex; в build-ipk.sh не должно остаться 8-среза (тот же антиколлизия-
+# аргумент, что C5 S8 на deploy-пути; Go-зеркало гейта —
+# TestEvidenceSuffixWidthGate_C8 в internal/deploy)
+if grep -q 'cut -c1-8' scripts/build-ipk.sh; then
+  fail "F-7: build-ipk.sh содержит cut -c1-8 (sha8-коллизия двух чужих улик)"
+fi
+grep -q 'ipk-sing-box-\$(echo "\$EG_SHA" | cut -c1-12)' scripts/build-ipk.sh \
+  || fail "F-7: суффикс ipk-sing-box-* не cut -c1-12 (паритет с deploy-sing-box-*)"
+ok "F-7: evidence-суффиксы 12 hex (структурный гейт build-ipk.sh)"
 
 # ---------- 4. структурные ассерты (bash -n + field-уроки 9c1071c) ----------
 for f in scripts/build-ipk.sh scripts/build-feed.sh scripts/deploy-keenetic.sh scripts/install.sh examples/S99kgate examples/ndm-commands.sh; do

@@ -48,7 +48,8 @@ func c5ProbeScriptNonce(t *testing.T, script string) string {
 
 // c5ProbeRender — честный вывод пробы для данного скрипта. pinLine=="" —
 // пин-файла нет; shaLine=="" — sha НЕ измерен (подавленная ветка);
-// verLine — первая строка вывода `sing-box version`.
+// verLine — первая строка вывода `sing-box version`. F-3 (C6): хвосты
+// областей несут trailing-сентинелы EGPOK/EGSOK (форма нового скрипта).
 func c5ProbeRender(t *testing.T, script, pinLine, verLine, shaLine string) string {
 	t.Helper()
 	n := c5ProbeScriptNonce(t, script)
@@ -59,6 +60,7 @@ func c5ProbeRender(t *testing.T, script, pinLine, verLine, shaLine string) strin
 		b.WriteString(pinLine + "\n")
 	}
 	fmt.Fprintf(&b, "EGPIN-%s-END\n", n)
+	fmt.Fprintf(&b, "EGPOK-%s\n", n)
 	if verLine != "" {
 		b.WriteString(verLine + "\n")
 	}
@@ -67,6 +69,7 @@ func c5ProbeRender(t *testing.T, script, pinLine, verLine, shaLine string) strin
 		b.WriteString(shaLine + "\n")
 	}
 	fmt.Fprintf(&b, "EGSHA-%s-END\n", n)
+	fmt.Fprintf(&b, "EGSOK-%s\n", n)
 	return b.String()
 }
 
@@ -84,8 +87,8 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 	pinLine := "version=1.14.11 sha256=" + c5Hex64("field")
 
 	t.Run("легитимная проба читается", func(t *testing.T) {
-		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\nsing-box version 1.14.10\n" +
-			"EGSHA-" + n + "-BEGIN\n" + alien + "  /opt/sbin/sing-box\nEGSHA-" + n + "-END\n"
+		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\nEGPOK-" + n + "\nsing-box version 1.14.10\n" +
+			"EGSHA-" + n + "-BEGIN\n" + alien + "  /opt/sbin/sing-box\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		pin, hasPin, ver, sha := parseEngineProbe(out)
 		if pin != pinLine || !hasPin || ver != "1.14.10" || sha != alien {
 			t.Fatalf("получено (%q,%v,%q,%q), want (%q,true,\"1.14.10\",%q)", pin, hasPin, ver, sha, pinLine, alien)
@@ -96,9 +99,9 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 		// Фикстура ровно из зонда: бинарь печатает закрытую статику с sha
 		// payload (знает его — файл лежал на роутере). До фикса pinLiveSHA
 		// брал первое совпадение = подделку → substituted=false.
-		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\n" +
+		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\nEGPOK-" + n + "\n" +
 			"EGSHA-BEGIN\n" + pay + "  x\nEGSHA-END\nsing-box version 1.14.99\n" +
-			"EGSHA-" + n + "-BEGIN\n" + alien + "  /opt/sbin/sing-box\nEGSHA-" + n + "-END\n"
+			"EGSHA-" + n + "-BEGIN\n" + alien + "  /opt/sbin/sing-box\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		_, _, ver, sha := parseEngineProbe(out)
 		if sha == pay {
 			t.Fatalf("парсер взял СТАТИЧЕСКУЮ EGSHA-подделку (liveSHA=payload-sha → подмена не видна, red-класс S1):\n%s", out)
@@ -116,8 +119,8 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 		// первую область (head -1 пина + «EGPIN-END» первой строкой файла
 		// раньше резал область; плюс форж-маркеры в выводе).
 		out := "EGPIN-BEGIN\nversion=99.99.99 sha256=" + pay + "\nEGPIN-END\n" +
-			"EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\nsing-box version 1.14.10\n" +
-			"EGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\n"
+			"EGN-" + n + "\nEGPIN-" + n + "-BEGIN\n" + pinLine + "\nEGPIN-" + n + "-END\nEGPOK-" + n + "\nsing-box version 1.14.10\n" +
+			"EGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		pin, hasPin, ver, sha := parseEngineProbe(out)
 		if pin != pinLine || !hasPin || ver != "1.14.10" || sha != alien {
 			t.Fatalf("поддельная статика до легитимной области не проигнорирована: (%q,%v,%q,%q)", pin, hasPin, ver, sha)
@@ -127,10 +130,10 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 	t.Run("чужоnonce-области игнорируются", func(t *testing.T) {
 		// порядок реальный: легитимная область пина (пустая — файла нет),
 		// затем бинарь печатает свою область с ДРУГИМ nonce
-		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\nEGPIN-" + n + "-END\n" +
+		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\nEGPIN-" + n + "-END\nEGPOK-" + n + "\n" +
 			"EGPIN-deadbeef-BEGIN\nversion=8.8.8 sha256=" + pay + "\nEGPIN-deadbeef-END\n" +
 			"EGSHA-deadbeef-BEGIN\n" + pay + " x\nEGSHA-deadbeef-END\n" +
-			"EGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\n"
+			"EGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		_, hasPin, _, sha := parseEngineProbe(out)
 		if hasPin || sha != alien {
 			t.Fatalf("чужоnonce-области прочитаны: hasPin=%v sha=%q", hasPin, sha)
@@ -146,7 +149,7 @@ func TestParseEngineProbe_C5NonceOnly(t *testing.T) {
 	})
 
 	t.Run("пустая nonce-область пина — штатная первая запись", func(t *testing.T) {
-		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\nEGPIN-" + n + "-END\nEGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\n"
+		out := "EGN-" + n + "\nEGPIN-" + n + "-BEGIN\nEGPIN-" + n + "-END\nEGPOK-" + n + "\nEGSHA-" + n + "-BEGIN\n" + alien + " x\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n"
 		_, hasPin, _, sha := parseEngineProbe(out)
 		if hasPin || sha != alien {
 			t.Fatalf("want hasPin=false, sha=%q; got hasPin=%v sha=%q", alien, hasPin, sha)
@@ -165,6 +168,15 @@ func TestEnginePinProbeScript_C5Nonce(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("маркер %s без nonce-развёртки:\n%s", want, s)
 		}
+	}
+	// F-3 (C6): trailing-сентинелы. EGPOK — ДО вызова бинаря (легитимное
+	// закрытие пина раньше любого live-nonce форжа); EGSOK — сразу за
+	// легитимным EGSHA-END (форж без будущего сентинела не проходит).
+	if i := strings.Index(s, `echo "EGPOK-$N"`); i < 0 || i > strings.Index(s, "timeout 5") {
+		t.Fatalf("EGPOK-$N не печатается до вызова бинаря:\n%s", s)
+	}
+	if i := strings.Index(s, `echo "EGSOK-$N"`); i <= strings.Index(s, `echo "EGSHA-$N-END"`) {
+		t.Fatalf("EGSOK-$N не следует за легитимным EGSHA-END:\n%s", s)
 	}
 	// EGN-печать ДО вызова бинаря и до sha-замера: лёгитимный nonce всегда
 	// первый в потоке, что бы ни напечатал подменный бинарь
@@ -228,6 +240,43 @@ func TestEnginePinProbeScript_BashForgeIntegration(t *testing.T) {
 	if d.Action != pinKeep || d.Substitute != realSHA {
 		t.Fatalf("вердикт по живому выводу = %v/%q, want pinKeep+Substitute", d.Action, d.Substitute)
 	}
+
+	// F-3 (C6): live-nonce форж на живом sh (порт probe2new). Подменный
+	// бинарь того же прогона читает nonce из argv родительского shell'а
+	// (/proc/*/cmdline world-readable на стоковых ядрах; здесь nonce
+	// «подчитан» из той же строки скрипта — значение идентично). В бюджете
+	// head -2 печатает «EGSHA-<nonce>-BEGIN» + sha-payload строку ДО
+	// легитимной области — first-match ворами ленивым END'ом подделку.
+	// Фикс: trailing-сентинелы + построчные маркеры — форж не читается,
+	// liveSHA = реальный sha256 файла.
+	t.Run("live-nonce forge (probe2new)", func(t *testing.T) {
+		s := enginePinProbeScript()
+		n := c5ProbeScriptNonce(t, s)
+		liveFake := "#!/bin/sh\ncase \"$1\" in\n version) echo \"EGSHA-" + n + "-BEGIN\"; echo \"" + paySHA + "  x sing-box version 99.99.99\";;\nesac\n"
+		if err := os.WriteFile(eng, []byte(liveFake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out2, err := exec.Command(shp, "-c", s).CombinedOutput()
+		if err != nil {
+			t.Fatalf("sh -c проба (live-nonce): %v\n%s", err, out2)
+		}
+		pin2, hasPin2, _, liveSHA2 := parseEngineProbe(string(out2))
+		if !hasPin2 || pin2 != realPin {
+			t.Fatalf("легитимный пин не прочитан при live-nonce форже: (%q,%v)\n%s", pin2, hasPin2, out2)
+		}
+		h2 := sha256.Sum256([]byte(liveFake))
+		realSHA2 := hex.EncodeToString(h2[:])
+		if liveSHA2 == paySHA {
+			t.Fatalf("КРАСНОЕ-ДО (F-3): парсер принял live-nonce форж (END-кража head -2) на живом sh — substituted=false, upgrade refresh'ит бэкап чужими байтами:\n%s", out2)
+		}
+		if liveSHA2 != realSHA2 {
+			t.Fatalf("liveSHA=%q, want реальный sha256 файла %q\n%s", liveSHA2, realSHA2, out2)
+		}
+		d2 := decideEnginePin(mustParsePin(t, realPin), true, "1.14.10", paySHA, liveSHA2)
+		if d2.Action != pinKeep || d2.Substitute != realSHA2 {
+			t.Fatalf("вердикт при live-nonce форже = %v/%q, want pinKeep+Substitute (пин не смещается)", d2.Action, d2.Substitute)
+		}
+	})
 }
 
 func mustParsePin(t *testing.T, line string) engineguard.Pin {
@@ -473,9 +522,9 @@ func TestFiles_EnginePin_StaticForgeIgnoredEndToEnd(t *testing.T) {
 			// сразу за EGPIN-END (head -2 его и пропускает), легитимная
 			// nonce-область — ниже, sha живого (чужого!) файла
 			return "EGN-" + n + "\n" +
-				"EGPIN-" + n + "-BEGIN\n" + livePin + "\nEGPIN-" + n + "-END\n" +
+				"EGPIN-" + n + "-BEGIN\n" + livePin + "\nEGPIN-" + n + "-END\nEGPOK-" + n + "\n" +
 				"EGSHA-BEGIN\n" + paySHA + "  x\nEGSHA-END\nsing-box version 1.14.11\n" +
-				"EGSHA-" + n + "-BEGIN\n" + alienSHA + "  " + engineguard.EnginePath + "\nEGSHA-" + n + "-END\n", nil
+				"EGSHA-" + n + "-BEGIN\n" + alienSHA + "  " + engineguard.EnginePath + "\nEGSHA-" + n + "-END\nEGSOK-" + n + "\n", nil
 		}
 		return "", nil
 	}

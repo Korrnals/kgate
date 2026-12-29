@@ -48,8 +48,9 @@
 // живым файлом владеет атакующий (TOCTOU), а суффикс sha8 сталкивался у
 // двух разных чужих (затирали друг друга) → sha12 + loud-строка сверки;
 // семья deploy-sing-box-* ротируется (держать 1 предыдущий — ~30МБ на
-// флешь роутера; ipk-sing-box-* в build-ipk.sh — кандидат того же rules,
-// вне ноги).
+// флешь роутера; ipk-sing-box-* в build-ipk.sh закрыт тем же rules в C6
+// design F-7: суффикс 12). F-4 (security, C6): unverified-имя с mtime+$$
+// (пустой E был коллизионен), ротация — построчный read без word-splitting.
 // design-5 (C5): refresh/write-once бэкапа — cp в tmp+mv (атомарно после
 // .prev-ротации): cp -f на ENOSPC оставлял ТРАНКАТЫЙ backup, который
 // считался хорошим; при отказе — ГРОМКАЯ строка с hint на .prev. Бюджет
@@ -144,8 +145,20 @@ var engineProbeNonce = func() string {
 // версии; висячий /dev/zero-симлинг гасится тем же timeout; sha НЕ под
 // бюджетом версии — область пина и sha читаются всегда). head -1 —
 // однофайловая проба, хвост-шум (чужой вывод из PATH) не нужен.
+// F-3 (C6, security S1-продолжение, колесо-4): C5 закрыл СТАТИЧЕСКИЕ форжи,
+// но подменный бинарь того же прогона читает nonce из argv shell'а
+// (/proc/*/cmdline world-readable на стоковых ядрах) и печатает СВОЮ
+// nonce-область РАНЬШЕ легитимной: в бюджете head -2 хватает двух строк
+// («BEGIN» + «sha …»), а ленивый first-match дотягивается до легитимного
+// END — ворует закрытие области (зонд probe2new live-nonce forge=pass на
+// 5ceb2e3). Фикс: trailing-сентинелы — скрипт после каждого легитимного
+// закрытия печатает EGPOK-$N / EGSOK-$N, и парсер заслуживает доверия
+// только ПОСЛЕДНЮЮ nonce-область, чьё закрытие стоит перед её сентинелом
+// (маркеры — целые строки, тело — не более одной строки: оба источника
+// head -1). Форж без будущего (скриптного) сентинела не проходит вовсе —
+// состояние «не измерено», fail-closed.
 func enginePinProbeScript() string {
-	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2; echo "EGSHA-$N-BEGIN"; timeout 20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -1; echo "EGSHA-$N-END"`
+	return `N=` + engineProbeNonce() + `; echo "EGN-$N"; echo "EGPIN-$N-BEGIN"; [ -f ` + engineguard.PinPath + ` ] && head -1 ` + engineguard.PinPath + ` 2>/dev/null; echo "EGPIN-$N-END"; echo "EGPOK-$N"; timeout 5 ` + engineguard.EnginePath + ` version 2>/dev/null | head -2; echo "EGSHA-$N-BEGIN"; timeout 20 sha256sum ` + engineguard.EnginePath + ` 2>/dev/null | head -1; echo "EGSHA-$N-END"; echo "EGSOK-$N"`
 }
 
 // probeNonceRE — строка nonce пробы (первая команда скрипта). Первый
@@ -169,39 +182,83 @@ func probeNonce(out string) string {
 // разделитель захвачен группой 2, sha — группа 1.
 var pinLiveSHA_RE = regexp.MustCompile(`(?m)^([0-9a-f]{64})([ \t]|$)`)
 
+// probeRegion — заслуживающая доверия nonce-область пробы (kind = "PIN" |
+// "SHA") с trailing-сентинелом (F-3, C6). Форма: маркеры BEGIN/END — целые
+// строки, тело — ровно одна строка (оба источника head -1), закрытие
+// строго перед сентинелом EGPOK-$N / EGSOK-$N; среди кандидатов берётся
+// ПОСЛЕДНИЙ. Сентинел для пина — ПЕРВЫЙ EGPOK (легитимный EGPOK печатается
+// скриптом до вызова бинаря, любой форж — только позже него); для sha —
+// ПОСЛЕДНИЙ EGSOK (форж мог встать РАНЬШЕ легитимной области и притащить
+// свой ранний сентинел — он не должен убивать легитимный разбор).
+// Возвращает (тело, индекс конца END-маркера, заслуживает ли доверия).
+// Одиночный «BEGIN» без закрытия следующей строкой легитимный END не
+// вораует (END привязан к строке), однострочный форж маркеров не матчится
+// вовсе. Резидуум (осознанный, тот же класс S1): root того же прогона через
+// /proc/<sh>/fd/1 дублирует легитимный хвост целиком — парсингом не
+// отличим и лежит за границей доверия пина (тот же root пишет pin 0600).
+func probeRegion(out, kind, nonce string) (string, int, bool) {
+	sentPrefix := "EGPOK-"
+	firstSentinel := true
+	if kind == "SHA" {
+		sentPrefix = "EGSOK-"
+		firstSentinel = false
+	}
+	sIdx := -1
+	if ix := regexp.MustCompile(`(?m)^`+sentPrefix+nonce+`$`).FindAllStringIndex(out, -1); ix != nil {
+		if firstSentinel {
+			sIdx = ix[0][0]
+		} else {
+			sIdx = ix[len(ix)-1][0]
+		}
+	}
+	if sIdx < 0 {
+		return "", 0, false // сентинела нет — область не заслуживает доверия
+	}
+	beginLine := "EG" + kind + "-" + nonce + "-BEGIN"
+	endLine := "EG" + kind + "-" + nonce + "-END"
+	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(beginLine) + `\n(?:[^\n]*\n)?^` + regexp.QuoteMeta(endLine) + `$`)
+	body, endAt, ok := "", 0, false
+	for _, m := range re.FindAllStringSubmatchIndex(out, -1) {
+		if m[1] > sIdx {
+			break
+		}
+		// тело — одна строка между маркерами (отсутствует в пустой области)
+		inner := out[m[0]+len(beginLine)+1 : m[1]-len(endLine)]
+		body = strings.TrimSuffix(inner, "\n")
+		endAt, ok = m[1], true
+	}
+	return body, endAt, ok
+}
+
 // parseEngineProbe — разбор вывода enginePinProbeScript: (строка пина,
 // пин есть, версия движка, измеренный sha256 живого EnginePath).
 // S1 (C5): области ищутся ТОЛЬКО по nonce-маркерам из строки EGN; без
 // nonce-строки разбор = «ничего не измерено» (решает step-гейт: запись
-// пропускается, живой пин не регрессится). Область пина без непечатаемого
-// тела = пина нет (штатная первая запись); область EGSHA пуста/без формы =
-// sha НЕ измерен ("" — не «подмена», а «не доказано»; решит decideEnginePin:
-// на ветках смены версии неизмеренный держит пин).
+// пропускается, живой пин не регрессится). F-3 (C6): область пина/SHA
+// читается только через probeRegion (trailing-сентинел + построчные
+// маркеры); область пина без заслуживающей доверия формы = состояние
+// неизвестно (нулевой разбор, step-гейт пропускает запись). Пустая
+// заслуживающая доверия область пина = пина нет (штатная первая запись);
+// EGSHA пуста/без формы = sha НЕ измерен ("" — не «подмена», а
+// «не доказано»; решит decideEnginePin: на ветках смены версии
+// неизмеренный держит пин).
 func parseEngineProbe(out string) (string, bool, string, string) {
 	n := probeNonce(out)
 	if n == "" {
 		return "", false, "", ""
 	}
-	pinM := regexp.MustCompile(`(?s)EGPIN-` + n + `-BEGIN\n?(.*?)EGPIN-` + n + `-END`).FindStringSubmatch(out)
-	if pinM == nil {
+	pinBody, pinEnd, pinOK := probeRegion(out, "PIN", n)
+	if !pinOK {
 		return "", false, "", ""
 	}
-	pin := ""
-	for _, l := range strings.Split(pinM[1], "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			pin = t
-			break
-		}
-	}
-	ver := ""
-	end := "EGPIN-" + n + "-END"
-	if i := strings.Index(out, end); i >= 0 {
-		ver = engineguard.EngineVersionFromOutput(out[i+len(end):])
-	}
+	pin := strings.TrimSpace(pinBody)
+	// версия — из потока ПОСЛЕ легитимного закрытия области пина (окно
+	// вывода движка); контроль бинаря по-прежнему не доказывает возраст —
+	// это решает sha-гейт decideEnginePin
+	ver := engineguard.EngineVersionFromOutput(out[pinEnd:])
 	liveSHA := ""
-	shaM := regexp.MustCompile(`(?s)EGSHA-` + n + `-BEGIN\n?(.*?)EGSHA-` + n + `-END`).FindStringSubmatch(out)
-	if shaM != nil {
-		if s := pinLiveSHA_RE.FindStringSubmatch(shaM[1]); s != nil {
+	if shaBody, _, shaOK := probeRegion(out, "SHA", n); shaOK {
+		if s := pinLiveSHA_RE.FindStringSubmatch(shaBody); s != nil {
 			liveSHA = s[1]
 		}
 	}
@@ -365,9 +422,16 @@ func decideEnginePin(old engineguard.Pin, oldOK bool, newVer, newSHA, liveSHA st
 // разборы инцидентов идут парами «было/стало»); имена файлов — фиксированный
 // префикс + hex-срез (метасимволов нет по построению), glob-утилизация
 // безопасна; служебный .part скрыт точкой и в glob не попадает.
+// F-4 (security, C6 колесо-4): прежний `for f in $(ls -t ...)` word-splitting-ил
+// врайтех имена (семья glob читается с файловой системы): файл
+// "deploy-sing-box-z victim" резался на два аргумента rm, второй —
+// произвольный относительный путь (rm-примитив). Форма ниже: ls -t
+// (mtime-порядок), tail -n +2 (keep 1), построчный IFS= read -r — имя с
+// пробелами доходит до rm целым; имена с переводом строки разбиваются в
+// несуществующие пути (молчаливый пропуск вместо чужого удаления).
 func evidenceRetentionLines(evDir string) string {
 	return "rm -f " + evDir + "/.deploy-sing-box-*.part 2>/dev/null\n" +
-		"for f in $(ls -t " + evDir + `/deploy-sing-box-* 2>/dev/null | tail -n +2); do rm -f "$f" 2>/dev/null; done` + "\n"
+		"ls -t " + evDir + `/deploy-sing-box-* 2>/dev/null | tail -n +2 | while IFS= read -r f; do rm -f "$f" 2>/dev/null; done` + "\n"
 }
 
 // evidenceScript — сохранение чужого уликой (pinKeep/Substitute и
@@ -384,14 +448,18 @@ func evidenceScript(evDir, liveSHA string) string {
 	ev := evDir + "/deploy-sing-box-" + liveSHA[:12]
 	part := evDir + "/.deploy-sing-box-" + liveSHA[:12] + ".part"
 	// $EVN формируется на роутере из tr-очищенного (только hex) sha256sum
-	// сохранённой копии — сырой вывод chapplet в echo не едет; при пустом E
-	// имя остаётся читаемым (двойной дефис — честный маркер «сверки нет»).
+	// сохранённой копии — сырой вывод chapplet в echo не едет. F-4 (security,
+	// C6): при пустом E (sha-applet мёртв/таймаут) 12-срез пуст, и прежнее
+	// имя «deploy-sing-box--unverified» коллизионно: второй чужой затирает
+	// первую улику (и retention keep-1 съедал её же). Суффикс mtime+$$
+	// делает unverified-имя уникальным на прогон (сверка при этом честно
+	// отсутствует — двойной дефис остаётся маркером «сверки нет»).
 	return evidenceRetentionLines(evDir) +
 		`if cp -f ` + engineguard.EnginePath + ` "` + part + `" 2>/dev/null; then ` +
 		`E=$(timeout 20 sha256sum "` + part + `" 2>/dev/null | cut -d' ' -f1 | tr -cd 0-9a-f); ` +
 		`if [ "$E" = "` + liveSHA + `" ]; then ` +
 		`mv -f "` + part + `" "` + ev + `" && echo ` + shQuote("engine-guard:   разбор подмены: сохранённый чужой бинарь — "+ev+" (sha256 копии сверен с sha пробы)") + `; else ` +
-		`EVN="` + evDir + `/deploy-sing-box-$(printf %s "$E" | cut -c1-12)-unverified"; ` +
+		`EVN="` + evDir + `/deploy-sing-box-$(printf %s "$E" | cut -c1-12)-$(date +%s)-$$-unverified"; ` +
 		`mv -f "` + part + `" "$EVN" && echo "engine-guard:   ГРОМКИЙ: sha256 сохранённой копии НЕ совпал с sha пробы — живой движок менялся во время cp (улика помечена, sha копии в имени): $EVN"; fi; ` +
 		`else echo ` + shQuote("engine-guard:   ГРОМКИЙ: улика НЕ сохранена (cp живого EnginePath не прошёл — пустой/FIFO-ловушка?) — разбор подмены по файлу не выйдет") + `; fi` + "\n"
 }
@@ -528,8 +596,12 @@ func (r *Runner) enginePinStep() {
 	// — пропускаем громко; следующий прогон/гард демона повторит картину.
 	// S1 (C5): проверка nonce-маркированная — статическая подделка маркеров
 	// из врайтего вывода больше не имитирует «полную пробу».
-	if nonce == "" || !strings.Contains(out, "EGPIN-"+nonce+"-BEGIN") || !strings.Contains(out, "EGPIN-"+nonce+"-END") {
-		fmt.Printf("  %s engine-guard: проба пина обрезана (nonce-маркеры EGPIN-* не дочитаны) — состояние engine.pin неизвестно, запись пропущена (живой пин не регрессится)\n", r.warnMark())
+	// F-3 (C6): полнота области пина = заслуживающая доверия форма из
+	// probeRegion (END до сентинела EGPOK-$N) — маркеры есть, но сентинел
+	// отрезан/подменён без будущего закрытия = та же «неизвестность»,
+	// запись пропущена.
+	if _, _, pinOK := probeRegion(out, "PIN", nonce); nonce == "" || !pinOK {
+		fmt.Printf("  %s engine-guard: проба пина обрезана (nonce-маркеры/сентинел EGPIN-*,EGPOK-* не дочитаны) — состояние engine.pin неизвестно, запись пропущена (живой пин не регрессится)\n", r.warnMark())
 		return
 	}
 	pinStr, hasPin, ver, liveSHA := parseEngineProbe(out)

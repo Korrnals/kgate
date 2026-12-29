@@ -16,7 +16,9 @@
 #     (comm=sing-box; cp sleep нельзя — coreutils-мультиколл по argv[0]).
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
 #     жив без маркера → таймаут / stop verified / stop каталог-на-штампе →
-#     WARN (F-4 read-back публикации, c4d) / tmp write fail → WARN (c4e,
+#     WARN + cleanup tmp-осадка + подсказка ls -ld (F-4 read-back, c4d+F-3
+#     колесо-4) / self-heal: повторный stop публикует штамп (c4g, F-3) /
+#     tmp write fail → WARN (c4e,
 #     F-4 leg записи, колесо-3) / read-only каталог штампа → WARN первой
 #     записи date>tmp (c4f, C5 V-8) / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
@@ -28,7 +30,7 @@
 #     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
 #     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip) /
 #     s8 инвертированный self-тест (живой pid в pid-листе → self-check роняет).
-#     ИТОГО 25 исполняемых кейсов (c10 — одна логическая единица с двумя
+#     ИТОГО 26 исполняемых кейсов (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # КОНВЕНЦИЯ ЗЕЛЁНОГО ЛОГА: в зелёном прогоне НЕТ ни одной FAIL-строки;
@@ -175,9 +177,26 @@ grep -q 'self-stop штамп не записан' "$S99" || fail "пропущ�
 # F-4 (design, каскад-Е C4): публикация проверяется read-back числа ПОСЛЕ mv
 # (mv-в-каталог даёт rc=0, файл внутри каталога ≠ опубликованный штамп —
 # прежняя `|| WARN` на этом векторе не исполнялась).
-grep -qF 'grep -Eq "[0-9]{6,}" "$STOPSTAMP"' "$S99" \
-  || fail "нет read-back публикации штампа после mv — mv-в-каталог проходит успехом (F-4)"
-ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop+F-4"
+# design F-2 (каскад-Е C6): read-back в интервальном эквиваленте БЕЗ ERE
+# {6,} — minimal busybox grep может не иметь интервалов (шапка S99 обещает
+# POSIX-узкий набор; прецедент — BRE без интервалов у deploy.epoch).
+grep -qF 'grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP"' "$S99" \
+  || fail "нет read-back публикации штампа после mv интервальным эквивалентом — mv-в-каталог проходит успехом (F-4/F-2)"
+if grep -E '\bgrep\b' "$S99" | grep -qE '\{[0-9]+(,[0-9]*)?\}'; then
+  fail "design F-2: в grep-строках S99 остался интервал {n,m} — minimal busybox grep может его не иметь"
+fi
+# design F-3 (каскад-Е C6): WARN-ветка чистит tmp-осадки (включая уехавший
+# ВНУТРЬ каталога-мишени) и освобождает пустой путь — без этого c4d-вектор
+# травил механизм навсегда (штамп не публиковся никогда).
+grep -q 'rm -f "\$STOPSTAMP.tmp" "\$STOPSTAMP.tmp.\$\$" 2>/dev/null' "$S99" \
+  || fail "design F-3: WARN-ветка не снимает точные tmp-имена publication-пути"
+grep -q 'rm -rf "\$STOPSTAMP/self-stop.tmp"' "$S99" \
+  || fail "design F-3: tmp внутри каталога-мишени не вычищается (само-отравление)"
+grep -q 'rmdir "\$STOPSTAMP" 2>/dev/null' "$S99" \
+  || fail "design F-3: пустой путь-мишень не освобождается (следующий stop обязан опубликовать)"
+grep -q 'занят каталогом' "$S99" || grep -q 'ls -ld' "$S99" \
+  || fail "design F-3: WARN потерял подсказку «путь занят каталогом: ls -ld»"
+ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop+F-4/F-2/F-3"
 
 # ---------- 3. функциональная песочница ----------
 # фейк-супервизор = копия /bin/sh (comm=kgate); поведение — через ./serve
@@ -346,11 +365,16 @@ case "$(cat "$T/self-stop")" in
 esac
 ok "c4: stop верифицирован (pidfile вычищен, pidof пуст, штамп self-stop записан)"
 
-# --- c4d: F-4 (design, каскад-Е C4) вектор «каталог на STOPSTAMP» ---
+# --- c4d: F-4 (design, каскад-Е C4) вектор «каталог на STOPSTAMP» + F-3 (C6) cleanup ---
 # `mv -f tmp КАТАЛОГ` даёт rc=0 и кладёт файл ВНУТРЬ (пробой на живом shell
 # доказан): прежняя `|| WARN` не исполнялась — stop шёл без различимого
 # следа, живой супервизор угонял intent (KN-дыра с ПОТЕРЕЙ предупреждения).
 # Read-back числа обязан проводить этот вектор в WARN-ветку.
+# F-3 (design, каскад-Е C6): до фикса tmp оставался ВНУТРИ каталога
+# (WARN-rm его не доставал) — само-отравление: каждый stop WARN'ит, штамп
+# не публикуется никогда. Здесь каталог НЕпустой (keepme) — cleanup обязан
+# снять точное tmp-имя, НЕ снести законные данные, и оставить
+# непод removable путь с подсказкой ls -ld.
 assert_no_kgate "c4d"
 write_serve "$M1"
 mk_sandbox
@@ -360,15 +384,50 @@ PID_D=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
 FAKE_PIDS="$FAKE_PIDS $PID_D"
 rm -f "$T/self-stop"
 mkdir -p "$T/self-stop"
+printf 'stale' > "$T/self-stop/self-stop.tmp"   # осадок прежних отказов (c4d-класс)
+printf 'owner-data' > "$T/self-stop/keepme"     # законное содержимое — не трогать!
 OUT=$(run stop) && RC=0 || RC=$?
 [ "$RC" -eq 0 ] || fail "c4d: stop с непубликуемым штампом обязан не падать (WARN, не отказ): $OUT"
 echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
   || fail "c4d: mv-в-каталог (rc=0) не дал WARN — публикация не проверена read-back (F-4 KN-дыра): $OUT"
-[ -d "$T/self-stop" ] || fail "c4d: каталог-мишень перезаписан файлом (семантика vector сломана)"
-[ -f "$T/self-stop/self-stop.tmp" ] \
-  || fail "c4d: вектор не состоялся — mv не положил tmp внутрь каталога (харнес деградировал, ассерт слеп)"
+[ ! -e "$T/self-stop/self-stop.tmp" ] \
+  || fail "c4d/F-3: tmp внутри каталога-мишени не вычищен WARN-веткой — само-отравление механизма"
+[ -e "$T/self-stop/keepme" ] || fail "c4d/F-3: cleanup снёс законное содержимое каталога (только точные tmp-имена!)"
+echo "$OUT" | grep -qE 'занят каталогом|ls -ld' \
+  || fail "c4d/F-3: непустой путь-мишень без подсказки «занят каталогом: ls -ld»"
+[ -d "$T/self-stop" ] || fail "c4d: каталог-мишень с данными перезаписан/снесён (семантика vector сломана)"
 rm -rf "$T/self-stop"
-ok "c4d: каталог на STOPSTAMP → WARN-ветка (F-4 read-back публикации)"
+ok "c4d: каталог на STOPSTAMP → WARN + cleanup tmp/подсказка ls -ld (F-4/F-3)"
+
+# --- c4g: F-3 (design, каскад-Е C6) self-heal — после c4d-осадка publish-путь
+# освобождается, повторный stop публикует штамп без WARN ---
+# Пустой после cleanup каталог-мишень освобождается rmdir'ом (непустой —
+# только с подсказкой, см. c4d); следующий stop наводит порядок сам, без
+# ручного вмешательства и без вечной WARN-ленты (исходное «само-отравление»:
+# tmp внутри каталога, WARN-rm его не достает, демона Remove каталог не
+# берет — штамп не публиковался никогда).
+assert_no_kgate "c4g"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop"
+printf 'stale' > "$T/self-stop/self-stop.tmp"   # ровно c4d-осадок (mv-в-каталог)
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4g: stop с занят путём обязан не падать: $OUT"
+echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+  || fail "c4g: отказ публикации не дал WARN (первый stop): $OUT"
+[ ! -e "$T/self-stop" ] || fail "c4g: cleanup не освободил пустой publish-путь (rmdir не прошёл?) — само-отравление жив"
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4g: повторный stop упал: $OUT"
+if echo "$OUT" | grep -q "self-stop штамп не записан"; then
+  fail "c4g: второй stop всё ещё WARN'ит — self-heal не состоялся (штамп не публикуется): $OUT"
+fi
+[ -s "$T/self-stop" ] || fail "c4g: после освобождения пути штамп не опубликован ($T/self-stop пуст/нет)"
+case "$(cat "$T/self-stop")" in
+  ''|*[!0-9]*) fail "c4g: восстановленный штамп не числовая эпоха: $(cat "$T/self-stop")" ;;
+esac
+rm -rf "$T/self-stop"
+ok "c4g: F-3 self-heal — повторный stop публикует штамп, WARN снят"
 
 # --- c4e: F-4/W3-QA leg «tmp write fail» — первая ссылка &&-цепочки ---
 # `date +%s > "$STOPSTAMP.tmp"` не пишет (каталог на tmp-пути, EISDIR):

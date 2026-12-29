@@ -216,9 +216,12 @@ func TestS99Stop_DirTargetPublishCheck(t *testing.T) {
 	if iMV < 0 {
 		t.Fatal(`нет атомарной tmp+mv формы (C2/S2 parity-пин selfstop_v1196_test.go жив)`)
 	}
-	iRB := strings.Index(text, `grep -Eq "[0-9]{6,}" "$STOPSTAMP"`)
+	// design F-2 (каскад-Е C6): read-back без ERE-интервала {6,} (minimal
+	// busybox grep может не иметь интервалов; прецедент — чистый BRE у
+	// deploy.epoch в deploy.go)
+	iRB := strings.Index(text, `grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP"`)
 	if iRB < 0 {
-		t.Fatal(`нет read-back публикации штампа (F-4: mv-в-каталог даёт rc=0 без числа в STOPSTAMP — WARN не срабатывает)`)
+		t.Fatal(`нет read-back публикации штампа интервальным эквивалентом (F-4: mv-в-каталог даёт rc=0 без числа в STOPSTAMP — WARN не срабатывает)`)
 	}
 	if iRB < iMV {
 		t.Fatal("read-back стоит ДО mv — публикуемый файл ещё не на месте, проверка бессмысленна")
@@ -230,7 +233,7 @@ func TestS99Stop_DirTargetPublishCheck(t *testing.T) {
 		line = line[:nl]
 	}
 	iOr := strings.Index(line, "||")
-	if iOr < 0 || strings.Index(line, "grep -Eq") > iOr {
+	if iOr < 0 || strings.Index(line, "grep -q") > iOr {
 		t.Fatalf("read-back не в WARN-цепочке (mv && read-back || WARN):\n%s", line)
 	}
 	// WARN-текст сохраняет префикс, спиненный харнесом/парой читателя
