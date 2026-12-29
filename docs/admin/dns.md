@@ -167,9 +167,11 @@ is disregarded while Internet Filter is active» — предупреждени�
 Bare `name-server <addr>` внутри блока (interface-форма) относится к тому же
 udp-классу, что `ip name-server <addr>`: monitor, bind-стадия deploy и
 purge-сканеры остатков/атрибуции видят её с 1.19.6 D7 (тройка-близнецов
-`internal/daemon/dnshealth.go` ↔ `internal/deploy/dnsupstreams.go` ↔
-`internal/deploy/purge.go` правится одним коммитом при любой новой форме
-рендера). Блочно-секционный dns-proxy виден и purge: остаток блока красит
+`internal/daemon/dnshealth.go` ↔ `deployer/internal/deploy/dnsupstreams.go` ↔
+`deployer/internal/deploy/purge.go` правится одним логическим изменением при
+любой новой форме рендера; с волны F (срез F3, два Go-модуля) это
+двухмодульный коммит: root-сторона (монитор `internal/daemon`) +
+тело деплой-семьи в модуле `kgate/deployer`. Блочно-секционный dns-proxy виден и purge: остаток блока красит
 `checkPurgeCleanliness`/`HasWork` шорткат и атрибутируется диффом
 do-not-touch (коллапс kgate-секции целиком — легитимный kgate-блок).
 

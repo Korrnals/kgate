@@ -10,7 +10,6 @@ deployer/internal/deploy/payload.tgz
 # payload.embed.tgz = 45-байтовая заглушка, КОММИТИТСЯ: //go:embed требует
 # файл на свежем checkout (иначе verify/lint-гейты падают); make ensure-empty
 # копирует её в payload.tgz
-deployer/internal/deploy/payload-empty.tgz
 
 # реальные конфиги и материалы (секреты, ключи, rulesets)
 local/
