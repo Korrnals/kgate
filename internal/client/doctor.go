@@ -36,7 +36,7 @@ import (
 
 	"kgate/internal/bindings"
 	"kgate/internal/build"
-	"kgate/internal/deploy"
+	"kgate/internal/decl"
 	"kgate/internal/dnsprobe"
 	"kgate/internal/model"
 )
@@ -411,7 +411,7 @@ func kgateAccountChecks(deps doctorDeps) []checkResult {
 
 	findKgate := func(content string) (string, bool) {
 		for _, l := range strings.Split(content, "\n") {
-			if strings.HasPrefix(l, deploy.KgateUserName+":") {
+			if strings.HasPrefix(l, decl.KgateUserName+":") {
 				return l, true
 			}
 		}
@@ -470,11 +470,11 @@ func kgateAccountChecks(deps doctorDeps) []checkResult {
 	}
 	// (4) ключ на месте (root-owned файл канала непуст и несёт маркер)
 	switch {
-	case keysErr == nil && strings.Contains(keys, deploy.KgateKeyMarker):
-		out = append(out, checkResult{"ключ канала (У9)", true, keysFile + " на месте (маркер «" + deploy.KgateKeyMarker + "»)", "", false})
+	case keysErr == nil && strings.Contains(keys, decl.KgateKeyMarker):
+		out = append(out, checkResult{"ключ канала (У9)", true, keysFile + " на месте (маркер «" + decl.KgateKeyMarker + "»)", "", false})
 	case keysErr == nil:
 		out = append(out, checkResult{"ключ канала (У9)", false,
-			keysFile + " без маркера «" + deploy.KgateKeyMarker + "» — содержимое не канон", recoveryHint, false})
+			keysFile + " без маркера «" + decl.KgateKeyMarker + "» — содержимое не канон", recoveryHint, false})
 	case isNotExist(keysErr):
 		out = append(out, checkResult{"ключ канала (У9)", false, keysFile + " отсутствует", recoveryHint, false})
 	default:
@@ -485,12 +485,12 @@ func kgateAccountChecks(deps doctorDeps) []checkResult {
 
 // firstLine — первая строка вывода инструмента (однострочный стиль doctor).
 // kgateChannelArtifactsAbsent — N/A-зонд ipk-происхождения (E4-F5b): все
-// артефакты эпохального канала (deploy.KgateChannelArtifacts: init-скрипт
+// артефакты эпохального канала (decl.KgateChannelArtifacts: init-скрипт
 // выделенного sshd, его конфиг, ключи учётки) отсутствуют по-настоящему
 // (ENOENT). Ошибка чтения ПРАВАМИ — не «отсутствие» (fail-safe к честному
 // FAIL): не-роутер/полуприменённая ревизия ловятся верхней веткой.
 func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {
-	for _, art := range deploy.KgateChannelArtifacts() {
+	for _, art := range decl.KgateChannelArtifacts() {
 		if _, err := deps.fileRead(art); err == nil {
 			return false, nil // артефакт жив — происхождение эпохальное
 		} else if !isNotExist(err) {
@@ -576,7 +576,7 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 			fail(checkResult{"политики (дрейф)", false, fmt.Sprintf("дрейф: %d строк (baseline доктора недоступен — классы и решения: kgate deploy)", len(drift)),
 				"расхождение живого с декларацией — разбор и решения: kgate deploy", false})
 		}
-		dnsPlan := deploy.DNSHostsPlan(runCfg, c.DNS.Hosts)
+		dnsPlan := decl.DNSHostsPlan(runCfg, c.DNS.Hosts)
 		if len(dnsPlan) == 0 {
 			fail(checkResult{"dns.hosts (дрейф)", true, "план пуст — декларация сходится", "", false})
 		} else {

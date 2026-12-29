@@ -186,8 +186,10 @@ func legOf(ms time.Duration, ips []string, err error) dnsProbeLeg {
 }
 
 // dnsHostRecordRE — статические host-записи в running-config (зеркало
-// deploy.hostRecordRE: top-level `ip host <fqdn> <ip4>`; indented `host <mac>
-// policy` внутри ip hotspot сюда не попадает по якорю ^ без отступа). Локальная
+// decl.hostRecordRE — источник уехал в internal/decl швом F1, ADR-0006
+// Phase 1; ранее deploy.hostRecordRE: top-level `ip host <fqdn> <ip4>`;
+// indented `host <mac> policy` внутри ip hotspot сюда не попадает по якорю ^
+// без отступа). Локальная
 // копия вместо import deploy: deploy тянет клиентскую поверхность, демону нужна
 // только грамматика — дрейф копий ловит пин-тест (обе стороны одного truth
 // table 12.11).
