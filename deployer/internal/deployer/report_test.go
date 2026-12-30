@@ -104,7 +104,9 @@ func TestRenderRouterState_Full(t *testing.T) {
 	out := renderRouterState(rst)
 	for _, want := range []string{
 		"поколение на роутере:",
-		"url:          https://provider.example/sub",
+		// KGATE/P36: url — маскированная форма (токен живёт в пути/query,
+		// stdout его не печатает); путь в выводе запрещён отдельным assert ниже.
+		"url:          https://provider.example/…",
 		"updated_at:   2026-12-26T10:00:00Z",
 		"nodes:        2 (NL-1, NL-2 hy2)",
 		"feed_hash:    abc123def",
@@ -122,6 +124,10 @@ func TestRenderRouterState_Full(t *testing.T) {
 	// divergent-блок не печатается без пар divergence
 	if strings.Contains(out, "divergent") {
 		t.Fatalf("без divergence напечатан divergent-блок:\n%s", out)
+	}
+	// P36: открытая путь-форма url недопустима в stdout-печати
+	if strings.Contains(out, "/sub") {
+		t.Fatalf("renderRouterState напечатал путь подписки открыто (P36):\n%s", out)
 	}
 }
 
