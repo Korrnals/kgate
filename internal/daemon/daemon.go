@@ -295,6 +295,18 @@ type Daemon struct {
 	ksBadSince6 time.Time
 	ksFactAt    time.Time
 	ksObs       atomic.Value // ksObsSnap
+	// ---- KGATE/P33 (ks_watch.go): вотчер структуры KILLSWITCH + принудительный
+	// guard-sweep на закрытии деплой-окна. Поля пишет/читает ТОЛЬКО горутина
+	// вотчера под tickMu (тот же сериализатор, что у тика); ksWatchDone/
+	// ksWatchStopOnce — lifecycle (паттерн ruFailoverMonitor). done-канал nil
+	// до старта (легаси — вотчера нет, stop nil-safe).
+	ksWatchWant     string // digest структурного среза последней сверки
+	ksWatchCalm     int    // спокойных циклов на текущей ступени лестницы
+	ksWatchUnknown  int    // подряд полностью нечитаемых проб (латч)
+	ksWatchWinLive  bool   // deploy.epoch живым наблюдался (переход → свип)
+	ksWatchStep     int    // индекс интервальной лестницы
+	ksWatchDone     chan struct{}
+	ksWatchStopOnce sync.Once
 	// routeEng — активный route-engine (волна 2 P3, SIGTERM × rebuild):
 	// gracefulRestore зовёт Stop() (stopping-гейт + mu-wait) ДО
 	// iptables-restore — SIGTERM посреди rebuild не укладывает правила после
@@ -4548,6 +4560,11 @@ func (d *Daemon) Run() error {
 	// dnsHealthStart и движка; детур-DNS не заведён = не стартует.
 	d.dnsFailoverStart(logger)
 
+	// KGATE/P33 (ks_watch.go): лёгкий контур presence-вотчера KILLSWITCH —
+	// после стартового tunTick (baseline строится на уже применённых цепях);
+	// легаси (tun-секции нет) = не стартует, поведение байт-в-байт.
+	d.ksWatchStart(logger)
+
 	interval := model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
 	tick := time.NewTicker(interval)
 	go func() {
@@ -4843,6 +4860,10 @@ func (d *Daemon) gracefulRestore(logger func(string)) {
 	if f := d.dnsFilterLoad(); f != nil {
 		f.stop()
 	}
+	// KGATE/P33: контур вотчера гасится ДО снятия цепочек (stopping-гейт +
+	// tickMu-wait выше уже отсекают его мутирующие ветки; close(done)
+	// выводит петлю из ожидания) — свип после сигнала не воюет с restore.
+	d.ksWatchStop()
 	// tun-эпоха: снять KILLSWITCH-цепочки вместе с остальным хозяйством
 	// (цепочки переживают смерть демона в iptables — явная уборка обязательна).
 	// Волна-Е E1: вердикт — пост-проверкой листингами, не rc скрипта
