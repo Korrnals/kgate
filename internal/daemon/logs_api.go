@@ -35,7 +35,34 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"kgate/internal/logclass"
 )
+
+// sbLogSummary — строка-сводка ERROR-стены движка для НАШИХ проекций
+// (волна G, нога D, G5-2; поле v1.19.6: singbox.log 43 МБ с ~0.5
+// `ERROR … direct-ru … timeout` в минуту — ожидаемый шум провайдерских
+// блокировок прямого RU-пути, под которым тонут реальные сбои).
+//
+// Дисциплина: сырой лог НЕ вычищается (это файл sing-box, не артефакт
+// kgate) — классификация только на проекции: `kgate logs singbox` / all
+// (этот путь) и панель (logsHandler зовёт ту же функцию). Критерии —
+// internal/logclass + docs/admin/operations.md (секция «Гигиена логов»).
+// Возвращает пустую строку, когда ERROR-строк нет вообще: тихий хвост не
+// заслуживает дополнительной строки (шум не лечим шумом).
+func sbLogSummary(raw string) string {
+	s := logclass.ScanSingbox(strings.Split(raw, "\n"))
+	if s.Errors == 0 {
+		return ""
+	}
+	sum := s.Line()
+	if s.Actionable > 0 {
+		// реальный сбой не должен тонуть в стене: сводка звучит громче
+		// («actionable» без нуля — это уже red-flag, пометка подчёркивает)
+		sum += " — ГРОМКО: actionable ERROR в хвосте, разбор kgate logs singbox"
+	}
+	return "(" + sum + " — классификация kgate, сырой лог не изменён; критерии: docs/admin/operations.md)\n"
+}
 
 // logSink — один файл лога: метка (заголовок блока) + путь.
 type logSink struct {
@@ -148,8 +175,13 @@ func (d *Daemon) logsAPI(q url.Values, hdr http.Header) string {
 			b.WriteString("(файла нет — sink ещё не писал)\n")
 			continue
 		}
-		b.WriteString(d.shp(fmt.Sprintf("tail -n %d %s", lines, shQuote(s.path))))
+		body := d.shp(fmt.Sprintf("tail -n %d %s", lines, shQuote(s.path)))
+		b.WriteString(body)
 		b.WriteString("\n")
+		if s.label == "singbox" {
+			// G5-2: сводка классов ERROR под хвостом (raw-строки не тронуты)
+			b.WriteString(sbLogSummary(body))
+		}
 	}
 	return b.String()
 }
