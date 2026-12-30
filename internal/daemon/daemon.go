@@ -4650,6 +4650,10 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		return // сигнал завершения получен: тик мутаций больше не делает
 	}
 	d.ndmBr.rearmTick() // новое окно бюджета ndm-вызовов (ndm_budget.go)
+	// Штамп живости тика — fact для nil-safe проекции «supervisor» в
+	// /api/v1/verify (G5-3, волна G нога D). Пишется под tickMu, там же
+	// читается — отдельного лока нет.
+	d.lastSupTick = time.Now()
 	for _, l := range d.mgr.ensure() {
 		logger("supervisor: " + l)
 	}
@@ -4823,10 +4827,50 @@ func readLogTail(path string, keep int64) ([]byte, error) {
 // крутит supervisorTick под tickMu — HTTP-горутина с голым ensure() = data
 // race на параллельных verify+тик (волна 3 P3). Тот же tickMu, тот же
 // сериализованный кузов, что у тика.
+//
+// G5-3 (волна G, нога D; ночная находка v1.19.6): при здоровом стеке
+// ensure даёт пустой отчёт → JSON «"supervisor": null» → клиентский
+// pretty() печатал поле как «supervisor: <nil>» — нечитаемая проекция при
+// живых тиках. Отчёт теперь ВСЕГДА непустой: факты ensure + nil-safe
+// вердикт по фактическому состоянию тика (штамп lastSupTick пишется/читается
+// под тем же tickMu — волна 4 P3 дискредитации «статус без lock» не
+// открываем). Формы строк ensure не тронуты.
 func (d *Daemon) verifySupervisor() []string {
 	d.tickMu.Lock()
 	defer d.tickMu.Unlock()
-	return d.mgr.ensure()
+	var rep []string
+	if d.mgr != nil { // nil-safe: тестовые Daemon'ы без менеджера процессов
+		rep = d.mgr.ensure()
+	}
+	return supervisorVerdict(rep, d.lastSupTick, d.tickInterval())
+}
+
+// tickInterval — фактический ритм супервизора (тот же model.Dur-дефолт, что
+// у Run-тиккера); nil-cfg (тестовые Daemon'ы без конфига) — прод-дефолт.
+func (d *Daemon) tickInterval() time.Duration {
+	if d.cfg == nil {
+		return supervisorTickDefault
+	}
+	return model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
+}
+
+// supervisorVerdict — чистая функция проекции (шов таблицчных тестов G5-3):
+// пустой ensure-отчёт ≠ тишина: « ticking» подтверждается штампом тика.
+// lastSupTick stale (> 3× интервала) — громкая строка: пустой отчёт тогда
+// следствие мёртвого тик-лупа, а не здоровья стека.
+func supervisorVerdict(rep []string, lastTick time.Time, interval time.Duration) []string {
+	if len(rep) > 0 {
+		return rep
+	}
+	if lastTick.IsZero() {
+		return []string{"ok: ensure — нечего докладывать (первый тик супервизора с бута ещё не был; старт/autoup-окно)"}
+	}
+	age := time.Since(lastTick).Round(time.Second)
+	if interval > 0 && age > 3*interval {
+		return []string{"ГРОМКО: тики супервизора не обновлялись " + age.String() +
+			" (интервал " + interval.String() + ") — пустой отчёт ensure не от здоровья, а от мёртвого тик-лупа; S99kgate restart, разбор: kgate logs"}
+	}
+	return []string{"ok: все процессы живы, ensure нечего докладывать (тик " + age.String() + " назад; интервал " + interval.String() + ")"}
 }
 
 // gracefulRestore — единый путь SIGTERM/SIGINT (1.11.0 + каскад P2 Code-F3):
