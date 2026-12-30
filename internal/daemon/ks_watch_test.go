@@ -112,6 +112,7 @@ func TestKsWatch_NdmRebuildRepairedSubSecond(t *testing.T) {
 	if !repaired {
 		t.Fatalf("plant-снос не починен вотчером за 5с (ремонт не наступил вовсе): scripts-since-plant=%d", len(f.since(mark)))
 	}
+	t.Logf("P33 plant-снос: фактическая задержка детект+ремонт = %v (быстрый шаг лестницы %v, цель ≤1s)", latency, ksWatchLadder[0])
 	if latency > time.Second {
 		t.Errorf("задержка детект+ремонт %v > цели ≤1с (быстрый шаг лестницы %v)", latency, ksWatchLadder[0])
 	}
