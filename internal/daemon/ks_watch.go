@@ -187,10 +187,28 @@ func (d *Daemon) ksWatchStart(logger func(string)) {
 	if d.stopping.Load() {
 		return // сигнал уже принят: контур не заводим
 	}
+	d.ksWatchArmOnStart()
 	d.ksWatchDone = make(chan struct{})
 	go d.ksWatchLoop(logger)
 	logger(fmt.Sprintf("tun: P33-вотчер: структурная сверка KILLSWITCH вне тика запущена (быстро %v, лестница %v → тик-ритм; принудительный guard-sweep на закрытии деплой-окна)",
 		ksWatchLadder[0], ksWatchLadder[1:]))
+}
+
+// ksWatchArmOnStart — форс-свип на закрытие окна для рестарта ВНУТРИ живого
+// деплой-окна (follow-up лидер-подписи ноги B, 2026-12-30; бриф G5 п.4):
+// вотчер заводится в Run() после стартового tunTick, а штамп deploy.epoch
+// CLI снимает по завершении деплоя — цикл вотчера мог впервые посмотреть на
+// окно уже ПОСЛЕ снятия штампа, и тогда переход живое→закрыто не наблюдался
+// бы: форс-свип терялся, бэкстопом оставался только тик супервизора (≤15с).
+// Здесь факт окна считывается тем же решением, что и в цикле
+// (deployInFlight), и ложится в ksWatchWinLive ДО первого цикла — закрытие
+// окна обязательно даст свип + loud-вердикт (бриф п.2 семантика).
+// Идемпотентен, мутаций ядру не делает (read-only штамп), nil-safe к cfg.
+func (d *Daemon) ksWatchArmOnStart() {
+	if d.deployInFlight() {
+		d.ksWatchWinLive = true
+		d.ksWatchStep = 0 // закрытие встречаем на быстром шаге (как в цикле)
+	}
 }
 
 // ksWatchStop — останов контура (gracefulRestore; идемпотентен, nil-safe:

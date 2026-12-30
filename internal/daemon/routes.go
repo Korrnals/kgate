@@ -212,7 +212,12 @@ type routeEngine struct {
 	hosts   func() (policy.Table, error)
 	watchFn func(chan<- struct{}) (func(), error) // netlink NEWADDR/DELADDR (прод: netlinkWatch)
 
-	warned    map[string]bool // log-once per состояние (паттерн pinWarned)
+	warned map[string]bool // log-once per состояние (паттерн pinWarned)
+	// loud — щеколда тик-повторов с окном/свёрткой (loudroll.go, волна G нога
+	// D G5-1): тот же механизм, что у Daemon.loudRoll, свой носитель на
+	// движок (жизненный цикл/литералы независимы). Писатель — rebuild/plan
+	// под e.mu (тот же сериализатор, что у warned).
+	loud      loudTracker
 	stopCh    chan struct{}
 	stopOnce  sync.Once
 	eventCh   chan struct{}

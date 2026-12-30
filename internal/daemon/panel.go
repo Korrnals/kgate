@@ -462,6 +462,14 @@ func (p *panelServer) logsHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Disposition", `attachment; filename="kgate-`+src+`.log"`)
 	}
+	// G5-2 (волна G нога D): та же классификация ERROR-стены, что у
+	// `kgate logs` (sbLogSummary) — но ТОЛЬКО в экранной проекции: download
+	// остаётся побайтным слепком сырого лога (raw-экспорт не трогаем).
+	if src == "singbox" && r.URL.Query().Get("download") != "1" {
+		if sum := sbLogSummary(out); sum != "" {
+			out += "\n" + sum
+		}
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprint(w, out)
 }

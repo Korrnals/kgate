@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"kgate/internal/build"
 	"kgate/internal/decl"
 	"kgate/internal/dnsprobe"
+	"kgate/internal/logclass"
 	"kgate/internal/model"
 )
 
@@ -64,6 +66,11 @@ type doctorDeps struct {
 	// «учётка есть, пароль заперт, ключ на месте» — read-only fs-факты
 	// миров passwd и ключей канала учётки).
 	fileRead func(path string) (string, error)
+	// fileTail — хвостовой read лога (не более maxBytes с конца, на границе
+	// строк): волна G нога D G5-2. Отдельный шов, а не fileRead: полевой
+	// singbox.log — 43 МБ, целиком его в RAM доктора нельзя; nil-шов (тесты
+	// без среза) = проверка пропускается, не краснеет.
+	fileTail func(path string, maxBytes int64) (string, error)
 }
 
 type checkResult struct {
@@ -193,7 +200,37 @@ func defaultDoctorDeps(c *model.Config) doctorDeps {
 			}
 			return string(b), nil
 		},
+		fileTail: fileTail,
 	}
+}
+
+// fileTail — последние ~maxBytes байт файла, урезанные до границы строк
+// (паттерн daemon.tailLines, клиентская копия без лишнего импорта).
+func fileTail(path string, maxBytes int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	off := st.Size() - maxBytes
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, st.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
+		return "", err
+	}
+	s := string(buf)
+	if off > 0 {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:] // первая строка хвоста обрезана посередине
+		}
+	}
+	return s, nil
 }
 
 // serverEndpoint достаёт из живого конфига sing-box первый outbound с TLS
@@ -507,6 +544,54 @@ func firstLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// singboxLogTailBytes — размер хвоста singbox.log для классификации (волна
+// G нога D G5-2). 256 KiB ≈ 2–3 часа поля при ~0.5 строки/мин; больше —
+// RAM-ценность на Entware не оправдана (своя правка — var, шов тестов).
+var singboxLogTailBytes int64 = 256 << 10
+
+// singboxLogChecks — классификация ERROR-стены движка (G5-2, поле v1.19.6:
+// 43 МБ singbox.log с `ERROR … direct-ru … timeout` ~0.5/мин — ожидаемый
+// шум провайдерских блокировок прямого RU-пути, под которым реальные сбои
+// не видны). Read-only: только хвост файла, сырой лог не трогаем. Вердикт
+// loud-строкой-сводкой: «singbox: N expected-blocked timeout, M actionable»;
+// actionable > 0 — FAIL с remedy, ноль — OK.
+func singboxLogChecks(deps doctorDeps, c *model.Config) []checkResult {
+	if deps.fileTail == nil {
+		return nil // тестовый контур без шва — пропускаем, не красним
+	}
+	path := c.Daemon.SingBoxLog
+	raw, err := deps.fileTail(path, singboxLogTailBytes)
+	if err != nil {
+		if isNotExist(err) {
+			return []checkResult{{"singbox-лог", false, path + " не найден — движок ещё не писал лог (или вне роутера)",
+				"норма до первого спавна sing-box; иначе проверь daemon.singbox_log", true}}
+		}
+		return []checkResult{{"singbox-лог", false, path + ": " + err.Error(),
+			"хвост лога не читается — разбор через kgate logs singbox", true}}
+	}
+	s := logclass.ScanSingbox(strings.Split(raw, "\n"))
+	if s.Errors == 0 {
+		return []checkResult{{"singbox-лог", true, "ERROR-строк нет в хвосте (" + humanBytes(singboxLogTailBytes) + ")", "", false}}
+	}
+	if s.Actionable == 0 {
+		return []checkResult{{"singbox-лог", true, s.Line() + " (хвост " + humanBytes(singboxLogTailBytes) + ")", "", false}}
+	}
+	return []checkResult{{"singbox-лог", false, s.Line() + " (хвост " + humanBytes(singboxLogTailBytes) + ")",
+		"есть реальные сбои: kgate logs singbox --lines 200, критерии expected-blocked — docs/admin/operations.md", false}}
+}
+
+// humanBytes — компактная форма размера для таблицы доктора.
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<20 && n%(1<<20) == 0:
+		return strconv.FormatInt(n/(1<<20), 10) + " MiB"
+	case n >= 1<<10 && n%(1<<10) == 0:
+		return strconv.FormatInt(n/(1<<10), 10) + " KiB"
+	default:
+		return strconv.FormatInt(n, 10) + " B"
+	}
+}
+
 // runDoctor выполняет все проверки, печатает таблицу и возвращает код выхода
 // (1 = есть FAIL; WARN не влияет). Инъекция deps — точка моков в тестах.
 func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
@@ -613,6 +698,11 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 	revStart := len(results)
 	results = append(results, kgateAccountChecks(deps)...)
 
+	// i. гигиена логов (волна G нога D G5-2): классификация хвоста
+	// singbox.log (expected-blocked vs actionable) — read-only, хвост
+	sbStart := len(results)
+	results = append(results, singboxLogChecks(deps, c)...)
+
 	fmt.Fprintln(w, "=== kgate doctor ===")
 	okAll, warnN := true, 0
 	for i, r := range results {
@@ -624,6 +714,9 @@ func runDoctor(c *model.Config, deps doctorDeps, w io.Writer) int {
 		}
 		if i == revStart {
 			fmt.Fprintln(w, "--- SSH-канал учётки (ревизия ADR-0004) ---")
+		}
+		if i == sbStart {
+			fmt.Fprintln(w, "--- Гигиена логов ---")
 		}
 		mark, cls := "OK  ", ""
 		if !r.ok {

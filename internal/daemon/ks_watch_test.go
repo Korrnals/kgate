@@ -364,3 +364,78 @@ func TestKsWatch_LegacyAndStoppingGates(t *testing.T) {
 }
 
 func ptr(b bool) *bool { return &b }
+
+// W6 (follow-up лидер-подписи ноги B, 2026-12-30; бриф G5 п.4): рестарт
+// демона ВНУТРИ живого деплой-окна. Контур вотчера заводится в Run() после
+// стартового tunTick и мог впервые увидеть окно уже ПОСЛЕ его снятия CLI —
+// переход живое→закрыто терялся, форс-свип не звучал (бэкстоп — только тик
+// ≤15с). ksWatchArmOnStart читает штамп на старте; приёмка: старт в окне →
+// закрытие → свип + loud-вердикт есть; старт вне окна — байт-идентично
+// (baseline); прод-вайринг закреплён source-пином (прецедент
+// TestAPIReboot_NdmcBypassPin).
+func TestKsWatch_WinLiveOnStart(t *testing.T) {
+	t.Run("старт в живом окне → закрытие → форс-свип есть", func(t *testing.T) {
+		f := &ksStateTables{}
+		d, logs := watchFixtureDaemon(t, f, ptr(true), ptr(true))
+		epoch := d.deployEpochPath()
+		base := model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
+		d.tunTick(logs.add) // порядок Run(): стартовый tunTick → ksWatchStart
+		if err := os.WriteFile(epoch, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0644); err != nil {
+			t.Fatal(err)
+		}
+		d.ksWatchArmOnStart()
+		if !d.ksWatchWinLive {
+			t.Fatal("старт при живом deploy.epoch: WinLive не взведён — закрытие окна потеряет форс-свип")
+		}
+		// закрытие (CLI clear-on-done): первый же цикл после арма — свип,
+		// независимо от того, что baseline вотчера ещё не построен
+		if err := os.Remove(epoch); err != nil {
+			t.Fatal(err)
+		}
+		logs.lines = nil
+		if o := d.ksWatchCycle(logs.add, base); o != ksWatchWindowClosed {
+			t.Fatalf("закрытие после рестарта в окне: исход %v, хочу window-closed", o)
+		}
+		if !logs.has("деплой-окно закрыто") {
+			t.Errorf("закрытие окна промолчало (loud-вердикт отсутстует): %v", logs.lines)
+		}
+	})
+
+	t.Run("старт вне окна — поведение байт-идентично (baseline)", func(t *testing.T) {
+		f := &ksStateTables{}
+		d, logs := watchFixtureDaemon(t, f, ptr(true), ptr(true))
+		base := model.Dur(d.cfg.Daemon.Interval, supervisorTickDefault)
+		d.tunTick(logs.add)
+		d.ksWatchArmOnStart() // окна нет — no-op
+		if d.ksWatchWinLive {
+			t.Fatal("arm взвёл WinLive без живого deploy.epoch")
+		}
+		if o := d.ksWatchCycle(logs.add, base); o != ksWatchBaseline {
+			t.Fatalf("первый цикл вне окна: исход %v, хочу baseline", o)
+		}
+	})
+
+	t.Run("вайринг: ksWatchStart зовёт arm до спавна горутины", func(t *testing.T) {
+		// мутационная устойчивость: удаление вызова из прод-пути (или перенос
+		// ПОСЛЕ go-строки, где штамп окна мог уже уйти) — красные первые
+		// два сабтеста + этот пин
+		b, err := os.ReadFile("ks_watch.go")
+		if err != nil {
+			t.Fatalf("ks_watch.go не читается: %v", err)
+		}
+		src := string(b)
+		i := strings.Index(src, "func (d *Daemon) ksWatchStart(")
+		if i < 0 {
+			t.Fatal("ksWatchStart не найден")
+		}
+		body := src[i : i+strings.Index(src[i:], "\n}")]
+		a := strings.Index(body, "d.ksWatchArmOnStart()")
+		g := strings.Index(body, "go d.ksWatchLoop(")
+		if a < 0 {
+			t.Fatal("ksWatchStart не зовёт ksWatchArmOnStart — форс-свип при рестарте в окне теряется")
+		}
+		if g < 0 || a > g {
+			t.Fatalf("arm обязан быть ДО спавна горутины цикла (после — гонка со снятием штампа): arm=%d go=%d", a, g)
+		}
+	})
+}
