@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Changed
+
+- **KGATE/P32 (волна G, нога E): ipk-пакеты обеих архитектур попадают в
+  релизную checksum-сводку** — `checksum.extra_files` glob
+  `.goreleaser-ipk/*.ipk` в `.goreleaser.yaml`: `checksums-sha256.txt`
+  теперь несёт строки `<hex>  <basename>` и для `kgate_<ver>-1_aarch64-3.10.ipk`,
+  и для `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` (format зафиксирован прогоном
+  checksum-шага goreleaser v2.20.7 на фейковых ipk; читаемость — той же
+  парой consumer'ов, что и раньше: `scripts/install.sh` grep+`sha256sum -c`,
+  `internal/update` wantedSha). Приёмка вала ipk sha вручную больше не часть
+  процесса. Формат и связность конфига пинит новый риг
+  `scripts/tests/ipk-checksums.test.sh` (в `make test-scripts` → verify).
+
+### Added
+
+- **KGATE/P32 (волна G, нога E): freeze-снимок дерева команд роутерного
+  артефакта** — `cmdtree_freeze_test.go` + `testdata/root-command-tree.golden`:
+  пинит фактическую композицию `buildRoot()` (29 top-level команд: 21 из
+  `cli.NewRootCmd()` + 8 заглушек деплой-семьи, с алиасами и hidden-маркером),
+  floor-константа `cmdTreeFloor` отдельным актом, freeze-рецепт переморозки —
+  в шапке файла (прецедент c16 floor). Команда, добавленная прямо в
+  `buildRoot()` мимо реестровых таблиц (сценарий QA-F5), красит гейт;
+  парсер-side регрессия формата ipk-строк — `internal/update/ipk_checksums_test.go`.
+- **KGATE/P31 тексты-вердикты (docs, кода не касаются)** — аддендум ADR-0006
+  2026-12-30: (а) ребро deployer→cli (config-хелперы) зафиксировано как
+  осознанная временная топология, перенос в нейтральный пакет — пост-поездной
+  срез; (б) канон имени лэптоп-артефакта (`kgate` / `kgate-deployer` /
+  `deployer-main` в следах) — открытое решение владельца/GWS, кандидат
+  зафиксирован, фактические имена не меняются.
+
 ## [1.19.6] - 2026-12-30
 
 Волна D «Интеграционная броня» (1.19.6): фазы P0–P4 ADR-0005 реализованы
