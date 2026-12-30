@@ -88,6 +88,18 @@ archives:
 checksum:
   name_template: 'checksums-sha256.txt'
   algorithm: sha256
+  # KGATE/P32 (волна G, нога E): ipk-пакеты прикладываются к релизу через
+  # release.extra_files и В checksum-сводку goreleaser'а раньше НЕ попадали —
+  # приёмка вала sha ipk вручную. extra_files добавляет в тот же
+  # checksums-sha256.txt строки формата "<hex>  <basename>" (имя — база пути,
+  # docs: goreleaser.com/customization/checksum) — тот же формат, что читают
+  # scripts/install.sh (grep " $ARCHIVE$ … sha256sum -c") и
+  # internal/update wantedSha. Глоб шьёт по .goreleaser-ipk/ — слот обоих
+  # before-хуков ipk/ipk-mipsel (см. make -s ipk* выше); состав — обе
+  # архитектуры (aarch64-3.10 + mipsel-3.4). Регрессия связности конфига —
+  # scripts/tests/ipk-checksums.test.sh (в make test-scripts).
+  extra_files:
+    - glob: .goreleaser-ipk/*.ipk
 
 snapshot:
   version_template: "{{ incpatch .Version }}-dev"
