@@ -41,10 +41,12 @@ func egressAuthRefused(err error) bool {
 // (C4b позиция 2, вишлист №6, карточка 68a885ef: прежний вывод нёс только
 // feed_fp/last_attempt/last_result — feed_hash/resolved-пины/url/nodes/
 // updated_at пришлось доставать cat'ом state по ssh). Pure-функция — тест-поверхность.
+// url — маскированная форма MaskedURLField (KGATE/P36: токен фида живёт в
+// пути/query, stdout его не печатает; полный URL — в самом state-файле).
 func renderRouterState(rst *subscribe.RouterState) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, "поколение на роутере:")
-	fmt.Fprintf(&b, "  url:          %s\n", orDash(rst.URL))
+	fmt.Fprintf(&b, "  url:          %s\n", subscribe.MaskedURLField(rst.URL))
 	fmt.Fprintf(&b, "  updated_at:   %s\n", orDash(rst.UpdatedAt))
 	nodes := fmt.Sprintf("%d", len(rst.Nodes))
 	if len(rst.Nodes) > 0 {
@@ -77,6 +79,21 @@ func renderRouterState(rst *subscribe.RouterState) string {
 		fmt.Fprintln(&b, "  подозревай ротацию у провайдера — спроси выдачу: была ли ротация; демон сам продолжит пары с backoff")
 	}
 	return b.String()
+}
+
+// maskedSubStateForPrint — копия ноутбучного state для stdout-печати
+// `kgate subscribe status`: поле url маскируется (KGATE/P36 — секрет не
+// должен течь в терминал/логи/скриншоты), остальные поля без изменений.
+// Вход не мутируется (плоская копия карты).
+func maskedSubStateForPrint(st map[string]any) map[string]any {
+	out := make(map[string]any, len(st))
+	for k, v := range st {
+		out[k] = v
+	}
+	if u, ok := out["url"].(string); ok && u != "" {
+		out["url"] = subscribe.MaskedURL(u)
+	}
+	return out
 }
 
 // printPassthroughReport — отчёт passthrough CLI-пути subscribe update (apply-фаза)

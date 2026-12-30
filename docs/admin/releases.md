@@ -60,7 +60,7 @@ git pull && make build             # в каталоге клона репози
 | `kgate_<ver>_linux_amd64.tar.gz` | то же для x86_64 — CLI оператора. Срез F3 снял amd64-слот из `make release-binaries` (в make-матрице остался только роутерный aarch64-слот для ipk/feed); сам архив выпускает goreleaser |
 | `kgate_<ver>-1_aarch64-3.10.ipk` | установка через `opkg install`; самодостаточен: `kgate` + `sing-box` + init/ndm-скрипты + шаблоны конфигов + rulesets + CA-пул |
 | `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` | то же для legacy mipsel (KN-1810 / MT7621, Entware mipselsf-k3.4); **в составе v1.19.6** — платформа возвращена волной F (срез F3, ADR-0006, KGATE/P9): роутерный root-модуль на go ≤1.24 собирается замороженным go1.24.13, before-hook `ipk-mipsel` жив. **FIELD-TEST REQUIRED** (KN-1810, окно M1 владельца): до закрытия KGATE/P9 и прогона M1 в поле mipsel-артефакты не выпускать |
-| `checksums-sha256.txt` | sha256 всех артефактов; `kgate update` проверяет по нему и отказывается ставить несовпавший архив |
+| `checksums-sha256.txt` | sha256 всех артефактов, **включая оба ipk-пакета** (goreleaser `checksum.extra_files` по слоту `.goreleaser-ipk/*.ipk`, KGATE/P32 — срез волны G нога E; до этого ipk в сводку не попадали, их sha сверялся вручную на приёмке); `kgate update` проверяет по нему и отказывается ставить несовпавший архив; тот же формат строки (`<hex>  <basename>`) читается `scripts/install.sh` |
 | `sbom.spdx.json` | SBOM релиза (SPDX) |
 | `<архив>.sig`, `<архив>.asc` | подписи конвейера для каждого архива |
 | `cosign.pub` | публичный cosign-ключ подписи этого поезда — потребитель проверяет `.sig` без мейнтейнера (с ≥ 1.17.0) |

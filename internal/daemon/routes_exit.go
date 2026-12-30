@@ -146,9 +146,13 @@ func exitRouteRules(h exitDeviceHost, v4subnets []string) []routeRule {
 
 // exitDeviceHosts — резолв opt-in списка для plan() route-engine. Список
 // пуст или режим off — ноль вызовов ndmc и ноль правил (типичный ландшафт).
-// Warns резолва логируются КАЖДУЮ пересборку (та же дисциплина, что у тика:
-// «опечатка шумит на каждом тике» — молчаливый пропуск запрещён), не
-// warnOnce: транзиент по построению, состояние переоценивается живьём.
+// Warns резолва проходят через щеколду тик-повторов с окном/свёрткой
+// (loudTracker, волна G нога D G5-1): прежде «повтор на каждую пересборку»
+// (дисциплина v1.18.9 — «опечатка шумит на каждом тике») на поле v1.19.6
+// дала 1479 строк/~400 КБ за окно дрейфа; молчаливый пропуск запрещён
+// (инцидент 2e7193f4) — состояние по-прежнему наблюдаемо, но первым полным
+// рендером + свёрткой «повторено ×M» на окно, смена/пропажа состояния —
+// звучит/ре-армится сразу.
 func (e *routeEngine) exitDeviceHosts(logger func(string)) []exitDeviceHost {
 	rx := e.cfg.Subscription.RUExit
 	if !rx.Enabled || len(rx.ExitDevices) == 0 {
@@ -160,13 +164,16 @@ func (e *routeEngine) exitDeviceHosts(logger func(string)) []exitDeviceHost {
 	}
 	tbl, err := e.hosts()
 	if err != nil {
-		logger("routes: exit-правила: host-таблица не читается (" + err.Error() + ") — exit-правила не ставлю, повтор на следующей пересборке")
+		e.loud.roll(logger, "exithosts:tbl", "routes: exit-правила: host-таблица не читается ("+err.Error()+") — exit-правила не ставлю, повтор на следующей пересборке")
 		return nil
 	}
+	e.loud.clear("exithosts:tbl")
 	hosts, _, warns := resolveExitDeviceHosts(e.cfg, tbl)
+	lines := make([]string, 0, len(warns))
 	for _, w := range warns {
-		logger("routes: " + w)
+		lines = append(lines, "routes: "+w)
 	}
+	e.loud.pass(logger, lines)
 	// детерминизм плана: порядок декларации → порядок IP (дрейф декларации
 	// не меняет форму свёрки; diffOps дополнительно сортирует операции)
 	sort.SliceStable(hosts, func(i, j int) bool { return compareIP(hosts[i].IP, hosts[j].IP) < 0 })

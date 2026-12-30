@@ -337,7 +337,7 @@ kgate dns list (таблично).`,
 	// и VPN-политику устройства), остальные — RU напрямую по матрице.
 	ruDevices := &cobra.Command{
 		Use:   "devices",
-		Short: "список устройств российского выхода (переключатель RU-узел ↔ direct)",
+		Short: "список устройств российского выхода (переключатель RU-узел ↔ direct); без подсказки — текущий список",
 		Long: `Opt-in список exit_devices: перечисленные устройства получают RU-класс
 через российский узел (ru-exit), остальные — RU напрямую.
 
@@ -371,7 +371,15 @@ kgate dns list (таблично).`,
 			return nil
 		},
 	}
-	ruDevicesList := &cobra.Command{Use: "list", Short: "показать список", RunE: ruDevices.RunE}
+	// KGATE/P35 (полигон F-1): list обязан быть СВОЕЙ веткой, а не
+	// алиасом RunE родителя — тот класс, что делал вывод `ru devices
+	// list` байт-идентичным родительскому view. Отдельная closure при
+	// том же действии (дефолт родителя = список) — свип-тест пинит
+	// отсутствие pointer-алиасов parent↔sub во всём дереве.
+	ruDevicesList := &cobra.Command{Use: "list", Short: "текущий список exit_devices", RunE: func(cmd *cobra.Command, args []string) error {
+		client.RUDevices(load(), "list", "")
+		return nil
+	}}
 	ruDevices.AddCommand(ruDevicesAdd, ruDevicesRemove, ruDevicesList)
 	ruCmd.AddCommand(ruDevices)
 	root.AddCommand(ruCmd)

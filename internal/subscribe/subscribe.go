@@ -1356,6 +1356,35 @@ func MaskedURL(raw string) string {
 	return u.Scheme + "://" + u.Host + "/…"
 }
 
+// MaskedURLField — маскированная форма поля состояния: пустое значение
+// печатается как «—» (отсутствие — это не «неразбираемо»), непустое —
+// MaskedURL. Единая форма stdout-печатей подписки (subscribe status,
+// renderRouterState) — KGATE/P36.
+func MaskedURLField(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "—"
+	}
+	return MaskedURL(raw)
+}
+
+// MaskURLInText — маскирование подписочного URL ВНУТРИ печатаемого текста
+// (stdout-путь config view печатает yaml как есть — KGATE/P36): каждое
+// буквальное вхождение значения url заменяется формой MaskedURL. Пустой
+// url — текст без изменений, found=true (маскировать нечего — легально).
+// found=false означает, что значение не встречается в тексте буквально
+// (складка/экранирование yaml): вызывающий обязан НЕ печатать
+// непроверенное — fail-closed, токен наружу не пустим.
+func MaskURLInText(text []byte, rawURL string) (masked []byte, found bool) {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return text, true
+	}
+	if !bytes.Contains(text, []byte(u)) {
+		return text, false
+	}
+	return bytes.ReplaceAll(text, []byte(u), []byte(MaskedURL(u))), true
+}
+
 func shortName(frag string) string {
 	n := strings.TrimSpace(frag)
 	if n == "" {

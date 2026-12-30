@@ -864,14 +864,15 @@ func RUApply(c *model.Config, op, node, uri string) {
 }
 
 // RUDevices — kgate ru devices list|add|remove (v1.18.9, тик 1c5b33c5):
-// переключатель владельца opt-in списка exit_devices. list — GET статуса
-// (список в ruPublic); add/remove — POST op devices-add/devices-remove.
+// переключатель владельца opt-in списка exit_devices. list — dedicated
+// view списка (RUDevicesList, KGATE/P35: НЕ режим-view родителя);
+// add/remove — POST op devices-add/devices-remove (список виден в ответе).
 // Имя валидируется на клиенте рано (тот же hostname-токен, что сервер и
 // писатель), барьер сервера остаётся истиной.
 func RUDevices(c *model.Config, action, name string) {
 	switch action {
 	case "list":
-		RUStatus(c)
+		RUDevicesList(c)
 		return
 	case "add", "remove":
 		name = strings.TrimSpace(name)
@@ -888,6 +889,46 @@ func RUDevices(c *model.Config, action, name string) {
 	b, code := api(c, "POST", "/api/v1/ru", bytes.NewReader(body))
 	b = apiAssertOK(code, b)
 	fmt.Println(formatRU(b))
+}
+
+// RUDevicesList — dedicated view «kgate ru devices list» (KGATE/P35,
+// ночной полигон F-1): печатает ТОЛЬКО текущий список exit_devices — то,
+// что обещает help. Прежняя реализация делегировала в RUStatus, из-за чего
+// вывод был байт-идентичен родительскому режим-view (kgate ru), а
+// обещанного «текущий список» не существовало. GET read-only, мутаций нет.
+func RUDevicesList(c *model.Config) {
+	b, code := api(c, "GET", "/api/v1/ru", nil)
+	b = apiAssertOK(code, b)
+	fmt.Println(formatRUDevices(b))
+}
+
+// formatRUDevices — pure-рендер списка-view. Пустой список леголен (по
+// умолчанию все устройства RU напрямую) — констатация, не аларм
+// (прецедент строки ru-exit в formatRU). Поле отсутствует (легаси-демон) —
+// честная констатация, не тихая подмена пустотой.
+func formatRUDevices(b []byte) string {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return string(b) // не-JSON (мусор) — как есть, без украшений
+	}
+	devs, ok := m["exit_devices"].([]any)
+	if !ok {
+		return "exit_devices: поле не отдаётся демоном (легаси-демон или ru-exit не инициализирован) — проверьте kgate на роутере (kgate doctor)"
+	}
+	var names []string
+	for _, raw := range devs {
+		if n, ok := raw.(string); ok {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return "exit_devices: список пуст — ru-exit-правил нет (по умолчанию все устройства RU напрямую)"
+	}
+	lines := []string{fmt.Sprintf("exit_devices: %d устройств через российский узел (остальные — RU напрямую):", len(names))}
+	for _, n := range names {
+		lines = append(lines, "  "+n)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatRU(b []byte) string {

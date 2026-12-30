@@ -8,6 +8,7 @@ package daemon
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 
 	"kgate/internal/model"
@@ -90,8 +91,9 @@ func TestRouteExitRules_OffAndEmptyList(t *testing.T) {
 }
 
 // Громкие строки вместо молчаливого пропуска: NO-VPN политика и фантомное
-// имя — правил нет, шум на КАЖДОЙ пересборке (дисциплина тика), базовые
-// правила сегмента живы.
+// имя — правил нет, шум сворачивается щеколдой тик-повторов (loudroll.go,
+// волна G нога D G5-1: первое звучание полное, повтор — окно + «повторено
+// ×M»), базовые правила сегмента живы.
 func TestRouteExitRules_NotVPNAndPhantomLoud(t *testing.T) {
 	f := newFakeTransport()
 	f.addrs["Bridge0"] = testAddrs
@@ -107,9 +109,23 @@ func TestRouteExitRules_NotVPNAndPhantomLoud(t *testing.T) {
 	if !logs.has("phone") || !logs.has("политика") {
 		t.Errorf("хочу громкую строку о не-VPN политике: %v", logs.lines)
 	}
+	// test-change: v1.19.7 волна G нога D G5-1 (ре-пин снимка, cause A —
+	// пин переведён на другое свойство того же класса наблюдаемости, а не
+	// снят): прежняя дисциплина «шум обязан повторяться на каждой
+	// пересборке» ровно тот механизм, который G5 сворачивает (поле v1.19.6:
+	// 1479 строк/400 КБ за окно дрейфа). Наблюдаемость состояния сохранена:
+	// второй тик — тихо (1-я полная строка уже в логе), до конца окна —
+	// свёртка «повторено ×M»; молчаливый пропуск (инцидент 2e7193f4) по-
+	//прежнему запрещён — без обеих строк тест красен.
 	e.rebuild(logs.add)
-	if got := logs.count("exit_devices"); got < 2 {
-		t.Errorf("шум обязан повторяться на каждой пересборке (дисциплина тика), строк: %d", got)
+	if got := logs.count("exit_devices"); got != 1 {
+		t.Errorf("повтор того же состояния обязан сворачиваться (одна полная строка), строк: %d (%v)", got, logs.lines)
+	}
+	for i := 0; i < loudRollWindow; i++ {
+		e.rebuild(logs.add)
+	}
+	if !logs.has("повторено ×" + strconv.Itoa(loudRollWindow)) {
+		t.Errorf("нет периодической свёртки «повторено ×M» на окне: %v", logs.lines)
 	}
 
 	f2 := newFakeTransport()

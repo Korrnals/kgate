@@ -50,27 +50,36 @@ func (d *Daemon) tunTick(logger func(string)) {
 	if len(d.cfg.Tun.Segments) == 0 {
 		return // легаси: tun data-path выключен декларацией (downgrade — route-engine)
 	}
+	// Гигиена лога (волна G нога D G5-1): тик-повторы одних и тех же
+	// аномалий идут через щеколду с окном/свёрткой (loudroll.go) — полное
+	// звучание на первую эмиссию/смену состояния, далее ≤1 строка на окно.
+	// Формы строк и словарь вердиктов не тронуты.
 	tbl, err := d.hotspotTable()
 	if err != nil {
-		logger("tun: host-таблица недоступна: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.ksWarnRoll(logger, "tick:hosttbl", "tun: host-таблица недоступна: "+err.Error()+" — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
 		d.maintainKillChainsStale(logger)
 		return
 	}
+	d.ksClearWarn("tick:hosttbl") // состояние ушло — эпизод закрыт (ре-арм)
 	segs, warns, err := d.resolveTunSegments(tbl)
-	for _, w := range warns {
-		logger(w)
-	}
+	// exit_devices-семья (routes_exit.go/configgen.go warns) — главный шумящий
+	// контур поля v1.19.6 (1479 строк/400 КБ за окно дрейфа): тот же список
+	// на каждый тик звучит одним полным рендером + свёртка «повторено ×M»
+	// на окно; пропажа строки (устройство разрешилось) — тихий ре-арм.
+	d.ksLoudPass(logger, warns)
 	if err != nil {
-		logger("tun: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.ksWarnRoll(logger, "tick:resolve", "tun: "+err.Error()+" — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
 		d.maintainKillChainsStale(logger)
 		return
 	}
+	d.ksClearWarn("tick:resolve")
 	cur, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
-		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error() + " — kill-цепочки обслуживаю по снимку")
+		d.ksWarnRoll(logger, "tick:cfgread", "tun: не читаю текущий sing-box конфиг "+d.cfg.Daemon.SingBoxConfig+": "+err.Error()+" — kill-цепочки обслуживаю по снимку")
 		d.maintainKillChainsStale(logger)
 		return
 	}
+	d.ksClearWarn("tick:cfgread")
 	// RU-FAILOVER v1.18.4 (ru_failover.go) + per-device RU-EXIT v1.18.8
 	// (решение владельца, инцидент 2e7193f4):
 	// (1) аугментация — ru-exit outbound из декларации subscription.ru_exit.uri
@@ -674,6 +683,7 @@ func (d *Daemon) ksWarnOnce(logger func(string), key, msg string) {
 
 func (d *Daemon) ksClearWarn(key string) {
 	delete(d.ksKillWarned, key)
+	d.loudRoll.clear(key) // одна дисциплина ре-арма для обеих щеколд (G5-1)
 }
 
 // ksClearWarnPrefix — очистка всего семейства cause-class-ключей (симметрия
@@ -685,6 +695,7 @@ func (d *Daemon) ksClearWarnPrefix(prefix string) {
 			delete(d.ksKillWarned, k)
 		}
 	}
+	d.loudRoll.clearPrefix(prefix) // тот же ре-арм для щеколды-свёртки (G5-1)
 }
 
 // applyGeneratedConfig — валидация и атомарная подмена конфига + ЗАЯВКА на
