@@ -1,7 +1,10 @@
 ## [Unreleased]
 
+## [1.19.6] - 2026-12-30
+
 Волна D «Интеграционная броня» (1.19.6): фазы P0–P4 ADR-0005 реализованы
-(lab/полевая приёмка — в работе, релиз не резан): переустановка поколения на
+(lab-приёмка — в контуре гейтов поезда; полевая приёмка KN-1810 — окно M1
+за владельцем): переустановка поколения на
 живом шлюзе без разрыва туннеля со survivor-гардом на роутере, персистентный
 бэкап-тар, громкий баннер и переупорядочение purge; интеграционный аудит
 клиент↔демон закрыл немые рассинхроны провода; уже-up ветка автоподъёма
@@ -5083,7 +5086,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.5...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.6...HEAD
+[1.19.6]: https://github.com/Korrnals/kgate/compare/v1.19.5...v1.19.6
 [1.19.5]: https://github.com/Korrnals/kgate/compare/v1.19.4...v1.19.5
 [1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4
 [1.19.3]: https://github.com/Korrnals/kgate/compare/v1.19.2...v1.19.3

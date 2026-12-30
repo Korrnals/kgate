@@ -75,6 +75,15 @@ git pull && make build             # в каталоге клона репози
 
 ### Особенности версий
 
+- **1.19.6** (2026-12-30) — волны D+F «интеграционная броня» и сплит сборки:
+  `kgate reinstall` без разрыва туннеля (survivor-гард на роутере,
+  персистентный бэкап-тар с digest-чеком, громкий баннер purge — ADR-0005
+  P0–P4); двухмодульная топология (ADR-0006): роутерный артефакт без
+  деплой-семьи — 8 деплой-глаголов переехали в `kgate-deployer`
+  (`./deployer`), на роутере они красят направительный отказ; mipsel
+  возвращён в состав (go1.24.13, KN-1810) — **FIELD-TEST REQUIRED**
+  до прогона M1 владельцем. Детали —
+  [CHANGELOG](../../CHANGELOG.md).
 - **1.19.5** (2026-12-27) — волна C «полный жизненный цикл»: `kgate setup`
   (учётка born-locked + выделенный канал :2222), `setup --rotate`,
   `kgate purge`, `kgate rollback`, наблюдаемость dns/relay/logs, доктрина
@@ -126,6 +135,7 @@ cosign verify-blob --key cosign.pub --bundle kgate_1.17.0_linux_arm64.tar.gz.sig
 
 | Поезд | cosign `cosign.pub` (fpr = sha256 DER публичной части) | gpg (fpr, uid) |
 |---|---|---|
+| **v1.19.6** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.5** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.4** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.3** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
