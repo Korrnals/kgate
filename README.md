@@ -94,6 +94,9 @@ docs/
 │   ├── endpoints-ruexit.md          — 🔵 ruexit (RU-exit)
 │   └── endpoints-logs-reboot.md     — 🟢 logs · 🔴 reboot
 │
+├── 📊 reports/                      — архив отчётов приёмки/валидации (индекс в README раздела)
+│   └── kgate-v1196-validation-20261230.html/.pdf — полный отчёт валидации v1.19.6
+│
 ├── 📖 glossary.md                   — глоссарий терминов
 └── 🌐 v6-enablement.md              — IPv6 на WAN: включение (мануал владельца)
 ```
@@ -110,6 +113,7 @@ docs/
 | включить IPv6 на WAN (мануал владельца) | [v6-enablement](docs/v6-enablement.md) |
 | интегрироваться по API | [api/authentication](docs/api/authentication.md) → [карта эндпоинтов](docs/api/endpoints.md) |
 | свериться с терминами | [glossary](docs/glossary.md) |
+| посмотреть отчёт приёмки релиза | [reports/](docs/reports/README.md) |
 | удалить всё | [admin/uninstall](docs/admin/uninstall.md) |
 
 ---

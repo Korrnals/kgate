@@ -4,8 +4,9 @@
 домашнем роутере (Keenetic Netcraze Ultra, aarch64 + Entware) ночью 29–30 декабря 2026 года,
 после релиза v1.19.6. Каждый пункт подтверждён прогоном с сохранённым логом — ни одна
 отметка не поставлена «на глаз». Подробные доказательства — в
-[`kgate-v1196-validation-20261230.html`](kgate-v1196-validation-20261230.html)
-(и [PDF](kgate-v1196-validation-20261230.pdf)).
+[`kgate-v1196-validation-20261230.html`](docs/reports/kgate-v1196-validation-20261230.html)
+(и [PDF](docs/reports/kgate-v1196-validation-20261230.pdf)). Отчёты приёмки накапливаются
+в [`docs/reports/`](docs/reports/README.md); этот чеклист остаётся в корне как краткий протокол v1.19.6.
 
 **Как читать отметки:**
 
