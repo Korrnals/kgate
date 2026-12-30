@@ -15,7 +15,12 @@
 #     Фейк-движок для эскалации — копия /bin/sh под именем sing-box
 #     (comm=sing-box; cp sleep нельзя — coreutils-мультиколл по argv[0]).
 #     Кейсы: start verified / already running / status rc / мгновенная смерть /
-#     жив без маркера → таймаут / stop verified / restart e2e (pid сменился) /
+#     жив без маркера → таймаут / stop verified / stop каталог-на-штампе →
+#     WARN + cleanup tmp-осадка + подсказка ls -ld (F-4 read-back, c4d+F-3
+#     колесо-4) / self-heal: повторный stop публикует штамп (c4g, F-3) /
+#     tmp write fail → WARN (c4e,
+#     F-4 leg записи, колесо-3) / read-only каталог штампа → WARN первой
+#     записи date>tmp (c4f, C5 V-8) / restart e2e (pid сменился) /
 #     фолбэк-маркер «принял стек» / шум в tail после базы / усечение boot.log
 #     посреди окна (re-baseline) / кап boot.log 8MB / валидация OLDPID
 #     («-1», мусор) / comm-гвард (живой чужой pid) / SIGKILL-эскалация
@@ -25,7 +30,7 @@
 #     boot_id → refused / s6 legacy 2-полевой lock (пустой LBID = стекло) /
 #     s7 publish-failed (непубликуемый lock-каталог; на root — честный skip) /
 #     s8 инвертированный self-тест (живой pid в pid-листе → self-check роняет).
-#     ИТОГО 22 исполняемых кейса (c10 — одна логическая единица с двумя
+#     ИТОГО 26 исполняемых кейсов (c10 — одна логическая единица с двумя
 #     ветками вердикта: успех эскалации и честный FAILED).
 #
 # КОНВЕНЦИЯ ЗЕЛЁНОГО ЛОГА: в зелёном прогоне НЕТ ни одной FAIL-строки;
@@ -66,12 +71,17 @@ FAKE_PIDS=""
 drain_pids() {
   # строго по своему списку pid'ов + pid-листы: никаких машинных pkill по
   # comm (изоляция прогонов)
+  # P3-2 (QA, колесо-5): после kill — wait на тот же pid, тихо: нежатые
+  # фоновые дети заставляли bash эмитить «NNN Killed sleep 30»-уведомления
+  # в teardown (шум в чистом логе прогона; на rc не влияет, но «красное
+  # на глаз» ловит приёмку). wait по чужому pid — ошибка, глушится.
   for p in $FAKE_PIDS; do
     kill -9 "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
   done
   for PF in "$T/serve.pids" "$T/engine.pids"; do
     if [ -f "$PF" ]; then
-      while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$PF"
+      while read -r sp; do kill -9 "$sp" 2>/dev/null || true; wait "$sp" 2>/dev/null || true; done < "$PF"
     fi
   done
 }
@@ -133,16 +143,16 @@ grep -q 'НЕ удалось перепубликовать lock' "$S99" || fail
 # пины по ЯКОРЯМ ВЫЗОВОВ (строка вызова начинается с имени функции):
 # определения «name() {» и вызовы s8 с отступом не матчатся; маркерные
 # комментарии order:N остаются чистой документацией и в пины не входят
-L1=$(grep -n '^snapshot_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L2=$(grep -n '^drain_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
-L4=$(grep -n '^purge_tmp$' "$SELF_H_ABS" | cut -d: -f1 | head -1 || true)
+L1=$(grep -n '^snapshot_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L2=$(grep -n '^drain_pids$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L3=$(grep -n '^self_check_no_tracked_sleep$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
+L4=$(grep -n '^purge_tmp$' "$SELF_H_ABS" | cut -d: -f1 | head -n 1 || true)
 if [ -z "$L1" ] || [ -z "$L2" ] || [ -z "$L3" ] || [ -z "$L4" ]; then
   fail "якоря финальной секции не резолвятся (путь к харнесу?) — $SELF_H_ABS: ${L1:-?}/${L2:-?}/${L3:-?}/${L4:-?}"
 fi
 [ "$L1" -lt "$L2" ] && [ "$L2" -lt "$L3" ] && [ "$L3" -lt "$L4" ] || fail "порядок финальной секции нарушен: snapshot->drain->self-check->purge"
 # uniq-check (каскад BUG-S99 wave-9 п.1, предписан волной-8): дублированный
-# вызов якоря ревакуумизирует order-пин (head -1 берёт только первый)
+# вызов якоря ревакуумизирует order-пин (head -n 1 берёт только первый)
 for ANCHOR in snapshot_pids drain_pids self_check_no_tracked_sleep purge_tmp; do
   [ "$(grep -c "^$ANCHOR\$" "$SELF_H_ABS")" -eq 1 ] || fail "дублированный вызов $ANCHOR — order-пин ревакуумизируется"
 done
@@ -154,7 +164,63 @@ grep -q 'rm -f \$PIDFILE' "$S99" || fail "нет вычистки pidfile"
 # безусловного рапорта успеха больше нет
 grep -q '^    echo "kgate daemon started"$' "$S99" \
   && fail "остался безусловный «kgate daemon started» без верификации"
-ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock"
+# KN-1810 E6-F1: self-stop штамп пишется в СТОП-ветке ДО ndm-down верба —
+# иначе живой супервизор в зазоре stop→start принимает опускание как веб-тумблер.
+# Порядок пинится по номерам строк (литеры уникальны в скрипте).
+# C2 (security S2, каскад-Е): форма записи — АТОМАРНАЯ tmp+mv (прямой `> "$STOPSTAMP"`
+# запрещён: рваная запись даёт штамп битой формы, а вечное окно читателя закрыто
+# теперь только mtime-границей — атомарность снимает причину).
+L_STAMP=$(grep -n '> "\$STOPSTAMP\.tmp"' "$S99" | head -n 1 | cut -d: -f1 || true)
+L_MV=$(grep -n 'mv -f "\$STOPSTAMP\.tmp" "\$STOPSTAMP"' "$S99" | head -n 1 | cut -d: -f1 || true)
+L_DOWN=$(grep -n 'ndmc -c "interface Proxy0 down"' "$S99" | head -n 1 | cut -d: -f1 || true)
+[ -n "$L_STAMP" ] || fail "stop не пишет штамп self-stop через tmp (KN-1810: окно само-стопа не оставляемо)"
+[ -n "$L_MV" ] || fail "штамп self-stop не атомарен (нет mv -f tmp→STOPSTAMP) — класс рваной записи S2"
+[ -n "$L_DOWN" ] || fail "нет пиновемого ndm-down верба (харнес протух)"
+[ "$L_STAMP" -lt "$L_DOWN" ] || fail "штамп self-stop пишется ПОСЛЕ ndm-down — окно стартует задним числом"
+[ "$L_MV" -lt "$L_DOWN" ] || fail "атомарная публикация штампа идёт ПОСЛЕ ndm-down — окно стартует задним числом"
+grep -q 'self-stop штамп не записан' "$S99" || fail "пропущен громкий WARN на непись штампа (молчаливая дыра = исход KN-1810)"
+# F-4 (design, каскад-Е C4): публикация проверяется read-back числа ПОСЛЕ mv
+# (mv-в-каталог даёт rc=0, файл внутри каталога ≠ опубликованный штамп —
+# прежняя `|| WARN` на этом векторе не исполнялась).
+# design F-2 (каскад-Е C6): read-back в интервальном эквиваленте БЕЗ ERE
+# {6,} — minimal busybox grep может не иметь интервалов (шапка S99 обещает
+# POSIX-узкий набор; прецедент — BRE без интервалов у deploy.epoch).
+grep -qF 'grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP"' "$S99" \
+  || fail "нет read-back публикации штампа после mv интервальным эквивалентом — mv-в-каталог проходит успехом (F-4/F-2)"
+if grep -E '\bgrep\b' "$S99" | grep -qE '\{[0-9]+(,[0-9]*)?\}'; then
+  fail "design F-2: в grep-строках S99 остался интервал {n,m} — minimal busybox grep может его не иметь"
+fi
+# design F-3 (каскад-Е C6): WARN-ветка чистит tmp-осадки (включая уехавший
+# ВНУТРЬ каталога-мишени) и освобождает пустой путь — без этого c4d-вектор
+# травил механизм навсегда (штамп не публиковся никогда).
+grep -q 'rm -f "\$STOPSTAMP.tmp" "\$STOPSTAMP.tmp.\$\$" 2>/dev/null' "$S99" \
+  || fail "design F-3: WARN-ветка не снимает точные tmp-имена publication-пути"
+# P3-4 (design, колесо-5): inner-cleanup обязан следовать РЕАЛЬНОМУ basename
+# STOPSTAMP (mv-в-каталог кладёт "<basename>.tmp" ВНУТРЬ; литеральный
+# «self-stop» — прежний дефект: при другом STOPSTAMP WARN-rm мимо).
+grep -q 'rm -rf "\$STOPSTAMP/\${STOPSTAMP##\*/}\.tmp"' "$S99" \
+  || fail "P3-4: tmp внутри каталога-мишени не вычищается basename-эквивалентной формой (само-отравление)"
+if grep -q 'rm -rf "\$STOPSTAMP/self-stop\.tmp"' "$S99"; then
+  fail "P3-4: inner-cleanup снова литерален basename 'self-stop' — не следует за STOPSTAMP"
+fi
+# C10 P3 (quality P3-7): повтор тройки в else-ветке обязан чистить и
+# TOCTOU inner-tmp (путь могли снова занять каталогом между rmdir и mv —
+# tmp уезжает ВНУТРЬ; прежний else снимал только внешний). Inner-cleanup
+# теперь в ДВУХ отказных ветках (первичная WARN + else повтора).
+N_INNER=$(grep -c 'rm -rf "\$STOPSTAMP/\${STOPSTAMP##\*/}\.tmp"' "$S99" || true)
+[ "${N_INNER:-0}" -eq 2 ] \
+  || fail "C10 P3-7: inner-cleanup не продублирован в else-ветку повтора (ожидаем 2 вхождения, найдено ${N_INNER:-0})"
+grep -q 'rmdir "\$STOPSTAMP" 2>/dev/null' "$S99" \
+  || fail "design F-3: пустой путь-мишень не освобождается"
+grep -q 'занят каталогом' "$S99" || grep -q 'ls -ld' "$S99" \
+  || fail "design F-3: WARN потерял подсказку «путь занят каталогом: ls -ld»"
+# P3-5 (design, колесо-5): освобождение пути в ЭТОМ stop — один повтор
+# тройки здесь же (было: само-излечение только на следующем stop); ровно
+# ДВЕ тройки (первичная + повтор), не больше (без ретрай-цикла).
+N_TRIPLES=$(grep -c 'date +%s > "\$STOPSTAMP\.tmp"' "$S99" || true)
+[ "${N_TRIPLES:-0}" -eq 2 ] \
+  || fail "P3-5: ожидалось ровно 2 тройки штампа в stop (первичная + один повтор), найдено ${N_TRIPLES:-0}"
+ok "структурные ассерты: вердикты/эскалация+движок/OLDPID/tail-окно/lock/self-stop+F-4/F-2/F-3"
 
 # ---------- 3. функциональная песочница ----------
 # фейк-супервизор = копия /bin/sh (comm=kgate); поведение — через ./serve
@@ -180,9 +246,9 @@ write_serve_hang() { # $1 = маркер; $2 = задержка; TERM-игнор
   printf '#!/bin/sh\ntrap "" TERM\nsleep %s\necho "%s" >> "%s"\n%s\n' "${2:-0.5}" "$1" "$T/boot.log" "$TRACK" > "$T/serve"
 }
 kill_fake() { # точечное снятие СВОИХ фейков: список pid + все serve-дети
-  for p in $FAKE_PIDS; do kill -9 "$p" 2>/dev/null || true; done
+  for p in $FAKE_PIDS; do kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done  # P3-2: wait глушит «Killed»
   if [ -f "$T/serve.pids" ]; then
-    while read -r sp; do kill -9 "$sp" 2>/dev/null || true; done < "$T/serve.pids"
+    while read -r sp; do kill -9 "$sp" 2>/dev/null || true; wait "$sp" 2>/dev/null || true; done < "$T/serve.pids"
     rm -f "$T/serve.pids"
   fi
 }
@@ -198,6 +264,7 @@ mk_sandbox() {
       -e "s|^LOG=.*|LOG=$T/kgate.log|" \
       -e "s|^BOOTLOG=.*|BOOTLOG=$T/boot.log|" \
       -e "s|^LOCK=.*|LOCK=$T/init.lock|" \
+      -e "s|^STOPSTAMP=.*|STOPSTAMP=$T/self-stop|" \
       -e "s|^START_TIMEOUT=.*|START_TIMEOUT=6|" \
       "$S99" > "$T/S99sandbox"   # STOP_TIMEOUT не ужимаем: эскалация на 12-й сек
   chmod +x "$T/S99sandbox"
@@ -305,6 +372,7 @@ ok "c3: жив без маркера → честный отказ по тайм
 assert_no_kgate "c4"
 write_serve "$M1"
 mk_sandbox
+rm -f "$T/self-stop"   # граница кейса: штамп обязан появиться именно этим stop
 OUT=$(run start) || fail "c4: первичный старт: $OUT"
 PID_A=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
 FAKE_PIDS="$FAKE_PIDS $PID_A"
@@ -313,7 +381,132 @@ OUT=$(run stop) && RC=0 || RC=$?
 echo "$OUT" | grep -q "verified dead" || fail "c4: нет verified dead: $OUT"
 [ -f "$T/kgate.pid" ] && fail "c4: pidfile не вычищен"
 pidof kgate >/dev/null 2>&1 && fail "c4: pidof kgate видит процесс после stop"
-ok "c4: stop верифицирован (pidfile вычищен, pidof пуст)"
+# KN-1810 E6-F1: stop оставил различимый след — числовой штамп self-stop
+# (супервизор в окне stop→start не принимает down как операторский intent)
+[ -s "$T/self-stop" ] || fail "c4: stop не написал штамп self-stop (пуст/нет $T/self-stop)"
+case "$(cat "$T/self-stop")" in
+  ''|*[!0-9]*) fail "c4: штамп self-stop не числовая эпоха: $(cat "$T/self-stop")" ;;
+esac
+ok "c4: stop верифицирован (pidfile вычищен, pidof пуст, штамп self-stop записан)"
+
+# --- c4d: F-4 (design, каскад-Е C4) вектор «каталог на STOPSTAMP» + F-3 (C6) cleanup ---
+# `mv -f tmp КАТАЛОГ` даёт rc=0 и кладёт файл ВНУТРЬ (пробой на живом shell
+# доказан): прежняя `|| WARN` не исполнялась — stop шёл без различимого
+# следа, живой супервизор угонял intent (KN-дыра с ПОТЕРЕЙ предупреждения).
+# Read-back числа обязан проводить этот вектор в WARN-ветку.
+# F-3 (design, каскад-Е C6): до фикса tmp оставался ВНУТРИ каталога
+# (WARN-rm его не доставал) — само-отравление: каждый stop WARN'ит, штамп
+# не публикуется никогда. Здесь каталог НЕпустой (keepme) — cleanup обязан
+# снять точное tmp-имя, НЕ снести законные данные, и оставить
+# не removable путь с подсказкой ls -ld.
+assert_no_kgate "c4d"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+OUT=$(run start) || fail "c4d: первичный старт: $OUT"
+PID_D=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+FAKE_PIDS="$FAKE_PIDS $PID_D"
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop"
+printf 'stale' > "$T/self-stop/self-stop.tmp"   # осадок прежних отказов (c4d-класс)
+printf 'owner-data' > "$T/self-stop/keepme"     # законное содержимое — не трогать!
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4d: stop с непубликуемым штампом обязан не падать (WARN, не отказ): $OUT"
+echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+  || fail "c4d: mv-в-каталог (rc=0) не дал WARN — публикация не проверена read-back (F-4 KN-дыра): $OUT"
+[ ! -e "$T/self-stop/self-stop.tmp" ] \
+  || fail "c4d/F-3: tmp внутри каталога-мишени не вычищен WARN-веткой — само-отравление механизма"
+[ -e "$T/self-stop/keepme" ] || fail "c4d/F-3: cleanup снёс законное содержимое каталога (только точные tmp-имена!)"
+echo "$OUT" | grep -qE 'занят каталогом|ls -ld' \
+  || fail "c4d/F-3: непустой путь-мишень без подсказки «занят каталогом: ls -ld»"
+[ -d "$T/self-stop" ] || fail "c4d: каталог-мишень с данными перезаписан/снесён (семантика vector сломана)"
+rm -rf "$T/self-stop"
+ok "c4d: каталог на STOPSTAMP → WARN + cleanup tmp/подсказка ls -ld (F-4/F-3)"
+
+# --- c4g: F-3 (design, каскад-Е C6) self-heal + P3-5 (колесо-5) — излечение
+# в ТОМ ЖЕ stop: rmdir освободил путь, повтор тройки публикует штамп здесь ---
+# Пустой после cleanup каталог-мишень освобождается rmdir'ом (непустой —
+# только с подсказкой, см. c4d). До колеса-5 само-излечение откладывалось на
+# следующий stop (окно stop→start жилось без штампа); P3-5 добавляет один
+# повтор тройки в этом же stop — здесь же пин: ни WARN, ни tmp-остатка,
+# штамп — числовая эпоха. Имя кейса сохранён (c4g), семантика — строго
+# сильнее прежней.
+assert_no_kgate "c4g"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop"
+printf 'stale' > "$T/self-stop/self-stop.tmp"   # ровно c4d-осадок (mv-в-каталог)
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4g: stop с занят путём обязан не падать: $OUT"
+if echo "$OUT" | grep -q "self-stop штамп не записан"; then
+  fail "c4g: P3-5 не состоялся — освобождённый в этом stop путь опубликован НЕ был (stop всё ещё WARN'ит): $OUT"
+fi
+[ -f "$T/self-stop" ] || fail "c4g: rmdir+повтор не опубликовали штамп в этом stop (файла нет): $OUT"
+case "$(cat "$T/self-stop")" in
+  ''|*[!0-9]*) fail "c4g: восстановленный штамп не числовая эпоха: $(cat "$T/self-stop")" ;;
+esac
+[ ! -e "$T/self-stop.tmp" ] || fail "c4g: повтор оставил tmp publication-пути (cleanup деградировал)"
+# повторный stop на живом файле штампа — штатная перезапись, без WARN
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4g: повторный stop упал: $OUT"
+if echo "$OUT" | grep -q "self-stop штамп не записан"; then
+  fail "c4g: второй stop WARN'ит на штатной перезаписи: $OUT"
+fi
+[ -s "$T/self-stop" ] || fail "c4g: после повторного stop штамп пуст/нет ($T/self-stop)"
+rm -rf "$T/self-stop"
+ok "c4g: self-heal в том же stop (P3-5) — штамп опубликован, WARN снят"
+
+# --- c4e: F-4/W3-QA leg «tmp write fail» — первая ссылка &&-цепочки ---
+# `date +%s > "$STOPSTAMP.tmp"` не пишет (каталог на tmp-пути, EISDIR):
+# mv/read-back не исполняются вовсе, WARN-ветка обязана сработать, stop —
+# не упасть, штамп — не появиться. Пин на регресс «&& → ;»/потерю первой
+# ссылки (самый тихий класс: stop без штампа молча).
+assert_no_kgate "c4e"
+write_serve "$M1"
+mk_sandbox
+rm -f "$T/self-stop"
+OUT=$(run start) || fail "c4e: первичный старт: $OUT"
+PID_E=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+FAKE_PIDS="$FAKE_PIDS $PID_E"
+rm -f "$T/self-stop"
+mkdir -p "$T/self-stop.tmp"
+OUT=$(run stop) && RC=0 || RC=$?
+[ "$RC" -eq 0 ] || fail "c4e: stop с непубликуемым tmp обязан не падать (WARN, не отказ): $OUT"
+echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+  || fail "c4e: отказ записи tmp не дал WARN — цепочка потеряла первую ссылку (F-4 tmp-leg): $OUT"
+[ ! -f "$T/self-stop" ] || fail "c4e: штамп появился при мёртвом tmp (цепочка не закорочена?)"
+[ -d "$T/self-stop.tmp" ] \
+  || fail "c4e: вектор не состоялся — tmp-каталог пропал (харнес деградировал, ассерт слеп)"
+rm -rf "$T/self-stop.tmp"
+ok "c4e: tmp write fail → WARN-ветка (F-4 leg записи)"
+
+# --- c4f: C5-deploy (W3QA V-8) ветка «date > tmp упал» — первая запись в ----
+# нечитаемый каталог: open(2) на создание $STOPSTAMP.tmp даёт rc!=0,
+# &&-цепочка (mv, read-back) не исполняется, WARN обязан сработать, а stop —
+# остаться rc=0 (штамп — предупреждение, не отказ). Merge TL: кейс C5b,
+# переименован из столкнувшегося c4e (C5a держит c4e = EISDIR-на-tmp вектор).
+# Root обходит права каталога (прецедент s7) — на root честный skip.
+assert_no_kgate "c4f"
+if [ "$(id -u)" = "0" ]; then
+  echo "ok: c4f пропущен (root обходит права каталога — ветка читается по коду S99kgate)"
+else
+  write_serve "$M1"
+  mk_sandbox
+  mkdir -p "$T/ro-stamp" && chmod 555 "$T/ro-stamp"
+  sed -i "s|^STOPSTAMP=.*|STOPSTAMP=$T/ro-stamp/self-stop|" "$T/S99sandbox"
+  OUT=$(run start) || fail "c4f: первичный старт: $OUT"
+  PID_E=$(echo "$OUT" | sed -n 's/.*verified: pid \([0-9]*\).*/\1/p')
+  FAKE_PIDS="$FAKE_PIDS $PID_E"
+  OUT=$(run stop) && RC=0 || RC=$?
+  [ "$RC" -eq 0 ] || fail "c4f: stop при отказе первой записи штампа обязан не падать (WARN, не отказ): $OUT"
+  echo "$OUT" | grep -q "self-stop штамп не записан/не подтверждён" \
+    || fail "c4f: отказ первой записи (date>tmp в read-only каталог) не дал WARN — непиненная ветка: $OUT"
+  echo "$OUT" | grep -q "verified dead" || fail "c4f: stop не верифицирован (кейс деградировал в функциональный сбой): $OUT"
+  [ ! -e "$T/ro-stamp/self-stop" ] || fail "c4f: штамп всё же появился в read-only каталоге (вектор не состоялся)"
+  chmod 755 "$T/ro-stamp" 2>/dev/null || true
+  ok "c4f: read-only каталог штампа → WARN-ветка первой записи (date>tmp)"
+fi
 
 # --- c5: restart e2e — pid сменился, оба шага верифицированы ---
 # каждый exec демона кладёт СВОЙ маркер (каузальность из serve-скрипта)
@@ -464,6 +657,7 @@ assert_no_kgate "s1"
 sleep 30 & DPID=$!
 DST=$(hstarttime_of "$DPID")       # настоящий starttime ДО смерти
 kill -9 "$DPID" 2>/dev/null || true
+wait "$DPID" 2>/dev/null || true   # P3-2 (QA, колесо-5): тихий reap
 wait "$DPID" 2>/dev/null || true   # pid гарантированно мёртв
 echo "$DPID $DST" > "$T/init.lock"
 OUT=$(run start) && RC=0 || RC=$?
@@ -529,6 +723,7 @@ echo "$OUT" | grep -q "параллельная инвокация" || fail "s5:
 kill -0 "$H5" 2>/dev/null || fail "s5: держатель ($H5) убит"
 ok "s5: текущий boot_id → refused rc=1, держатель выжил"
 kill -9 "$H5" 2>/dev/null || true
+wait "$H5" 2>/dev/null || true   # P3-2: без «Killed sleep 30»-уведомления
 rm -f "$T/init.lock"
 
 # --- s6: legacy-мост (каскад BUG-S99): lock в ДВУ полях (без boot_id) от
@@ -636,6 +831,7 @@ grep -q "self-check — выжили" "$T/s8-engine.err" || fail "s8e: stderr б
 grep -qE "(^| )$F8E( |$)" "$T/s8-engine.err" || fail "s8e: в вердикте нет подложенного pid $F8E"
 ok "s8: инверт обеих ног — живой pid в снапшоте → exit 1, причина и pid в stderr"
 kill -9 "$F8" "$F8E" 2>/dev/null || true
+wait "$F8" "$F8E" 2>/dev/null || true   # P3-2: тихий reap
 
 # порядок финальной секции пинен маркерами (каскад wave-7 п.2b):
 # snapshot -> drain -> self-check -> purge (никогда не rm ДО проверки)

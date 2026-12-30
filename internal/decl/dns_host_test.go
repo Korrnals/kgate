@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"kgate/internal/model"
 	"kgate/internal/yamlx"
 )
 
@@ -135,5 +136,70 @@ func TestAdoptDNSHostLine_NeighborIntact(t *testing.T) {
 	}
 	if root["host"] != "192.0.2.1" || root["server_ip"] != "203.0.113.10" {
 		t.Fatalf("корневые поля повреждены:\n%s", raw)
+	}
+}
+
+// TestDNSHostWriterValidatorTwin_C16 — барьеры поля dns.hosts едины (круг 12
+// security F-3 / C16 A11, прецедент TestTwinBarriers_ModelVsDeploy):
+// писатель (AdoptDNSHostLine) и валидатор (model.DNS.Validate) обязаны
+// совпадать на общей таблице векторов. До фикса писатель стоял на
+// token-уровне (dnsHostTokenRE — dotless легален), а валидация и unbind
+// destroy требовали точку (dnsFqdnRE): dotless-pin писал осиротевший
+// redirect, который destroy НЕ снимал, а следующий deploy fail-loud'ал на
+// Config.Validate. Теперь dns.hosts = fqdn: dotless отвергается и на
+// записи, и на валидации. Снятие dotless-наследия (ip == "") остаётся
+// token-уровня — иначе пре-фиксные записи не вычистить с той же API-ручки.
+// Тест КРАСЕН на базе f2a7559 (разрыв барьеров) и зелёен после унификации.
+func TestDNSHostWriterValidatorTwin_C16(t *testing.T) {
+	cases := []struct {
+		host  string
+		valid bool // dnsFqdnOK-форма (точка обязательна; с C17 — и потолок 253)
+	}{
+		{"nas.lan", true},
+		{"a.b.c.example", true},
+		{"0a.lab", true},
+		{"xn--80ak6aa92e.com", true}, // punycode — штатная метка (C17)
+		{"localhost", false},         // dotless single-label — класс находки
+		{"host", false},              // dotless
+		{"-lead.lan", false},         // и на token-уровне, и на fqdn
+		{"trail-.lan", false},
+		{".leading.lab", false}, // ведущая точка (C17)
+		{"::1", false},          // IPv6-литерал — не fqdn (C17)
+		{"a..b.lan", false},
+		{"a.b.", false},
+		{"$(touch.x).lan", false},
+		{"x.y'z", false},
+		{strings.Repeat("a", 250) + ".lab", false}, // 254 > 253 — потолок C17
+	}
+	for _, c := range cases {
+		p := writeHostYaml(t, "host: 192.0.2.1\n")
+		_, aerr := AdoptDNSHostLine(p, c.host, "192.168.1.10")
+		// adopt канонизует host (lower/trim) — валидатор сверяем по той же
+		// форме, mixed-case векторов здесь нет (это семантика adopt, не барьер).
+		verr := (&model.DNS{Hosts: map[string]string{strings.ToLower(strings.TrimSpace(c.host)): "192.168.1.10"}}).Validate()
+		if (aerr == nil) != c.valid {
+			t.Fatalf("писатель: AdoptDNSHostLine(%q) err=%v, want valid=%v — барьер писателя разошёлся с dnsFqdnOK (C16 A11)", c.host, aerr, c.valid)
+		}
+		if (verr == nil) != c.valid {
+			t.Fatalf("валидатор: DNS.Validate(%q) err=%v, want valid=%v — таблица vector разъехалась с model", c.host, verr, c.valid)
+		}
+		if (aerr == nil) != (verr == nil) {
+			t.Fatalf("твин разошёлся на %q: писатель=%v валидатор=%v — dns.hosts обязан требовать dnsFqdnOK с обеих сторон", c.host, aerr, verr)
+		}
+	}
+
+	// dotless-отказ называет причину (оператор понимает, почему «host» нельзя).
+	p := writeHostYaml(t, "host: 192.0.2.1\n")
+	if _, err := AdoptDNSHostLine(p, "localhost", "192.168.1.10"); err == nil || !strings.Contains(err.Error(), "точкой") {
+		t.Fatalf("dotless-отказ писателя не называет fqdn-требование: %v", err)
+	}
+
+	// dotless-наследие снимается (cleanup-путь легален token-уровнем).
+	p2 := writeHostYaml(t, "host: 192.0.2.1\ndns:\n  hosts:\n    legacyhost: 192.168.1.10\n")
+	if changed, err := AdoptDNSHostLine(p2, "legacyhost", ""); err != nil || !changed {
+		t.Fatalf("снятие dotless-наследия отказано (cleanup-путь обязан жить): changed=%v err=%v", changed, err)
+	}
+	if got := hostMapOf(t, p2); got["legacyhost"] != "" {
+		t.Fatalf("dotless-наследие не снято: %v", got)
 	}
 }

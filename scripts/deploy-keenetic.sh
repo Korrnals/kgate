@@ -33,10 +33,28 @@ CFG="${KGATE_CONFIG:-$HOME/.kgate/kgate.yaml}"
 [ -f "$CFG" ] || { echo "нет конфига $CFG — сделай kgate config create"; exit 1; }
 
 if [ "$SKIP_BUILD" != "1" ] && { [ "$ONLY" = "all" ] || [ "$ONLY" = "build" ]; }; then
+  # KGATE/P9 (архком 2026-12-29; с волны F Phase 3 — ТРИПВАЙР, mipsel возвращён:
+  # root-модуль держит go ≤1.24, ssh живёт в ./deployer). Если go-директива
+  # КОРНЕВОГО go.mod снова вырастет выше замороженного mipsle-тулчейна
+  # (go1.24.13, Makefile) — это регресс разнесения модулей; выходим с причиной
+  # вместо падения посреди рецепта.
+  # P3-6 (design, колесо-5): sed под set -euo pipefail убивал скрипт при
+  # нечитаемом go.mod (rc присваивания = rc команды; «нет причины в
+  # сообщении»). Честная семантика гарда — ОТКАЗ по доказанному P9-нарушению,
+  # а не по невозможности проверить: не читается → громкий пропуск гарда
+  # (WARN в stderr), сборка продолжается и fall'ит уже на реальной причине
+  # (make/go скажут точнее). P9-выход с прежним текстом сохранён.
+  gominor=$(sed -n 's/^go 1\.\([0-9][0-9]*\).*/\1/p' go.mod 2>/dev/null || true)
+  if [ -z "$gominor" ]; then
+    echo "WARN: go.mod не читается или без директивы «go 1.NN» — P9-гард mipsel не применён (проверка невозможна ≠ нарушение); продолжение сборки, реальный сбой сообщит make" >&2
+  elif [ "$gominor" -ge 25 ]; then
+    echo "mipsel-сборка недоступна на этом дереве: go.mod требует go >= 1.$gominor, mipsle-тулчейн заморожен на go1.24.13 (KGATE/P9, архком 29.12; возврат — волна F, ADR-0006). Готовые пре-C6 артефакты — --skip-build." >&2
+    exit 1
+  fi
   echo "=== [1/3] сборка mipsle-стека ==="
   make -s build-mipsel
   echo "=== артефакты ==="
-  ls -la build/kgate-mipsle build/sing-box-mipsle kgate-deployer internal/deploy/payload.tgz
+  ls -la build/kgate-mipsle build/sing-box-mipsle kgate-deployer deployer/internal/deploy/payload.tgz
 fi
 
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "deploy" ]; then

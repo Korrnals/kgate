@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"strings"
 
-	"kgate/internal/deploy"
+	"kgate/internal/decl"
 	"kgate/internal/model"
 )
 
@@ -24,13 +24,13 @@ import (
 // unmanaged (dns не заведён — оси честно легальна), failover-ON (резолв идёт
 // через failover-ногу — LAN-DNS жив). degraded/dead/starting/пустота = не
 // доказано.
-func StackHealth(c *model.Config) deploy.StackHealth {
+func StackHealth(c *model.Config) decl.StackHealth {
 	b, code, err := apiRaw(c, "GET", "/api/v1/status", nil, 0)
 	if err != nil {
-		return deploy.StackHealth{Detail: fmt.Sprintf("API демона не ответил (%v)", err)}
+		return decl.StackHealth{Detail: fmt.Sprintf("API демона не ответил (%v)", err)}
 	}
 	if code >= 400 {
-		return deploy.StackHealth{Detail: fmt.Sprintf("API демона: HTTP %d: %s", code, truncateBody(b))}
+		return decl.StackHealth{Detail: fmt.Sprintf("API демона: HTTP %d: %s", code, truncateBody(b))}
 	}
 	var st struct {
 		Proxy0   string `json:"proxy0"`
@@ -38,9 +38,9 @@ func StackHealth(c *model.Config) deploy.StackHealth {
 		DNSState string `json:"dns_state"`
 	}
 	if json.Unmarshal(b, &st) != nil {
-		return deploy.StackHealth{Detail: "status не разбирается: " + truncateBody(b)}
+		return decl.StackHealth{Detail: "status не разбирается: " + truncateBody(b)}
 	}
-	h := deploy.StackHealth{
+	h := decl.StackHealth{
 		DaemonAlive: true,
 		Proxy0Up:    strings.HasPrefix(st.Proxy0, "state: up"),
 		StackMode:   st.Stack,

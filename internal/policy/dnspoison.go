@@ -23,7 +23,8 @@
 // на всех поверхностях сборки/пуша движкового конфига — КАРТА ПОВЕРХНОСТЕЙ
 // (агрегатный source-scan пин волны-15 сверяет дерево с этой картой):
 //  1. рендер-выход configgen (daemon, configgen.go);
-//  2. deploy Files перед pushSubscriptionConfig (deploy/deploy.go);
+//  2. deploy Files перед pushSubscriptionConfig (deploy/deploy.go — с F3
+//     пакет в модуле kgate/deployer, call-site живёт там же);
 //  3. PushConfig (CLI apply, deploy/deploy.go);
 //  4. subscribe-refresh демона (daemon/subscribe_refresh.go);
 //  5. state-load dns-health монитора (hotfix4, daemon/dnshealth.go —

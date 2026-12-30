@@ -89,7 +89,19 @@ type dnsFailoverMonitor struct {
 	logger   func(string)
 	rerender func()
 	nowFn    func() time.Time
+	// warmFn — волна-Е E5 (KN-1810): движок в окне прогрева после бута/свопа.
+	// nil = гейта нет (прямые сборки в тестах ведут себя как прежде).
+	// Красная проба в окне — СЕРАЯ ЗОНА: счётчики не двигаются вовсе (не ++ и
+	// не reset — накопленное до окна не теряется, прогрев не считается),
+	// флипа OFF→ON нет; зелёная проходит обычным шагом (возврат не
+	// задерживается — данные есть данные). За окном пороги 3/10 —
+	// байт-в-байт прежние (steady-детекция не ослаблена).
+	warmFn         func() bool
+	warmLoggedOnce bool
 }
+
+// inWarm — флаг прогрева (nil-seam = никогда не прогрет).
+func (m *dnsFailoverMonitor) inWarm() bool { return m.warmFn != nil && m.warmFn() }
 
 // now — часы монитора (nil-safe: прямые конструкции в тестах без nowFn).
 func (m *dnsFailoverMonitor) now() time.Time {
@@ -147,6 +159,16 @@ func (m *dnsFailoverMonitor) probeRound() {
 		return
 	}
 	ok := probe()
+	if !ok && m.inWarm() {
+		// E5/KN-1810 серая зона: туннель прогревается (dial'ы mipsel living
+		// contexts до ~1м21с), красная delay-проба — ещё не отказ.
+		if !m.warmLoggedOnce && m.logger != nil {
+			m.logger("DNS-FAILOVER: движок в окне прогрева (KN-1810) — красная проба туннеля не считается в порог, счётчики заморожены; озеленение после прогрева решает по-прежнему")
+			m.warmLoggedOnce = true
+		}
+		return
+	}
+	m.warmLoggedOnce = false // зелёная/за-окном проба пере-вооружает гремучесть
 	flipped := m.step(ok)
 	if !flipped {
 		return
@@ -201,6 +223,7 @@ func (d *Daemon) dnsFailoverStart(logger func(string)) {
 	m := &dnsFailoverMonitor{logger: logger, stopCh: make(chan struct{})}
 	m.probeFn = func() bool { return d.prodDNSFailoverProbe() }
 	m.rerender = func() { d.ruRerender(logger) } // тот же fail-closed reconciler под tickMu
+	m.warmFn = d.engineWarm                      // E5/KN-1810: серая зона прогрева движка
 	d.dnsFO = m
 	go m.run()
 	logger(fmt.Sprintf("dns-failover: монитор стартовал (проба туннеля clash delay route.final, timeout %v, интервал %v; пороги: %d подряд неудач → failover на direct dot %s:%d, %d подряд успехов → возврат на декларацию; состояние re-деривится пробами — без файла)",

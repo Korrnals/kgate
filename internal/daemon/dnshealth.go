@@ -28,22 +28,34 @@ package daemon
 //     всегда ⊇ desired ≠ ∅);
 //   - ВСЕ апстримы нездоровы → НИЧЕГО не удалять, CRITICAL-статус
 //     (fail-current > fail-empty);
-//   - syntax-отказ верба (argument parse error / system failed — класс
-//     error[7405602]) = громкий log-once + пометка семейства manage
-//     unsupported в статусе, не молчаливый пропуск (урок сигнатурных
-//     маркеров KGATE_FAIL).
+//   - syntax-отказ верба = ДЕТЕРМИНИРОВАННЫЙ класс «argument parse error
+//     [7405602]» (поле KN-1810: форму такой версии ndm не принимает) —
+//     громкий log-once + пометка семейства manage unsupported в статусе,
+//     не молчаливый пропуск (урок сигнатурных маркеров KGATE_FAIL); с
+//     волны D7 (F2) пометка идёт с медленной лестницей повторов: одна
+//     попытка на bootDnsManageBadRetryRounds раундов (апгрейд прошивки,
+//     починивший форму, подхватывается без рестарта), успех верба
+//     семейства снимает пометку. «system failed»/«invalid»/«ERR(» —
+//     ТРАНЗИЕНТный класс занятого ndm / исполнения (документирован у
+//     ndmExecFailed в daemon.go): ретрай каждого раунда через
+//     ndmcFailed, БЕЗ latch (урок D7 F1: latch на транзиент убивал
+//     само-восстановление монитора на весь процесс).
 //
 // ДИСЦИПЛИНА СОСТОЯНИЯ: вербы идут через ndmc-seam (ndmcFn) в режиме
 // read-modify-verify; flash НЕ сохраняется умышленно — health-свертки
 // runtime-only, при ребуте роутер возвращается к deploy-базе (ndm-commands.sh),
 // никакого износа flash и никакой окаменевшей деградации. На SIGTERM
 // name-servers не откатываются: последний healthy-набор продолжает резолвить.
-// Вербы dns-proxy tls/https задокументированы (CLI 5.0, confidence high),
-// но на живом устройстве не подтверждены — фактическое применение = M1-окно
-// (kgate-011); синтакс-отказ на устройстве попадает в fail-loud ветку выше.
+// Вербы dns-proxy tls/https задокументированы (CLI 5.0, confidence high).
+// Поле 27.12 (KN-1810, 5.01.C) подтвердил применение (закрывает M1-окно
+// kgate-011): tls-верб со sni+spki принят и рендерится БЛОЧНОЙ секцией
+// dns-proxy в running-config (см. parseDNSUpstreamIDs); форма https-верба —
+// model.DNSUpstream.AddVerb. Синтакс-отказ на устройстве попадает в
+// fail-loud ветку выше.
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,6 +99,24 @@ const (
 	// стабильно мёртвый апстрим.
 	upBackoffCap = 15
 )
+
+// bootDnsManageBadRetryRounds — лестница повторных попыток manageBad (D7 F2):
+// после детерминированного syntax-отказа (argument parse error) семейство
+// остаётся manage unsupported, НО одна попытка верба исполняется на каждые
+// K раундов проб — апгрейд прошивки, починивший форму, подхватывается без
+// рестарта демона. K=10 при дефолтном интервале 60s ≈ 10 минут (≈5 минут на
+// поле с интервалом 30s). var — тестовый сеам (тесты ставят 1/3). Значение
+// <1 трактуется как 1.
+var bootDnsManageBadRetryRounds = 10
+
+// ladderK — эффективная длина лестницы (<1 клампится в 1): один источник
+// числа и для исполнения (manageBadLatch), и для честных строк лога.
+func ladderK() int {
+	if bootDnsManageBadRetryRounds < 1 {
+		return 1
+	}
+	return bootDnsManageBadRetryRounds
+}
 
 // upstreamState — state-машина одного апстрима (владелец — ключ в
 // monitor.st, сам апстрим живёт в monitor.ups).
@@ -233,8 +263,17 @@ type dnsHealthMonitor struct {
 	ndnLats   []time.Duration           // окно p50 ndnproxy-пробы
 	ndnStreak int                       // подряд провалов ndnproxy-пробы (каскад-2: ndnproxy-dead)
 	rounds    int
-	manageBad map[string]bool // proto → вербы семейства отклонены ndm (unsupported)
-	warned    map[string]bool // log-once per состояние (паттерн ksWarnOnce)
+	// manageBad — proto → ДЕТЕРМИНИРОВАННЫЙ syntax-отказ вербов семейства
+	// (argument parse error, класс error[7405602]; D7 F1 — транзиенты
+	// system failed/invalid/ERR( сюда НЕ попадают). Гейт в
+	// remediate/remediateDetour не выпускает заведомо отвергаемый верб на
+	// каждый тик (churn — урок 27.12).
+	manageBad map[string]bool
+	// manageBadRetry — раундов до следующей попытки семейства (лестница
+	// D7 F2; manageBadDue/manageBadLatch/manageBadClear). 0 при latch =
+	// попытка в следующем раунде (лестница K=1).
+	manageBadRetry map[string]int
+	warned         map[string]bool // log-once per состояние (паттерн ksWarnOnce)
 
 	// chain-view кэш (task:dns-dwell-v1190, PA-поля вишлиста №4; читается
 	// status() ТОЛЬКО под mu — живых iptables/ndm в момент вызова status нет,
@@ -263,6 +302,12 @@ type dnsHealthMonitor struct {
 	showFn  func() string           // show running-config (ndm, вычищенный от ANSI)
 	verbFn  func(cmd string) string // ndm-верб (ndm)
 	logger  func(string)
+	// windowOwnsFn — живой владелец операционного окна машины (D7 F7):
+	// открытый деплой/круг мутации/reinstall = remediation НЕ исполняет
+	// вербы, раунд пропускается (следующий тик после закрытия). Прод —
+	// fileOperationWindowProbe (те же штампы и семантика, что у
+	// Daemon.operationWindowOwns в daemon.go); тесты подменяют фейком.
+	windowOwnsFn func() (string, bool)
 }
 
 // stateLoadPort — фактический порт проб/резолва апстрима (гвард state-load
@@ -329,20 +374,26 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 		// эффективное множество: декларация + ноги dns.fallback (P1 266d48e7)
 		// — пробы/remediation/генератор видят одно множество;
 		// poison-гвард проходит по нему целиком
-		ups:           poisonFreeUpstreams(cfg.DNS.EffectiveUpstreams(), cfg.SourcePath, logger),
-		probeInterval: interval,
-		probeTimeout:  timeout,
-		degradedMs:    degradedMs,
-		detourMode:    cfg.DNS.DetourMode(),
-		st:            map[string]*upstreamState{},
-		manageBad:     map[string]bool{},
-		warned:        map[string]bool{},
-		stopCh:        make(chan struct{}),
-		logger:        logger,
+		ups:            poisonFreeUpstreams(cfg.DNS.EffectiveUpstreams(), cfg.SourcePath, logger),
+		probeInterval:  interval,
+		probeTimeout:   timeout,
+		degradedMs:     degradedMs,
+		detourMode:     cfg.DNS.DetourMode(),
+		st:             map[string]*upstreamState{},
+		manageBad:      map[string]bool{},
+		manageBadRetry: map[string]int{},
+		warned:         map[string]bool{},
+		stopCh:         make(chan struct{}),
+		logger:         logger,
 	}
 	if m.nowFn == nil {
 		m.nowFn = time.Now
 	}
+	// D7 F7: прод-гейт окна — те же штампы state-каталога, что читает
+	// Daemon.operationWindowOwns (daemon.go untouched, зонд дублируется
+	// здесь; state-каталог = каталог конфига (продакшн /opt/etc/kgate,
+	// совпадает с dir(intentFile) демона и CLI-деплоя).
+	m.windowOwnsFn = fileOperationWindowProbe(dnsHealthStateDir(cfg))
 	if m.detourMode {
 		// невалидный host (loopback/не литерал) → bridgeHost остаётся "":
 		// пробы detour и remediation откладываются с loud-строкой, демон живёт
@@ -371,6 +422,80 @@ func newDNSHealthMonitor(cfg *model.Config, ndm func(string) string, logger func
 	m.showFn = func() string { return ndm("show running-config") }
 	m.verbFn = ndm
 	return m
+}
+
+// dnsHealthStateDir — каталог операционных штампов для зонда окна (D7 F7):
+// ФИКС-ВОЛНА 4A (security F9 + аддендум quality-ноги): каноническим
+// источником каталога штампов в проде является КАТАЛОГ ШТАМПОВ ДЕМОНА —
+// dir(intentFile()) (Daemon.windowStateDir в daemon.go; из него же растут
+// deployEpochPath/reinstallWindowStampPath — то есть гард survivor и
+// operationWindowOwns). Прод-wiring (dnsHealthStart) ОБЯЗАН перезаписать
+// windowOwnsFn зондом от d.windowStateDir(); остающийся здесь cfg-вывод —
+// только фолбэк конструктора для ПРОГРАММНЫХ конфигов/тестов (пустой
+// SourcePath → каталог defaultIntentPath = тот же дефолт, что у демона без
+// intentPath-сеама). Расхождение каталогов «конфиг ≠ штампы демона» на
+// роутере недостижимо легальными путями (deploy пишет и config, и штампы в
+// /opt/etc/kgate), а тестовые конфиги умышленно разносят каталоги —
+// пинированный путь фолбэка (TestDNSRemediation_OperationWindowSkipsRound)
+// поэтому сохранён, но прод его не использует.
+func dnsHealthStateDir(cfg *model.Config) string {
+	if cfg != nil && cfg.SourcePath != "" {
+		return filepath.Dir(cfg.SourcePath)
+	}
+	return filepath.Dir(defaultIntentPath)
+}
+
+// fileOperationWindowProbe — мониторный близнец Daemon.operationWindowOwns
+// (общий readWindowStamp-примитив, C4 / quality W2-2 + design F-2: прежде
+// здесь жила СВОЯ копия решения без mtime-границы — битый/будущий штамп
+// давал owns=true навсегда, и паритетный пин проходил только потому, что
+// фикстуры писались свежим mtime). Теперь близнец идёт тем же примитивом и
+// теми же texts, что reinstallWindowLive: паритет (TestWindowProbeParity…,
+// включая mtime-ряды) — по построению. deploy.epoch — зеркало
+// deployInFlight (fail-OPEN асимметрия запинена TestSelfStop_DeployInFlight_
+// FailOpenPinned, меняется не здесь).
+func fileOperationWindowProbe(stateDir string) func() (string, bool) {
+	return func() (string, bool) {
+		// C5 (design-4): решение deploy.epoch — общим швом
+		// deployEpochRemainingAt (третья его копия жила здесь; fail-open
+		// семантика не меняется — KGATE/P4).
+		if deployEpochRemainingAt(filepath.Join(stateDir, "deploy.epoch")) > 0 {
+			return "живой штамп deploy.epoch (окно деплоя, TTL ≤" + deployInFlightWindow.String() + ")", true
+		}
+		return readReinstallWindow(filepath.Join(stateDir, "reinstall.window")).
+			owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))
+	}
+}
+
+// manageBadDue — лестница D7 F2: true = верб семейства исполняется в ЭТОМ
+// раунде (семейство не помечено, либо отсчёт лестницы исчерпан); false =
+// раунд отложен (отсчёт прорежется сам). Вызывается только под m.mu.
+func (m *dnsHealthMonitor) manageBadDue(proto string) bool {
+	if !m.manageBad[proto] {
+		return true
+	}
+	if m.manageBadRetry[proto] > 0 {
+		m.manageBadRetry[proto]--
+		return false
+	}
+	return true
+}
+
+// manageBadLatch — детерминированный syntax-отказ: пометить семейство
+// manage unsupported и завести лестницу (K−1 отложенных раундов, следующая
+// попытка на K-м).
+func (m *dnsHealthMonitor) manageBadLatch(proto string) {
+	m.manageBad[proto] = true
+	m.manageBadRetry[proto] = ladderK() - 1
+}
+
+// manageBadClear — успех верба семейства снимает пометку, лестницу и обе
+// log-once-строки (новый отказ залает громко заново).
+func (m *dnsHealthMonitor) manageBadClear(proto string) {
+	delete(m.manageBad, proto)
+	delete(m.manageBadRetry, proto)
+	m.clearWarn("syntax:" + proto)
+	m.clearWarn("bad:" + proto)
 }
 
 // probeUpstream — прод-проба по proto (udp/dot/doh — реальные сокеты,
@@ -567,20 +692,60 @@ func (m *dnsHealthMonitor) clearWarn(key string) { delete(m.warned, key) }
 
 // parseDNSUpstreamIDs — записи DNS-апстримов из running-config в канонические
 // ID (форма model.DNSUpstream.ID). Вызывается ТОЛЬКО на выводе ndm через
-// ptyRun — он вычищен от ANSI/CR (kgate-002); ^-якорь отсекает indented
-// строки других секций. Undocumented-рендер секции dns-proxy в
-// running-config — пункт M1-чеклиста (show до/после).
+// ptyRun — он вычищен от ANSI/CR (kgate-002).
+//
+// Две формы рендера dns-proxy-поверхности (поле 27.12, KN-1810, 5.01.C):
+//   - плоская (старые прошивки и тестовые фикстуры каскада-2): команды
+//     верхнего уровня `dns-proxy tls upstream <addr> [port] …` /
+//     `dns-proxy https upstream <url> …` / `ip name-server <addr>`;
+//   - блочная (ndm 5.01.C): заголовок-секция `dns-proxy` (одна строка без
+//     аргументов), внутри неё индентированные `tls upstream <addr> [port] …`
+//     и `https upstream <url> [dnsm|json] …` (токены со сдвигом −1), блок
+//     закрыт `!` (конвенция ndm-секций) либо любой другой top-level строкой.
+//
+// Дисциплина секций: bare-паттерны `tls/https upstream` (члены блока)
+// матчатся ТОЛЬКО внутри открытой секции dns-proxy — indented-строки чужих
+// секций не ловятся (эквивалент старого ^-ядра). Flat-паттерны (команда
+// целиком) матчатся на любой строке, как прежде: волна-3 Пинила, что
+// indented/trailing-comment формы ручной записи моста обязаны находиться
+// свипом — семантика не меняется. Bare `name-server <addr>` внутри блока
+// (interface-форма, D7 F6) ловится индентированно в ЛЮБОЙ секции — тот же
+// класс, что плоский `ip name-server` (purge-сканеры знали форму всегда,
+// парсеры-близнецы догоняют в этом же коммите). Undocumented-рендер секции
+// dns-proxy в running-config — пункт M1-чеклиста; канон-фикстура поля —
+// internal/dnsfixture.Mixed (общий вход тройки парсеров, 4A QA P2).
+//
+// БЛИЗНЕЦЫ (канон «близнецы в одном коммите», с D7 F4 — на ТРОИХ): этот
+// парсер ↔ deploy.parseUpstreamIDs (dnsupstreams.go, field-сторона стадии)
+// ↔ deploy-сканеры остатков/атрибуции (purge.go: ndmLeftoverCount,
+// checkPurgeCleanliness, isKgateRCLine через dnsProxyUpstreamScan). При
+// расхождении форм рендера чинить ВСЮ ТРОЙКУ одним коммитом.
 func parseDNSUpstreamIDs(runCfg string) []string {
 	var ids []string
+	inDNSProxy := false
 	for _, l := range strings.Split(runCfg, "\n") {
-		f := strings.Fields(strings.TrimSpace(l))
-		if len(f) < 3 {
+		t := strings.TrimSpace(l)
+		if t == "" {
 			continue
 		}
+		if t == "!" {
+			inDNSProxy = false // явное закрытие ndm-секции
+			continue
+		}
+		f := strings.Fields(t)
+		indented := strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+		if !indented {
+			// top-level строка перекрывает контекст секции; одиночный
+			// заголовок `dns-proxy` — вход в блочную секцию (5.01.C)
+			inDNSProxy = t == "dns-proxy"
+			if inDNSProxy {
+				continue
+			}
+		}
 		switch {
-		case f[0] == "ip" && f[1] == "name-server" && len(f) >= 3:
+		case len(f) >= 3 && f[0] == "ip" && f[1] == "name-server":
 			ids = append(ids, "udp:"+f[2])
-		case f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "tls" && f[2] == "upstream":
 			// каскад-2: рендер без порта (len==4) — был недостижимый фолбэк
 			// (гейт len>=5 отсекал строку целиком); дефолт RFC 7858 = 853,
 			// нечисловой токен порта (мусор/ANSI) — тоже дефолт
@@ -591,8 +756,26 @@ func parseDNSUpstreamIDs(runCfg string) []string {
 				}
 			}
 			ids = append(ids, "dot:"+f[3]+":"+port)
-		case f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream" && len(f) >= 4:
+		case len(f) >= 4 && f[0] == "dns-proxy" && f[1] == "https" && f[2] == "upstream":
 			ids = append(ids, "doh:"+f[3])
+		case indented && len(f) >= 2 && f[0] == "name-server":
+			// D7 F6: interface-форма `name-server <addr>` внутри блока —
+			// тот же udp-класс, что `ip name-server <addr>` (purge знает
+			// форму; парсеры-близнецы — здесь и в dnsupstreams.go)
+			ids = append(ids, "udp:"+f[1])
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "tls" && f[1] == "upstream":
+			// блочная форма 5.01.C: адрес f[2], порт f[3]; те же дефолты,
+			// что у плоской (сдвиг токенов −1)
+			port := "853"
+			if len(f) >= 4 {
+				if _, err := strconv.Atoi(f[3]); err == nil {
+					port = f[3]
+				}
+			}
+			ids = append(ids, "dot:"+f[2]+":"+port)
+		case indented && inDNSProxy && len(f) >= 3 && f[0] == "https" && f[1] == "upstream":
+			// опции (dnsm|json, spki) игнорируются; URL без пробелов
+			ids = append(ids, "doh:"+f[2])
 		}
 	}
 	return ids
@@ -616,13 +799,18 @@ func removeVerbFor(id string) string {
 	}
 }
 
-// ndmSyntaxRejected — syntax-класс отказа верба (argument parse error /
-// system failed, класс error[7405602]): верб такой ФОРМЫ это устройство не
-// принимает — ретрай бессмыслен, семейство помечается manage unsupported.
-// Exec-отказы (ERR( от pty/таймаута) — транзиент, ретрай следующего раунда.
+// ndmSyntaxRejected — ДЕТЕРМИНИРОВАННЫЙ syntax-класс отказа верба: ТОЛЬКО
+// «argument parse error» (класс error[7405602], поле KN-1810): верб такой
+// ФОРМЫ это устройство не принимает — слепой ретрай бессмыслен, семейство
+// помечается manage unsupported с медленной лестницей повторов (D7 F2,
+// bootDnsManageBadRetryRounds). «system failed»/«invalid» — занятый ndm /
+// invalid-параметры: ТРАНЗИЕНТ, ретрай следующего раунда через ndmcFailed.
+// Exec-отказы (ERR( от pty/таймаута) — тоже транзиент. D7 F1: прежний
+// широкий набор (parse error ∪ system failed ∪ invalid) latch'ил семью на
+// весь процесс по транзиенту занятого ndm — само-восстановление монитора
+// умирало, ветка ndmcFailed становилась почти недостижимой.
 func ndmSyntaxRejected(out string) bool {
-	o := strings.ToLower(out)
-	return strings.Contains(o, "parse error") || strings.Contains(o, "system failed") || strings.Contains(o, "invalid")
+	return strings.Contains(strings.ToLower(out), "parse error")
 }
 
 // remedyNow — разовая синхронная remediation ВНЕ раунда монитора (OSC-откат
@@ -639,6 +827,17 @@ func (m *dnsHealthMonitor) remedyNow() {
 // remediateLocked — идемпотентная remediation (spec п. 2d, инварианты в
 // шапке файла). Вызывается под m.mu в конце раунда.
 func (m *dnsHealthMonitor) remediateLocked() {
+	// D7 F7: открытое окно деплоя/круга мутации/reinstall владеет машиной —
+	// вербы не гоняем (порядок стека в окне правит держатель окна); раунд
+	// пропускается с log-once-строкой, реконсилиация — следующий тик после
+	// закрытия (clearWarn перезаводит warnOnce на новое окно).
+	if m.windowOwnsFn != nil {
+		if who, owns := m.windowOwnsFn(); owns {
+			m.warnOnce("op-window", "remediation: открыто окно операции ("+who+") — ndm-вербы не исполняю, реконсилиация на следующем тике после закрытия")
+			return
+		}
+		m.clearWarn("op-window")
+	}
 	if m.detourMode {
 		m.remediateDetourLocked()
 		return
@@ -719,25 +918,50 @@ func (m *dnsHealthMonitor) remediateLocked() {
 	m.warnOnce("drift", "remediation: дрейф running-config с декларацией — +"+strconv.Itoa(len(adds))+" / −"+strconv.Itoa(len(removes)))
 
 	// replace-before-remove: ВСЕ добавления обоих семейств — и подтверждение
-	// каждого ndmc-результатом — ДО первого снятия. Гейт отказа — КОМБИНИРОВАННЫЙ:
-	// ndmcFailed (system failed/invalid/ERR() и ndmSyntaxRejected (argument
-	// parse error — класс error[7405602], в ndmcFailed-словарь не попадает;
-	// полевая проба 15.12: `ip name-server X tcp-port 53` = argument parse
-	// error при живом вербе) — молчаливый пропуск здесь = ложный успех.
+	// каждого ndmc-результатом — ДО первого снятия. Гейт отказа — КОМБИНИРОВАННЫЙ
+	// и ДИЗЪЮНКТИВНЫЙ (D7 F1): ndmSyntaxRejected — только детерминированный
+	// «argument parse error» (класс error[7405602], в ndmcFailed-словарь не
+	// попадает; полевая проба 15.12: `ip name-server X tcp-port 53` = argument
+	// parse error при живом вербе) → latch с лестницей; ndmcFailed
+	// (system failed/invalid/ERR() — транзиент занятого ndm) → ретрай каждого
+	// раунда без latch. Молчаливый пропуск здесь = ложный успех.
 	pending := 0
 	for _, up := range adds {
+		if up.Proto == model.DNSProtoDOH && up.SNI != "" {
+			// Поле 27.12 (error[7405602]): у ndm `dns-proxy https upstream`
+			// нет токена sni (SNI DoH = host URL; CLI-синтаксис NDM-2040,
+			// 3.8) — заявленный sni в верб физически не переносится и остаётся
+			// probe-hint-ом проб/движка. Эхо громкое, log-once: плечо
+			// ставится без него, пин spki переносится.
+			m.warnOnce("doh-sni:"+up.ID(), "remediation: "+up.ID()+" — заявленный sni в ndm-верб не идёт (у https-верба нет токена sni — поле 27.12 error[7405602]); spki переносится, sni работает как probe-hint")
+		}
+		if !m.manageBadDue(up.Proto) {
+			// Синтакс-отказ детерминирован (верб такой ФОРМЫ устройство не
+			// принимает): переиздавать заведомо отклоняемый верб каждый
+			// раунд = churn (урок 27.12). Семейство остаётся manage
+			// unsupported с медленной лестницей D7 F2: одна попытка на K
+			// раундов (апгрейд прошивки, починивший форму, подхватывается
+			// без рестарта); успех верба семейства снимает пометку
+			// (manageBadClear). До попытки плечо держит раунд в pending —
+			// снятия остаются отложены (replace-before-remove без
+			// подтверждённой постановки смертельно).
+			m.warnOnce("bad:"+up.Proto, "remediation: семейство "+up.Proto+" помечено manage unsupported (syntax-отказ; медленная повторная попытка каждые "+strconv.Itoa(ladderK())+" раунд(ов)) — вербы постановки сейчас отложены (плечо остаётся под пробами монитора; снятия отложены)")
+			pending++
+			continue
+		}
 		out := m.verbFn(up.AddVerb())
 		switch {
 		case ndmSyntaxRejected(out):
-			m.manageBad[up.Proto] = true
-			m.warnOnce("syntax:"+up.Proto, "FAIL-LOUD: ndm отклонил верб постановки (syntax-класс): "+up.AddVerb()+" → "+firstLine(out)+" — семейство "+up.Proto+" помечено manage unsupported, повтор на следующем раунде")
+			m.manageBadLatch(up.Proto)
+			m.warnOnce("syntax:"+up.Proto, "FAIL-LOUD: ndm отклонил верб постановки по форме (argument parse error — детерминированный syntax-класс): "+up.AddVerb()+" → "+firstLine(out)+" — семейство "+up.Proto+" помечено manage unsupported; медленная повторная попытка каждые "+strconv.Itoa(ladderK())+" раунд(ов)")
 			pending++
 		case ndmcFailed(out):
+			// транзиент (занятый ndm / invalid-параметры / exec ERR():
+			// ретрай следующего раунда, БЕЗ latch (D7 F1)
 			m.warnOnce("verb:"+up.ID(), "верб постановки не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
 			pending++
 		default:
-			delete(m.manageBad, up.Proto)
-			m.clearWarn("syntax:" + up.Proto)
+			m.manageBadClear(up.Proto)
 			m.logger("dns-health: + " + up.ID())
 		}
 	}
@@ -757,8 +981,8 @@ func (m *dnsHealthMonitor) remediateLocked() {
 		out := m.verbFn(removeVerbFor(id))
 		if ndmSyntaxRejected(out) || ndmcFailed(out) {
 			if ndmSyntaxRejected(out) {
-				m.manageBad[protoOfID(id)] = true
-				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия (syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out)+" — семейство помечено manage unsupported")
+				m.manageBadLatch(protoOfID(id))
+				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия по форме (argument parse error — детерминированный syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out)+" — семейство помечено manage unsupported (постановка этого семейства от лестницы; снятия других плеч идут)")
 			} else {
 				m.warnOnce("rm:"+id, "верб снятия "+id+" не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
 			}
@@ -831,18 +1055,27 @@ func (m *dnsHealthMonitor) remediateDetourLocked() {
 	bridgePresent := containsID(current, bridge)
 	if !bridgePresent {
 		m.warnOnce("drift", "remediation: дрейф running-config с декларацией (детур) — +мост "+bridge+" / −"+strconv.Itoa(len(current)))
+		// D7 F3: тот же гейт manageBad и общая retry-лестница (F2), что у
+		// основной ветки — раньше bridge-верб переиздавался каждый тик после
+		// syntax-отказа (churn, урок 27.12). Успех моста снимает udp-пометку
+		// симметрично (manageBadClear). До попытки раунда снятия отложены
+		// (replace-before-remove: мост не подтверждён).
+		if !m.manageBadDue(model.DNSProtoUDP) {
+			m.warnOnce("bad:"+model.DNSProtoUDP, "remediation (детур): семейство udp помечено manage unsupported (syntax-отказ верба моста; медленная повторная попытка каждые "+strconv.Itoa(ladderK())+" раунд(ов)) — переиздание отложено, снятия тоже (replace-before-remove)")
+			return
+		}
 		out := m.verbFn(model.DNSInboundAddVerb(m.bridgeHost))
 		switch {
 		case ndmSyntaxRejected(out):
-			m.manageBad[model.DNSProtoUDP] = true
-			m.warnOnce("syntax:"+model.DNSProtoUDP, "FAIL-LOUD: ndm отклонил верб моста (syntax-класс): "+model.DNSInboundAddVerb(m.bridgeHost)+" → "+firstLine(out)+" — повтор на следующем раунде")
+			m.manageBadLatch(model.DNSProtoUDP)
+			m.warnOnce("syntax:"+model.DNSProtoUDP, "FAIL-LOUD: ndm отклонил верб моста по форме (argument parse error — детерминированный syntax-класс): "+model.DNSInboundAddVerb(m.bridgeHost)+" → "+firstLine(out)+" — семейство udp помечено manage unsupported; медленная повторная попытка каждые "+strconv.Itoa(ladderK())+" раунд(ов)")
 			return // моста нет — снятия отложены (replace-before-remove)
 		case ndmcFailed(out):
+			// транзиент (занятый ndm): ретрай следующего раунда (D7 F1)
 			m.warnOnce("verb:"+bridge, "верб моста не подтверждён ("+firstLine(out)+") — снятия отложены (replace-before-remove; пустой ndnproxy-список смертелен)")
 			return
 		default:
-			delete(m.manageBad, model.DNSProtoUDP)
-			m.clearWarn("syntax:" + model.DNSProtoUDP)
+			m.manageBadClear(model.DNSProtoUDP)
 			m.logger("dns-health: + " + bridge)
 			bridgePresent = true
 		}
@@ -859,8 +1092,8 @@ func (m *dnsHealthMonitor) remediateDetourLocked() {
 		out := m.verbFn(removeVerbFor(id))
 		if ndmSyntaxRejected(out) || ndmcFailed(out) {
 			if ndmSyntaxRejected(out) {
-				m.manageBad[protoOfID(id)] = true
-				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия (syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out))
+				m.manageBadLatch(protoOfID(id))
+				m.warnOnce("syntax:"+protoOfID(id), "FAIL-LOUD: ndm отклонил верб снятия по форме (argument parse error — детерминированный syntax-класс): "+removeVerbFor(id)+" → "+firstLine(out))
 			} else {
 				m.warnOnce("rm:"+id, "верб снятия "+id+" не подтверждён ("+firstLine(out)+") — повтор на следующем раунде")
 			}
@@ -909,7 +1142,7 @@ func (m *dnsHealthMonitor) statusString() string {
 	}
 	if len(bad) > 0 {
 		sort.Strings(bad)
-		note = " (manage unsupported: ndm отклонил верб [" + strings.Join(bad, ",") + "] — см. лог)"
+		note = " (manage unsupported: ndm отклонил верб по форме [" + strings.Join(bad, ",") + "] — медленная повторная попытка каждые " + strconv.Itoa(ladderK()) + " раунд(ов), успех снимает; см. лог)"
 	}
 	if m.rounds == 0 {
 		return "starting (проб не было)" + note

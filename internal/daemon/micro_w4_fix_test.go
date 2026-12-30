@@ -25,7 +25,9 @@ import (
 // возврат в blocked после успеха логируется снова (счётчик 2 у no-cands).
 func TestEntryFailover_BlockedKeyPerCause(t *testing.T) {
 	const zero = `{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
-	const multi = `{"outbounds":[{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20"},{"type":"hysteria2","tag":"sub-b","server":"198.51.100.10"}],"route":{"final":"sub-a"}}`
+	// волна-Е E5: blocked — за ИСТИННОЙ неоднозначностью (два hy2-участника
+	// селектора); final на различимом кандидате теперь детеминированный ремап.
+	const multi = `{"outbounds":[{"type":"hysteria2","tag":"sub-a","server":"203.0.113.20"},{"type":"hysteria2","tag":"sub-b","server":"198.51.100.10"},{"type":"selector","tag":"sub-proxy","outbounds":["sub-a","sub-b"]}],"route":{"final":"sub-proxy"}}`
 	const canon = `{"outbounds":[{"type":"hysteria2","tag":"hy2-out","server":"203.0.113.20","server_port":443}],"route":{"final":"hy2-out"}}`
 	d, h := entryFODriverConfig(t, zero, "203.0.113.20", "198.51.100.10")
 	scriptProbe(d, func() (int, []byte, error) { return probeOK() })

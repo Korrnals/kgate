@@ -165,7 +165,21 @@ type ruFailoverMonitor struct {
 	healthFn  func() bool
 	logger    func(string)
 	rerender  func()
+	// warmFn — волна-Е E5 (KN-1810): движок/машина в окне прогрева после
+	// бута/свопа. nil = гейта нет (прямые сборки в тестах — поведение
+	// байт-в-байт прежнее). Красный dial в окне — СЕРАЯ ЗОНА: раунд
+	// замораживается целиком (rounds не тикают — расписание ре-таргета не
+	// сдвигается «в никуда», счётчики не двигаются), флипа OFF→ON нет;
+	// зелёный dial считается обычным шагом (возврат/подъём цели не
+	// задерживаются без нужды). Ре-таргет по health (delay-проба идёт через
+	// тот же прогревающийся движок) в окне тоже спит. За окном пороги 3/10 —
+	// прежние (steady-детекция не ослаблена).
+	warmFn         func() bool
+	warmLoggedOnce bool
 }
+
+// inWarm — флаг прогрева (nil-seam = никогда не прогрет).
+func (m *ruFailoverMonitor) inWarm() bool { return m.warmFn != nil && m.warmFn() }
 
 // prodRUProbeDial — прод-проба: чистый TCP-dial (успех = путь жив, отказ =
 // таймаут/RST/недоступен). Комментарий о политике маршрутизации — в шапке
@@ -232,6 +246,17 @@ func (m *ruFailoverMonitor) probeRound() {
 	err := dial(ruProbeAddr, ruProbeTimeout)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err != nil && m.inWarm() {
+		// E5/KN-1810 серая зона: раунд замораживается ЦЕЛИКОМ (rounds не
+		// тикают, счётчики не двигаются) — «3 подряд неудачи» на
+		// прогревающейся ноге ещё не отказ прямого пути.
+		if !m.warmLoggedOnce {
+			m.logLocked("RU-FAILOVER: машина в окне прогрева (KN-1810) — красная проба прямого пути не считается в порог, раунд заморожен; пороги включатся после прогрева")
+			m.warmLoggedOnce = true
+		}
+		return
+	}
+	m.warmLoggedOnce = false // зелёная/за-окном проба пере-вооружает гремучесть
 	m.rounds++
 	flipped, streak := m.step(err == nil)
 	if flipped {
@@ -239,8 +264,8 @@ func (m *ruFailoverMonitor) probeRound() {
 		return
 	}
 	// эпизод ON: пере-разрешение цели по health (репоинт) по расписанию
-	if m.on && m.healthFn != nil && m.rounds%ruRetargetRounds == 0 {
-		m.retargetLocked()
+	if m.on && m.healthFn != nil && m.rounds%ruRetargetRounds == 0 && !m.inWarm() {
+		m.retargetLocked() // в окне прогрева delay-проба через движок — та же серая зона
 	}
 }
 
@@ -402,6 +427,7 @@ func (d *Daemon) ruFailoverStart(logger func(string)) {
 		}
 	}
 	m := &ruFailoverMonitor{logger: logger, stopCh: make(chan struct{})}
+	m.warmFn = d.engineWarm // E5/KN-1810: серая зона прогрева (см. поле struct'а)
 	m.dialFn = d.ruDialFn()
 	m.resolveFn = func(lg func(string)) string { return d.ruFlipResolve(lg) }
 	m.interimFn = func(lg func(string)) string { return d.ruInterimResolve(lg) }

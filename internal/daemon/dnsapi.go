@@ -31,7 +31,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,6 +75,26 @@ func (d *Daemon) registerDNSHandlers(mux *http.ServeMux, logger func(string)) {
 		}
 		ip := strings.TrimSpace(in.IP)
 		remove := in.Remove || ip == ""
+		if remove {
+			// A29 (круг 13): снятие нормализует ip — иначе {remove:true,
+			// ip:"…"} (прямый API-контур; клиент DNSUnpin пустоту шлёт
+			// всегда) проходил в decl-адопт с значением и ВОСКРЕШАЛ запись
+			// в декларации после ndm-снятия (тихий re-bind на след.
+			// деплое). Память/диск/ndm сходятся на «пусто = removal».
+			ip = ""
+		}
+		// C16 A11 (круг 12, security F-3-класс): граница единого барьера
+		// dns.hosts — pin требует dnsFqdnOK (точку), как Config.Validate и
+		// dnsUnbindScript; dotless-pin писал бы осиротевший redirect,
+		// который destroy не снимает, а следующий deploy краснеет на
+		// Validate. Унификация на месте 400 (до мутационного круга), твин —
+		// decl.AdoptDNSHostLine (writer) + TestDNSHostWriterValidatorTwin_C16.
+		// Снятие (remove/unpin) dotless-наследия остаётся легальным —
+		// cleanup пре-фиксных записей той же ручкой.
+		if !remove && !model.DNSFqdnOK(host) {
+			http.Error(w, "host: dns.hosts требует fqdn с точкой (тот же барьер, что валидация и destroy-unbind; снятие dotless-наследия — remove/unpin — легально): "+host, 400)
+			return
+		}
 		if !remove {
 			p := net.ParseIP(ip)
 			if p == nil || p.To4() == nil {
@@ -185,13 +205,39 @@ func legOf(ms time.Duration, ips []string, err error) dnsProbeLeg {
 	return leg
 }
 
-// dnsHostRecordRE — статические host-записи в running-config (зеркало
-// deploy.hostRecordRE: top-level `ip host <fqdn> <ip4>`; indented `host <mac>
-// policy` внутри ip hotspot сюда не попадает по якорю ^ без отступа). Локальная
-// копия вместо import deploy: deploy тянет клиентскую поверхность, демону нужна
-// только грамматика — дрейф копий ловит пин-тест (обе стороны одного truth
-// table 12.11).
-var dnsHostRecordRE = regexp.MustCompile(`(?m)^ip host ([^ \t]+) ([0-9.]+)$`)
+// dnsHostCurrent — живое значение статической host-записи из running-config.
+// Грамматика — единый дом decl.ParseHostRecords (шов F1, ADR-0006 Phase 1):
+// локальная копия regex здесь была третьей в репо (после deploy-алиаса и
+// decl-источника) и называла пин-тест против дрейфа, которого не
+// существовало — убрана фиксом W10 quality П2-1; decl уже в графе импортов
+// демона (policy_persist/policy_osc), нулевой рост зависимостей. Топ-level
+// `ip host <fqdn> <ip4>`; indented `host <mac> policy` внутри ip hotspot —
+// ДРУГОЙ парсер (policy.ParseHotspotBindings), якорь ^ его не берёт.
+func dnsHostCurrent(runCfg, host string) string {
+	records := decl.ParseHostRecords(runCfg)
+	if ip, ok := records[host]; ok {
+		return ip
+	}
+	// case-fold-ветка — поведение прежнего EqualFold-цикла по regex-матчам;
+	// обход по отсортированным ключам — детерминизм (map-порядок в
+	// потенциально дупличном по регистру конфиге не рондерит вердикт):
+	// exact-match приоритет, иначе EqualFold по наименьшему ключу. Полный
+	// контракт коллизий (last-wins дублей в decl, byte-lexicographic
+	// минимальный ключ здесь) запинен кругом 11 (quality Q11-P2-2/design
+	// F-7): TestDNSHostCurrentCollisionContract_C15 + комментарий
+	// ParseHostRecords, internal/decl/dnshostplan.go.
+	names := make([]string, 0, len(records))
+	for fqdn := range records {
+		names = append(names, fqdn)
+	}
+	sort.Strings(names)
+	for _, fqdn := range names {
+		if strings.EqualFold(fqdn, host) {
+			return records[fqdn]
+		}
+	}
+	return ""
+}
 
 // dnsHostsSet — pin/unpin статической A-записи. Порядок: live-чтение
 // running-config (ndm-seam: PTY-класс + breaker — операторский verb, живой
@@ -221,20 +267,20 @@ func (d *Daemon) dnsHostsSet(logger func(string), host, ip string, remove bool) 
 	if ndmExecFailed(runCfg) {
 		return nil, fmt.Errorf("ndmc не ответил на show running-config — живое состояние записи не проверить, verb не посылается (breaker/budget): %s", firstLine(runCfg))
 	}
-	cur := ""
-	for _, m := range dnsHostRecordRE.FindAllStringSubmatch(runCfg, -1) {
-		if strings.EqualFold(m[1], host) {
-			cur = m[2]
-			break
-		}
-	}
+	cur := dnsHostCurrent(runCfg, host)
 	if remove && cur == "" {
-		out["ndmc"] = "(записи нет — ndmc-вербов не было)"
+		// C18 P2-1 (product-edge, круг 14): записи может не быть в
+		// running-config, но она ещё живёт в декларации (kgate.yaml) —
+		// ручной `no ip host` на роутере, сброс ndm, оборванный деплой.
+		// Ранний return ДО adopt оставлял декларацию нетронутой: unpin
+		// отвечал already:true, а следующий деплой ТИХО re-bind-ил снятый
+		// redirect. Легально пропускать только ndm-верб и policySave;
+		// декларация+память сходятся обычным путём (writer
+		// decl.AdoptDNSHostLine честно no-опит на отсутствующей записи).
+		out["ndmc"] = "(записи нет в running-config — ndmc-вербов не было; декларация и память сверяются)"
 		out["already"] = true
 		out["save"] = ""
-		return out, nil
-	}
-	if !remove && cur == ip {
+	} else if !remove && cur == ip {
 		out["ndmc"] = "(уже та же A-запись — ndmc-вербов не было)"
 		out["already"] = true
 	} else {

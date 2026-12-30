@@ -8,12 +8,21 @@ package daemon
 //
 // Fail-closed: любая ошибка резолва/генерации/check — громкий лог, живой
 // конфиг и существующие цепочки не тронуты (частичное применение хуже
-// честного отказа). Исключение — kill-цепочки: они перезакладываются КАЖДЫЙ
-// тик (гейт G2) и при отказе apply (маркеры KGATE_FAIL, каскад P1) не
-// оставляют конфиг «частично применённым» — цепочки независимы от конфига.
+// честного отказа). Исключение — kill-цепочки: они ОБСЛУЖИВАЮТСЯ КАЖДЫЙ
+// тик (гейт G2 в форме волна-Е E1: сверка фактом — killProbeScript — и
+// ремонт при дрейфе; steady-тик read-only) и при отказе apply (маркеры
+// KGATE_FAIL, каскад P1) не оставляют конфиг «частично применённым» —
+// цепочки независимы от конфига. Независимость усилена E1: флап host-
+// таблицы (show ip hotspot под штормом ndm) больше НЕ уводит тик мимо
+// обслуживания цепочек — ремонт идёт по кэшированному снимку сегментов
+// (поле 28.12: окно незащищённости 40–90с = несколько пропущенных тиков
+// вместо ≤1; латч-канон 48c03179: транзиент не выключает
+// само-восстановление).
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,7 +52,8 @@ func (d *Daemon) tunTick(logger func(string)) {
 	}
 	tbl, err := d.hotspotTable()
 	if err != nil {
-		logger("tun: host-таблица недоступна: " + err.Error() + " — конфиг и цепочки не трогаю")
+		logger("tun: host-таблица недоступна: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	segs, warns, err := d.resolveTunSegments(tbl)
@@ -51,12 +61,14 @@ func (d *Daemon) tunTick(logger func(string)) {
 		logger(w)
 	}
 	if err != nil {
-		logger("tun: " + err.Error())
+		logger("tun: " + err.Error() + " — конфиг не трогаю; kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	cur, err := os.ReadFile(d.cfg.Daemon.SingBoxConfig)
 	if err != nil {
-		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error())
+		logger("tun: не читаю текущий sing-box конфиг " + d.cfg.Daemon.SingBoxConfig + ": " + err.Error() + " — kill-цепочки обслуживаю по снимку")
+		d.maintainKillChainsStale(logger)
 		return
 	}
 	// RU-FAILOVER v1.18.4 (ru_failover.go) + per-device RU-EXIT v1.18.8
@@ -231,30 +243,25 @@ func (d *Daemon) tunTick(logger func(string)) {
 			d.ksClearWarn("dns-defer")
 		}
 	}
-	// цепочки перезакладываются каждый тик (гейт G2: позиция-1 восстановлена
-	// каждый тик; -D+-I дисциплина делает apply детерминированным). kill-вход
-	// слоя (b) — discovery каждый тик: ndm-марки per-device привязок и
-	// WAN-интерфейс — живое состояние, меняется в ndm без рестарта демона.
+	// цепочки обслуживаются каждый тик (гейт G2, форма волна-Е E1): сверка
+	// фактом — полный листинг filter-таблиц (цепочка, гард -o utkg, джуп
+	// FORWARD на позиции 1, INPUT-accept, kill-REJECT при strict+WAN) — и
+	// ремонт только при расхождении/смене контента. Полевой контур 28.12
+	// («KILLSWITCH4 применяется тиком и сносится без единой строки в
+	// логе») закрывается порядком: PREЖДЕ unconditional apply ставил
+	// цепочки ДО сверки, и внешний снос (rewrite v4-таблицы под штормом
+	// ndm) был физически невидим; теперь снос детектируется, озвучивается
+	// и чинится тем же тиком. kill-вход слоя (b) — discovery каждый тик
+	// (netlink, не ndm): ndm-марки per-device привязок и WAN-интерфейс —
+	// живое состояние, меняется в ndm без рестарта демона.
 	kill := d.killInput(logger, d.discFor())
-	d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
-	d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
-	// сигнатурная сверка на тик (каскад P1, аналог iptablesOK для DNS-цепочек):
-	// живые цепочки обязаны содержать гарды на tun-интерфейсе и — при strict с
-	// опознанным WAN — kill-REJECT. Расхождение (ndm снёс цепочки, модуль
-	// отсутствует) → громкий лог + пере-apply; если не помогло — повтор на
-	// следующем тике (состояние не доверяется до зелёной сигнатуры).
-	if !d.killChainsOK(kill) {
-		d.ksWarnOnce(logger, "sig", "tun: сигнатура KILLSWITCH-цепочек не совпала (снесены/неполны) — пере-apply")
-		d.applyKillChain(logger, ksChain4, killswitchScript4(segs, kill, d.capHashlimit(logger)))
-		d.applyKillChain(logger, ksChain6, killswitchScript6(segs, kill))
-		if !d.killChainsOK(kill) {
-			d.ksWarnOnce(logger, "sig2", "tun: сигнатура KILLSWITCH-цепочек НЕ сошлась после пере-apply — повтор на следующем тике (iptables-модули/цепочки проверит проба M1)")
-		} else {
-			d.ksClearWarn("sig2")
-		}
-	} else {
-		d.ksClearWarn("sig")
-	}
+	d.tunKsSegs = cloneTunSegs(segs)
+	d.tunKsSegsAt = d.entryNow()
+	// fresh-резолв: stale-семейство warns снимается (следующий эпизод
+	// hotspot-down должен зашуметь заново — log-once per состояние)
+	d.ksClearWarn("ks-stale")
+	d.ksClearWarn("ks-nosnap")
+	d.maintainKillChains(logger, segs, kill)
 	// NO-MASQUERADE исключение (v1.18.10 L2, полевое доказательство M1 23.12):
 	// ndm маскарадит LAN-src на utkg в 10.54.1.1 — реальный src exit-устройств
 	// не доживает до /32-гранул ноги C (RU-egress оставался NL). Исключение
@@ -292,7 +299,7 @@ func (d *Daemon) applyKillChain(logger func(string), chain, script string) {
 func (d *Daemon) capHashlimit(logger func(string)) bool {
 	d.ksHLOnce.Do(func() {
 		probe := "/opt/sbin/iptables -t filter -N KGHLPROBE 2>/dev/null\n" +
-			"/opt/sbin/iptables -t filter -A KGHLPROBE -p tcp -m hashlimit --hashlimit-above 1/second --hashlimit-burst 1 --hashlimit-mode srcip --hashlimit-name kg_hl_probe -j ACCEPT || echo KGATE_FAIL:hl\n" +
+			"/opt/sbin/iptables -t filter -A KGHLPROBE -p tcp -m hashlimit --hashlimit-above 1/second --hashlimit-burst 1 --hashlimit-mode srcip --hashlimit-srcmask 32 --hashlimit-name kg_hl_probe -j ACCEPT || echo KGATE_FAIL:hl\n" +
 			"/opt/sbin/iptables -t filter -F KGHLPROBE 2>/dev/null\n" +
 			"/opt/sbin/iptables -t filter -X KGHLPROBE 2>/dev/null\n"
 		ok := !iptablesApplyFailed(d.shRun(probe))
@@ -304,26 +311,303 @@ func (d *Daemon) capHashlimit(logger func(string)) bool {
 	return d.ksHLok.Load()
 }
 
-// killChainsOK — сигнатурная сверка kill-цепочек на тик (каскад P1): живой
-// листинг `-S KILLSWITCH4/6` обязан показать гарды на tun-интерфейсе; при
-// strict с опознанным WAN — kill-REJECT на WAN-egress тоже (при backup слой
-// (b) выключен — REJECT-сигнатура не требуется).
-func (d *Daemon) killChainsOK(kill ksKill) bool {
-	return killChainSignatureOK(d.shRun("/opt/sbin/iptables -t filter -S "+ksChain4+" 2>/dev/null"), kill) &&
-		killChainSignatureOK(d.shRun("/opt/sbin/ip6tables -t filter -S "+ksChain6+" 2>/dev/null"), kill)
+// ---- наблюдаемое обслуживание kill-цепочек (волна-Е E1) ----
+
+// killProbe — комбинированная read-only свёрка обеих filter-таблиц (один
+// sh-вызов): биты фактов против desired на этом тике, ЧИТАЕМОСТЬ ПО СЕМЬЯМ
+// (фикс-подсрез C1, F-1: нечитаемая v6 — KN-норма с IPv6-off, а не снос
+// всего гарда). ok=false по семье — UNKNOWN этой семьи: разрушающий/слепой
+// верб по неизвестному не принимается, «зелёный» факт не рапортуется;
+// вторая семья обслуживается штатно.
+func (d *Daemon) killProbe(kill ksKill, want4, want6 string) (b4, b6 ksFamilyBits, ok4, ok6 bool) {
+	out := d.shRun(killProbeScript())
+	f4, f6, ok4, ok6 := killProbeFamilies(out)
+	// reqKill — обязанность по desired, не по флагу: non-tunnel/v4-пустые
+	// сегменты REJECT-ветки не эмитят, требовать их с листа — вечный sig2
+	req := kill.Strict && kill.wanOK()
+	if ok4 {
+		b4 = killParseFamily(f4, ksChain4, kill, req && strings.Contains(want4, "-o "+kill.Wan+" "), want4)
+	}
+	if ok6 {
+		b6 = killParseFamily(f6, ksChain6, kill, req && strings.Contains(want6, "-o "+kill.Wan+" "), want6)
+	}
+	return b4, b6, ok4, ok6
 }
 
-// killChainSignatureOK — сигнатура одной цепочки (каскад P1): не-пустой
-// листинг с гардалми на utkg; strict+опознанный WAN добавляет требование
-// kill-REJECT на WAN.
-func killChainSignatureOK(out string, kill ksKill) bool {
-	if execFailed(out) || !strings.Contains(out, "-o "+tunIfaceName) {
-		return false
+// ksFingerprint — контентdesired обеих цепочек (хэш скриптов): смена
+// сегментов/подсетей/kill-входа/xt_hashlimit-капа меняет желаемое состояние
+// даже когда существующие цепочки структурно «зелёны» (гарды на месте) —
+// по fingerprint применяется полный цикл, в steady — ноль мутаций.
+func ksFingerprint(want4, want6 string) string {
+	h := sha256.Sum256([]byte(want4 + "\n" + want6))
+	return hex.EncodeToString(h[:])
+}
+
+// maintainKillChains — один цикл обслуживания: свёрка фактом → (снос/дрейф/
+// смена контента) → apply → пост-свёрка. Порядок иерархичен сверке:
+// внешний teardown теперь НАБЛЮДАЕМ (loud-строка + факт в статусе), а не
+// замазан предварительным apply. Без лестницы ретраев (no-retry-ladder):
+// ровно один мутационный цикл на тик, повтор — следующий тик до зелёной
+// сигнатуры. Пишется под tickMu (тело tunTick/stale-веток).
+//
+// Фикс-подсрез C1 (F-1): решения ПО СЕМЬЯМ. Нечитаемая семья (rc≠0 пробы —
+// KN-хост без ip6tables, транзиент модуля) = UNKNOWN, не снос: она не
+// блокирует read-only тик живой семьи, мутирующих вербов по неизвестному не получает,
+// озвучена РОВНО ОДНОЙ строкой на состояние. Зелёность/эпизоды — per-family
+// (ksEverGood4/6): снос v4 после зелёного v4 гремит, даже если v6 не жила
+// никогда.
+func (d *Daemon) maintainKillChains(logger func(string), segs []tunSegmentInput, kill ksKill) {
+	want4 := killswitchScript4(segs, kill, d.capHashlimit(logger))
+	want6 := killswitchScript6(segs, kill)
+	fp := ksFingerprint(want4, want6)
+	b4, b6, ok4, ok6 := d.killProbe(kill, want4, want6)
+	d.storeKsObserved(b4, b6, ok4, ok6, kill)
+	bad4 := ok4 && !b4.good(kill) // читаемая и не зелёная — чиним
+	bad6 := ok6 && !b6.good(kill)
+	if !bad4 && !bad6 && fp == d.ksFp {
+		// steady-state: verified fact == desired, read-only тик (идемпотентность
+		// apply к steady — волна-Е E1 п.3); нечитаемые семьи — unknown-строка
+		d.ksClearWarn("sig")
+		d.ksClearWarn("sig2")
+		if unk := d.ksUnknownApplicable(ok4, ok6); unk != "" {
+			d.ksWarnOnce(logger, "sig-unknown", "tun: kill-проба не читается ("+unk+
+				") — unknown, мутирующих вербов по неизвестному нет; читаемые семьи сверены, steady read-only жив")
+		} else {
+			// KN-норма (design F-7): нечитаемая семья вне применимости
+			// (v6 без декларированного tunnel) — unknown-строка НЕ
+			// вооружается и снимается: гард зелёный в применимой области,
+			// warn-once на каждый бут — шум, не сигнал.
+			d.ksClearWarn("sig-unknown")
+		}
+		return
 	}
-	if kill.Strict && kill.wanOK() && !strings.Contains(out, "-o "+kill.Wan) {
-		return false
+	if (bad4 && d.ksEverGood4) || (bad6 && d.ksEverGood6) {
+		// снос/дрейф НАБЛЮДЕН после зелёного факта СЕМЬИ — ровно эта строка
+		// обязана быть в логе (поле 28.12 «снос без единой строки»): раньше
+		// apply шёл до сверки и teardown был физически невидим
+		d.ksWarnOnce(logger, "sig", "tun: KILLSWITCH обнаружен снос/дрейф: v4["+ksFamilyVerdict(b4, ok4, ksChain4, kill)+
+			"] v6["+ksFamilyVerdict(b6, ok6, ksChain6, kill)+"] — пере-apply (само-восстановление, цепочки НЕ сношу)")
 	}
-	return true
+	// F-1 scoped apply: нечитаемая семья слепо не перекладывается; живая
+	// зелёная при неизменном desired не трогается; смена контента (fp) —
+	// полный цикл обеих семей (install-путь первого тика именно таков).
+	if bad4 || fp != d.ksFp {
+		d.applyKillChain(logger, ksChain4, want4)
+	}
+	if bad6 || fp != d.ksFp {
+		d.applyKillChain(logger, ksChain6, want6)
+	}
+	d.ksFp = fp
+	b4b, b6b, ok4b, ok6b := d.killProbe(kill, want4, want6)
+	d.storeKsObserved(b4b, b6b, ok4b, ok6b, kill)
+	if ok4b && b4b.good(kill) {
+		d.ksEverGood4 = true
+	}
+	if ok6b && b6b.good(kill) {
+		d.ksEverGood6 = true
+	}
+	bad4b := ok4b && !b4b.good(kill)
+	bad6b := ok6b && !b6b.good(kill)
+	if !bad4b && !bad6b {
+		// читаемый масштаб сошёлся (нечитаемые семьи — не препятствие и не
+		// цель вердикта): эпизод закрыт, log-once снимается — иначе на
+		// KN-хосте с мёртвой v6 «sig» залипал бы навсегда и следующий снос
+		// v4 молчал бы (тот же класс no-silent-teardown, что лечила волна-Е)
+		d.ksClearWarn("sig")
+		d.ksClearWarn("sig2")
+		if d.ksUnknownApplicable(ok4b, ok6b) == "" {
+			d.ksClearWarn("sig-unknown")
+		}
+		return
+	}
+	d.ksWarnOnce(logger, "sig2", "tun: KILLSWITCH-цепочки НЕ сошлись после apply — повтор на следующем тике (без лестницы: один цикл на тик; iptables-модули/цепочки проверит проба M1)")
+}
+
+// ksFamilyVerdict — вердикт семьи для loud-строк: читаемая — fact-verdict,
+// нечитаемая — честно «проба не читается» (не «пусто», не «absent»).
+func ksFamilyVerdict(b ksFamilyBits, ok bool, chain string, kill ksKill) string {
+	if !ok {
+		return "проба не читается"
+	}
+	return b.verdict(chain, kill)
+}
+
+// ksUnknownApplicable — имена нечитаемых семей, входящих в обязанности
+// гарда на этом хосте (design F-7): v4 всегда; v6 — только при
+// декларированном tunnel (см. v6KillApplicable). Пустая строка = весь
+// unknown лежит вне применимости (KN с IPv6-off при block/undeclared) —
+// sig-unknown-строка не вооружается, а снимается.
+func (d *Daemon) ksUnknownApplicable(ok4, ok6 bool) string {
+	var u []string
+	if !ok4 {
+		u = append(u, ksChain4)
+	}
+	if !ok6 && d.v6KillApplicable() {
+		u = append(u, ksChain6)
+	}
+	return strings.Join(u, ", ")
+}
+
+// maintainKillChainsStale — тики с недоступной host-таблицей/резолвом/
+// конфигом (флэкающий ndm — ровно момент флапа гарда в поле 28.12):
+// обслуживание НЕ пропускается — сегментный снимок последнего успешного
+// резолва + живой netlink kill-вход. Снимка нет (первые тики жизни при
+// мёртвом ndm): read-only свёрка в факт статуса + одна честная строка —
+// флор-скрипт с пустыми segs -F'ом снёс бы живые сегментные правила
+// прошлой эпохи, это хуже ожидания.
+func (d *Daemon) maintainKillChainsStale(logger func(string)) {
+	kill := d.killInput(logger, d.discFor())
+	if d.tunKsSegs == nil {
+		// desired без снимка сегментов неизвестен — reqKill false (флор-
+		// скрипт без segs не эмитит REJECT), свёрка проверяет только
+		// структурные биты; мутирующих вербов на этом пути нет
+		b4, b6, ok4, ok6 := d.killProbe(kill, "", "")
+		d.storeKsObserved(b4, b6, ok4, ok6, kill)
+		d.ksWarnOnce(logger, "ks-nosnap", "tun: kill-цепочки не перекладываю: снимка сегментов ещё нет (host-таблица недоступна до первого успешного резолва) — сверка/факт статуса идут, мутирующих вербов ноль")
+		return
+	}
+	d.ksWarnOnce(logger, "ks-stale", "tun: host-таблица недоступна — kill-цепочки обслуживаю по снимку сегментов (возраст снимка "+strconv.Itoa(int(d.entryNow().Sub(d.tunKsSegsAt).Seconds()))+"с); конфиг не трогаю")
+	d.maintainKillChains(logger, d.tunKsSegs, kill)
+}
+
+// storeKsObserved — наблюдаемый факт гарда для статуса (kill_switch_observed):
+// per-family вердикты-биты + возраст; ЧИТАЕМОСТЬ ПО СЕМЬЯМ (C1 F-1). allGood —
+// обе семьи читаемы и зелёны; переход в ЧИТАЕМЫЙ bad запоминает badSince
+// (age сноса для статуса). F-3: нечитаемая проба — unknown: badSince НЕ
+// двигается ни вперёд, ни сбросом (неизвестное — не факт сноса и не факт
+// здоровья), возраст последнего ЧИТАЕМОГО факта помнится отдельно (factAt —
+// свёрка, давшая ХОТЬ ОДНУ читаемую семью, ok4||ok6; тексты статуса/снапа
+// приведены к коду, C4/W2-4).
+//
+// C4 (quality W2-5): эпизоды ВЕДУТСЯ ПО СЕМЬЯМ (ksBadSince4/6) вместо одного
+// поля: прежний scopeGood сбрасывал возраст на partially-unknown тике
+// (v4-bad → v4-нечитаема + v6-зелёная → эпизод v4 терялся, «снос Ns» врал).
+// Нечитаемый тик семьи её эпизод не трогает; сброс — только по ЧИТАЕМОЙ
+// зелёной семье; st.badSince — старейший из живых эпизодов.
+//
+// C4 (design F-7): scopeV4Only — KN-норма: v4 зелёная, v6 нечитаема И семья
+// не применима по декларации (ЭФФЕКТИВНАЯ v6-ось ≠ tunnel: глобальный mode
+// И ни один сегмент снимка не в tunnel — C5/W3q-1, см. v6KillApplicable) —
+// статус подаёт аддитивную present-форму со scope вместо вечного unknown
+// (гард зелёный в применимой области; см. killSwitchObservedField).
+// atomic.Value — читает status() без tickMu из HTTP-горутин (паттерн
+// routeGuard). Пишется только тиковой горутиной под tickMu.
+func (d *Daemon) storeKsObserved(b4, b6 ksFamilyBits, ok4, ok6 bool, kill ksKill) {
+	now := d.entryNow()
+	st := ksObsSnap{seen: true, at: now}
+	if ok4 {
+		st.v4 = b4.verdict(ksChain4, kill)
+	} else {
+		st.v4 = ksChain4 + "=unreadable"
+	}
+	if ok6 {
+		st.v6 = b6.verdict(ksChain6, kill)
+	} else {
+		st.v6 = ksChain6 + "=unreadable"
+	}
+	if ok4 || ok6 {
+		d.ksFactAt = now // «последний факт» = возраст последней свёрки, давшей хоть один читаемый факт
+	}
+	st.factAt = d.ksFactAt
+	bad4 := ok4 && !b4.good(kill)
+	bad6 := ok6 && !b6.good(kill)
+	st.anyBad = bad4 || bad6
+	st.allGood = ok4 && ok6 && !bad4 && !bad6
+	// per-family эпизоды (W2-5): установка — только по читаемому bad этой
+	// семьи; сброс — только по читаемому зелёному этой семьи; нечитаемый
+	// тик — не трогает (F-3 по каждой семье отдельно).
+	switch {
+	case ok4 && bad4:
+		if d.ksBadSince4.IsZero() {
+			d.ksBadSince4 = now
+		}
+	case ok4:
+		d.ksBadSince4 = time.Time{}
+	}
+	switch {
+	case ok6 && bad6:
+		if d.ksBadSince6.IsZero() {
+			d.ksBadSince6 = now
+		}
+	case ok6:
+		d.ksBadSince6 = time.Time{}
+	}
+	st.badSince = oldestBadSince(d.ksBadSince4, d.ksBadSince6)
+	st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()
+	d.ksObs.Store(st)
+}
+
+// oldestBadSince — старейший из живых per-family эпизодов (zero, когда
+// эпизодов нет).
+func oldestBadSince(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// v6KillApplicable — обязан ли гард KILLSWITCH6 на этом хосте по декларации:
+// v6-ось tunnel (v6-трафик едет через tun — fail-fast/лимиты обязательны).
+// При block/undeclared v6 data-path спит, и нечитаемая из-за отсутствующих
+// ip6tables семья — НЕ unknown-дыра, а KN-норма (design F-7): observed
+// подаёт scope-форму, sig-unknown-строка не вооружается.
+// C5 (колесо-3 W3q-1): предикат по ЭФФЕКТИВНОЙ оси, не только глобальной:
+// сегментный override EffectiveIPv6 (config.go, ADR-0002 п.1) сильнее режима —
+// при глобальном block и tunnel-привязке сегмента v6-гард декларирован, и
+// прежний глобальный предикат молча подавал scope-форму («v6 off/undeclared»)
+// вместо честного unknown — обязательный v6-гард отсутствовал необнаружимо
+// (пятая форма observed врёт). Источник сегментов — снимок тика d.tunKsSegs
+// (пишется тиковой горутиной до свёрки). C8 (quality W4q-1): пустой/nil
+// снимок — НЕ «только глобальная декларация», а cfg-фолбэк по EffectiveIPv6
+// сегментных биндингов (boot-race до первого успешного резолва).
+// C9 (design P3-2): cfg-сторона больше НЕ «фолбэк на пустом снимке» — ось
+// смешивала источник-факт и источник-намерения: сегмент, добавленный/
+// переведённый в tunnel ПОСЛЕ последнего успешного резолва (или при мёртвом
+// ndm на stale-ветке), непустым снимком перекрывался, и обязательный по
+// намерению v6-гард выпадал из применимости — тот же W3q-1-класс, но на
+// stale, а не nil, снимке. Семантика — OR двух независимых источников
+// (fail-toward-applicable, консервативно к применимости гарда). Ложного
+// удвоения нет: пустой cfg ничего не добавляет к снимку (обязанность =
+// tunnel где-либо в одном из источников), sig-unknown/«обязан»-потребители
+// (ksUnknownApplicable, scopeV4Only) остаются warn-once на эпизод.
+func (d *Daemon) v6KillApplicable() bool {
+	if d.cfg != nil {
+		// источник-намерение: глобальная ось или сегментный EffectiveIPv6
+		// (живая inherit-цепочка Policies.EffectiveIPv6, model/config.go —
+		// хост-таблица не нужна; C8/W4q-1 ряд никуда не делся, просто
+		// применяется при любом снимке).
+		if d.cfg.Policies.IPv6.Mode == model.IPv6Tunnel {
+			return true
+		}
+		for name := range d.cfg.Policies.SegmentBindings {
+			if d.cfg.Policies.EffectiveIPv6(name) == model.IPv6Tunnel {
+				return true
+			}
+		}
+	}
+	// источник-факт: снимок последнего успешного резолва.
+	for _, s := range d.tunKsSegs {
+		if s.IPv6 == model.IPv6Tunnel {
+			return true
+		}
+	}
+	return false
+}
+
+// cloneTunSegs — копия снимка сегментов (slice-backed; тик переиспользует
+// backing store на следующем резолве, а кэш обязан остаться стабильным).
+func cloneTunSegs(segs []tunSegmentInput) []tunSegmentInput {
+	out := make([]tunSegmentInput, len(segs))
+	for i, s := range segs {
+		cp := s
+		cp.CIDR4s = append([]string(nil), s.CIDR4s...)
+		cp.CIDR6s = append([]string(nil), s.CIDR6s...)
+		out[i] = cp
+	}
+	return out
 }
 
 // killInput — discovery kill-слоя (b) на тик (kgate-014, ADR-0002 п.6b):
@@ -525,6 +809,10 @@ func (d *Daemon) reconfigRecycleTick(logger func(string)) {
 	n := rc.count
 	rc.pending = false
 	rc.count = 0
+	// C1 design F-2: штатная пересборка движка = СВЕЖИЙ старт — окно прогрева
+	// взводится на подтверждённом recycle (прод-путь идёт и через хук start();
+	// явный вызов здесь покрывает seam-путь тестов и фиксирует намерение).
+	d.markEngineStart(time.Now())
 	logger(fmt.Sprintf("tun: окно коалесинга закрыто — движок перезапущен под последний конфиг (%d правка(ок) слито в один recycle, recycle подтверждён)", n))
 	d.conntrackRecycle(logger) // строка на recycle (v1.19.0 п.2, conntrack_obs.go; гармонизация поезда: хук перенесён с legacy-вербы на вербу коалесинга — L1 п.3c)
 }

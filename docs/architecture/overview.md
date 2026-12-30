@@ -47,10 +47,19 @@ KGATE решает задачу «домашний VPN одним переклю
 
 ## 📦 Состав релиза
 
-- `kgate-<ver>-linux-arm64` — демон/клиент для роутера
-- `kgate-<ver>-linux-amd64` — CLI оператора
-- `kgate_<ver>-1_aarch64-3.10.ipk` — Entware-пакет (бинарь + init-скрипт + конфиги)
+- `kgate_<ver>_linux_arm64.tar.gz` / `kgate_<ver>_linux_amd64.tar.gz` —
+  лэптопный комплект CLI оператора; с волны F (срез F3) архивы собираются
+  goreleaser'ом из модуля `./deployer` — полное меню глаголов (ADR-0006 п.4);
+  `make release-binaries` с F3 держит только роутерный aarch64-слот для
+  ipk/feed (amd64-слот из make-матрицы снят)
+- `kgate_<ver>-1_aarch64-3.10.ipk` (+ `kgate_<ver>-mipsel-1_mipsel-3.4.ipk`,
+  возвращён срезом F3, FIELD-TEST REQUIRED) — роутерные артефакты root-модуля:
+  демон/клиент без деплой-семьи by construction
 - подписи: `SHA256SUMS` + cosign (Sigstore/Rekor) + GPG detached
+- штамп версии у обоих бинарей — ldflags одного релизного тега; источник
+  версии — релизный коммит GWS (VERSION-файл — дефолт make-снапшотов, не
+  объявление версии; smoke «два бинаря, одна версия» — носитель ещё не в
+  дереве, пост-поездный риг, ADR-0006 риск-таблица / ре-пин R16)
 
 ## 🗺 Навигация по архитектуре
 

@@ -166,7 +166,15 @@ function loadPolicies(){jf('api/policies').then(function(d){
   sel.onchange=function(){
    sel.disabled=true;
    jf('api/policy/device',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac:sel.dataset.mac,policy:sel.value})})
-   .then(function(){toast('Привязано: '+sel.value);loadPolicies()})
+   .then(function(r){
+    // конверт OSC (аудит контрактов 1.19.6): 200 с не-зелёным вердиктом —
+    // мутация НЕ удержана (sync-откат и пр.); честный тост ошибки — как
+    // rc≠0 в CLI (oscExitCode); успех — только зелёный/без конверта
+    if(r&&r.osc&&r.osc!=='green'){
+     toast(r.osc_report||('привязка не удержана: '+r.osc),true);loadPolicies();return;
+    }
+    toast('Привязано: '+sel.value);loadPolicies();
+   })
    .catch(function(x){toast(x.message,true);loadPolicies()});
   };
  });

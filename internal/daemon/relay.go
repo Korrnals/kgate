@@ -227,6 +227,20 @@ func (d *Daemon) noteUDPClose(reason string) {
 	}
 }
 
+// relayPipeEvent — тестовый шов событий TCP-pipe (relayPipeEvents, nil =
+// прод): см. поле в daemon.go. Non-blocking send в буферизованный канал:
+// прод-путь не блокируется и не теряет семантику; тест с буфером ≥ числа
+// ожидаемых событий ничего не теряет (события идут из conn-горутин).
+func (d *Daemon) relayPipeEvent(ev string) {
+	if d.relayPipeEvents == nil {
+		return
+	}
+	select {
+	case d.relayPipeEvents <- ev:
+	default:
+	}
+}
+
 // relayLogSample — сэмпл per-connection lifecycle-строк релея (поле 16.12:
 // «cmd=N x:y -> upstream accepted» писались на КАЖДОЕ соединение —
 // thousands/hour, kgate.log 466MB за месяц). Каждая N-я строка логируется
@@ -669,7 +683,12 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	// (решение комитета: многочасовой live-стрим легитимен; рвёт только
 	// смерть пира — её чинит keepalive).
 	d.relaySessions.Add(1)
-	defer d.relaySessions.Add(-1)
+	d.relayPipeEvent("up") // шов: pipe под гейджем (тесты счётчиков, D3)
+	closed := ""
+	defer func() {
+		d.relaySessions.Add(-1)
+		d.relayPipeEvent(closed) // шов: счётчики ЭТОЙ сессии финальны
+	}()
 	done := make(chan error, 2)
 	go func() { _, err := io.Copy(up, conn); done <- err }()
 	go func() { _, err := io.Copy(conn, up); done <- err }()
@@ -680,7 +699,8 @@ func (d *Daemon) relayHandle(conn net.Conn, upstream string) {
 	case <-grace.C:
 	}
 	grace.Stop()
-	d.noteClose(relayCloseReason(first))
+	closed = relayCloseReason(first)
+	d.noteClose(closed)
 }
 
 // socksReply writes a SOCKS5 reply (VER REP RSV ATYP ADDR PORT) to a client.
@@ -764,7 +784,7 @@ func socksServerReply(r io.Reader) (net.IP, uint16, byte, error) {
 //     sing-box; ответы распаковываются и кадрируются обратно в TCP-поток
 //     (заголовок эхом: ровно тот, что прислал клиент).
 //
-// Демультиплекс ответов sing-box по transport-пeer'у: whichever транспорт
+// Демультиплекс ответов sing-box по transport-peer'у: whichever транспорт
 // клиент использовал первым, тот и получает ответы; второй — только вперёд.
 // FRAG>0 в RFC-пути дропается с логом. Якорь сессии: udpIdleTimeout молчания
 // при живом control-conn; закрытие control-conn переводит ассоциацию в

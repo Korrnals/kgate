@@ -11,6 +11,7 @@ package daemon
 import (
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,7 +75,11 @@ func TestStatus_RaceWithTick(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Daemon.RelayListen = "127.0.0.1:1" // мгновенный refuse — релей заведомо мёртв
 	d := New(cfg)
-	d.shFn = func(string) string { return "x" } // пробы status(); непусто — uptime рендерит Fields(up)[0]
+	// Пустые пробы status() — волна 4A: uptime-поле после фикса нечитаемого
+	// рендера честно («err»), прежняя форма status() на пустом рендере
+	// паниковала (Fields(up)[0]); до перевода этого пина сюда был вынужденный
+	// непустой заглушкой («x»).
+	d.shFn = func(string) string { return "" }
 	d.ndmcFn = func(string) string { return "state: up" }
 	d.clashModeFn = func() string { return "unknown" }
 	d.ifaceFn = func(string) string { return "up" }
@@ -117,5 +122,57 @@ func TestStatus_RaceWithTick(t *testing.T) {
 	// wiring: status() добрался до живого движка через aliveRead
 	if st := d.status(); st.SingBox != "running" {
 		t.Fatalf("status через aliveRead потерял живость: %s (ожидаю running)", st.SingBox)
+	}
+}
+
+// ---- фикс-волна 4A (quality P3, паника): uptime-рендер в status() ----
+//
+// До фикса status() на пустом выводе `cat /proc/uptime` (sh()/seam отдают
+// "" по таймауту — тот же отказ-класс, что уже закрыт для pins через
+// «err») падал паникой index-out-of-range ВНУТРИ HTTP-хендлеров
+// /api/v1/status и /api/v1/verify: «статус не должен умирать» —
+// production-требование. После: пустое/нечитаемое тело = честное «err»,
+// валидное число = прежнее «<сек>» + «s» (байт-пин daemon_test.go живёт).
+func TestStatus_Uptime_UnreadableRenderNoPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		render string
+		want   string
+	}{
+		{"пусто (таймаут sh)", "", "err"},
+		{"переводы строк", "\n\n", "err"},
+		{"мусор не-число", "not-a-number", "err"},
+		{"валидный рендер", "1337.42 4321.00", "1337.42s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := statusTestDaemon(t)
+			saved := d.shFn
+			d.shFn = func(script string) string {
+				if strings.HasPrefix(script, "cat /proc/uptime") {
+					return tc.render
+				}
+				return saved(script)
+			}
+			st := d.status() // до фикса: panic на пустом рендере
+			if st.Uptime != tc.want {
+				t.Fatalf("uptime=%q, хочу %q", st.Uptime, tc.want)
+			}
+		})
+	}
+}
+
+// Табличный пин фиксированной формы (no-panic на прямом вызове хелпера —
+// дешёвый регресс на будущее переноса поля).
+func TestUptimeStatusField_Table(t *testing.T) {
+	if got := uptimeStatusField(""); got != "err" {
+		t.Fatalf("пустой рендер: %q", got)
+	}
+	if got := uptimeStatusField("  "); got != "err" {
+		t.Fatalf("пробелы: %q", got)
+	}
+	if got := uptimeStatusField("-3.5 0"); got != "-3.5s" {
+		// форма числа НЕ переоценивается (роль «кто не читает — тот err»,
+		// а не value-domain валидатор); регрессия формата пинится здесь
+		t.Fatalf("формат валидного токена изменился: %q", got)
 	}
 }

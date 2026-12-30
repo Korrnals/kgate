@@ -1,352 +1,89 @@
+// Тест реестра роутерных заглушек (волна F Phase 3). Проверяет, что
+// глаголы-заглушки перечислены в этом пакете полностью, зарегистрированы
+// в дереве команд root-бинаря и дают громкий отказ с направлением;
+// мутация (убрать глагол из таблицы / смягчить отказ) красит тест.
 package main
 
-// CLI-структурные тесты фикса-волн каскада (P1-1, волна 2 P3-6/P3-8):
-// команда `kgate routes rollback` существует и несёт rollback-семантику;
-// serve отказывает на битом конфиге НА СЛОЕ RunE (до daemon.New);
-// исполнение rollback без --print на не-роутере — громкий отказ.
-
 import (
-	"io"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-
-	"kgate/internal/deploy"
-	"kgate/internal/model"
-	"kgate/internal/subscribe"
 )
 
-func TestRoutesRollbackCommandExists(t *testing.T) {
-	root := newRootCmd()
-	cmd, _, err := root.Find([]string{"routes", "rollback"})
-	if err != nil || cmd == nil || cmd.RunE == nil {
-		t.Fatalf("команда kgate routes rollback отсутствует или не исполняема: %v", err)
+// wantDeployVerbs — реестр: ровно эти восемь глаголов деплой-семьи
+// представлены заглушками (порядок не важен, состав — важен).
+var wantDeployVerbs = map[string]string{
+	"deploy":    "apply",
+	"setup":     "",
+	"destroy":   "undeploy",
+	"purge":     "uninstall",
+	"reinstall": "",
+	"subscribe": "",
+	"rollback":  "",
+	"certs":     "",
+}
+
+func TestRouterStubRegistry_C19F3(t *testing.T) {
+	if len(deployFamily) != len(wantDeployVerbs) {
+		t.Fatalf("реестр заглушек: %d записей, хочу %d", len(deployFamily), len(wantDeployVerbs))
 	}
-	if cmd.Flags().Lookup("print") == nil {
-		t.Error("у kgate routes rollback нет флага --print (пайп | ssh router sh)")
-	}
-	for _, want := range []string{"rollback", "tun"} {
-		if !strings.Contains(cmd.Short+cmd.Long, want) {
-			t.Errorf("краткое описание rollback без %q", want)
+	root := buildRoot()
+	seen := map[string]string{}
+	for _, v := range deployFamily {
+		seen[v.use] = v.aliases
+		cmd, _, err := root.Find([]string{v.use})
+		if err != nil || cmd == nil || cmd.Name() != v.use {
+			t.Errorf("глагол %q не зарегистрирован в дереве root", v.use)
+			continue
+		}
+		if cmd.RunE == nil {
+			t.Errorf("заглушка %q без RunE — молчаливый no-op вместо громкого отказа", v.use)
+			continue
+		}
+		cmd.SetOut(&strings.Builder{})
+		cmd.SetErr(&strings.Builder{})
+		err = cmd.RunE(cmd, nil)
+		if err == nil {
+			t.Errorf("заглушка %q вернула nil — отказ пропал", v.use)
+			continue
+		}
+		// D10/R16 (coupling с текстом main.go): релизное имя бинаря —
+		// kgate (.goreleaser.yaml builds id=kgate, binary: kgate);
+		// «kgate-deployer» — не релизное имя, отказ обязан направлять
+		// в него, а не в несуществующий артефакт. Вторая нога пина
+		// держит возврат к старому тексту (substring «kgate» внутри
+		// «kgate-deployer» иначе проходил бы зелёным).
+		if !strings.Contains(err.Error(), "бинарем kgate") || strings.Contains(err.Error(), "kgate-deployer") {
+			t.Errorf("отказ %q не направляет в релизный бинарь kgate (модуль ./deployer): %v", v.use, err)
+		}
+		if !cmd.SilenceUsage {
+			t.Errorf("заглушка %q печатает usage поверх отказа (SilenceUsage=false)", v.use)
 		}
 	}
-}
-
-// serve — точка валидации конфига (каскад P2 Code-F5); волна 2 P3-8: тест
-// ходит НА СЛОЕ RunE (newRootCmd → serve → RunE), а не валидатором напрямую —
-// битый конфиг обязан отказать ДО daemon.New с валидационным текстом.
-func TestServeRunE_RejectsBrokenConfigBeforeDaemon(t *testing.T) {
-	dir := t.TempDir()
-	cfgFile := filepath.Join(dir, "kgate.yaml")
-	if err := os.WriteFile(cfgFile, []byte("dns:\n  aaaa: nonsense\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	root := newRootCmd()
-	cmd, _, err := root.Find([]string{"serve"})
-	if err != nil || cmd == nil || cmd.RunE == nil {
-		t.Fatalf("serve не найден/неисполним: %v", err)
-	}
-	old := cfgPath
-	cfgPath = cfgFile // флаг-дефолт уже привязан newRootCmd: RunE читает var
-	defer func() { cfgPath = old }()
-
-	err = cmd.RunE(cmd, nil)
-	if err == nil {
-		t.Fatal("serve RunE обязан отказать на невалидном конфиге (до daemon.New)")
-	}
-	if !strings.Contains(err.Error(), "не прошёл валидацию") {
-		t.Errorf("отказ не валидационного слоя RunE: %v", err)
-	}
-}
-
-// волна 2 P3-6: исполнение rollback БЕЗ --print при отсутствии
-// /opt/sbin/iptables — это не роутер (ноутбук): громкий отказ до /bin/sh.
-func TestRoutesRollbackRunE_RouterGuardRefusesNonRouterHost(t *testing.T) {
-	dir := t.TempDir()
-	singboxCfg := filepath.Join(dir, "config.json")
-	skel, err := os.ReadFile("examples/etc/sing-box/config.json")
-	if err != nil {
-		t.Fatalf("шаблон: %v", err)
-	}
-	if err := os.WriteFile(singboxCfg, skel, 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfgFile := filepath.Join(dir, "kgate.yaml")
-	if err := os.WriteFile(cfgFile, []byte("daemon:\n  singbox_config: "+singboxCfg+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	root := newRootCmd()
-	cmd, _, err := root.Find([]string{"routes", "rollback"})
-	if err != nil || cmd == nil || cmd.RunE == nil {
-		t.Fatalf("rollback не найден/неисполним: %v", err)
-	}
-	oldCfg, oldIpt := cfgPath, routerIptablesPath
-	cfgPath = cfgFile
-	routerIptablesPath = filepath.Join(dir, "iptables") // отсутствует = не роутер
-	defer func() { cfgPath, routerIptablesPath = oldCfg, oldIpt }()
-
-	err = cmd.RunE(cmd, nil)
-	if err == nil {
-		t.Fatal("исполнение rollback на не-роутере обязано отказывать (router-guard)")
-	}
-	if !strings.Contains(err.Error(), "это не роутер") {
-		t.Errorf("отказ без честной причины: %v", err)
-	}
-
-	// --print не обязан быть роутером: скрипт печатается без исполнения
-	if err := cmd.Flags().Set("print", "true"); err != nil {
-		t.Fatal(err)
-	}
-	defer cmd.Flags().Set("print", "false") //nolint:errcheck — сброс флага
-	if err := cmd.RunE(cmd, nil); err != nil {
-		t.Errorf("--print на не-роутере обязан печатать скрипт без отказа: %v", err)
-	}
-}
-
-// serve — контракт валидатора на структурном слое (модель без yaml): отказ на
-// неизвестном dns.aaaa/дубликате MAC/битой оси.
-func TestServeConfigValidationContract(t *testing.T) {
-	c := &model.Config{}
-	c.DNS.AAAA = "nonsense"
-	c.Policies.Devices = []model.DevicePolicy{
-		{MAC: "aa:bb:cc:dd:ee:01", Policy: "VPN"},
-		{MAC: "aa:bb:cc:dd:ee:01", Policy: "VPN"},
-	}
-	err := c.Validate()
-	if err == nil {
-		t.Fatal("битый конфиг обязан отклоняться валидацией (serve отказывает в старте)")
-	}
-}
-
-// captureStdout — перехват stdout на время fn (ассерты консольного UX);
-// паттерн internal/deploy/deploy_ndm_test.go.
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	done := make(chan string, 1)
-	go func() {
-		var sb strings.Builder
-		io.Copy(&sb, r) //nolint:errcheck // читаем до закрытия writer
-		done <- sb.String()
-	}()
-	fn()
-	w.Close()
-	os.Stdout = orig
-	return <-done
-}
-
-// TestPrintPassthroughReport_Form — пин формы отчёта CLI-пути apply
-// (printPassthroughReport, deployCmd RunE): канон микро-раунда-10,
-// эталоны internal/daemon (TestSubscribeRefresh_PassthroughReportLogged)
-// и internal/deploy (Files). Kept и агрегат штатных замен — %q-экранированы
-// (log-spoofing-гигиена); per-tag «потеря» ровно для SkippedChanged
-// (кри-волф канала потери: тег из SkippedUnchanged не кричит); Detours/
-// Members — per-tag. Ноги дискриминации тел (идентичное/правленое) пиннуты
-// на subscribe-слое (TestPassthrough_SkippedUnchangedDiscriminated) —
-// здесь пинится только форма вывода третьего прод-потребителя.
-func TestPrintPassthroughReport_Form(t *testing.T) {
-	res := subscribe.PassthroughResult{
-		Kept:             []string{"reality-out"},
-		Skipped:          []string{"direct", "sub-old", "sub-proxy"},
-		SkippedUnchanged: []string{"direct"},
-		Detours:          []string{"dead-ref"},
-		Members:          []string{"sub-proxy"},
-	}
-	out := captureStdout(t, func() { printPassthroughReport(res) })
-	if !strings.Contains(out, `операторские аутбаунды сохранены (1): ["reality-out"]`) {
-		t.Fatalf("Kept-строка без %q-экранирования (log-spoofing-гигиена): %q", "reality-out", out)
-	}
-	if !strings.Contains(out, `kgate-owned аутбаунды заменены штатно, тело живого без изменений (1): ["direct"]`) {
-		t.Fatalf("агрегатная строка штатных замен отсутствует или не %q-экранирована: %q", "direct", out)
-	}
-	if n := strings.Count(out, "потеряна"); n != 2 {
-		t.Fatalf("per-tag «потеря» ожидается ровно для SkippedChanged (sub-old, sub-proxy), в выводе %d: %q", n, out)
-	}
-	if !strings.Contains(out, `"sub-old"`) || !strings.Contains(out, `"sub-proxy"`) {
-		t.Fatalf("настоящие потери не %q-экранированы: %q", "sub-old/sub-proxy", out)
-	}
-	for _, l := range strings.Split(out, "\n") {
-		if strings.Contains(l, "потеряна") && strings.Contains(l, `"direct"`) {
-			t.Fatalf("кри-волф: «потеря» для неизменённого тела direct: %s", l)
+	for use, alias := range wantDeployVerbs {
+		if got, ok := seen[use]; !ok {
+			t.Errorf("глагол %q отсутствует в таблице deployFamily", use)
+		} else if got != alias {
+			t.Errorf("алиас %q: %q, хочу %q", use, got, alias)
+		}
+		if alias != "" {
+			cmd, _, err := root.Find([]string{alias})
+			if err != nil || cmd == nil || cmd.Name() != use {
+				t.Errorf("алиас %q не резолвится в заглушку %q", alias, use)
+			}
 		}
 	}
-	if !strings.Contains(out, `снесён висячий detour`) || !strings.Contains(out, `"dead-ref"`) {
-		t.Fatalf("Detours-строка потеряна или без %q: %q", "dead-ref", out)
+	// роутерная поверхность жива: serve обязан остаться настоящим глаголом.
+	if cmd, _, err := root.Find([]string{"serve"}); err != nil || cmd == nil {
+		t.Errorf("serve потерян из root-дерева: %v", err)
 	}
-	if !strings.Contains(out, `почищен member-список`) || !strings.Contains(out, `"sub-proxy"`) {
-		t.Fatalf("Members-строка потеряна или без %q: %q", "sub-proxy", out)
+	// help непустой и не «unknown command».
+	var sb strings.Builder
+	root.SetOut(&sb)
+	root.SetErr(&sb)
+	if err := root.Help(); err != nil {
+		t.Fatalf("Help(): %v", err)
 	}
-
-	// пустой отчёт обязан молчать (спам = кри-волф; эталон NoKeptNoSpam)
-	if empty := captureStdout(t, func() { printPassthroughReport(subscribe.PassthroughResult{}) }); empty != "" {
-		t.Fatalf("пустой PassthroughResult обязан печатать ноль строк: %q", empty)
-	}
-
-	// Kept == 0 (QA-находка волны-13): агрегат штатных замен печатается и
-	// БЕЗ Kept-строки — агрегат про SkippedUnchanged, а не про Kept.
-	// Мутация «связать агрегат с len(Kept)>0» обязана краситься.
-	onlyUnchanged := captureStdout(t, func() {
-		printPassthroughReport(subscribe.PassthroughResult{
-			Skipped:          []string{"direct"},
-			SkippedUnchanged: []string{"direct"},
-		})
-	})
-	if !strings.Contains(onlyUnchanged, `kgate-owned аутбаунды заменены штатно, тело живого без изменений (1): ["direct"]`) {
-		t.Fatalf("агрегат штатных замен пропал при пустом Kept: %q", onlyUnchanged)
-	}
-	if strings.Contains(onlyUnchanged, "операторские аутбаунды сохранены") {
-		t.Fatalf("Kept-строка напечатана при пустом Kept: %q", onlyUnchanged)
-	}
-}
-
-// Спутник ревизии ADR-0004 (C1b): status/status dns/deploy без конфига
-// обязаны печатать ЕДИНЫЙ громкий указатель на `kgate setup` (прецедент
-// fatal-строк client.go), а не Connection refused из глубины клиента.
-// Текст — одна функция (setupEntryPointer); оба верба грузят конфиг только
-// через loadOrSetupPointer → гвард.
-func TestSetupPointerSingleText(t *testing.T) {
-	root := newRootCmd()
-	for _, path := range [][]string{{"status"}, {"deploy"}} {
-		cmd, _, err := root.Find(path)
-		if err != nil || cmd == nil || cmd.RunE == nil {
-			t.Fatalf("верб %v отсутствует или не исполним: %v", path, err)
-		}
-	}
-	txt := setupEntryPointer("/opt/etc/kgate/kgate.yaml")
-	for _, want := range []string{"kgate setup", "ADR-0004", "/opt/etc/kgate/kgate.yaml", "FAIL"} {
-		if !strings.Contains(txt, want) {
-			t.Errorf("указатель без %q:\n%s", want, txt)
-		}
-	}
-	if n := strings.Count(txt, "kgate setup"); n != 1 {
-		t.Errorf("указатель называет вход %d раз (ожидается один): %s", n, txt)
-	}
-}
-
-// Спутник ноги C2: `kgate setup --rotate` существует, help описывает ротацию
-// (recovery-класс: новый ключ, verify-окно, never-clobber, админ-пароль один
-// раз) — флаг без описанной семантики = недокументированный деструктив.
-func TestPurgeFlagWired(t *testing.T) {
-	root := newRootCmd()
-	cmd, _, err := root.Find([]string{"purge"})
-	if err != nil || cmd == nil || cmd.RunE == nil {
-		t.Fatalf("kgate purge отсутствует или не исполним: %v", err)
-	}
-	for _, flag := range []string{"yes", "dry-run"} {
-		if cmd.Flags().Lookup(flag) == nil {
-			t.Fatalf("нет флага --%s (C7: скриптовый режим / план без контакта)", flag)
-		}
-	}
-	for _, want := range []string{"data-driven", "md5-инвариантом", "Бэкап-тар", "do-not-touch", "Идемпотентно"} {
-		if !strings.Contains(cmd.Long, want) {
-			t.Errorf("help purge без %q", want)
-		}
-	}
-	// каскад P3-24: HELP раскрывает аварийную политику (что продолжается при
-	// провале ndm-фазы и что прерывает прогон)
-	for _, want := range []string{"Аварийная политика", "доводятся", "бэкап"} {
-		if !strings.Contains(cmd.Long, want) {
-			t.Errorf("help purge без аварийной политики %q (каскад P3-24)", want)
-		}
-	}
-}
-
-// TestPurgeYesSkipsConfirm — каскад P1: purge-RunE вызывал PurgeConfirm
-// БЕЗУСЛОВНО, флаг --yes был мёртв (скриптовый прогон всегда падал с
-// «stdin — не терминал»). Гейт обязан вызываться ТОЛЬКО без --yes.
-func TestPurgeYesSkipsConfirm(t *testing.T) {
-	saved := purgeConfirmFn
-	defer func() { purgeConfirmFn = saved }()
-	called := false
-	purgeConfirmFn = func(bool, io.Reader) (bool, error) {
-		called = true
-		return false, nil
-	}
-	// --yes ⇒ гейт не вызывается, прогон разрешён (не-TTY не мешает)
-	ok, err := purgeConfirmGate(true, false, strings.NewReader("y\n"))
-	if err != nil || !ok {
-		t.Fatalf("--yes обязан пропускать confirm: ok=%v err=%v", ok, err)
-	}
-	if called {
-		t.Fatal("purgeConfirm вызван при --yes — флаг скриптового режима мёртв (каскад P1)")
-	}
-	// без --yes ⇒ гейт вызывается; решение — за гейтом (stub: отказ ⇒
-	// прогон не начинается). Не-TTY-отказ реального PurgeConfirm покрыт
-	// в deploy TestPurge_ConfirmGate — здесь проверяется ВИРИНГ флага.
-	ok, err = purgeConfirmGate(false, false, strings.NewReader("y\n"))
-	if err != nil || ok {
-		t.Fatalf("без --yes прогон не должен начинаться без подтверждения гейта: ok=%v err=%v", ok, err)
-	}
-	if !called {
-		t.Fatal("гейт подтверждения не вызван без --yes")
-	}
-	// без --yes с TTY ⇒ решение за гейтом (stub говорит «нет» — отмена)
-	ok, err = purgeConfirmGate(false, true, strings.NewReader("n\n"))
-	if err != nil || ok {
-		t.Fatalf("typed-отказ гейта должен пробиваться: ok=%v err=%v", ok, err)
-	}
-}
-
-func TestSetupRotateFlagWired(t *testing.T) {
-	root := newRootCmd()
-	cmd, _, err := root.Find([]string{"setup"})
-	if err != nil || cmd == nil || cmd.RunE == nil {
-		t.Fatalf("kgate setup отсутствует или не исполним: %v", err)
-	}
-	f := cmd.Flags().Lookup("rotate")
-	if f == nil {
-		t.Fatal("нет флага --rotate (C2: ротация ключа учётки)")
-	}
-	for _, want := range []string{"--rotate", "не append", "never-clobber", "root-канал :222"} {
-		if !strings.Contains(cmd.Long, want) {
-			t.Errorf("help setup без %q", want)
-		}
-	}
-}
-
-// TestDeployLeaseRejectBeforeStages — deploy при BUSY-lease purge отклоняется
-// ДО любых стадий, свободный lease стадии пропускает (wiring dispatch-порядка
-// runDeployStages; волна-3 P3 — wiring не был тестирован; зеркало destroy-
-// ветки purge_test.go). Сухой прогон (конвенция deploy: dry не контактирует) —
-// детерминированно и без сети; lease-сеам подменён детерминированным ответом.
-func TestDeployLeaseRejectBeforeStages(t *testing.T) {
-	savedBusy, savedDry, savedOnly := deployLeaseBusyFn, dryRun, onlyStage
-	defer func() { deployLeaseBusyFn, dryRun, onlyStage = savedBusy, savedDry, savedOnly }()
-
-	c := &model.Config{}
-	c.Host = "emulated-router"
-	dryRun = true
-	onlyStage = "all"
-	stages := []string{}
-	rec := func(stage string) error {
-		stages = append(stages, stage)
-		return nil
-	}
-
-	deployLeaseBusyFn = func(*deploy.Runner) bool { return true }
-	err := runDeployStages(c, rec)
-	if err == nil || !strings.Contains(err.Error(), "kgate purge") {
-		t.Fatalf("deploy при BUSY-lease обязан быть отклонён с lease-ошибкой до стадий: err=%v stages=%v", err, stages)
-	}
-	if len(stages) != 0 {
-		t.Fatalf("стадии начались при BUSY-lease: %v", stages)
-	}
-
-	// свободный lease: dispatch доходит до стадий (все четыре мутирующие
-	// стадии исполняются dry-печатями) и lease-верб не отклоняет
-	deployLeaseBusyFn = func(*deploy.Runner) bool { return false }
-	stages = nil
-	if err := runDeployStages(c, rec); err != nil {
-		t.Fatalf("dry-деплой при свободном lease не должен падать: %v", err)
-	}
-	if got, want := stages, []string{"files", "config", "ndm", "services"}; !slices.Equal(got, want) {
-		t.Fatalf("стадии после свободного lease: got %v want %v", got, want)
+	if !strings.Contains(sb.String(), "Available Commands") {
+		t.Error("help пуст — дерево не отрендерилось")
 	}
 }

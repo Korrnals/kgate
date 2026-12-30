@@ -7,12 +7,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -76,7 +78,13 @@ func apiRaw(c *model.Config, method, path string, body io.Reader, timeout time.D
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	out, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		// аудит контрактов 1.19.6 P3: обрыв тела не маскировался — вызывающий
+		// получал урезанное тело как успех; теперь это транспортная ошибка
+		// (api → fatal, apiRaw-вызывающие решают сами, паттерн toggle-окна)
+		return nil, resp.StatusCode, fmt.Errorf("тело ответа не дочитано: %w", rerr)
+	}
 	return out, resp.StatusCode, nil
 }
 
@@ -358,6 +366,7 @@ func WaitProxyUp(c *model.Config, timeout time.Duration) bool {
 
 func Verify(c *model.Config) {
 	b, code := api(c, "GET", "/api/v1/verify", nil)
+	b = apiAssertOK(code, b) // аудит контрактов 1.19.6 P2: HTTP-отказ (например 500 при ndmc-проблеме) раньше печатался как обычный отчёт при rc=0
 	fmt.Println("=== verify daemon (mTLS", code, ") ===")
 	fmt.Println(pretty(b))
 	ip, err := socksFetchIP(c)
@@ -412,7 +421,8 @@ func HealthSnapshotRaw(c *model.Config) ([]byte, int, error) {
 // (osc.ParseSnapshotEnvelope). Голый ParseSnapshot на конверте — ловушка
 // «оси пустые» (v1.19.5): schema-чек проходил по верхнему полю конверта,
 // оси молча терялись в zero-value → ложный маркер OSC-2 с атрибуцией
-// «ndmc-таймаут». Потребитель: сеам осей деплоя (main.go), pre-оси там же.
+// «ndmc-таймаут». Потребитель: сеам осей деплоя (internal/deployer/stages.go —
+// re-пин F2; до F2 — main.go), pre-оси там же.
 func HealthSnapshot(c *model.Config) (osc.Snapshot, error) {
 	b, code, err := HealthSnapshotRaw(c)
 	if err != nil {
@@ -492,6 +502,53 @@ func toggleWaitMessage(err error) string {
 	return fmt.Sprintf("вердикт: см. kgate status поле osc — osc=\"running\" + osc_taken_at значит круг ещё идёт (до ~12 мин), вердикт появится по завершении (ожидание круга не уложилось: %v)", err)
 }
 
+// errTransportStalled — страховочная ошибка окна (страховка timer сработала
+// раньше возврата apiRaw; на проде практически недостижима — hc.Timeout=wait).
+func errTransportStalled(w time.Duration) error {
+	return fmt.Errorf("окно ожидания круга (+10с запаса) исчерпано (wait=%v)", w)
+}
+
+// toggleBeatEvery / toggleBeatProbeTimeout — seams heartbeat-окна toggle
+// (E4-F5): период heartbeat-пробы статуса и бюджет одной пробы. var — швы
+// тестов (прецедент ToggleOscWait/ToggleOscMargin).
+var (
+	toggleBeatEvery        = 20 * time.Second
+	toggleBeatProbeTimeout = 5 * time.Second
+)
+
+// toggleHeartbeat — ОДНА heartbeat-строка ожидания OSC-круга. Фазы — то, что
+// клиент честно видит из статуса: недоступный статус («жду API… проба k/N»),
+// круг в работе (osc=running + сколько идёт, оси PV: proxy0/dns-in/ndnproxy/
+// биндинги/egress/ndm — осевой прогресс доедет в конверте вердикта),
+// не-running без ответа POST (ждем конверт; поле статуса показываем как есть).
+func toggleHeartbeat(c *model.Config, k, n int) {
+	b, code, err := apiRaw(c, "GET", "/api/v1/status", nil, toggleBeatProbeTimeout)
+	if err != nil || code >= 400 {
+		fmt.Printf("osc: жду API… проба %d/%d (команда уже отправлена; ответ статуса не дошёл)\n", k, n)
+		return
+	}
+	var st struct {
+		Osc        string `json:"osc"`
+		OscTakenAt string `json:"osc_taken_at"`
+	}
+	if json.Unmarshal(b, &st) != nil {
+		fmt.Printf("osc: жду вердикт… проба %d/%d (статус нечитаем)\n", k, n)
+		return
+	}
+	switch st.Osc {
+	case "running":
+		since := ""
+		if t, perr := time.Parse(time.RFC3339, st.OscTakenAt); perr == nil && !t.IsZero() {
+			since = ", идёт " + time.Since(t).Truncate(time.Second).String()
+		}
+		fmt.Printf("osc: PV-круг идёт%s (оси: proxy0/dns-in/ndnproxy/биндинги/egress/ndm)… проба %d/%d\n", since, k, n)
+	case "":
+		fmt.Printf("osc: жду вердикт… проба %d/%d (круг принимается, поле osc статуса пусто)\n", k, n)
+	default:
+		fmt.Printf("osc: жду вердикт… проба %d/%d (в статусе последний вердикт: %s)\n", k, n, st.Osc)
+	}
+}
+
 // Toggle выполняет полный круг toggle: печатает ndmc/proxy0 как прежде,
 // затем конверт OSC (зелёный = ровно одна строка «✓ PV», не-зелёный = блок
 // ROLLED BACK / ROLLBACK FAILED / KEPT) и возвращает rc (OSC-4: rc≠0 у любого
@@ -509,8 +566,56 @@ func Toggle(c *model.Config, state string) int {
 		fmt.Printf("osc: бюджет круга до ~%s (+запас %s) — жду вердикт; при обрыве вердикт будет в kgate status поле osc\n",
 			budget.Round(time.Second), ToggleOscMargin)
 	}
-	b, code, err := apiRaw(c, "POST", "/api/v1/toggle",
-		strings.NewReader(`{"state":"`+state+`"}`), wait)
+	// E4-F5 (KN-1810, mipsel 28.12): POST круга блокирует клиента до
+	// вердикта (круг до ~12 мин на mipsel; поле: >4 мин ни строки в stdout —
+	// «буферизовано до вердикта»). Mutating-запрос остаётся ОДНИМ (круг
+	// идемпотен только целиком — ретрай запрещён доктриной OSC); поверх
+	// ожидания — heartbeat-пробы статуса по тикам: «жду API… проба k/N»
+	// при недоступном статусе, «PV-круг идёт …» при osc=running (семья
+	// лестницы waitOscAxesAPI 1e2d35b: наблюдаемость окна вместо тишины).
+	type togglePost struct {
+		b    []byte
+		code int
+		err  error
+	}
+	res := make(chan togglePost, 1)
+	go func() {
+		b, code, err := apiRaw(c, "POST", "/api/v1/toggle",
+			strings.NewReader(`{"state":"`+state+`"}`), wait)
+		res <- togglePost{b, code, err}
+	}()
+	var b []byte
+	var code int
+	var err error
+	// страховка против транспортного зависания поверх окна apiRaw (10с запаса):
+	// истечение = непроверенный исход (rc≠0, вердикт в kgate status поле osc)
+	timer := time.NewTimer(wait + 10*time.Second)
+	defer timer.Stop()
+	maxBeats := int(wait / toggleBeatEvery)
+	if maxBeats < 1 {
+		maxBeats = 1
+	}
+	beats := 0
+	tick := time.NewTicker(toggleBeatEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case out := <-res:
+			b, code, err = out.b, out.code, out.err
+			goto done
+		case <-tick.C:
+			if beats >= maxBeats {
+				tick.Stop() // потолок счётчика: дальше тишина до исхода POST
+				continue
+			}
+			beats++
+			toggleHeartbeat(c, beats, maxBeats)
+		case <-timer.C:
+			fmt.Println(toggleWaitMessage(errTransportStalled(wait)))
+			return 1
+		}
+	}
+done:
 	if err != nil {
 		// окно круга исчерпано (или демон недоступен): круг мог продолжаться —
 		// вердикт смотрят в статусе, rc≠0 (непроверенный исход ≠ успех, OSC-4)
@@ -519,7 +624,14 @@ func Toggle(c *model.Config, state string) int {
 	}
 	b = apiAssertOK(code, b) // wave-2 F3: 500 от демона не должен выглядеть успехом
 	var rep toggleReply
-	if json.Unmarshal(b, &rep) != nil || (rep.Osc == "" && rep.OscReport == "") {
+	if json.Unmarshal(b, &rep) != nil {
+		// аудит контрактов 1.19.6 P3: не-JSON при живом ответе — мусор, а не
+		// «старый демон» (легаси отвечает валидным JSON без osc-полей);
+		// молчаливый rc=0 на мусоре — ложный успех мутации
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" && rep.OscReport == "" {
 		// демон без OSC-полей (старая версия) — прежний вывод байт-в-байт
 		fmt.Println(pretty(b))
 		return 0
@@ -701,13 +813,19 @@ func PolicyAllDirect(c *model.Config) int {
 
 // oscExitCode — rc из osc-полей ответа (зеркало toggleReply-логики Toggle):
 // зелёный = 0, словарный не-зелёный = 1 (рендер конверта печатается следом),
-// поле отсутствует (старый демон) = 0 — прежнее поведение.
+// поле отсутствует (старый демон, валидный JSON) = 0 — прежнее поведение;
+// не-JSON (мусор при живом ответе) = 1 с громким FAIL — мусор не легаси-демон,
+// молчаливый rc=0 был ложным успехом (аудит контрактов 1.19.6 P3).
 func oscExitCode(b []byte) int {
 	var rep struct {
 		Osc       string `json:"osc"`
 		OscReport string `json:"osc_report"`
 	}
-	if json.Unmarshal(b, &rep) != nil || rep.Osc == "" {
+	if json.Unmarshal(b, &rep) != nil {
+		fmt.Printf("FAIL: daemon вернул не-JSON (мусор — не легаси-демон, легаси отвечает JSON без osc):\n%s\n", strings.TrimSpace(string(b)))
+		return 1
+	}
+	if rep.Osc == "" {
 		return 0
 	}
 	if rep.OscReport != "" {
@@ -924,14 +1042,19 @@ func Ruexit(c *model.Config, mode string) {
 }
 
 func Reboot(c *model.Config) {
-	req, _ := http.NewRequest("POST", fmt.Sprintf("https://%s:%d/api/v1/reboot", c.Host, c.API.Port), nil)
-	resp, err := httpc(c).Do(req)
+	b, code, err := apiRaw(c, "POST", "/api/v1/reboot", nil, 0)
 	if err != nil {
-		// connection drop during reboot is expected: the daemon goes down with ndm
+		// Честное различение refused/обрыв (аудит контрактов 1.19.6 P2):
+		// connection refused — за портом нет слушателя, команда ДО демона не
+		// дошла и «принята» была бы ложью; прочий обрыв уже начавшегося
+		// обмена — ожидаемая ветка ребута (демон уходит вместе с ndm, ответ
+		// успел стартовать). Форма запинена TestReboot_Refused_LoudNotAccepted.
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			fatal("reboot: %s:%d отказ в соединении (никого не слушает) — команда НЕ принята; жив ли демон (`S99kgate status`)?", c.Host, c.API.Port)
+		}
 		fmt.Println("reboot: команда принята (обрыв соединения нормален, роутер ребутается ~2 мин); затем: kgate status")
 		return
 	}
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	b = apiAssertOK(code, b) // 500 при ndmc-отказе: демон жив и НЕ ребутится — громкий FAIL, rc≠0
 	fmt.Println("reboot:", strings.TrimSpace(string(b)))
 }

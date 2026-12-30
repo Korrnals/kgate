@@ -241,8 +241,23 @@ func TestBootPolicyDrift_Clean(t *testing.T) {
 	d := hsTestDaemon(t, hsDeclYaml, `{"devices":{"aa:bb:cc:00:00:04":"VPN"}}`, []string{hsRunCfgFull}, &cmds)
 	var logs []string
 	d.bootPolicyDrift(hsLogger(&logs))
-	if len(logs) != 1 || !strings.Contains(logs[0], "требующих решения, нет") {
-		t.Fatalf("чистое поле обязано дать одну строку без решений: %v", logs)
+	// кастомный SourcePath фикстуры → контракт 1.19.6 D1-5 добавляет ровно
+	// одну строку-предупреждение о расхождении каталогов state (на роутерном
+	// раскладе её нет); per-key решений это не добавляет
+	var real []string
+	warns := 0
+	for _, l := range logs {
+		if strings.Contains(l, "пути state производны от SourcePath") {
+			warns++
+			continue
+		}
+		real = append(real, l)
+	}
+	if warns != 1 {
+		t.Fatalf("кастомный SourcePath обязан дать ровно один WARN о расхождении каталогов state: %v", logs)
+	}
+	if len(real) != 1 || !strings.Contains(real[0], "требующих решения, нет") {
+		t.Fatalf("чистое поле обязано дать одну строку без решений: %v", real)
 	}
 }
 

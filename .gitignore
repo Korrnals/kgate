@@ -5,11 +5,11 @@ kgate
 # реальные конфиги local/etc и не должен когда-либо попасть в коммит
 # (инцидент v1.3.1: git add -A после make payload закоммитил 15MB реального
 # payload'а в публичный репо — история отскраблена, релиз отозван)
-internal/deploy/payload.tgz
+# wave F F3: payload живёт в модуле ./deployer (деплой-семья вынесена из root)
+deployer/internal/deploy/payload.tgz
 # payload.embed.tgz = 45-байтовая заглушка, КОММИТИТСЯ: //go:embed требует
 # файл на свежем checkout (иначе verify/lint-гейты падают); make ensure-empty
 # копирует её в payload.tgz
-internal/deploy/payload-empty.tgz
 
 # реальные конфиги и материалы (секреты, ключи, rulesets)
 local/
@@ -26,3 +26,8 @@ dist/
 # лаба OpenWrt (podman): артефакты прогонов
 lab/work/
 kgate-deployer
+
+# служебные worktree-деревья волн (CR-037; wt/* никогда не трекается):
+# защищают ls-files-гейты от соседних checkout (класс A5) даже когда
+# git не распознаёт вложенный репозиторий
+wt/

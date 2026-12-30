@@ -118,10 +118,20 @@ func TestDNSUpstreamVerbs(t *testing.T) {
 			"doh:https://dns.google/dns-query",
 			"dns-proxy https upstream https://dns.google/dns-query",
 			"no dns-proxy https upstream https://dns.google/dns-query"},
+		// format — позиционный токен {dnsm|json} (CLI-синтаксис https-верба,
+		// NDM-2040 3.8 / Command Reference 4.1 §3.21.12); прежний рендер
+		// ключевым словом `format dnsm` в синтаксисе ndm отсутствует
 		{DNSUpstream{Server: "https://dns.google/dns-query", Proto: DNSProtoDOH, Format: "dnsm", On: "eth3"},
 			"doh:https://dns.google/dns-query",
-			"dns-proxy https upstream https://dns.google/dns-query format dnsm",
+			"dns-proxy https upstream https://dns.google/dns-query dnsm",
 			"no dns-proxy https upstream https://dns.google/dns-query"},
+		// doh с пином (поле 27.12): sni в верб НЕ идёт (токена нет —
+		// error[7405602]), spki — документирован для https-верба
+		{DNSUpstream{Server: "https://1.1.1.1/dns-query", Proto: DNSProtoDOH,
+			Format: "json", SNI: "cloudflare-dns.com", SPKI: "AAAA", On: "eth3"},
+			"doh:https://1.1.1.1/dns-query",
+			"dns-proxy https upstream https://1.1.1.1/dns-query json spki AAAA",
+			"no dns-proxy https upstream https://1.1.1.1/dns-query"},
 	}
 	for i, c := range cases {
 		if c.up.ID() != c.id {

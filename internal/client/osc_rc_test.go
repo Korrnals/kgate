@@ -22,9 +22,9 @@ func TestOscExitCode_NonGreenIsOne(t *testing.T) {
 
 func TestOscExitCode_NoFieldOldDaemonZero(t *testing.T) {
 	if rc := oscExitCode([]byte(`{"policy":"VPN","ndmc":"ok"}`)); rc != 0 {
-		t.Fatalf("ответ без osc-поля: rc = %d, want 0 (прежняя семантика)", rc)
+		t.Fatalf("ответ без osc-поля: rc = %d, want 0 (легаси-ветка сохранена)", rc)
 	}
-	if rc := oscExitCode([]byte("не-JSON мусор")); rc != 0 {
-		t.Fatalf("не-JSON: rc = %d, want 0", rc)
-	}
+	// мусор (не-JSON) больше НЕ легаси-ветка: rc=1 громко (аудит контрактов
+	// 1.19.6 P3 — старый пин «мусор → 0» снят карточкой a9903148, см.
+	// TestOscExitCode_GarbageLoudOne)
 }

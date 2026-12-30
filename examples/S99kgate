@@ -24,6 +24,10 @@ BOOTLOG=/opt/var/log/kgate-boot.log
 MARKER="dns-health: монитор стартовал"
 MARKER_FB="supervisor: принял стек"
 LOCK=/opt/var/run/kgate.init.lock
+# KN-1810 (волна-E E6): штамп собственности стоп-последовательности — пишется
+# в stop ДО ndm-down, читается демоном (daemon.go selfStopWindow). Каталог
+# совпадает с state-dir демона (рядом с intent).
+STOPSTAMP=/opt/etc/kgate/self-stop
 START_TIMEOUT=30  # сек: ждать живой pid + свежий boot-маркер после старта
 STOP_TIMEOUT=20   # сек: ждать смерть демона после SIGTERM; graceful >=2-3с,
                   # worst-case тик ~7с (+ тело: DNS-резолв, sing-box check) —
@@ -213,7 +217,7 @@ case "$1" in
     fi
     # База tail-окна ДО спавна (cascade wave-2 P1: база после спавна гонится с
     # boot-строками демона, который пишет их через ~1.5-3с после exec). boot.log
-    # append-only от запускa демона: прирост [SIZE0+1..EOF] — строки ИМЕННО
+    # append-only от запуска демона: прирост [SIZE0+1..EOF] — строки ИМЕННО
     # этого запуска (никаких счётчиков по 26-466MB — wc/tail дешевле grep).
     SIZE0=$(wc -c < "$BOOTLOG" 2>/dev/null) || SIZE0=0
     [ -n "$SIZE0" ] || SIZE0=0
@@ -266,6 +270,73 @@ case "$1" in
     ;;
   stop)
     acquire_lock
+    # KN-1810 (E6-F1): опускание Proxy0 ниже выполняется ДО SIGTERM, пока
+    # супервизор ещё жив. Без различимого следа его тик в зазоре stop→start
+    # читает НАШ down как «веб-тумблер», угоняет intent=down, и autoup
+    # рестарта тихо пропускает подъём (чёрная дыра до ручного toggle on).
+    # Штамп — epoch-число; окно закрывает старт демона (снимает) или TTL
+    # (daemon.go selfStopWindow). Пишется ОБЯЗАТЕЛЬНО до верба (порядок пинит
+    # харнес и selfstop_v1196_test.go); не записан — громкий WARN, молчать
+    # нельзя (дыра = исход KN-1810).
+    mkdir -p "$(dirname "$STOPSTAMP")" 2>/dev/null
+    # C2 (security S2, каскад-Е): запись АТОМАРНА (tmp + mv -f). `date > файл`
+    # неатомарен: обрыв/полная перезапись роняет в файл рваную форму, а читатель
+    # (selfStopStampLive) до фикса считал битой штамп ВЕЧНЫМ окном. mv на одном
+    # fs атомарен — читатель видит старый или полный новый штамп.
+    # F-4 (design, каскад-Е C4): rc=0 у mv НЕ доказывает публикацию — если
+    # STOPSTAMP уже КАТАЛОГ, mv кладёт файл ВНУТРЬ и возвращает успех (пробой
+    # на живом shell доказан), прежняя `|| WARN` не исполнялась: stop шёл без
+    # штампа, супервизор угонял intent (KN-дыра с ПОТЕРЕЙ предупреждения).
+    # Read-back числа в самом файле — проверка результата, а не пути к нему
+    # (та же дисциплина, что у deploy.epoch). Форма tmp (`$$`-уникальность)
+    # намеренно НЕ менялась: литералы tmp+пинуются parity-тестом
+    # selfstop_v1196_test.go (C4a), перепин — его surface.
+    # design F-2 (каскад-Е C6): read-back без ERE-интервала {6,} — minimal
+    # busybox grep может не иметь интервалов (шапка скрипта обещает
+    # POSIX-узкий набор; deploy.epoch-прецедент в deploy.go — чистый BRE без
+    # интервалов). Эквивалент: повтор класса шесть раз.
+    # design F-3 (каскад-Е C6): c4d-вектор травил механизм — mv-в-каталог
+    # клал tmp ВНУТРИ мишени, прежний WARN-rm его не доставал, демона Remove
+    # каталог с содержимым не брал: каждый stop WARN'ил, штамп не
+    # публиковался никогда. Cleanup в отказной ветке: точные tmp-имена
+    # (внешние + тот, что уехал внутрь каталога) и rmdir пустого пути-мишени
+    # (непустой законный каталог не сносится — остаётся подсказка ls -ld;
+    # следующий stop после освобождения публикует штамп сам — self-heal).
+    # P3-4 (design, колесо-5): inner-cleanup был литерален basename'у
+    # STOPSTAMP ("$STOPSTAMP/self-stop.tmp"), а inner-имя задаётся РЕАЛЬНЫМ
+    # basename — при любом другом STOPSTAMP (seam харнеса, рука оператора)
+    # WARN-rm мимо, c4d-вектор жив. Форма "$STOPSTAMP/${STOPSTAMP##*/}.tmp"
+    # — чистый POSIX, без связи с литералом.
+    # P3-5 (design, колесо-5): само-излечение больше не ждёт СЛЕДУЮЩЕГО
+    # stop: если rmdir освободил путь в этом же, тройка (date>tmp, mv,
+    # read-back) повторяется ОДИН раз здесь (флаг PUB). WARN-ветки текстово
+    # не тронуты и остаются по ИТОГУ публикации: не опубликовано (c4d:
+    # каталог с данными не removable — повтор даже не исполняется, PUB
+    # остаётся 0) → WARN; освобождено и опубликовано повтором (c4g) → без
+    # ложной тревоги. В окне stop→start без штампа супервизор угонал intent
+    # ещё один круг — это и закрывает finding.
+    if ! { date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null; }; then
+      PUB=0
+      rm -f "$STOPSTAMP.tmp" "$STOPSTAMP.tmp.$$" 2>/dev/null
+      [ -d "$STOPSTAMP" ] && rm -rf "$STOPSTAMP/${STOPSTAMP##*/}.tmp"
+      [ -d "$STOPSTAMP" ] && rmdir "$STOPSTAMP" 2>/dev/null
+      [ -d "$STOPSTAMP" ] && echo "kgate: WARNING: путь $STOPSTAMP занят каталогом: ls -ld $STOPSTAMP — уберите лишний каталог (self-stop — файл)" >&2
+      if [ ! -d "$STOPSTAMP" ] && { date +%s > "$STOPSTAMP.tmp" 2>/dev/null && mv -f "$STOPSTAMP.tmp" "$STOPSTAMP" 2>/dev/null && grep -q "[0-9][0-9][0-9][0-9][0-9][0-9]" "$STOPSTAMP" 2>/dev/null; }; then
+        PUB=1
+      else
+        rm -f "$STOPSTAMP.tmp" 2>/dev/null
+        # C10 P3 (quality P3-7): TOCTOU inner-tmp в повторе — если путь
+        # снова заняли каталогом между rmdir и date>tmp, mv -f кладёт tmp
+        # ВНУТРЬ каталога (тот же c4d-вектор, только во второй тройке);
+        # прежний else снимал только внешний tmp — осколок внутри каталога
+        # висел до следующего stop. Форма — та же basename-параметрическая,
+        # что у внешнего cleanup выше (P3-4 колесо-5).
+        [ -d "$STOPSTAMP" ] && rm -rf "$STOPSTAMP/${STOPSTAMP##*/}.tmp"
+      fi
+      if [ $PUB = 0 ]; then
+        echo "kgate: WARNING: self-stop штамп не записан/не подтверждён ($STOPSTAMP) — живой супервизор может принять опускание Proxy0 за веб-тумблер; после старта проверьте: kgate toggle on" >&2
+      fi
+    fi
     # Stopping the supervisor must always restore direct connectivity: a stale
     # up Proxy0 with a dead upstream blackholes the whole LAN
     ndmc -c "interface Proxy0 down" >/dev/null 2>&1

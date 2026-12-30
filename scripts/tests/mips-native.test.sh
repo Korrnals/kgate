@@ -115,6 +115,7 @@ awk '/# ---- engine-guard \(v1.19.4 P1-2\)/{flag=1} /# ---- restart-required/{fl
   || fail "engine-guard: eg-блок не извлечён из postinst"
 sed -e "s|/opt/etc/kgate/engine.pin|$T/sbx/engine.pin|g" \
     -e "s|/opt/etc/kgate/engine-backup/sing-box|$T/sbx/engine-backup/sing-box|g" \
+    -e "s|/opt/etc/kgate/engine-backup/.ipk-sing-box-|$T/sbx/engine-backup/.ipk-sing-box-|g" \
     -e "s|/opt/etc/kgate/engine-backup/ipk-sing-box-|$T/sbx/engine-backup/ipk-sing-box-|g" \
     -e "s|/opt/sbin/sing-box|$T/sbx/sing-box|g" \
     "$T/eg-block.sh" > "$T/eg-postinst.sh"
@@ -139,6 +140,13 @@ grep -q 'ГРОМКИЙ WARN' "$T/eg2.log" || fail "foreign: нет ГРОМКО
 grep -q 'ВОССТАНОВЛЕН из бэкапа' "$T/eg2.log" || fail "foreign: нет строки восстановления"
 [ "$(cat "$T/sbx/sing-box")" = "FOREIGN ipk engine" ] && fail "foreign: движок НЕ восстановлен из бэкапа"
 ls "$T/sbx/engine-backup/"ipk-sing-box-* >/dev/null 2>&1 || fail "foreign: чужой бинарь не сохранён для осознанного adoption"
+# F-7 (design, колесо-Е C6): суффикс улики — ровно 12 hex (паритет с
+# deploy-путём C5 S8: sha8 сталкивался у двух чужих, затирали друг друга)
+EGBASE=$(basename "$(ls "$T/sbx/engine-backup/"ipk-sing-box-* | head -n 1)")
+case "$EGBASE" in
+  ipk-sing-box-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) fail "F-7: суффикс ipk-sing-box-* не 12 hex: $EGBASE" ;;
+esac
 grep -q 'version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "foreign: пин переписан чужим ipk"
 [ "$(cat "$T/sbx/sing-box")" = "ipk engine first" ] || fail "foreign: восстановлен не тот движок"
 ok "engine-guard foreign: WARN + auto-restore + пин цел + чужой сохранён"
@@ -153,6 +161,89 @@ grep -q '^version=1.14.11 sha256=' "$T/sbx/engine.pin" || fail "upgrade: пин 
 [ "$(cat "$T/sbx/sing-box")" = "NEW declared engine" ] || fail "upgrade: движок затронут при легитимном апгрейде"
 [ "$(cat "$T/sbx/engine-backup/sing-box")" = "NEW declared engine" ] || fail "upgrade: бэкап не refresh-нут на новый объявленный"
 ok "engine-guard upgrade: decl>пин принят, пин и бэкап refresh-нуты"
+
+# ---------- 2d-доп. сценарии колеса-7 (W7 design F-3/F-6/F-7) ----------
+# сценарий 4 — pin-цель = КАТАЛОГ: прежняя форма «mv && grep» на каталог-
+# ловушке либо молчала, либо врала; теперь ГРОМКАЯ строка с КАТАЛОГ и
+# снятие осколка (mv rc0 кладёт tmp ВНУТРЬ каталога — ложный успех).
+rm -f "$T/sbx/engine.pin"
+mkdir "$T/sbx/engine.pin"
+mkengine "$T/sbx/sing-box" "another declared"
+sh "$T/eg-postinst.sh" > "$T/eg4.log" 2>&1 || fail "fresh-dirtrap: rc!=0 — postinst не должен валиться"
+grep -q 'КАТАЛОГ (mv temp-пина положил tmp внутрь' "$T/eg4.log" \
+  || fail "W7 F-3: mv-в-каталог по цели пина не пойман ГРОМКОЙ строкой: $(cat "$T/eg4.log")"
+if [ -n "$(ls -A "$T/sbx/engine.pin" 2>/dev/null)" ]; then
+  fail "W7 F-3: осколок tmp остался внутри каталога-цели: $(ls -A "$T/sbx/engine.pin")"
+fi
+ok "W7 F-3: каталог-ловушка pin-цели поймана, осколок в песочнице снесён (операторская строка с C12 — «снятие запрошено»)"
+
+# сценарий 5 — движок НЕ regular (каталог-ловушка FIFO-класса; [ -f ] stat
+# одинаково отсекает и FIFO, и chardev, и каталог) + живой пин с sha:
+# W7 design F-6 (EG_MEASURED): sha не замерена → детект чужого
+# неработоспособен → пин НЕ перезаписывается декларацией (keep, как
+# deploy-путь), ГРОМКАЯ строка. Прежняя форма падала в else-ветку и ТИХО
+# затирала пин декларацией ipk.
+rm -rf "$T/sbx/engine.pin"
+printf 'version=1.14.11 sha256=%s\n' "$(sha256sum "$T/sbx/engine-backup/sing-box" | awk '{print $1}')" > "$T/sbx/engine.pin"
+KEEP_PIN=$(cat "$T/sbx/engine.pin")
+rm -f "$T/sbx/sing-box"
+mkdir "$T/sbx/sing-box"   # не-regular по пути движка (тот же предикат, что FIFO)
+sh "$T/eg-postinst.sh" > "$T/eg5.log" 2>&1 || fail "unmeasured-keep: rc!=0"
+grep -q 'НЕ замерен' "$T/eg5.log" || fail "W7 F-6: нет ГРОМКОЙ строки «sha не замерен» : $(cat "$T/eg5.log")"
+grep -q 'пин поля НЕ перезаписан декларацией ipk (пин оставлен)' "$T/eg5.log" \
+  || fail "W7 F-6: keep-ветка не названа по имени: $(cat "$T/eg5.log")"
+[ "$(cat "$T/sbx/engine.pin")" = "$KEEP_PIN" ] || fail "W7 F-6: пин перезаписан при НЕзамеренной sha (слепой регресс защиты)"
+ok "W7 F-6: неизмеренная sha + живой пин — keep громко"
+
+# сценарий 5b — W8 (security P3-4 + W8-D4, п.5б): идемпотентный reinstall на
+# НЕмеряемом роутере: декларация ipk == живой пин, sha256sum мёртв (шим
+# печатает пусто — класс «нет applet/rc127→пусто», движок при этом regular).
+# decideEnginePin-порядок (pinWriteSame РАНЬШЕ unmeasured-keep): пин не
+# меняется → ни keep-warn, ни loud-причина на write-ветке — тишина +
+# write-once seed бэкапа. Пре-C12 форма на немереной sha орала «пин поля НЕ
+# перезаписан» даже когда объявление УЖЕ стояло в пине (ложно-страшно).
+rm -rf "$T/sbx/engine.pin"
+rm -rf "$T/sbx/sing-box"                        # снять каталог-ловушку сценария 5
+mkengine "$T/sbx/sing-box" "engine 5b bytes"   # regular — [ -f ] гейт проходит
+printf 'version=1.14.11 sha256=%s\n' "$(sha256sum "$T/sb-bin" | awk '{print $1}')" > "$T/sbx/engine.pin"
+rm -f "$T/sbx/engine-backup/sing-box"          # seed-ветка обязана сработать
+mkdir -p "$T/shim5b"
+printf '#!/bin/sh\nexit 0\n' > "$T/shim5b/sha256sum"
+chmod +x "$T/shim5b/sha256sum"
+PATH="$T/shim5b:$PATH" sh "$T/eg-postinst.sh" > "$T/eg5b.log" 2>&1 \
+  || fail "unmeasured-same-decl: rc!=0"
+if grep -q 'НЕ перезаписан декларацией ipk' "$T/eg5b.log"; then
+  fail "W8 п.5б: keep-warn на идемпотентном reinstall (декларация==пин, немерено) — порядок decideEnginePin нарушен: $(cat "$T/eg5b.log")"
+fi
+if grep -q 'детект чужого не работоспособен' "$T/eg5b.log"; then
+  fail "W8 п.5б: ложно-страшный loud причины на no-op ветке (same-decl): $(cat "$T/eg5b.log")"
+fi
+if grep -q 'принят как новый объявленный пин' "$T/eg5b.log"; then
+  fail "W8 п.5б: фальш-accept на неизмеренной sha: $(cat "$T/eg5b.log")"
+fi
+[ "$(cat "$T/sbx/engine.pin")" = "version=1.14.11 sha256=$(sha256sum "$T/sb-bin" | awk '{print $1}')" ] \
+  || fail "W8 п.5б: пин изменился при no-op перезаписи: $(cat "$T/sbx/engine.pin")"
+[ -f "$T/sbx/engine-backup/sing-box" ] || fail "W8 п.5б: write-once seed не сработал на same-decl"
+[ "$(cat "$T/sbx/engine-backup/sing-box")" = "engine 5b bytes" ] || fail "W8 п.5б: seed не равен движку"
+ok "W8 п.5б: немерено + декларация==пин — тишина/seed, НЕ keep-warn"
+rm -f "$T/sbx/sing-box"
+mkdir "$T/sbx/sing-box"   # состояние сценария 6: не-regular по пути движка
+
+# сценарий 6 — tmp-семейный свип (W7 design F-7): осколки прошлых прогонов
+# сносятся над ветвлениями; первая установка при НЕ regular-движке — seed
+# ГРОМКО скипается (cp на такой источник виснет на open — opkg без ctx).
+rm -rf "$T/sbx/engine.pin"
+rm -f "$T/sbx/engine-backup/sing-box"   # seed-ветка обязана сработать заново
+# W9 quality: суффикс-шим за пределом pid_max (был .666 — штатный живая pid;
+# при совпадении с $$ постинста исключение «свой tmp.$$» пощадило бы осколок
+# и сценарий покраснел бы ложно).
+touch "$T/sbx/engine.pin.tmp.999999901" "$T/sbx/engine-backup/sing-box.tmp.999999901"
+sh "$T/eg-postinst.sh" > "$T/eg6.log" 2>&1 || fail "tmp-sweep: rc!=0"
+[ ! -e "$T/sbx/engine.pin.tmp.999999901" ] || fail "W7 F-7: осколок engine.pin.tmp.* не снесён свипом"
+[ ! -e "$T/sbx/engine-backup/sing-box.tmp.999999901" ] || fail "W7 F-7: осколок sing-box.tmp.* не снесён свипом"
+grep -q 'НЕ посеян (cp на' "$T/eg6.log" || fail "W7 F-1: seed-cp на не-regular источник не скипнут ГРОМКО: $(cat "$T/eg6.log")"
+rm -rf "$T/sbx/sing-box"   # cleanup: следующие сценарии строят движок заново
+ok "W7 F-7/F-1: tmp-свип над ветвлениями + loud-skip seed на не-regular источник"
 
 # ---------- 2e. restart-required маркер postinst (v1.19.5 волна B, B2) ----------
 # Поле 26.12 (k8-F/G): opkg НЕ рестартует демона — прежний процесс продолжает
@@ -240,6 +331,31 @@ grep -q 'scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-bo
   || fail "Makefile: ipk-mipsel не передаёт mipsel-3.4 в build-ipk.sh"
 ok "ipk-mipsel: sed-костыль удалён, ARCH передаётся аргументом"
 
+# R16 C1 (security SC-1): arm64-линия обязана нести свой 64-hex пин tarball'а и
+# исполнять его в build/sing-box до распаковки (форма — зеркало mipsle); пин
+# кросс-сверен с install.sh SINGBOX_SHA256_arm64 (тот же linux-arm64-musl ассет).
+# Размещено ПОСЛЕ цитируемой ADR-0006 строки 329 (class «код сдвинулся после
+# репина» — анкор не должен двигать запиненные docs-координаты).
+SB_SHA_A=$(sed -n 's/^SB_SHA256 := \([0-9a-f]\{64\}\)$/\1/p' Makefile)
+[ -n "$SB_SHA_A" ] || fail "Makefile: нет SB_SHA256 (64-hex пин linux-arm64-musl tarball) — supply-chain гейт R16 C1 потерян"
+grep -Fq '"$(SB_SHA256)  build/sb.tgz" | sha256sum -c -' Makefile \
+  || fail "Makefile: build/sing-box не верифицирует скачанный tarball по SB_SHA256 (sha256sum -c до tar) — R16 C1"
+INST_SHA_A=$(sed -n 's/^SINGBOX_SHA256_arm64="\([0-9a-f]\{64\}\)".*/\1/p' scripts/install.sh)
+[ "$SB_SHA_A" = "$INST_SHA_A" ] \
+  || fail "SB_SHA256 (Makefile) != SINGBOX_SHA256_arm64 (install.sh) — один ассет, пины рассинхронизированы (R16 C1)"
+ok "R16 C1: SB_SHA256 (arm64-musl tarball) запинен, исполняется в цели, == install.sh pin"
+
+# F-7 (design, колесо-Е C6): все deploy-sing-box-/ipk-sing-box- суффиксы —
+# 12 hex; в build-ipk.sh не должно остаться 8-среза (тот же антиколлизия-
+# аргумент, что C5 S8 на deploy-пути; Go-зеркало гейта —
+# TestEvidenceSuffixWidthGate_C8 в deployer/internal/deploy (модуль kgate/deployer с волны F F3))
+if grep -q 'cut -c1-8' scripts/build-ipk.sh; then
+  fail "F-7: build-ipk.sh содержит cut -c1-8 (sha8-коллизия двух чужих улик)"
+fi
+grep -q 'ipk-sing-box-\$(echo "\$EG_SHA" | cut -c1-12)' scripts/build-ipk.sh \
+  || fail "F-7: суффикс ipk-sing-box-* не cut -c1-12 (паритет с deploy-sing-box-*)"
+ok "F-7: evidence-суффиксы 12 hex (структурный гейт build-ipk.sh)"
+
 # ---------- 4. структурные ассерты (bash -n + field-уроки 9c1071c) ----------
 for f in scripts/build-ipk.sh scripts/build-feed.sh scripts/deploy-keenetic.sh scripts/install.sh examples/S99kgate examples/ndm-commands.sh; do
   bash -n "$f" || fail "bash -n: $f"
@@ -256,11 +372,11 @@ grep -q '^ndmc -c "ip name-server 77.88.8.8"' examples/ndm-commands.sh \
   && fail "ndm-commands.sh: мёртвый name-server 77.88.8.8 вернулся (9c1071c: ТСПУ режет внешний UDP:53)"
 grep -q '^ndmc -c "ip route 77.88.8.8' examples/ndm-commands.sh \
   && fail "ndm-commands.sh: мёртвый pin 77.88.8.8 вернулся (9c1071c)"
-grep -q 'verify standby 0/0 via Proxy0' internal/deploy/deploy.go \
+grep -q 'verify standby 0/0 via Proxy0' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-gate standby 0/0 Proxy0 (9c1071c)"
-grep -q 'un-route stale' internal/deploy/deploy.go \
+grep -q 'un-route stale' deployer/internal/deploy/deploy.go \
   && fail "deploy.go: старый un-route шаг вернулся (9c1071c заменил его presence-gate)"
-grep -q 'dnsUpstreamsUnbindScript' internal/deploy/deploy.go \
+grep -q 'dnsUpstreamsUnbindScript' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: потерян kgate-015 dns-upstreams unbind (пересечение 9c1071c x main)"
 grep -q '^ndmc -c "no ip route $SERVER_IP ISP"' examples/ndm-commands.sh \
   || fail "ndm-commands.sh: нет cleanup легаси on-link пина \$SERVER_IP перед GW-формой (каскад-2 P2)"
@@ -283,7 +399,12 @@ grep -q 'DEFIF-SCAN-FIELDS' examples/ndm-commands.sh \
 grep '^DEFIF=' examples/ndm-commands.sh | grep -q 'Proxy0' \
   || fail "ndm-commands.sh: DEFIF-парсер не отсекает tun-строку по Proxy0"
 # функциональная проба парсера гонит БОЕВОЙ awk из ndm-commands.sh (P3
-# quality-ревью 17.12: копия однострочника не ловит дрейф тела)
+# quality-ревью 17.12: копия однострочника не ловит дрейф тела). Литерал
+# ниже — НЕ вызов head, а sed-паттерн, байтово сверяемый с obsolescent-
+# формой «head» без ключа -n в examples/ndm-commands.sh (pinned-долг
+# KGATE/P15): конверсия ДО починки examples сломает извлечение; исключение
+# запинено в TestHeadPortability_C13 (круг 11 quality P3-4), снимается
+# вместе с долгом.
 DEFIF_AWK=$(sed -n "s/^DEFIF=.*| awk '//p" examples/ndm-commands.sh | sed "s/' | head -1)\$//")
 [ -n "$DEFIF_AWK" ] || fail "ndm-commands.sh: не извлёк DEFIF-awk (изменилась структура строки — синхронизируй тест)"
 parse_defif() { awk "$DEFIF_AWK"; }
@@ -292,7 +413,7 @@ got=$(printf '0.0.0.0/0\t0.0.0.0\tProxy0\tU\t1000\n0.0.0.0/0\t91.238.91.1\tISP\t
 got=$(printf '0.0.0.0/0\t0.0.0.0\tt2s0\tU\t1000\n' | parse_defif)
 [ "$got" = "t2s0" ] || fail "DEFIF-парсер: gateway-less p2p-дефолт не распознан (got: '$got', хочу t2s0)"
 ok "DEFIF-парсер: скан полей, WAN- и t2s0-фикстуры распознаны"
-grep -q 'proxy0Missing' internal/deploy/deploy.go \
+grep -q 'proxy0Missing' deployer/internal/deploy/deploy.go \
   || fail "deploy.go: нет presence-гейта Proxy0 (каскад-2 P1: verify standby только при существующем Proxy0)"
 grep -q 'InsecureSkipVerify:    true, //nolint:gosec // trust-on-pin' internal/dnsprobe/dnsprobe.go \
   || fail "dnsprobe.go: режим пина изменён (trust-on-pin) или пропала no-pin chain-validation (каскад-2 P2)"
@@ -390,6 +511,16 @@ if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh 0.0.0-test "$T/kgate-bin" "$T/
 fi
 grep -q 'FATAL: ARCH' "$T/arch.log" || fail "build-ipk.sh: нет FATAL на битом ARCH: $(cat "$T/arch.log")"
 ok "build-ipk.sh: VER/ARCH regex-валидация fail-loud"
+
+# W9: тест-версии мipsel-ноги (Makefile клеит $(VERSION)-mipsel) — форма
+# X.Y.Z-test.N-mipsel легальна (regex допускает несколько дефис-сегментов),
+# метасимволы по-прежнему fail-loud.
+if IPK_DIR="$T/out-bad" bash scripts/build-ipk.sh '1.19.6-test.1-mipsel' "$T/kgate-bin" "$T/sb-bin" 'mipsel-3.4' >"$T/ver-ok.log" 2>&1; then
+	: # полная сборка на заглушках может уйти дальше regex — это тоже приемлемо
+elif grep -q 'FATAL: VER' "$T/ver-ok.log"; then
+	fail "build-ipk.sh: форма 1.19.6-test.1-mipsel отвергнута VER_RE (W9-дефект): $(cat "$T/ver-ok.log")"
+fi
+ok "build-ipk.sh: VER принимает X.Y.Z-test.N-mipsel (W9), метасимволы всё так же reject"
 
 # ---------- KGATE_INTERNAL_IPK: гейт cred-embedded one-shot (каскад 16.12 G0) ----------
 # Песочница с examples/assets-копиями и маркер-кредом в local/etc: dev-машина с

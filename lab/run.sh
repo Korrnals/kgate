@@ -192,7 +192,7 @@ test -L /opt/etc/kgate && test -L /opt/etc/sing-box && test -e /opt/var && echo 
 echo "INSTALL-SMOKE-PASS"
 SMOKE
 	rc=$?
-	sed -n '/--- install.sh/,$p' "$WORK/install.log" | head -40 || true
+	sed -n '/--- install.sh/,$p' "$WORK/install.log" | head -n 40 || true
 	[ "$rc" -eq 0 ] || die "install smoke: контейнер rc=$rc — см. $WORK/install.log"
 	grep -q "INSTALL-SMOKE-PASS" "$WORK/install.log" || die "install smoke: sentinel INSTALL-SMOKE-PASS не найден (пустой stdin или обрыв)"
 	echo "install smoke: PASS (sentinel на месте)"

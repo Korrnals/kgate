@@ -20,8 +20,8 @@ import (
 )
 
 // spawnLedgerTree — живое дерево формы sh(): /bin/sh -c script в своей
-// группе; возвращает pid лидера (записывается в журнал).
-func spawnLedgerTree(t *testing.T, script string) int {
+// группе; возвращает команду (pid лидера = cmd.Process.Pid, пишется в журнал).
+func spawnLedgerTree(t *testing.T, script string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -30,9 +30,9 @@ func spawnLedgerTree(t *testing.T, script string) int {
 	}
 	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_, _ = cmd.Process.Wait()
+		_, _ = cmd.Process.Wait() // уже отрепано awaitCmdDeath — вернёт ErrProcessDone, игнорируем
 	})
-	return cmd.Process.Pid
+	return cmd
 }
 
 func writeLedger(t *testing.T, dir string, entries ...string) {
@@ -57,14 +57,34 @@ func procGone(pid int) bool {
 	return false
 }
 
+// awaitProcGone — поллинг-ожидание для процессов, чей exec.Cmd нам недоступен
+// (таймаут-ветка sh() хоронит своё дерево сама). Бюджет щедрый (15s) и НЕ
+// ослабляет ассерт: смерть всё равно обязательна — просто не гонится с
+// машинным часовым поясом доставки SIGKILL под параллельной нагрузкой
+// (E3-улика fcbc90f4: 3s флейкал; класс D3-волны — бюджет/событие, не ассерт).
 func awaitProcGone(t *testing.T, pid int, what string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for !procGone(pid) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: pid %d жив спустя 3s после группового kill", what, pid)
+			t.Fatalf("%s: pid %d жив спустя 15s после группового kill", what, pid)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// awaitCmdDeath — событийное ожидание смерти СВОЕГО ребёнка: SIGKILL доставлен
+// группой, смерть наблюдаем по возврату Wait() (без поллинга /proc и без
+// почасового бюджета доставки сигнала). Верхняя граница щедрая (30s) —
+// ассерт «умереть обязан» не ослаблен (QA-хвост волны-Е, E3-улика fcbc90f4).
+func awaitCmdDeath(t *testing.T, cmd *exec.Cmd, what string) {
+	t.Helper()
+	dead := make(chan error, 1)
+	go func() { dead <- cmd.Wait() }()
+	select {
+	case <-dead:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: pid %d жив спустя 30s после группового kill (событие Wait не вернулось)", what, cmd.Process.Pid)
 	}
 }
 
@@ -79,13 +99,14 @@ func TestShLedger_SweepKillsValidatedOrphan(t *testing.T) {
 	// та же форма, что в sh(): тело с wrap-суффиксом (dash не вырождается
 	// exec-оптимизацией последней команды — sh остаётся лидером группы)
 	script := shWrapScript("sleep 60")
-	pid := spawnLedgerTree(t, script)
+	orphan := spawnLedgerTree(t, script)
+	pid := orphan.Process.Pid
 	writeLedger(t, dir, fmt.Sprintf("%d %s", pid, shScriptHash(script)))
 
 	logs := []string{}
 	shLedgerSweep(func(s string) { logs = append(logs, s) })
 
-	awaitProcGone(t, pid, "валидированная сирота")
+	awaitCmdDeath(t, orphan, "валидированная сирота")
 	if _, err := os.Stat(shLedgerPath); !os.IsNotExist(err) {
 		t.Fatalf("журнал не вычищен после sweep: %v", err)
 	}
@@ -108,7 +129,7 @@ func TestShLedger_StaleEntryNotKilled_PIDReuse(t *testing.T) {
 	selfPID := os.Getpid()
 	// (б) процесс-другой-sh с ДРУГИМ телом (hash записи не совпадёт)
 	strangerScript := "sleep 60"
-	strangerPID := spawnLedgerTree(t, strangerScript)
+	strangerPID := spawnLedgerTree(t, strangerScript).Process.Pid
 	otherScript := "sleep 999"
 	writeLedger(t, dir,
 		fmt.Sprintf("%d %s", selfPID, shScriptHash(otherScript)),     // наш pid, чужой hash
@@ -232,7 +253,7 @@ func TestShLedgerRemove_GarbageLineNoPanic(t *testing.T) {
 	t.Cleanup(func() { shLedgerPath = old })
 
 	script := shWrapScript("sleep 60")
-	pid := spawnLedgerTree(t, script)
+	pid := spawnLedgerTree(t, script).Process.Pid
 	live := fmt.Sprintf("%d %s", pid, shScriptHash(script))
 	// мусор МЕЖДУ записями: с краёв его съел бы TrimSpace до цикла
 	writeLedger(t, dir, live, "   ", "424242 deadbeef0000")

@@ -29,7 +29,8 @@ set -eu
 
 REPO="Korrnals/kgate"
 DEST="${KGATE_DEST:-$HOME/.local/bin}"
-SINGBOX_VER=1.14.11   # pinned in the Makefile too; keep in sync
+SINGBOX_VER=1.14.11   # Makefile pins the same version (SINGBOX_VER) and since R16 C1 the same
+                      # arm64-musl tarball digest (SB_SHA256, cross-checked in scripts/tests); keep in sync
 # pinned sha256 of the sing-box tarballs (supply-chain, wave-1 B6; source:
 # https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/… —
 # recompute with sha256sum when bumping SINGBOX_VER). Pins must match the
@@ -122,7 +123,7 @@ kgate-install: Подробности: docs/admin/requirements.md (раздел 
   else
     fetch_to "https://api.github.com/repos/${REPO}/releases/latest" "$TMP/meta.json" \
       || die "не смог получить список релизов (GitHub API) — задай KGATE_VERSION=<tag> и повтори"
-    TAG=$(grep -o '"tag_name": *"[^"]*' "$TMP/meta.json" | head -1 | cut -d'"' -f4)
+    TAG=$(grep -o '"tag_name": *"[^"]*' "$TMP/meta.json" | head -n 1 | cut -d'"' -f4)
     [ -n "$TAG" ] || die "не смог распарсить tag_name — задай KGATE_VERSION=<tag> и повтори"
   fi
   ARCHIVE="kgate_${TAG#v}_linux_${GOARCH}.tar.gz"
@@ -156,7 +157,7 @@ kgate-install: Подробности: docs/admin/requirements.md (раздел 
   mv -f "$TMP/px/kgate" /usr/bin/kgate
   chmod 0755 /usr/bin/kgate
   if [ -x /usr/bin/sing-box ]; then
-    echo "kgate-install: существующий /usr/bin/sing-box сохранён: $(/usr/bin/sing-box version 2>/dev/null | head -1)"
+    echo "kgate-install: существующий /usr/bin/sing-box сохранён: $(/usr/bin/sing-box version 2>/dev/null | head -n 1)"
   else
     SB="sing-box-${SINGBOX_VER}-linux-${GOARCH}-musl.tar.gz"  # static: runs on Keenetic without a loader
     echo "kgate-install: downloading SagerNet sing-box v${SINGBOX_VER} (${GOARCH})"
@@ -294,7 +295,7 @@ esac
 META=$(curl -sS ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
       "https://api.github.com/repos/${REPO}/releases/latest")
 URL=$(printf '%s' "$META" | grep -o '"browser_download_url": *"[^"]*' \
-      | grep "linux[-_]${ARCH}.tar.gz" | head -1 | cut -d'"' -f4)
+      | grep "linux[-_]${ARCH}.tar.gz" | head -n 1 | cut -d'"' -f4)
 
 [ -n "$URL" ] || { echo "kgate-install: archive for linux-${ARCH} not found in the latest release" >&2; exit 1; }
 

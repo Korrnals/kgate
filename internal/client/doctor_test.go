@@ -15,7 +15,7 @@ import (
 
 	"fmt"
 	"kgate/internal/build"
-	"kgate/internal/deploy"
+	"kgate/internal/decl"
 	"kgate/internal/model"
 	"net/http"
 	"net/http/httptest"
@@ -70,9 +70,9 @@ func routerPlatformDeps() (procRead func(string) (string, error), binVersion fun
 func kgateRevisionFiles() map[string]string {
 	return map[string]string{
 		"/opt/etc/passwd": "root:x:0:0:root:/root:/bin/sh\nsshd:x:100:100:sshd:/opt/etc/ssh:/bin/false\n" +
-			deploy.KgateUserName + ":!:1000:1000:kgate sftp channel:/opt/home/kgate:/bin/false\n",
+			decl.KgateUserName + ":!:1000:1000:kgate sftp channel:/opt/home/kgate:/bin/false\n",
 		"/etc/passwd":                          "root:x:0:0:root:/root:/bin/sh\nadmin:x:0:0:admin:/mnt/...:/bin/sh\n",
-		"/opt/etc/kgate/kgate_authorized_keys": "no-port-forwarding,no-agent-forwarding ssh-ed25519 AAAACLIENTKEYPLACEHOLDER " + deploy.KgateKeyMarker + "\n",
+		"/opt/etc/kgate/kgate_authorized_keys": "no-port-forwarding,no-agent-forwarding ssh-ed25519 AAAACLIENTKEYPLACEHOLDER " + decl.KgateKeyMarker + "\n",
 	}
 }
 
@@ -429,7 +429,7 @@ func TestDoctor_KgateTriple(t *testing.T) {
 	out, code := doctorRun(t, deps)
 	if code != 0 || !strings.Contains(out, "учётка есть, поле пароля «!» (born-locked)") ||
 		!strings.Contains(out, "kgate только в /opt/etc/passwd (один мир Entware)") ||
-		!strings.Contains(out, deploy.KgateKeyMarker+"»)") {
+		!strings.Contains(out, decl.KgateKeyMarker+"»)") {
 		t.Fatalf("healthy У9 world must be green (exit=%d):\n%s", code, out)
 	}
 
@@ -461,7 +461,7 @@ func TestDoctor_KgateTriple(t *testing.T) {
 	// замок снят: поле пароля задано
 	driftCase("unlocked", func(f map[string]string) map[string]string {
 		f["/opt/etc/passwd"] = strings.Replace(f["/opt/etc/passwd"],
-			deploy.KgateUserName+":!:", deploy.KgateUserName+":$1$hash:", 1)
+			decl.KgateUserName+":!:", decl.KgateUserName+":$1$hash:", 1)
 		return f
 	}, 1, "НЕ заперто", "kgate setup")
 
@@ -470,7 +470,7 @@ func TestDoctor_KgateTriple(t *testing.T) {
 		lines := strings.Split(f["/opt/etc/passwd"], "\n")
 		var kept []string
 		for _, l := range lines {
-			if !strings.HasPrefix(l, deploy.KgateUserName+":") {
+			if !strings.HasPrefix(l, decl.KgateUserName+":") {
 				kept = append(kept, l)
 			}
 		}
@@ -492,7 +492,7 @@ func TestDoctor_KgateTriple(t *testing.T) {
 
 	// второй passwd-мир (kgate и в firmware /etc/passwd)
 	driftCase("two-worlds", func(f map[string]string) map[string]string {
-		f["/etc/passwd"] = f["/etc/passwd"] + deploy.KgateUserName + ":!:0:0:kgate sftp channel:/opt/home/kgate:/bin/false\n"
+		f["/etc/passwd"] = f["/etc/passwd"] + decl.KgateUserName + ":!:0:0:kgate sftp channel:/opt/home/kgate:/bin/false\n"
 		return f
 	}, 1, "ВТОРОЙ passwd-мир", "один мир")
 

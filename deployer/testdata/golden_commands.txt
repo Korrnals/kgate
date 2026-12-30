@@ -1,0 +1,89 @@
+kgate certs|aliases=|flags=offline|run=RunE
+kgate config create|aliases=|flags=|run=RunE
+kgate config edit|aliases=|flags=|run=RunE
+kgate config lint|aliases=|flags=json,skeleton|run=RunE
+kgate config path|aliases=|flags=|run=Run
+kgate config view|aliases=|flags=|run=RunE
+kgate config|aliases=|flags=|run=-
+kgate deploy|aliases=apply|flags=adopt-user,dry-run,enforce-declaration,keep-user,only,yes|run=RunE
+kgate destroy|aliases=undeploy|flags=dry-run,yes|run=RunE
+kgate dns pin|aliases=|flags=|run=RunE
+kgate dns probe|aliases=|flags=|run=RunE
+kgate dns status|aliases=|flags=|run=RunE
+kgate dns unpin|aliases=|flags=|run=RunE
+kgate dns|aliases=|flags=|run=RunE
+kgate doctor|aliases=|flags=|run=RunE
+kgate logs|aliases=|flags=follow,grep,lines|run=RunE
+kgate man|aliases=|flags=|run=RunE
+kgate ndm|aliases=|flags=|run=RunE
+kgate policy all-direct|aliases=|flags=|run=RunE
+kgate policy all-vpn|aliases=|flags=|run=RunE
+kgate policy devices|aliases=|flags=|run=RunE
+kgate policy drift|aliases=|flags=|run=RunE
+kgate policy list|aliases=|flags=|run=RunE
+kgate policy segments|aliases=|flags=|run=RunE
+kgate policy set device|aliases=|flags=|run=RunE
+kgate policy set segment|aliases=|flags=|run=RunE
+kgate policy set|aliases=|flags=|run=-
+kgate policy|aliases=|flags=|run=-
+kgate purge|aliases=uninstall|flags=dry-run,yes|run=RunE
+kgate reboot|aliases=|flags=|run=RunE
+kgate reinstall|aliases=|flags=dry-run,yes|run=RunE
+kgate relay restart|aliases=|flags=|run=RunE
+kgate relay|aliases=|flags=|run=RunE
+kgate rollback|aliases=|flags=dry-run,yes|run=RunE
+kgate route all auto|aliases=|flags=|run=RunE
+kgate route all direct|aliases=|flags=|run=RunE
+kgate route all node|aliases=|flags=|run=RunE
+kgate route all proxy|aliases=|flags=|run=RunE
+kgate route all ru-node|aliases=|flags=|run=RunE
+kgate route all|aliases=|flags=|run=-
+kgate route exit auto|aliases=|flags=|run=RunE
+kgate route exit direct|aliases=|flags=|run=RunE
+kgate route exit node|aliases=|flags=|run=RunE
+kgate route exit proxy|aliases=|flags=|run=RunE
+kgate route exit ru-node|aliases=|flags=|run=RunE
+kgate route exit|aliases=|flags=|run=-
+kgate route media auto|aliases=|flags=|run=RunE
+kgate route media direct|aliases=|flags=|run=RunE
+kgate route media node|aliases=|flags=|run=RunE
+kgate route media proxy|aliases=|flags=|run=RunE
+kgate route media ru-node|aliases=|flags=|run=RunE
+kgate route media|aliases=|flags=|run=-
+kgate route ru auto|aliases=|flags=|run=RunE
+kgate route ru direct|aliases=|flags=|run=RunE
+kgate route ru node|aliases=|flags=|run=RunE
+kgate route ru proxy|aliases=|flags=|run=RunE
+kgate route ru ru-node|aliases=|flags=|run=RunE
+kgate route ru|aliases=|flags=|run=-
+kgate routes rollback|aliases=|flags=print|run=RunE
+kgate routes|aliases=|flags=|run=-
+kgate route|aliases=|flags=|run=RunE
+kgate ru devices add|aliases=|flags=|run=RunE
+kgate ru devices list|aliases=|flags=|run=RunE
+kgate ru devices remove|aliases=|flags=|run=RunE
+kgate ru devices|aliases=|flags=|run=RunE
+kgate ru node|aliases=|flags=|run=RunE
+kgate ru off|aliases=|flags=node|run=RunE
+kgate ru on|aliases=|flags=expect-fp,from,node|run=RunE
+kgate ruexit|aliases=|flags=|run=RunE
+kgate ru|aliases=|flags=|run=RunE
+kgate serve|aliases=|flags=|run=RunE
+kgate setup|aliases=|flags=admin,host,password,password-stdin,path,rotate|run=RunE
+kgate status dns|aliases=|flags=|run=RunE
+kgate status|aliases=|flags=|run=RunE
+kgate subscribe add|aliases=|flags=|run=RunE
+kgate subscribe remove|aliases=|flags=|run=RunE
+kgate subscribe status|aliases=|flags=|run=RunE
+kgate subscribe update|aliases=|flags=|run=RunE
+kgate subscribe|aliases=|flags=|run=-
+kgate toggle|aliases=|flags=|run=RunE
+kgate tunnel off|aliases=|flags=|run=RunE
+kgate tunnel on|aliases=|flags=|run=RunE
+kgate tunnel status|aliases=|flags=|run=RunE
+kgate tunnel|aliases=|flags=|run=RunE
+kgate udp-smoke|aliases=|flags=addr,dns,rfc,timeout|run=RunE
+kgate update|aliases=|flags=|run=RunE
+kgate verify|aliases=|flags=|run=RunE
+kgate version|aliases=|flags=|run=Run
+kgate|aliases=|flags=config|run=-

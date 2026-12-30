@@ -577,22 +577,45 @@ func TestRelayHalfClose_FlushNotCut(t *testing.T) {
 	awaitCount(t, "close_eof=1", func() bool { return d.relayCloseEOF.Load() == 1 })
 }
 
+// awaitPipeEvent — детерминированное ожидание события шва relayPipeEvents
+// ("up" / причина закрытия): wakeup каналом вместо поллинга атомиков.
+// Таймаут — предохранитель от дедлока теста, не рабочий бюджет (задача
+// D3 v1.19.6: прежние awaitCount-поллинги по 3с транзитно краснели под
+// параллельной загрузкой пакета — бюджет против загрузки, не семантика).
+func awaitPipeEvent(t *testing.T, d *Daemon, what string) string {
+	t.Helper()
+	select {
+	case ev := <-d.relayPipeEvents:
+		return ev
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timeout waiting for pipe event (%s)", what)
+		return ""
+	}
+}
+
 // TestRelayPipe_CountersInStatus — сквозняк счётчиков: живой pipe =
-// active=1; после закрытия серии из трёх сессий (eof×2, reset-шов через
-// fake) — relay_stats в status JSON с причинами, active=0 (gauge не течёт).
+// active=1; после закрытия серии из двух сессий (eof×2, детерминированный
+// клиентский FIN без трафика) — relay_stats в status JSON с причинами,
+// active=0 (gauge не течёт).
 func TestRelayPipe_CountersInStatus(t *testing.T) {
 	m := startKAUpMock(t, true)
 	relayAddr, d := startKARelay(t, m.addr, 50*time.Millisecond)
+	// шов событий pipe (D3 v1.19.6): "up" приходит строго после
+	// relaySessions.Add(1); причина закрытия — строго после noteClose и
+	// gauge-декремента этой сессии. Буфер 8 ≥ 3 событий теста — ноль потерь.
+	d.relayPipeEvents = make(chan string, 8)
 
 	for i := 0; i < 2; i++ {
 		conn := connectSession(t, relayAddr)
 		_ = awaitKA(t, m.sess, "upstream session") // pipe пошёл
+		// Детерминированная синхронизация вместо прежнего поллинга «m.sess
+		// пришёл раньше гейджа на строку»: событие "up" — сам обработчик
+		// отчитался о постановке под gauge (своя итерация — своё событие,
+		// чтобы close-события не смешивались с чужим "up" в канале).
+		if ev := awaitPipeEvent(t, d, "in-flight up"); ev != "up" {
+			t.Fatalf("событие pipe #%d = %q, want \"up\"", i+1, ev)
+		}
 		if i == 0 {
-			// Синхронизация: m.sess приходит, как только upstream записал
-			// ответ, а gauge растёт на строку позже (после чтения ответа
-			// обработчиком) — мгновенная проверка ловила гонку планировщика
-			// (детерминированно красна на загрузке; v1.19.0 лег).
-			awaitCount(t, "in-flight active=1", func() bool { return d.relaySessions.Load() == 1 })
 			if st := d.status(); st.RelayStats.Active != 1 {
 				t.Fatalf("in-flight active = %d, want 1", st.RelayStats.Active)
 			}
@@ -603,8 +626,20 @@ func TestRelayPipe_CountersInStatus(t *testing.T) {
 		_ = conn.Close()
 	}
 	m.closeAll()
-	awaitCount(t, "close_eof=2", func() bool { return d.relayCloseEOF.Load() == 2 })
-	awaitCount(t, "active→0", func() bool { return d.relaySessions.Load() == 0 })
+	// Два события закрытия = обе сессии полностью посчитаны (noteClose +
+	// gauge-декремент по событийной гарантии шва) — прямые проверки вместо
+	// awaitCount-поллинга «закрыл-и-сразу-проверил».
+	for i := 0; i < 2; i++ {
+		if ev := awaitPipeEvent(t, d, "close eof"); ev != "eof" {
+			t.Fatalf("закрытие #%d классифицировано %q, want \"eof\" (клиентский FIN, без трафика)", i+1, ev)
+		}
+	}
+	if n := d.relayCloseEOF.Load(); n != 2 {
+		t.Fatalf("close_eof = %d, want 2", n)
+	}
+	if n := d.relaySessions.Load(); n != 0 {
+		t.Fatalf("active = %d, want 0 (gauge не течёт)", n)
+	}
 
 	jsonStr := statusJSON(t, d)
 	for _, want := range []string{`"relay_stats"`, `"active":0`, `"close_idle":0`, `"close_eof":2`, `"close_reset":0`, `"udp_active":0`, `"close_udp_idle":0`, `"close_udp_timeout":0`, `"close_udp_eof":0`} {
@@ -616,6 +651,6 @@ func TestRelayPipe_CountersInStatus(t *testing.T) {
 	// route_guard; udp-поля ноги obs-cli — внутри блока (правило «новые поля
 	// только в конец» не нарушено)
 	if !strings.HasSuffix(jsonStr, `,"relay_stats":{"active":0,"close_idle":0,"close_eof":2,"close_reset":0,"udp_active":0,"close_udp_idle":0,"close_udp_timeout":0,"close_udp_eof":0},"route_guard":"off","osc":"","osc_taken_at":"","stack_since":"","osc_budget":"13m0s","relay_guard":"quiet (нет активных эпизодов)"}`+"\n") {
-		t.Fatal("relay_stats+route_guard обязаны замыкать Status-JSON (новые поля — только в конец)")
+		t.Fatalf("relay_stats+route_guard обязаны замыкать Status-JSON (новые поля — только в конец); хвост: %s", jsonStr[max(0, len(jsonStr)-400):])
 	}
 }

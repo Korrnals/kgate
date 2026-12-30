@@ -11,7 +11,19 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"kgate/internal/model"
 )
+
+// testCfgWithLog — минимальный конфиг пробы follow-заголовка (проба P1 аудита
+// 1.19.6, logs_follow_header_probe_test.go): Daemon.Log = log, mgr == nil —
+// shp идёт реальной shell, sink-путь берётся из поля конфига.
+func testCfgWithLog(t *testing.T, log string) *model.Config {
+	t.Helper()
+	cfg := &model.Config{}
+	cfg.Daemon.Log = log
+	return cfg
+}
 
 // logsTestDaemon — демон с тремя temp-sink'ами (kgate/singbox/boot).
 func logsTestDaemon(t *testing.T) *Daemon {
@@ -98,10 +110,13 @@ func TestLogsAPI_FollowProtocol(t *testing.T) {
 	hdr := http.Header{}
 	q := url.Values{"file": {"kgate"}, "lines": {"40"}}
 
-	// первый опрос: заголовок follow не нужен (без offset заголовка нет)
+	// первый опрос (без offset): размер ОБЯЗАН прийти — контракт 1.19.6 (находка
+	// P1 аудита, карточка a9903148): первый poll follow шлёт file=&lines= без
+	// offset, читатель (opsview.go logsFollow) сразу требует заголовок; старое
+	// ожидание «без offset заголовка нет» молча деградировало follow в one-shot.
 	d.logsAPI(q, hdr)
-	if hdr.Get("X-Kgate-Log-Size") != "" {
-		t.Fatalf("первый опрос выставил follow-заголовок")
+	if hdr.Get("X-Kgate-Log-Size") != "39" {
+		t.Fatalf("первый опрос без offset не нёс X-Kgate-Log-Size: %q", hdr.Get("X-Kgate-Log-Size"))
 	}
 
 	// размер файла = len("kgate line 1\nkgate line 2\nkgate line 3\n") = 39

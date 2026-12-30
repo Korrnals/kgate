@@ -102,6 +102,13 @@ func tunTickDriverCfg(t *testing.T, cfgFile string, cfg *model.Config) (*Daemon,
 	var exitNatRules []string
 	d.shRunFn = func(script string) string {
 		scripts = append(scripts, script)
+		if strings.Contains(script, ksProbeMark) {
+			// волна-Е E1 combined-свёрка filter-таблиц: canned «всё на месте»
+			// (steady-тики после первого apply — read-only)
+			return "-N KILLSWITCH4\n-A KILLSWITCH4 -o utkg -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n-A FORWARD -j KILLSWITCH4\n-A INPUT -i utkg -j ACCEPT\n" +
+				ksProbeMark + "\n" +
+				"-N KILLSWITCH6\n-A KILLSWITCH6 -o utkg -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n-A FORWARD -j KILLSWITCH6\n-A INPUT -i utkg -j ACCEPT"
+		}
 		if strings.Contains(script, "check -c") {
 			return "" // sing-box check: ok
 		}
@@ -153,13 +160,25 @@ func TestTunTick_DriverSkipBranches(t *testing.T) {
 	}
 	stubRuleSetDiskFixture(t) // happy-path нога (4) гонит генерацию из шаблона — диск герметичен
 
-	// (1) hotspot недоступен: конфиг и цепочки не трогаются
+	// (1..3) skip-ветки волна-Е E1: без снимка сегментов (первый тик при
+	// мёртвом ndm) конфиг и МУТАЦИИ цепочек не трогаются — допустима только
+	// read-only свёрка (killProbeScript: факт в статус идёт и при ndm-шторме).
+	skipNoMutations := func(t *testing.T, scripts *[]string) {
+		t.Helper()
+		for _, s := range *scripts {
+			if strings.Contains(s, ksProbeMark) {
+				continue
+			}
+			if strings.Contains(s, "-I FORWARD 1 -j KILLSWITCH") || strings.Contains(s, "-A KILLSWITCH") ||
+				strings.Contains(s, "check -c") || strings.Contains(s, "-t nat -A") {
+				t.Errorf("skip-ветка мутирует (хотим только read-only свёрку): %.80s", firstLine(s))
+			}
+		}
+	}
 	d, logs, scripts := tunTickDriver(t, cfgFile)
 	d.ndmcFn = func(string) string { return "ERR(pty): ndmc down" }
 	d.tunTick(logs.add)
-	if len(*scripts) != 0 {
-		t.Errorf("hotspot недоступен, а скрипты пошли: %d", len(*scripts))
-	}
+	skipNoMutations(t, scripts)
 	if !logs.has("host-таблица недоступна") {
 		t.Errorf("нет громкого лога skip: %v", logs.lines)
 	}
@@ -168,9 +187,7 @@ func TestTunTick_DriverSkipBranches(t *testing.T) {
 	d, logs, scripts = tunTickDriver(t, cfgFile)
 	d.cfg.Policies.SegmentBindings = nil
 	d.tunTick(logs.add)
-	if len(*scripts) != 0 {
-		t.Errorf("resolve fail-closed, а скрипты пошли: %d", len(*scripts))
-	}
+	skipNoMutations(t, scripts)
 	if !logs.has("policies.segments") {
 		t.Errorf("нет громкого лога fail-closed: %v", logs.lines)
 	}
@@ -178,9 +195,7 @@ func TestTunTick_DriverSkipBranches(t *testing.T) {
 	// (3) текущий sing-box конфиг нечитается
 	d, logs, scripts = tunTickDriver(t, filepath.Join(dir, "no-such.json"))
 	d.tunTick(logs.add)
-	if len(*scripts) != 0 {
-		t.Errorf("конфиг нечитаем, а скрипты пошли: %d", len(*scripts))
-	}
+	skipNoMutations(t, scripts)
 	if !logs.has("не читаю текущий sing-box конфиг") {
 		t.Errorf("нет громкого лога skip: %v", logs.lines)
 	}
@@ -380,6 +395,23 @@ func (f *fakeIPTables) run(script string) string {
 			return false
 		}
 		switch {
+		case strings.Contains(line, "-t filter -S 2>/dev/null"):
+			// волна-Е E1 combined-проба: синтетический листинг таблицы из
+			// состояния проигранных вербов (цепочка/джуп/INPUT); C1 F-1 —
+			// строка пробы может нести per-family rc-маркер, фейк рапортует rc=0
+			if strings.Contains(line, "ip6tables") {
+				out = append(out, f.synth6()...)
+				if strings.Contains(line, "KGFAM6-RC") {
+					out = append(out, "KGFAM6-RC:0")
+				}
+			} else {
+				out = append(out, f.synth4()...)
+				if strings.Contains(line, "KGFAM4-RC") {
+					out = append(out, "KGFAM4-RC:0")
+				}
+			}
+		case strings.HasPrefix(line, "echo "):
+			out = append(out, strings.Trim(strings.TrimPrefix(line, "echo "), `"`))
 		case strings.Contains(line, " route show table main"):
 			out = append(out, "default via 10.0.0.1 dev eth3")
 		case strings.HasSuffix(line, " rule"):
@@ -402,12 +434,63 @@ func (f *fakeIPTables) run(script string) string {
 			mut(&f.chains4)
 		case strings.Contains(line, " -A KILLSWITCH6"):
 			mut6(&f.chains6)
-		case strings.Contains(line, " -D FORWARD -j KILLSWITCH4"),
-			strings.Contains(line, " -D FORWARD -j KILLSWITCH6"):
-			// идемпотентная проба снятия позиции — молча (2>/dev/null)
+		case strings.Contains(line, "FORWARD -j KILLSWITCH4") || strings.Contains(line, "FORWARD 1 -j KILLSWITCH4") ||
+			strings.Contains(line, "FORWARD -j KILLSWITCH6") || strings.Contains(line, "FORWARD 1 -j KILLSWITCH6") ||
+			strings.Contains(line, "INPUT 1 -i utkg") || strings.Contains(line, "INPUT -i utkg"):
+			// позиция/INPUT-accept: вербы применяются к состоянию реально,
+			// combined-проба отдаёт синтетический листинг (волна-Е E1)
+			if strings.Contains(line, "ip6tables") {
+				mut6(&f.chains6)
+			} else {
+				mut(&f.chains4)
+			}
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// synth — синтетический `-S` листинг таблицы из проигранных вербов: правила
+// цепочки + FORWARD-jump (последовательная реплейс -D/-I) + INPUT-accept.
+func synthFake(rules []string, chain string) []string {
+	l := []string{"-N " + chain}
+	jump, input := false, false
+	for _, r := range rules {
+		r = strings.TrimSuffix(strings.TrimSpace(r), " 2>/dev/null")
+		switch {
+		case strings.HasPrefix(r, "-A "+chain+" "):
+			l = append(l, r)
+		case r == "-I FORWARD 1 -j "+chain:
+			jump = true
+		case r == "-D FORWARD -j "+chain:
+			jump = false
+		case r == "-I INPUT 1 -i utkg -j ACCEPT":
+			input = true
+		case r == "-D INPUT -i utkg -j ACCEPT":
+			input = false
+		}
+	}
+	if jump {
+		l = append(l, "-A FORWARD -j "+chain)
+	}
+	if input {
+		l = append(l, "-A INPUT -i utkg -j ACCEPT")
+	}
+	return l
+}
+
+func (f *fakeIPTables) synth4() []string { return synthFake(f.chains4, ksChain4) }
+func (f *fakeIPTables) synth6() []string { return synthFake(f.chains6, ksChain6) }
+
+func (f *fakeIPTables) mark() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.scripts)
+}
+
+func (f *fakeIPTables) since(m int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.scripts[m:]...)
 }
 
 func (f *fakeIPTables) scriptCount(substr string) int {
@@ -466,6 +549,10 @@ func tunTickIPTablesDaemon(t *testing.T, f *fakeIPTables) (*Daemon, *logcap) {
 	return d, logs
 }
 
+// Контракт волна-Е E1 (сознательная переоценка wave-1 golden): вместо
+// unconditional apply + re-apply внутри тика (лестница) — ОДИН мутационный
+// цикл на тик; несошедшаяся свёрка громкая ОДИН раз на эпизод («НЕ сошлись
+// после apply»), повтор — следующий тик, восстановление молчит.
 func TestTunTick_FailMarkerCaughtAndReapplied(t *testing.T) {
 	f := &fakeIPTables{failMark: true} // «фейк без -m mark»: kill-REJECT вербы отказывают
 	d, logs := tunTickIPTablesDaemon(t, f)
@@ -475,31 +562,41 @@ func TestTunTick_FailMarkerCaughtAndReapplied(t *testing.T) {
 	if !strings.Contains(joined, "С ОТКАЗАМИ") {
 		t.Errorf("маркер KGATE_FAIL не пойман (нет громкого лога): %v", logs.lines)
 	}
-	if !strings.Contains(joined, "сигнатура KILLSWITCH-цепочек не совпала") {
-		t.Errorf("сигнатурная сверка не дала пере-apply: %v", logs.lines)
+	if !strings.Contains(joined, "НЕ сошлись после apply") {
+		t.Errorf("несошедшаяся свёрка не озвучена: %v", logs.lines)
 	}
-	// полный набор перезакладки: -N и -I в ОБОИХ прогонах каждой цепочки
+	// без лестницы ретраев: ровно один прогон каждой цепочки на тик
 	for _, want := range []string{"-N KILLSWITCH4", "-N KILLSWITCH6"} {
-		if got := f.scriptCount(want); got != 2 {
-			t.Errorf("%s прогонов %d, хочу 2 (первый apply + re-apply по сигнатуре)", want, got)
+		if got := f.scriptCount(want); got != 1 {
+			t.Errorf("%s прогонов %d, хочу 1 (один цикл на тик, повтор тиком)", want, got)
 		}
 	}
-	// log-once: повторный тик в том же состоянии НЕ шумит
+	// log-once: повторный тик в том же состоянии чинит, но НЕ штормит
+	mark := f.mark()
 	n := len(logs.lines)
 	d.tunTick(logs.add)
+	if got := scriptedSince(f.since(mark), "-N KILLSWITCH4"); got != 1 {
+		t.Errorf("повторный тик: apply %d, хочу 1 (retry тиком жив): %v", got, logs.lines)
+	}
 	if extra := len(logs.lines) - n; extra != 0 {
 		t.Errorf("log-once нарушен: + %d строк на повторном тике: %v", extra, logs.lines[n:])
 	}
 
-	// модуль появился: тик применяет чисто, сигнатура сходится, warns сняты
+	// модуль появился: тик применяет чисто, свёрка сходится, warnы сняты
 	f.mu.Lock()
 	f.failMark = false
 	f.mu.Unlock()
 	d.tunTick(logs.add)
-	for _, k := range []string{"С ОТКАЗАМИ", "не совпала"} {
+	for _, k := range []string{"С ОТКАЗАМИ", "НЕ сошлись"} {
 		if c := logs.count(k); c != 1 {
 			t.Errorf("warn %q остался после восстановления (%d) — восстановление должно молчать", k, c)
 		}
+	}
+	// steady: зелёная свёрка + тот же desired → read-only тик (без мутаций)
+	mark = f.mark()
+	d.tunTick(logs.add)
+	if got := scriptedSince(f.since(mark), "-N KILLSWITCH4"); got != 0 {
+		t.Errorf("steady-тик снова full apply (%d) — идемпотентность к steady-state нарушена", got)
 	}
 	f.mu.Lock()
 	chains4 := append([]string(nil), f.chains4...)
@@ -1095,13 +1192,13 @@ func TestKillswitchScript4_TwoSubnets(t *testing.T) {
 
 func TestKillswitchScript6_PerSrcIPMask128(t *testing.T) {
 	script := killswitchScript6(ksSegs(), ksKillInput())
-	for _, frag := range []string{"--hashlimit-srcip-mask 128", "--connlimit-mask 128"} {
+	for _, frag := range []string{"--hashlimit-srcmask 128", "--connlimit-mask 128"} {
 		if !strings.Contains(script, frag) {
 			t.Errorf("KILLSWITCH6 без %q (маска 32 на v6 срезала адрес до /32 — весь сегмент один источник)", frag)
 		}
 	}
 	script4 := killswitchScript4(ksSegs(), ksKillInput(), true)
-	if !strings.Contains(script4, "--hashlimit-srcip-mask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
+	if !strings.Contains(script4, "--hashlimit-srcmask 32") || !strings.Contains(script4, "--connlimit-mask 32") {
 		t.Error("KILLSWITCH4 потерял v4-маски 32")
 	}
 	if strings.Contains(script4, "--connlimit-mask 128") {
@@ -1160,16 +1257,32 @@ func TestTunTick_EmptySegments_NoOp(t *testing.T) {
 // ---- R3: dns-фильтр bind-ошибка — фильтр off, LAN DNS напрямую; тик-ветка ----
 
 func TestDNSFilterStart_BindFailureFailOpenDirect(t *testing.T) {
-	// pre-bound listener на порту фильтра: bind udp+tcp отказывает
-	pre, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// pre-bound пара UDP+TCP на ОДНОМ порту фильтра: bindBoth прод-кода
+	// детерминированно отказывает (пара держится до конца теста — окна
+	// close+reuse нет). Детерминизм занятия (D3 v1.19.6): эфемерный номер,
+	// выданный UDP-бинду, не бронируется в TCP-пространстве — под
+	// параллельной загрузкой (другие тест-бинарники/сервисы биндят tcp :0)
+	// TCP на том же номере мог оказаться занят, и прежний t.Fatal на
+	// preTCP был редким ложным FAIL теста, а не проверяемого пути.
+	// Ретрай всей пары с новым номером: обе ноги держим до конца теста.
+	var pre net.PacketConn
+	var preTCP net.Listener
+	for attempt := 0; attempt < 16; attempt++ {
+		u, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp", u.LocalAddr().String())
+		if err == nil {
+			pre, preTCP = u, l
+			break
+		}
+		u.Close() // TCP-коллизия на выданном номере — пара целиком заново
+	}
+	if pre == nil || preTCP == nil {
+		t.Fatal("16 попыток занять UDP+TCP пару на одном порту исчерпаны — устойчивая порт-коллизия (не флако-класс)")
 	}
 	defer pre.Close()
-	preTCP, err := net.Listen("tcp", pre.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer preTCP.Close()
 
 	cfg := &model.Config{}
@@ -1248,7 +1361,7 @@ func TestGoldenConfig_RealSingBoxCheck(t *testing.T) {
 // выделенную relay-гранулу в голове матрицы и dns-in на LAN-хосте (мост
 // ndnproxy). По отдельности golden-пробы их не покрывали (сегменты без
 // detour / detour без сегментов) — здесь оба валидируются реальным check'ом
-// ОДНОЙ конфигурацией (одна доп. инвокация бинарa).
+// ОДНОЙ конфигурацией (одна доп. инвокация бинаря).
 func TestGoldenConfig_DetourMatrix_RealSingBoxCheck(t *testing.T) {
 	bin := os.Getenv("KGATE_SINGBOX_BIN")
 	if bin == "" {

@@ -24,6 +24,19 @@
 //   - клиент policy set-* (ноутбучный kgate.yaml, K7-B: set пишет через тот
 //     же API, что читает drift) — internal/client/policy_set.go;
 //   - deploy --adopt-user (ноутбучный kgate.yaml) — обёртка adoptIntoYaml.
+//
+// Шов F1 (ADR-0006 Phase 1, волна F): здесь же пять контрактных символов,
+// разрывающих сборочное замыкание internal/daemon → internal/client →
+// internal/deploy → x/crypto/ssh — StackHealth (stackhealth.go), DNSHostsPlan
+// (dnshostplan.go), KgateUserName + KgateKeyMarker + KgateChannelArtifacts
+// (kgate_channel.go). Выбран минимальный шов «чистые контракты живут здесь,
+// deploy — реализующий потребитель»: символы не зависят от ssh-транспорта,
+// уезжают целиком, deploy оставляет за собой прежние имена тонкими
+// ре-экспортами (type-алиас / const-алиас / адаптер), а internal/client
+// импортирует только decl. Инъекция func-варов из main не использована:
+// main.go был заморожен до Phase 2, а после Phase 3 роутерный бинарь обязан
+// вызывать doctor-контракты без linked deploy — статический decl для этого
+// единственный корректный вариант.
 package decl
 
 import (

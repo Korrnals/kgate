@@ -18,8 +18,8 @@ running-config, исполняются только недостающие ве�
 ```yaml
 dns:
   hosts:
-    nas.abyss.lab: 192.168.1.10
-    vpn.abyss.lab: 203.0.113.10
+    nas.example.lab: 192.168.1.10
+    vpn.example.lab: 203.0.113.10
 ```
 
 ## Валидация
@@ -103,8 +103,22 @@ upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `
   суммарно ≥1 healthy-апстрим любого протокола остаётся;
 - **all-dead → fail-current** — все нездоровы: ничего не удаляется
   (fail-current важнее fail-empty), статус `dead (all upstreams)`;
-- **fail-loud** — syntax-отказ верба (argument parse error) = громкий
-  log-once + пометка `manage unsupported` в статусе, не молчаливый пропуск;
+- **fail-loud** — syntax-отказ верба = ДЕТЕРМИНИРОВАННЫЙ класс `argument
+  parse error [7405602]` (устройство не принимает ФОРМУ верба) — громкий
+  log-once + пометка `manage unsupported` в статусе, не молчаливый пропуск.
+  Пометка ставится с медленной лестницей повторов (1.19.6, фикс-волна D7):
+  одна попытка верба на каждые 10 раундов проб (≈10 минут при дефолтном
+  интервале 60s; ≈5 минут на поле с интервалом 30s) — апгрейд прошивки,
+  починивший форму, подхватывается без рестарта демона; успешный верб
+  семейства снимает пометку сразу (пометка — runtime-состояние монитора:
+  рестарт демона тоже её снимает). `system failed`/`invalid`/`ERR(` —
+  транзиентный класс занятого ndm / исполнения: ретрай каждый раунд,
+  пометку НЕ ставит (до D7 широкий набор latch'ил семью по транзиенту —
+  само-восстановление монитора умирало до рестарта);
+- **окно операции** — при живом штампе `deploy.epoch` (окно деплоя/круга
+  мутации) или `reinstall.window` (окно reinstall) remediation вербов НЕ
+  исполняет: раунд пропускается с log-once-строкой, сверка —
+  следующий тик после закрытия окна (машиной владеет держатель окна);
 - **spki-гейт (probe-only)** — dot/doh-плечо без `spki`-пина не управляется
   ndm-вербами ни в одну сторону: не добавляется в running-config и не
   снимается из него (пробы и статус живут). Запись декларированного плеча без пина, попавшая в running-config вне
@@ -118,13 +132,48 @@ upstream, TCP-транспорт живёт в DoT), `priority`, `port` (dot), `
 |---|---|---|
 | udp | `ip name-server <ip>` | `no ip name-server <ip>` |
 | dot | `dns-proxy tls upstream <addr> <port> [sni] [spki]` | `no dns-proxy tls upstream <addr> <port>` |
-| doh | `dns-proxy https upstream <url> [format] [sni] [spki]` | `no dns-proxy https upstream <url>` |
+| doh | `dns-proxy https upstream <url> [dnsm|json] [spki <hash>]` | `no dns-proxy https upstream <url>` |
 
 Ключ `on <iface>` в глобальные `dns-proxy tls/https upstream` НЕ
 рендерится: живой ndm 5.01.C отвергает такую форму (argument parse
 error[7405602]; тот же верб без on принимается — полевая проба 16.12).
 Поле `on:` в декларации парсится и валидируется как probe-hint (интент
 привязки плеча), в верб не идёт.
+
+Токена `sni` у глобального `dns-proxy https upstream` НЕТ: SNI DoH ndm
+выводит из host'а URL. Официальный CLI-синтаксис (KeeneticOS 3.8, NDM-2040;
+Command Reference 4.1, разд. 3.21.12): `https upstream <url> {json|dnsm}
+[spki <hash>] [on <iface>] [domain <dom>]` — `format` позиционный (значение
+`dnsm`/`json`, без ключевого слова). Живой ndm 5.01.C подтверждает:
+`… <url> sni cloudflare-dns.com spki <pin>` отвергнут (argument parse
+error[7405602]), тот же URL без sni принят и отрендерился
+`https upstream <url> dnsm` (полевая проба 27.12, KN-1810). Поле `sni:`
+doh-плеча — probe-hint для проб монитора и dns-блока sing-box, в ndm-верб
+не идёт (у dot-плеча sni в верб переносится — дословно принят полем 16.12).
+Управление doh-плечом по-прежнему начинается с задания `spki`-пина
+(spki-гейт не изменён): без пина doh probe-only, с пином — ставится
+документированной формой `<url> [dnsm|json] spki <hash>`.
+
+При активном Internet Filter (`dns-proxy filter engine …` / назначенный
+filter-профиль хосту) ndm игнорирует DoH-именные серверы («DoH name server
+is disregarded while Internet Filter is active» — предупреждение ndm, поле
+27.12): на такой конфигурации doh-плечо в ndm для фильтруемых хостов эффекта
+не даёт, шифрованный путь держит DoT.
+
+Дрейф-сверка (монитор и bind-стадия deploy) читает ОБЕ формы рендера
+`show running-config`: плоскую (`dns-proxy tls/https upstream …`, старые
+прошивки и тестовые фикстуры) и блочную секцию `dns-proxy` с
+индентированными `tls/https upstream …` до `!` (ndm 5.01.C, поле 27.12).
+Bare `name-server <addr>` внутри блока (interface-форма) относится к тому же
+udp-классу, что `ip name-server <addr>`: monitor, bind-стадия deploy и
+purge-сканеры остатков/атрибуции видят её с 1.19.6 D7 (тройка-близнецов
+`internal/daemon/dnshealth.go` ↔ `deployer/internal/deploy/dnsupstreams.go` ↔
+`deployer/internal/deploy/purge.go` правится одним логическим изменением при
+любой новой форме рендера; с волны F (срез F3, два Go-модуля) это
+двухмодульный коммит: root-сторона (монитор `internal/daemon`) +
+тело деплой-семьи в модуле `kgate/deployer`. Блочно-секционный dns-proxy виден и purge: остаток блока красит
+`checkPurgeCleanliness`/`HasWork` шорткат и атрибутируется диффом
+do-not-touch (коллапс kgate-секции целиком — легитимный kgate-блок).
 
 ### Runtime-only: flash не сохраняется
 

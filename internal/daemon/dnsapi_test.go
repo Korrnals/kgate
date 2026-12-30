@@ -306,3 +306,131 @@ func TestDNSHostsHandler_ShapeAndGuards(t *testing.T) {
 		t.Fatalf("ответ handler'а: %v", rep)
 	}
 }
+
+// TestDNSHostsHandler_DotlessBarrier_C16 — барьер входа /api/v1/dns/hosts
+// унифицирован на «dns.hosts требует dnsFqdnOK (точку)» (круг 12 security
+// F-3-класс / C16 A11; твин TestDNSHostWriterValidatorTwin_C16 в decl):
+// dotless-pin = осиротевший redirect, который dnsUnbindScript не снимает,
+// а следующий deploy краснеет на Config.Validate — reject на границе 400
+// ДО мутационного круга. Снятие dotless-наследия (remove/unpin) легально
+// и не кирпичится (cleanup-путь token-уровня). Тест КРАСЕН на базе
+// f2a7559 (dotless проходил как 200).
+func TestDNSHostsHandler_DotlessBarrier_C16(t *testing.T) {
+	d, fake := dnsAPITestDaemon(t, "")
+	mux := http.NewServeMux()
+	d.registerDNSHandlers(mux, func(string) {})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	post := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/v1/dns/hosts", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	// dotless-pin — 400 до вербов.
+	if code := post(`{"host":"localhost","ip":"192.168.1.99"}`); code != 400 {
+		t.Fatalf("dotless-pin: HTTP %d, ждали 400 (dns.hosts = fqdn с точкой, twin writer↔validator)", code)
+	}
+	if n := countMutations(fake.cmds); n != 0 {
+		t.Fatalf("dotless-pin всё-таки мутировал ndm (cmds=%d)", n)
+	}
+	// dotless-unpin — проходец (снятие пре-фиксного наследия): не 400.
+	if code := post(`{"host":"localhost","remove":true}`); code == 400 {
+		t.Fatal("dotless-unpin отбит барьером пина — dotless-наследие не вычистить с той же ручки; снятие обязано оставаться token-уровня")
+	}
+	// контроль: точечный пин живёт как прежде.
+	if code := post(`{"host":"nas.lan","ip":"192.168.1.10"}`); code != 200 {
+		t.Fatalf("fqdn-pin после добавления барьера: HTTP %d, ждали 200", code)
+	}
+	// C17: punycode-метка — легальный fqdn (charset dnsFqdnOK), а >253 —
+	// reject (единый потолок барьера на границе).
+	if code := post(`{"host":"xn--80ak6aa92e.com","ip":"192.168.1.11"}`); code != 200 {
+		t.Fatalf("punycode-pin: HTTP %d, ждали 200", code)
+	}
+	if code := post(`{"host":"` + strings.Repeat("a", 250) + `.lab","ip":"192.168.1.12"}`); code != 400 {
+		t.Fatalf("pin с host 254 байта: HTTP %d, ждали 400 (потолок 253, C17)", code)
+	}
+}
+
+// TestDNSHostsHandler_RemoveWithStaleIP_C17 — A29 (круг 13): unpin с
+// застиранным ip в теле ({remove:true, ip:"…"}) не должен ПИСАТЬ значение в
+// декларацию: ndm-верб снятия + удаление из памяти сходились, а
+// decl-адопт получал непустой ip и заводил запись заново — тихий re-bind
+// снятого на следующем деплое (диск-память расходились). Граница
+// нормализует remove ⇒ ip=="" (клиент DNSUnpin пустоту шлёт всегда — дыра
+// была только на прямом API-контуре). КРАСНО на 73159c7 (декларация
+// содержала запись после remove).
+func TestDNSHostsHandler_RemoveWithStaleIP_C17(t *testing.T) {
+	d, _ := dnsAPITestDaemon(t, "ip host nas.lan 192.168.1.10\n")
+	mux := http.NewServeMux()
+	d.registerDNSHandlers(mux, func(string) {})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	code := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/v1/dns/hosts", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	// пин (декларация получает запись), затем снятие со stale-ip.
+	if c := code(`{"host":"nas.lan","ip":"192.168.1.10"}`); c != 200 {
+		t.Fatalf("pin: HTTP %d", c)
+	}
+	if c := code(`{"host":"nas.lan","ip":"192.168.1.10","remove":true}`); c != 200 {
+		t.Fatalf("remove+stale-ip: HTTP %d, ждали 200 (снятие легально)", c)
+	}
+	if _, ok := d.cfg.DNS.Hosts["nas.lan"]; ok {
+		t.Fatalf("память не зеркалит снятие: %+v", d.cfg.DNS.Hosts)
+	}
+	b, rerr := os.ReadFile(d.cfg.SourcePath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if strings.Contains(string(b), "nas.lan") {
+		t.Fatalf("remove:true со stale-ip воскресил запись в декларации (тихий re-bind на след. деплое):\n%s", b)
+	}
+}
+
+// TestDNSHostsSet_UnpinStaleDeclaration_C18 — P2-1 (круг 14): unpin записи,
+// которая есть в декларации, но уже отсутствует в running-config (ручной
+// `no ip host` на роутере / сброс ndm / оборванный деплой). ndm-верб и
+// policySave пропускаются (already:true честен), НО декларация и память
+// обязаны сойтись: прежний ранний return оставлял запись в kgate.yaml, и
+// следующий деплой тихо re-bind-ил снятый redirect. Plant-вектор
+// TestDNSHostsSet_PinIdempotentUnpin step4 (ghost.lan absent в обоих) этот
+// случай НЕ покрывал.
+func TestDNSHostsSet_UnpinStaleDeclaration_C18(t *testing.T) {
+	d, fake := dnsAPITestDaemon(t, "") // running-config без записей
+	if err := os.WriteFile(d.cfg.SourcePath,
+		[]byte("host: 192.0.2.1\nserver_ip: 203.0.113.10\ndns:\n  hosts:\n    nas.lan: 192.168.1.10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.cfg.DNS.Hosts = map[string]string{"nas.lan": "192.168.1.10"}
+	before := countMutations(fake.cmds)
+	rep, err := d.dnsHostsSet(func(string) {}, "nas.lan", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep["already"] != true {
+		t.Fatalf("записи нет в ndm — already обязан быть проставлен: %v", rep)
+	}
+	if countMutations(fake.cmds) != before {
+		t.Fatalf("под пустым running-config ушёл ndm-верб: %v", fake.cmds)
+	}
+	if _, ok := d.cfg.DNS.Hosts["nas.lan"]; ok {
+		t.Fatalf("unpin не снял запись из памяти: %+v", d.cfg.DNS.Hosts)
+	}
+	b, rerr := os.ReadFile(d.cfg.SourcePath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if strings.Contains(string(b), "nas.lan") {
+		t.Fatalf("unpin не снял запись из декларации — тихий re-bind на следующем деплое (C18 P2-1):\n%s", b)
+	}
+}

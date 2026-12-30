@@ -222,6 +222,11 @@ type routeEngine struct {
 	// iptables-restore, и ни один apply не уложит правила ПОСЛЕ restore.
 	stopping atomic.Bool
 	mu       sync.Mutex
+	// ghostStreak — подряд подтверждённые тики с kill-призраками в
+	// downgrade-пути (волна-Е E1: разрушающий снос только после
+	// ksGhostConfirmTicks; нечитаемость пробы обнуляет). Пишет только
+	// тиковая горутина движка (rebuild под e.mu).
+	ghostStreak int
 }
 
 // execFailed — поверхность отказа sh-раннера (префикс "ERR(...)" из sh());
@@ -443,42 +448,112 @@ func (e *routeEngine) killSwitch() string {
 	return model.KillSwitchStrict
 }
 
+// ksGhostConfirmTicks — число ПОДРЯД подтверждённых тиков перед сносом
+// kill-призраков (волна-Е E1, поле 28.12 «применяется, потом тихо сносится»):
+// разрушающие вербы (-D/-F/-X) — только при уверенном отрицательном. Один
+// показавшийся тик ≠ факт: iptables/ndm под штормом флапает, а живой
+// tun-контур (applies тиком) с призраком путать нельзя. Транзиентная
+// нечитаемость пробы сбрасывает подтверждение (latч-канон 48c03179 —
+// неизвестное состояние никогда не легитимизирует разрушение).
+const ksGhostConfirmTicks = 3
+
 // downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXITNAT в
-// downgrade-режиме (волна 2 P2 + поле 16.12): kill -9 в tun-режиме оставляет
-// supervisor-цепочки, INPUT-accept tun data-path и no-masquerade исключение
-// (exit_nat.go, v1.18.10) в iptables (все переживают смерть демона по
-// построению, kgate-009), владелец перевёл конфиг в легаси, S99kgate start —
-// демон в downgrade-пути обязан их снять. Контракт: после sweep'а правил
-// листинги `iptables -S KILLSWITCH4` / `ip6tables -S KILLSWITCH6` непусты,
-// ИЛИ листинг INPUT содержит accept для tun-интерфейса (цепочки могли быть
-// сняты, а INPUT-правило осталось жить), ИЛИ жива nat-цепочка KGEXITNAT →
-// ОДИН прогон killswitchRemoveScript (идемпотентное снятие: -D/-F/-X с
-// 2>/dev/null) + log-once «сняты … tun-эпохи». Все листинги пусты (артефактов
-// нет / iptables не на хосте) — молча, zero-op. Отказ прогона — громкий
-// warnOnce, повтор на следующем тике.
+// downgrade-режиме (волна 2 P2 + поле 16.12 + волна-Е E1): kill -9 в
+// tun-режиме оставляет supervisor-цепочки, INPUT-accept tun data-path и
+// no-masquerade исключение (exit_nat.go) в iptables (все переживают смерть
+// демона по построению, kgate-009), владелец перевёл конфиг в легаси —
+// демон в downgrade-пути обязан их снять. Контракт E1 (переопределяет
+// wave-2 «один прогон + log-once»):
+//   - детект — комбинированной read-only пробой filter-таблиц
+//     (killProbeScript, per-family rc — C1 F-1) + nat-пробой: классы
+//     призраков по фактическим листингам читаемых семей, НЕ по rc
+//     remove-скрипта;
+//   - снос — только после ksGhostConfirmTicks подряд подтверждённых тиков;
+//     ПОЛНОСТЬЮ нечитаемая проба = unknown (не «пусто») и сбрасывает
+//     streak (латч); нечитаемость ОДНОЙ семьи streak живой семьи НЕ сбрасывает
+//     (KN без ip6tables — норма, не транзиент: регресс «призраки вечно»
+//     закрыт фиксом C1), вердикт пост-проверки — в границах читаемого;
+//   - КЖДЫЙ прогон сноса даёт строку лога (no silent teardown — класс
+//     латч-гейта; прежнее warnOnce «ksghost-done» никогда не снимался и
+//     глушил повторные сносы: корень «тихо сносится» в легаси-ветке);
+//   - вердикт «снято» — только по пост-проверке листингами: rc0 чистого
+//     echo в конце remove-скрипта отказ не доказывает (поле 46: «Directory
+//     not empty» при живом чужом джупе — прежний код рапортовал успех);
+//   - отказ/неполный снос — громкая строка КАЖДЫЙ тик до подтверждения и
+//     повтор removal (без лестницы ретраев: один цикл на тик).
+//     Все листинги чисты (легаси-хост / iptables не на хосте) — zero-op,
+//     тишина.
 func (e *routeEngine) downgradeKillChains(logger func(string)) {
-	s4 := strings.TrimSpace(e.run("/opt/sbin/iptables -t filter -S " + ksChain4 + " 2>/dev/null"))
-	s6 := strings.TrimSpace(e.run("/opt/sbin/ip6tables -t filter -S " + ksChain6 + " 2>/dev/null"))
-	// призрак INPUT-accept (поле 16.12) детектируется по телу правила в
-	// листинге INPUT: spec уникален (-i utkg -j ACCEPT ничем другим не
-	// рождается), порт в spec не нужен — слушатель system-стека эфемерный
-	i4 := strings.Contains(e.run("/opt/sbin/iptables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
-	i6 := strings.Contains(e.run("/opt/sbin/ip6tables -t filter -S INPUT 2>/dev/null"), ksInputAccept)
+	f4, f6, ok4, ok6 := killProbeFamilies(e.run(killProbeScript()))
 	// призрак no-masquerade исключения (exit_nat.go): nat-цепочка переживает
 	// kill -9 так же, как filter-цепочки — положительное свидетельство жизни
 	// (имя в листинге), не «не ERR» (чужой вывод раннера не призрак)
 	natGhost := exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe)))
-	if (execFailed(s4) || s4 == "") && (execFailed(s6) || s6 == "") && !i4 && !i6 && !natGhost {
-		e.clearWarn("ksghost")
-		return // призраков нет: легаси-хост или артефакты уже сняты — молча
-	}
-	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
-	if execFailed(out) {
-		e.warnOnce(logger, "ksghost", "routes: downgrade: снятие kill-цепочек/INPUT-accept tun-эпохи не удалось ("+firstLine(out)+") — повтор на следующем тике")
+	if !ok4 && !ok6 {
+		// unknown ЦЕЛИКОМ (транспорт/обе семьи): ни сноса, ни подтверждения
+		// (transient не двигает разрушающий счётчик вперёд — латч-канон
+		// 48c03179: неизвестное не легитимизирует разрушение)
+		e.ghostStreak = 0
+		e.clearWarn("ksghost-see")
 		return
 	}
-	e.clearWarn("ksghost")
-	e.warnOnce(logger, "ksghost-done", "routes: downgrade: сняты kill-цепочки и INPUT-accept tun-эпохи (KILLSWITCH4/6 и INPUT -i utkg пережили kill -9 tun-режима)")
+	// C1 F-1: нечитаемость ОДНОЙ семьи больше не обнуляет streak каждой
+	// прочитанной — KN-хост без ip6tables вечно держал в4-призраков
+	// (РЕГРЕСС против поведения до волны-Е). Нечитаемая семья в детект/
+	// вердикт не входит и озвучена отдельно.
+	ghosts := killGhostClasses(f4, f6, ok4, ok6)
+	if natGhost {
+		ghosts = append(ghosts, exitNatChain)
+	}
+	if len(ghosts) == 0 {
+		e.ghostStreak = 0
+		e.clearWarn("ksghost-see")
+		return // призраков нет: легаси-хост или артефакты уже сняты — молча
+	}
+	ghostsStr := strings.Join(ghosts, ", ")
+	e.ghostStreak++
+	if e.ghostStreak < ksGhostConfirmTicks {
+		e.warnOnce(logger, "ksghost-see",
+			"routes: downgrade: видны kill-призраки tun-эпохи ("+ghostsStr+") — подтверждаю перед сносом "+
+				strconv.Itoa(e.ghostStreak)+"/"+strconv.Itoa(ksGhostConfirmTicks)+" тик(ов); разрушающих вербов на транзиенте не будет")
+		return
+	}
+	// подтверждено N подряд — снос. Строка лога обязательна на КАЖДЫЙ прогон.
+	out := strings.TrimSpace(e.run(killswitchRemoveScript()))
+	if execFailed(out) {
+		logger("routes: downgrade: снос kill-призраков (" + ghostsStr + ") не исполнен: " + firstLine(out) + " — повтор на следующем тике")
+		return // streak жив: повтор без нового подтверждения (оно уже дано)
+	}
+	// пост-проверка фактом: rc0 remove-скрипта ничего не утверждает.
+	// C1 F-1: вердикт в границах читаемого — семья, нечитаемая ДО сноса, не
+	// блокирует его вечно (KN без ip6tables); семья, ставшая нечитаемой
+	// МЕЖДУ детектом и пост-проверкой, блокирует вердикт (факт не доказан).
+	r4, r6, rok4, rok6 := killProbeFamilies(e.run(killProbeScript()))
+	left := killGhostClasses(r4, r6, rok4, rok6)
+	if !rok4 && ok4 {
+		left = append(left, "v4-пост-проба не читается")
+	}
+	if !rok6 && ok6 {
+		left = append(left, "v6-пост-проба не читается")
+	}
+	if exitNatChainPresent(strings.TrimSpace(e.run(exitNatProbe))) {
+		left = append(left, exitNatChain)
+	}
+	if len(left) > 0 {
+		logger("routes: downgrade: призраки НЕ сняты (остались: " + strings.Join(left, ", ") + "; iptables: " + firstLine(out) +
+			") — вердикт «снято» не выдаю, повтор на следующем тике")
+		return
+	}
+	e.ghostStreak = 0
+	e.clearWarn("ksghost-see")
+	unchecked := ""
+	if !ok4 && ok6 {
+		unchecked = "; KILLSWITCH4-семья нечитаема на пробе (iptables отсутствует?) — её призраки не проверяемы"
+	} else if !ok6 && ok4 {
+		unchecked = "; KILLSWITCH6-семья нечитаема на пробе (ip6tables отсутствует?) — её призраки не проверяемы"
+	}
+	logger("routes: downgrade: сняты подтверждённые kill-призраки tun-эпохи (" + ghostsStr +
+		"): KILLSWITCH4/6, INPUT -i utkg и KGEXITNAT пережили kill -9 tun-режима; снос озвучен, пост-проверка зелёная" + unchecked)
 }
 
 func (e *routeEngine) v6Mode() string { return e.cfg.Policies.IPv6.Mode }
@@ -1014,6 +1089,100 @@ func (e *routeEngine) rollbackRoutes(logger func(string)) (int, error) {
 func RouteRollback(cfg *model.Config, logger func(string)) (int, error) {
 	e := newRouteEngine(cfg, func(string) string { return "" })
 	return e.rollbackRoutes(logger)
+}
+
+// RoutesRollbackCoordinationRefusal — координационный гейт ВХОДА
+// `kgate routes rollback` (фикс-волна 5C quality P10, needs-verification →
+// gate). Поверхность мутирующая и широкая: netlink-снос правил/таблиц,
+// iptables KILLSWITCH-цепочки, перезапись sing-box конфига (tun→redirect),
+// Proxy0 up через ndmc, re-bind сегментов, DNS-цепочка — те же файлы стека
+// и тот же ndm-скоуп, которыми владеют живое reinstall-окно (ADR-0005) и
+// живой круг деплоя (deploy.epoch). lease неприменим (локальный CLI на
+// роутере, вне ssh-сессий) — решают durable-штампы, тот же набор, что на
+// входах deploy/apply/rollback/purge.
+//
+// Политика вердиктов — зеркало windowGate (мутирующий вход):
+//   - живой reinstall.window (strict/legacy, возраст < TTL) → отказ;
+//   - протухший strict с ЖИВЫМ материалом в blue-асайде → отказ (сторож ещё
+//     должен откатить, ADR-0005 §3 — вход посреди неразвёрнутого окна);
+//   - протухший strict с НЕЧИТАЕМЫМ асайдом (stat-ошибка ≠ ENOENT) → отказ
+//     (колесо 6 design P3-2: «материала нет» обязан быть доказан; паритет
+//     CLI-side windowGate);
+//   - протухший с доказанно пустым асайдом / LEGACY → громкий WARN, пропуск;
+//   - непарсируемый/нечитаемый/будущий штамп — ОБЩИЙ readWindowStamp-примитив
+//     (C4, security N4): живой mtime (<TTL) → отказ (fail-closed: «окно не
+//     доказано как отсутствующее»), протухший mtime → ГРОМКО снятие и пропуск
+//     (паритет MtimeBounded reinstall/self-stop: вечный отказ rollback по
+//     неликвидному штампу запрещён);
+//   - живой deploy.epoch → отказ; мусор/протухший/нет → пропуск (паритет
+//     deployInFlight: мусорное тело = не окно).
+//
+// Вызывается ДО первой мутации (rollback-вход internal/deployer/deployer.go —
+// re-пин F2, до F2 — main.go: до netlink-очистки и sh-хвоста);
+// `--print` не гейтится — read-only вывод для оператора, НО с предупреждением
+// в stderr о том, что исполняемый по пайпу хвост идёт мимо этого гейта
+// (колесо 6 security P3-2).
+func (d *Daemon) RoutesRollbackCoordinationRefusal(logger func(string)) error {
+	v := readReinstallWindow(d.reinstallWindowStampPath())
+	switch v.State {
+	case winAbsent:
+		// окна нет — штатно
+	case winBodyLive:
+		if v.Legacy {
+			return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (LEGACY-штамп без blue=, возраст %s из TTL %s) — откат tun data-path отказан ДО первой мутации", v.Age.Round(time.Second), reinstallSurvivorTTL)
+		}
+		return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (штамп %s, возраст %s из TTL %s) — окно владеет файлами стека и ndm, откат tun data-path отказан ДО первой мутации: дождись закрытия окна или поглощения штампа сторожем", d.reinstallWindowStampPath(), v.Age.Round(time.Second), reinstallSurvivorTTL)
+	case winBodyStale:
+		if v.Legacy {
+			logger("routes: LEGACY-штамп окна reinstall протух (без пути материала) — окно не живое по часам тела; продолжаю с проверкой survivor.log")
+			break
+		}
+		// Доверенное протухшее strict-тело: зонд асайда с различением
+		// «нет»/«не прочитано» (колесо 6 design P3-2, паритет CLI-side
+		// windowGate 5A F2 / 5C security P3): stat-ошибка, не равная ENOENT
+		// (EACCES/ENOTDIR/IO), раньше сливалась в «членов нет» и давала
+		// WARN-pass поверх potentially живого материала отката.
+		// Примитив не хранит blue — перечитываем тело (ok-мгновенный снимок;
+		// гонка на перечитывании = fail-closed отказ в той же форме).
+		raw, rerr := os.ReadFile(d.reinstallWindowStampPath())
+		if rerr != nil {
+			return fmt.Errorf("routes rollback: тело reinstall.window перечитано с ошибкой (%v) после доверенного разбора — отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed)", rerr)
+		}
+		st, perr := parseReinstallWindowStamp(raw)
+		if perr != nil {
+			return fmt.Errorf("routes rollback: тело reinstall.window сменилось на нечитаемое между сверткой и перечитыванием (%v) — материал отката не доказан, отказ (fail-closed)", perr)
+		}
+		members, merr := survivorAsideMembersProbe(st.blue)
+		if merr != nil {
+			return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s НЕ читается (%v) — наличие материала отката не доказано, мутирующий откат отказан (fail-closed, форма нечитаемого штампа этой же функции; паритет CLI-side windowGate): разбери права/ФС на %s и повтори", st.blue, merr, st.blue)
+		}
+		if len(members) > 0 {
+			return fmt.Errorf("routes rollback: штамп окна reinstall протух, но blue-асайд %s ЖИВОЙ — своп начинался, материал отката на диске, сторож обязан его развернуть (ADR-0005 §3 «тайм-аут ВСЕГДА откат»): откат tun data-path отказан ДО первой мутации; дождись вердикта гарда (survivor.log)", st.blue)
+		}
+		logger("routes: штамп окна reinstall ПРОТУХШИЙ и blue-асайд пуст — окно не живое, материала отката нет; продолжаю (если reinstall всё ещё идёт — останови его руками)")
+	case winUntrustedLive:
+		// Классы недоверия — три отказных формулировки (пин-строки
+		// оператора сохранены: НЕПАРСИРУЕМЫЙ / не прочитан / ЖИВОЕ).
+		// C5 (design-3): развилка по ЭНАМУ класса (windowStampRead.Class),
+		// не по снюбфоду Why: тексты принадлежат windowTexts-читателю,
+		// их рассинхрон с подстроками тихо перекладывал класс отказа
+		// в default-ветку.
+		switch v.Class {
+		case winWhyFuture:
+			return fmt.Errorf("routes rollback: на роутере ЖИВОЕ окно reinstall (%s; mtime штампа живой < TTL %s) — откат tun data-path отказан ДО первой мутации (fail-closed)", v.Why, reinstallSurvivorTTL)
+		case winWhyBadForm:
+			return fmt.Errorf("routes rollback: на роутере лежит НЕПАРСИРУЕМЫЙ штамп окна reinstall (%s) — %s; mtime живой (< TTL %s): окно может владеть машиной, откат отказан (fail-closed); разбери и сними штамп осознанно (survivor.log)", d.reinstallWindowStampPath(), v.Why, reinstallSurvivorTTL)
+		default:
+			return fmt.Errorf("routes rollback: штамп окна reinstall не прочитан — %s; mtime живой (< TTL %s): отсутствие окна НЕ доказано, мутирующий откат отказан (fail-closed, форма purgeWindowRefusal); разбери права/ФС на %s", v.Why, reinstallSurvivorTTL, d.reinstallWindowStampPath())
+		}
+	case winUntrustedDead:
+		who, _ := v.owns(reinstallSurvivorTTL, windowTextsReinstall(reinstallSurvivorTTL))
+		logger("routes: " + who + "; окно reinstall не живое, продолжаю откат (паритет MtimeBounded читателей окна — если reinstall всё ещё идёт, штамп будет перезаписан им заново)")
+	}
+	if d.deployInFlight() {
+		return fmt.Errorf("routes rollback: на роутере ЖИВОЙ штамп deploy.epoch (окно деплоя/мутирующего круга, TTL ≤%s) — деплой владеет файлами стека и ndm, откат tun data-path отказан; дождись снятия маркера (clear-on-done) или истечения TTL", deployInFlightWindow)
+	}
+	return nil
 }
 
 // rollbackScript — хвост отката из tun data-path (ADR-0002 п. 5–6,

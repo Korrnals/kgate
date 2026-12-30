@@ -1077,7 +1077,8 @@ func StateNodeTags() ([]string, error) { return stateNodeTagsAt(StatePath()) }
 // (~/subscribe.json), поэтому демон не мог самообновляться — merge без
 // владельческого списка превращает старые узлы подписки в «операторские»
 // (мусор выживает) или ловит fail-loud коллизии тегов навсегда. Файл пишет
-// CLI apply (main.go, после успешного PushConfig) и переписывает демон
+// CLI apply (subscribe-вход internal/deployer/deployer.go — re-пин F2, до
+// F2 — main.go; после успешного PushConfig) и переписывает демон
 // после каждого подтверждённого refresh (internal/daemon). Содержимое
 // конвергентно (теги последнего применённого фида), окно гонки writers
 // ничтожно — два писателя это осознанный компромисс дизайн-спеки.

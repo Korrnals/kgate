@@ -87,8 +87,8 @@ daemon:                  # секция для `kgate serve` (на роутер�
 # ip — строгая IPv4-форма. См. docs/admin/dns.md.
 # dns:
 #   hosts:
-#     nas.abyss.lab: 192.168.1.10
-#     vpn.abyss.lab: 203.0.113.10
+#     nas.example.lab: 192.168.1.10
+#     vpn.example.lab: 203.0.113.10
 #   aaaa: deny # 1.12.0: allow|deny|auto. deny — фильтр AAAA-ответов для LAN
 #              # (роутер без глобального v6: клиенты на AAAA виснут). Пустой
 #              # NOERROR на AAAA, остальное — ретрансляция на upstream.
@@ -230,7 +230,7 @@ daemon:                  # секция для `kgate serve` (на роутер�
 # проба egress; было живо → стало мертво = авто-откат на прежний конфиг;
 # было мертво → стало мертво = сохранить (кейс ротации). Нет секции /
 # enabled: false = фича выключена полностью. Первый шаг — один раз выполнить
-# `kgate subscribe apply` с ноутбука (устанавливает состояние на роутер).
+# `kgate subscribe update` с ноутбука (устанавливает состояние на роутер).
 #   subscription:
 #     url: https://provider.example/sub/key
 #     # ru_exit (v1.18.5): адреса фронтов без секретов. Секрет (uri) живёт
@@ -263,7 +263,7 @@ daemon:                  # секция для `kgate serve` (на роутер�
 #     #   # имя/не-VPN политика = громкая строка в kgate.log, не молчаливый
 #     #   # пропуск. Рендерится только в tun-режиме.
 #     #   #   exit_devices:
-#     #   #     - abyss
+#     #   #     - kids-tv
 #     auto_refresh:
 #       enabled: true
 #       interval: 30m
