@@ -1,0 +1,34 @@
+# testdata/root-command-tree.golden — freeze-снимок состава top-level команд
+# роутерного артефакта (root buildRoot() = cli.NewRootCmd() + deployFamily-заглушки).
+# Формат: <имя>[	aliases=a1,a2][	hidden], сортировка по имени. Композиция, не help-текст.
+# Обновление — ТОЛЬКО осознанно: KGATE_FREEZE_CMDTREE=1 go test . -run TestRootCommandTreeFreeze_P32G
+# + глазами на дифф + floor cmdTreeFloor отдельно (рецепт в cmdtree_freeze_test.go). KGATE/P32.
+certs
+config
+deploy	aliases=apply
+destroy	aliases=undeploy
+dns
+doctor
+logs
+man
+ndm
+policy
+purge	aliases=uninstall
+reboot
+reinstall
+relay
+rollback
+route
+routes
+ru
+ruexit
+serve
+setup
+status
+subscribe
+toggle
+tunnel
+udp-smoke
+update
+verify
+version
