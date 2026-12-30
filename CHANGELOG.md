@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.19.7] - 2026-12-30
+
 ### Changed
 
 - **KGATE/G5 (волна G, нога D): лог-гигиена loud-строк тик-контура** —
@@ -53,6 +55,7 @@
   срез; (б) канон имени лэптоп-артефакта (`kgate` / `kgate-deployer` /
   `deployer-main` в следах) — открытое решение владельца/GWS, кандидат
   зафиксирован, фактические имена не меняются.
+
 ### Fixed
 
 - **KGATE/G5-3 (волна G, нога D): `supervisor: <nil>` в `kgate verify` при
@@ -91,7 +94,6 @@
   `docs/dev/ks-watch-p33-design.md`. Приёмка: plant-снос чинится ≤1с по
   фактической wall-time задержке (прогон: 0.41с); тик-контур супервизора
   не изменён; новых зависимостей ноль.
-### Fixed
 
 - **CLI-контракт деструктива и секретов (волна G, KGATE/P34/P36; полигон
   v1.19.6 F-2/F-3)** — `kgate subscribe remove` переведён на контракт
@@ -5197,7 +5199,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.6...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.7...HEAD
+[1.19.7]: https://github.com/Korrnals/kgate/compare/v1.19.6...v1.19.7
 [1.19.6]: https://github.com/Korrnals/kgate/compare/v1.19.5...v1.19.6
 [1.19.5]: https://github.com/Korrnals/kgate/compare/v1.19.4...v1.19.5
 [1.19.4]: https://github.com/Korrnals/kgate/compare/v1.19.3...v1.19.4
