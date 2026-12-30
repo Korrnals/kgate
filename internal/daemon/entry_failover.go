@@ -39,10 +39,10 @@ package daemon
 // жизненный цикл × чем гасится. Истина — пер-сайт комментарии (ссылки
 // ниже), эта сводка — карта против дрейфа; дрейф ловит механический
 // coverage-тест (TestLifecycleMap_CoversAllWarnKeys: множество ключей
-// warnOnce/ksWarnOnce файлов семейств ↔ строки карты). Семейства: entryFO =
-// entryFOState.warned (warnOnce/clearWarn/clearWarnPrefix, этот файл),
-// killswitch = ksKillWarned (ksWarnOnce/ksClearWarn/ksClearWarnPrefix —
-// два файла: tun_apply.go + sysctls.go). «эпизод» = повторное нарушение
+// warnOnce/ksWarnOnce/ksWarnRoll ↔ строки карты; гейт micro_w6 волной-G
+// расширен на ksWarnRoll). Семейства: entryFO = entryFOState.warned
+// (warnOnce/clearWarn(Prefix), этот файл), killswitch = ksKillWarned
+// (ksWarnOnce/ksWarnRoll G5-1 + ksClear*, 3 файла). «эпизод» = повторное нарушение
 // логируется заново; «lifetime» = один WARN на жизнь процесса; «value-key»
 // = ключ несёт значение причины («prefix:<значение>») — смена значения
 // внутри семейства логируется заново, повтор той же причины молчит.
