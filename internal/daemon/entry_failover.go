@@ -58,7 +58,7 @@ package daemon
 //	pinresolve:<entry>        entryFO    lifetime          не гасится (DNS-резолв входа не удался; сверку держит syncServerPin)
 //	pinnov4:<entry>           entryFO    lifetime          не гасится (v4-пин появится из нового живого конфига)
 //	pin:<entry>               entryFO    эпизод            clearWarn("pin:"+entry) при найденном пине (syncServerPin)
-//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:376-518 — карта волны-5 ошибочно звала entry_fallback.go; пересчёт по пин-дереву волна-Е E5: +2 строки карты E1 и +константы/owned-блок E5 над тиком сдвинули сайт; фикс-подсрез C1: +1 строка sig-unknown над семействами сдвинул конец 517→518)
+//	reality-active, fb-off-desync, reality-infra, fbdead, fb-infra   entryFO  эпизод  возврат reality/hy2-канала (entry_failover.go:379-521 — карта волны-5 ошибочно звала entry_fallback.go; пересчёт по пин-дереву волна-Е E5: +2 строки карты E1 и +константы/owned-блок E5 над тиком сдвинули сайт; фикс-подсрез C1: +1 строка sig-unknown над семействами сдвинул конец 517→518)
 //	fbfail                    entryFO    lifetime          не гасится (отказ fb-свитча — один WARN на процесс)
 //	sig, sig2                 killswitch эпизод            зелёная сигнатура kill-цепочек (tun_apply.go)
 //	sig-unknown               killswitch эпизод            обе семьи читаемы (per-family rc-проба, C1 F-1: KN без ip6tables — unknown, не снос; steady read-only жив) (tun_apply.go)
@@ -76,14 +76,17 @@ package daemon
 //	ru-exit:noselect          killswitch lifetime          не гасится (режим включён, фронт/outbound не выбран — не NL)
 //	ru-direct:dead-uri        killswitch lifetime          не гасится (off, прямой путь мёртв при задекларированном URI — reject, не молча ru-exit)
 //	ru-direct:none            killswitch lifetime          не гасится (нет живого не-VPN интерфейса)
+//	tick:hosttbl              killswitch эпизод            ksClearWarn("tick:hosttbl") при читанной host-таблице (loudRoll-щеколда с окном/свёрткой, волна G нога D G5-1, tun_apply.go)
+//	tick:resolve              killswitch эпизод            ksClearWarn("tick:resolve") при успешном резолве сегментов (G5-1, tun_apply.go)
+//	tick:cfgread              killswitch эпизод            ksClearWarn("tick:cfgread") при читаемом sing-box конфиге (G5-1, tun_apply.go)
 //
 // Атрибуция и чистка (волна-6/7; формат range-цитат — микро-раунд-7:
-// файл+семейство без границ ЛИБО точный диапазон 376-518): reality/fb-
-// семейство живёт в ЭТОМ файле (entry_failover.go:376-518 — правка
+// файл+семейство без границ ЛИБО точный диапазон 379-521): reality/fb-
+// семейство живёт в ЭТОМ файле (entry_failover.go:379-521 — правка
 // микро-раунда-7 остановилась за 9 строк: прежние сайты 474/478; пересчёт
 // по пин-дереву — микро-раунд-9 W11-QA: прежние 280-454 считали по дереву
 // ДО вставки +13 строк шапки раунда-8; волна-Е E5 — ещё сдвиг (константы
-// инференции и owned-блок над тиком; C1 sig-unknown +1 строка карты — fb-infra:514, fbdead:518); якорь
+// инференции и owned-блок над тиком; C1 sig-unknown +1 строка карты — fb-infra:517, fbdead:521 (волна G нога D G5-1: +3 строки карты tick:* над семействами сдвинули сайты 514/518→517/521)); якорь
 // бракетится механически — уехавший красит тест), не в
 // entry_fallback.go; фантомный ключ «remap» снят с карты и из кода
 // (мёртвый fo.clearWarn("remap") гасил никогда не armed ключ — warnOnce

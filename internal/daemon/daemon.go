@@ -263,6 +263,17 @@ type Daemon struct {
 	// ksKillWarned — log-once: аномалии discovery kill-слоя (b) (kgate-014,
 	// WAN-iface / ndm-fwmark) молчат не дольше одного состояния.
 	ksKillWarned map[string]bool
+	// loudRoll — щеколда тик-повторов с окном/свёрткой (loudroll.go, волна G
+	// нога D G5-1): общее пространство ключей с ksKillWarned, та же
+	// дисциплина очистки (ksClearWarn/ksClearWarnPrefix гасят обе щеколды —
+	// ОДИН механизм). Писатель — тиковая/вотчерная горутина под tickMu или
+	// boot-путь до старта горутин (паттерн ksKillWarned, lock не вводится).
+	loudRoll loudTracker
+	// lastSupTick — момент последнего supervisorTick (пишется под tickMu в
+	// начале тика; читается под тем же tickMu в verifySupervisor — nil-safe
+	// вердикт «supervisor» вместо «<nil>» в /api/v1/verify, волна G нога D
+	// G5-3, ночная находка v1.19.6: при живых тиках поле печаталось <nil>).
+	lastSupTick time.Time
 	// ksHLOnce/ksHLok — capability-проба xt_hashlimit один раз за жизнь
 	// процесса (поле 16.12, Ultra: Entware-iptables без hashlimit — вербы
 	// rate-лимитов KGATE_FAIL'или весь kill-батч каждый тик, INPUT-accept

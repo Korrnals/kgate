@@ -80,7 +80,10 @@ func warnKeyLiterals(t *testing.T, files []string) map[string]bool {
 				return true
 			}
 			name := sel.Sel.Name
-			if name != "warnOnce" && name != "ksWarnOnce" {
+			// ksWarnRoll — roll-щеколда G5-1 (loudroll.go): тот же ключевой
+			// контракт armed/clear, что у ksWarnOnce (общая дисциплина
+			// ksClearWarn/ksClearWarnPrefix), значит и в карте обязана быть.
+			if name != "warnOnce" && name != "ksWarnOnce" && name != "ksWarnRoll" {
 				return true
 			}
 			k, ok := litOf(call.Args[1])
