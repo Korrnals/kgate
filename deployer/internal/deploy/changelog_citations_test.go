@@ -209,7 +209,7 @@ var proposalsCitePin = map[string]map[int]string{
 		19: `"kgate/internal/cli"`, // P31: сайт ребра (stages)
 	},
 	"deployer/internal/deployer/deployer.go": {
-		27: `"kgate/internal/cli"`, // P31: сайт ребра (deployer)
+		29: `"kgate/internal/cli"`, // P31: сайт ребра (deployer)
 	},
 }
 
@@ -890,8 +890,8 @@ var adrCitePin = map[string]map[int]string{
 		45: "if home, err := os.UserHomeDir(); err == nil {",
 	},
 	"deployer/internal/deployer/deployer.go": {
-		27:  `"kgate/internal/cli"`, // ADR-0006 F3-строка (R16): сайт ребра deployer→cli (импорт)
-		311: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
+		29:  `"kgate/internal/cli"`, // ADR-0006 F3-строка (R16): сайт ребра deployer→cli (импорт)
+		313: "r.SetStackHealthProbe(func() deploy.StackHealth { return client.StackH",
 	},
 	"deployer/internal/deployer/stages.go": {
 		19:  `"kgate/internal/cli"`, // ADR-0006 F3-строка (R16): сайт ребра deployer→cli (импорт)
@@ -974,7 +974,7 @@ var adrHistoricalCites = map[string]string{
 	"main.go:1096":                           "setup-глагол до F2 → internal/deployer/deployer.go",
 	"main.go:1160":                           "destroy-глагол до F2 → internal/deployer/deployer.go",
 	"main.go:1197":                           "purge-глагол до F2 → internal/deployer/deployer.go",
-	"main.go:1337":                           "OscSetAxes-связка до F2 → internal/deployer/deployer.go:311 (влит join-7)",
+	"main.go:1337":                           "OscSetAxes-связка до F2 → internal/deployer/deployer.go:313 (влит join-7)",
 	"selfkey.go:26":                          "ключевые примитивы по HEAD f081b83 (ADR-0004 :14); после рефакторинга волн C/E строка — import-секция; семантика — «25519 в чистом Go» (ныне generateKeyPair ~:97); re-пин docs-ногой (KGATE/P28)",
 	"selfkey.go:43":                          "факт-база HEAD f081b83; coordinate drift, см. selfkey.go:26 (тот же блок)",
 	"selfkey.go:81":                          "У1–У8/keyboard-interactive-проверка по f081b83; ныне строка внутри ensureKeyPair — семантику сверяет docs-нога (KGATE/P28)",

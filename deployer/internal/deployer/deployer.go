@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -339,18 +341,8 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 	// absent → (nil, nil); нечитаемый/битый → ошибка (не «не настроена»):
 	// тихий fallback на yaml-URL при битом состоянии — это wave-1 MINOR-3
 	readSubState := func() (map[string]any, error) {
-		b, err := os.ReadFile(subStatePath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil, nil
-			}
-			return nil, err
-		}
-		var m map[string]any
-		if json.Unmarshal(b, &m) != nil {
-			return nil, fmt.Errorf("файл состояния %s не читается как JSON — разберитесь вручную или удалите его", subStatePath)
-		}
-		return m, nil
+		// общая реализация с subRemoveFlow (P34) — одна точка чтения состояния
+		return readSubStateAt(subStatePath)
 	}
 
 	// writeFileAtomic — temp+rename вместо truncate-then-write: параллельный
@@ -601,19 +593,36 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 			return applySubscription(cli.Load(), u)
 		},
 	}
+	// KGATE/P34 (ночной полигон F-2): прежний remove без аргументов в не-tty
+	// печатал «подписка удалена» при rc=0, не удаляя ничего, а при наличии
+	// состояния снос прошёл бы без имени и подтверждения — контракт
+	// destroy-класса (purge/destroy/reinstall) нарушен. Теперь: обязательный
+	// аргумент-имя, typed-подтверждение вне --yes, честные тексты и rc при
+	// отсутствии состояния/несовпадении имени.
+	subRemoveYes := false
 	subRemove := &cobra.Command{
-		Use:   "remove",
-		Short: "убрать подписку (возврат в статический дом: rm /opt/etc/sing-box/config.json && kgate deploy --only files)",
+		Use:   "remove <имя>",
+		Args:  cobra.ExactArgs(1),
+		Short: "убрать подписку по имени хоста фида (локальные артефакты; подтверждение обязательно, --yes для скриптов)",
+		Long: `Точечное удаление подписки с обязательным именем и подтверждением
+(контракт destroy-класса, KGATE/P34): без имени — отказ; вне терминала —
+отказ без --yes; состояние отсутствует — честная констатация «нет
+подписок», а не ложный успех.
+
+Имя — хост фида (именно он виден в маскированном выводе kgate subscribe
+status и kgate config view): полный URL с токеном в argv не нужен —
+секрет в командной строке светится в /proc/*/cmdline (прецедент запрета
+--password в setup).
+
+Удаляются только локальные артефакты ноутбука: состояние subscribe.json и
+копия merged-конфига subscribe-config.json (без неё следующий deploy
+воскресит подписку — wave-1 MAJOR-6). Роутер — руками:
+rm /opt/etc/sing-box/config.json && kgate deploy --only files.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			os.Remove(subStatePath)
-			// и локальную копию merged-конфига — иначе следующий deploy
-			// воскресит удалённую подписку (wave-1 review MAJOR-6)
-			os.Remove(filepath.Join(homeDir, "subscribe-config.json"))
-			fmt.Println("подписка удалена (subscribe.json + локальная копия конфига);")
-			fmt.Println("вернуть статический конфиг на роутер: rm /opt/etc/sing-box/config.json && kgate deploy --only files")
-			return nil
+			return subRemoveFlow(subStatePath, filepath.Join(homeDir, "subscribe-config.json"), args[0], subRemoveYes, stdinIsTTY(), os.Stdin)
 		},
 	}
+	subRemove.Flags().BoolVar(&subRemoveYes, "yes", false, "не спрашивать подтверждение (для скриптов)")
 	subStatus := &cobra.Command{
 		Use: "status", Short: "статус подписки (ноутбучное состояние + поколения с роутера: feed_fp / last_attempt / last_result)",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -626,7 +635,7 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 				fmt.Println("подписка не настроена")
 				return nil
 			}
-			b, _ := json.MarshalIndent(st, "", "  ")
+			b, _ := json.MarshalIndent(maskedSubStateForPrint(st), "", "  ")
 			fmt.Println(string(b))
 			// Роутерное состояние (вишлист №6, частичное — закрытие полей
 			// feed_fp/last_attempt/last_result + вердикта конвергенции):
@@ -770,4 +779,120 @@ purge или живое окно другого reinstall (штамп /opt/etc/k
 	}
 	certsCmd.Flags().Bool("offline", false, "осознанный обход guard'а: генерация без опроса роутера (окружение без деплоя)")
 	root.AddCommand(certsCmd)
+}
+
+// ---- KGATE/P34: `subscribe remove <имя>` — контракт destroy-класса ----
+
+// readSubStateAt — ноутбучное состояние подписки по пути: нет файла →
+// (nil, nil); нечитаемый/битый → ошибка (тихий fallback на yaml-URL при
+// битом состоянии — это wave-1 MINOR-3). Общая реализация для closure
+// readSubState (add/update/status) и subRemoveFlow (P34): две копии
+// чтения — класс дрейфа контракта (урок confirmGate, волна 3B P3-5).
+func readSubStateAt(p string) (map[string]any, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return nil, fmt.Errorf("файл состояния %s не читается как JSON — разберитесь вручную или удалите его", p)
+	}
+	return m, nil
+}
+
+// subRemoveConfirmFn — сеам typed-подтверждения гейта (зеркало
+// purgeConfirmFn: тесты подменяют решение, прод-ветка — subRemoveConfirm).
+var subRemoveConfirmFn = subRemoveConfirm
+
+// subRemoveConfirm — typed-подтверждение удаления подписки (прецедент
+// destroy/PurgeConfirm): без TTY и без --yes = отказ; ответ читается из in
+// (параметр, не глобальный stdin — детерминированный сеам теста).
+func subRemoveConfirm(stdinTTY bool, in io.Reader) (bool, error) {
+	if !stdinTTY {
+		return false, errors.New("stdin — не терминал: подтверждение невозможно; для скриптов добавь --yes")
+	}
+	fmt.Print("\nУдалить подписку (локальные артефакты ноутбука: состояние + копия конфига)? Введи y для продолжения: ")
+	answer, _ := io.ReadAll(io.LimitReader(in, 128))
+	s := strings.ToLower(strings.TrimSpace(string(answer)))
+	if s != "y" && s != "yes" && s != "д" && s != "да" {
+		fmt.Println("отменено — ничего не изменено")
+		return false, nil
+	}
+	return true, nil
+}
+
+// subRemoveGate — гейт подтверждения subscribe remove поверх общего
+// confirmGate (прецедент purge/reinstall): план печатается ВСЕГДА и ДО
+// решения (destroy: «план всегда первым»), --yes пропускает typed-ответ,
+// но не скрывает план.
+func subRemoveGate(plan string, assumeYes, tty bool, in io.Reader) (bool, error) {
+	return confirmGate(func() { fmt.Println(plan) }, subRemoveConfirmFn, assumeYes, tty, in)
+}
+
+// subNameMatches — сверка аргумента-имени с url активной подписки. Имя
+// даётся любой видимой формой: хостом, хостом с путём (вставка из
+// маскированного вывода), со схемой — нормализуется до хоста. Токен фида
+// в argv не фигурирует никогда (секрет в командной строке светится в
+// /proc/*/cmdline — прецедент запрета --password в setup).
+func subNameMatches(rawURL, name string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimPrefix(n, "https://")
+	n = strings.TrimPrefix(n, "http://")
+	n = strings.TrimSuffix(n, "/…")
+	if i := strings.IndexAny(n, "/?#"); i >= 0 {
+		n = n[:i]
+	}
+	n = strings.Trim(n, ":/")
+	return n != "" && n == strings.ToLower(u.Host)
+}
+
+// subRemoveFlow — тело `kgate subscribe remove <имя>` (KGATE/P34): имя
+// обязательно и обязано совпасть с активной подпиской; подтверждение
+// destroy-класса; при отсутствии состояния — честная констатация вместо
+// ложного успеха. Возвращает ошибку для rc≠0; отмена typed-гейта — rc=0
+// («отменено» уже напечатано гейтом, прецедент destroy).
+func subRemoveFlow(statePath, cfgCopyPath, name string, assumeYes, tty bool, in io.Reader) error {
+	st, err := readSubStateAt(statePath)
+	if err != nil {
+		return fmt.Errorf("состояние подписки нечитаемо: %w", err)
+	}
+	if st == nil {
+		// Состояния нет — удалять нечего; rc=0 как у purge-«уже чисто»
+		// (идемпотентный повтор), но НИКАКОГО «подписка удалена».
+		fmt.Printf("нет подписок: состояние %s отсутствует — подписка %q не найдена; ничего не изменено\n", statePath, name)
+		return nil
+	}
+	rawURL, _ := st["url"].(string)
+	if rawURL == "" {
+		return fmt.Errorf("url в состоянии пуст — имя подписки подтвердить нечем; разберитесь вручную: %s", statePath)
+	}
+	if !subNameMatches(rawURL, name) {
+		return fmt.Errorf("подписка %q не найдена: активная — %s; удаляй её именем хоста (kgate subscribe status печатает маскированный url)", name, subscribe.MaskedURL(rawURL))
+	}
+	plan := fmt.Sprintf("будут удалены локальные артефакты:\n  состояние: %s\n  копия конфига: %s (если существует)", statePath, cfgCopyPath)
+	ok, cerr := subRemoveGate(plan, assumeYes, tty, in)
+	if cerr != nil {
+		return cerr
+	}
+	if !ok {
+		return nil // «отменено — ничего не изменено» уже напечатано гейтом
+	}
+	if err := os.Remove(statePath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("состояние подписки не удалено (%s): %w — ничего не изменено, разберитесь вручную", statePath, err)
+	}
+	// и локальную копию merged-конфига — иначе следующий deploy воскресит
+	// удалённую подписку (wave-1 review MAJOR-6)
+	if err := os.Remove(cfgCopyPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("состояние удалено, а локальная копия конфига нет (%s): %w — следующий deploy может воскресить подписку; удали файл вручную", cfgCopyPath, err)
+	}
+	fmt.Printf("подписка удалена: %s (состояние + локальная копия конфига, если была);\n", subscribe.MaskedURL(rawURL))
+	fmt.Println("вернуть статический конфиг на роутер: rm /opt/etc/sing-box/config.json && kgate deploy --only files")
+	return nil
 }

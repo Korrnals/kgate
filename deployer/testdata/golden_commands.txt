@@ -73,7 +73,7 @@ kgate setup|aliases=|flags=admin,host,password,password-stdin,path,rotate|run=Ru
 kgate status dns|aliases=|flags=|run=RunE
 kgate status|aliases=|flags=|run=RunE
 kgate subscribe add|aliases=|flags=|run=RunE
-kgate subscribe remove|aliases=|flags=|run=RunE
+kgate subscribe remove|aliases=|flags=yes|run=RunE
 kgate subscribe status|aliases=|flags=|run=RunE
 kgate subscribe update|aliases=|flags=|run=RunE
 kgate subscribe|aliases=|flags=|run=-

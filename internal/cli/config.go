@@ -15,8 +15,10 @@ import (
 
 	"kgate/internal/daemon"
 	"kgate/internal/model"
+	"kgate/internal/subscribe"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 // templateMarkers stay from the untouched template: if they survive the edit,
@@ -98,11 +100,19 @@ func configCmd(template []byte) *cobra.Command {
 	}
 	view := &cobra.Command{
 		Use:   "view",
-		Short: "показать содержимое конфига",
+		Short: "показать содержимое конфига (subscription.url — маскированно)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			b, err := os.ReadFile(cfgPath)
 			if err != nil {
 				return fmt.Errorf("конфига нет (%s) — создай: kgate config create", cfgPath)
+			}
+			// KGATE/P36: config view — stdout-путь, а в yaml живёт
+			// subscription.url с токеном фида. Печать — с маскированием;
+			// раз маскировать нечем (складка/flow в нечитаемом yaml) —
+			// громкая подавка, не токен наружу.
+			b, err = maskFeedURLInConfig(b)
+			if err != nil {
+				return err
 			}
 			fmt.Println(string(b))
 			return nil
@@ -242,4 +252,87 @@ func lintKindLabel(kind string) string {
 		return "ПОТЕРЯНО"
 	}
 	return "ИЗМЕНЕНО"
+}
+
+// maskFeedURLInConfig — маскирование subscription.url в дампе конфига для
+// `kgate config view` (KGATE/P36). Значение берётся из yaml (основной
+// путь); нечитаемый yaml — строчный скаут блока subscription (view —
+// разово и диагностика битого конфига, но токен наружу пустить нельзя).
+// Найдено значение, но оно не литерал в тексте (складка/экранирование) —
+// fail-closed: печать подавлена с честной причиной.
+func maskFeedURLInConfig(b []byte) ([]byte, error) {
+	feedURL, err := configFeedURL(b)
+	if err != nil {
+		return nil, err
+	}
+	if feedURL == "" {
+		return b, nil
+	}
+	masked, found := subscribe.MaskURLInText(b, feedURL)
+	if !found {
+		return nil, fmt.Errorf("config view: значение subscription.url (%s) не встречается в файле буквально (складка/экранирование yaml) — печать подавлена, токен наружу не пустим; сам файл покажет kgate config path", subscribe.MaskedURL(feedURL))
+	}
+	return masked, nil
+}
+
+// configFeedURL — значение subscription.url из текста конфига.
+func configFeedURL(b []byte) (string, error) {
+	var doc struct {
+		Subscription struct {
+			URL string `yaml:"url"`
+		} `yaml:"subscription"`
+	}
+	if yaml.Unmarshal(b, &doc) == nil {
+		return doc.Subscription.URL, nil
+	}
+	return guessSubscriptionURL(b)
+}
+
+// guessSubscriptionURL — строчный скаут для НЕЧИТАЕМОГО yaml: block-scalar
+// (|/>) и inline-flow формы subscription-блока дают громкую подавку
+// печати (маскировать нечем), остальное — значение url:-строки блока.
+func guessSubscriptionURL(b []byte) (string, error) {
+	lines := strings.Split(string(b), "\n")
+	for i, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "#") || trimmed == "" {
+			continue
+		}
+		key, rest, hasColon := strings.Cut(trimmed, ":")
+		if !hasColon || strings.TrimSpace(key) != "subscription" {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			// блок: ищем url: на строках с бо́льшим отступом, до дедента
+			baseIndent := len(ln) - len(strings.TrimLeft(ln, " \t"))
+			for _, sub := range lines[i+1:] {
+				st := strings.TrimSpace(sub)
+				if st == "" || strings.HasPrefix(st, "#") {
+					continue
+				}
+				indent := len(sub) - len(strings.TrimLeft(sub, " \t"))
+				if indent <= baseIndent {
+					break // блок subscription закончился
+				}
+				k, v, ok := strings.Cut(st, ":")
+				if !ok || strings.TrimSpace(k) != "url" {
+					continue
+				}
+				v = strings.TrimSpace(v)
+				if v == "" || strings.HasPrefix(v, "|") || strings.HasPrefix(v, ">") {
+					return "", fmt.Errorf("config view: subscription.url записан блоковой складкой — замаскировать строчно нечем, печать подавлена (файл: kgate config path)")
+				}
+				return strings.Trim(strings.Trim(v, `"`), `'`), nil
+			}
+			continue
+		}
+		if strings.HasPrefix(rest, "{") {
+			return "", fmt.Errorf("config view: subscription задан inline-flow в нечитаемом yaml — маскировать нечем, печать подавлена (файл: kgate config path)")
+		}
+		// subscription: <значение> — скаляр вместо блока (битый yaml тут и так);
+		// url-ключа нет
+		continue
+	}
+	return "", nil
 }
