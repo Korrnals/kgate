@@ -110,6 +110,14 @@ var changelogCitePin = map[string]map[int]string{
 	// сдвинул +1: purge.go 1397->1398, 1555->1556; client.go 523->524; daemon/
 	// routes.go 1323->1324 (A17 свип-комментарии выше якорей) — ре-пины в
 	// таблице и docs-хвосте этим же актом) ----
+	// ---- волна-G close: [Unreleased] цитат-слепа, скан на младшей цитатоносной
+	// секции [1.19.6]; ноги B/C/D сдвинули пин doctor.go 492->529 (+37, G5-2
+	// hygiene-секция ноги D) — ре-пин таблицы и CHANGELOG одним финальным актом.
+	// Класс ADR/proposals тем же актом: daemon.go 635->658/2042->2065/5053->5129,
+	// routes.go 296->301/460->465 (ноги B/D), doctor.go 414->451/493->530 (+37
+	// ноги D); dns_tun_test.go 344 — токен обновлён на живой комментарий
+	// герметичного тела P26 (нога C переписала блок; строка та же, смысл пина —
+	// адресация прод-seam пробы detour'а — сохранён) ----
 	"deploy.go": {
 		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
 		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
@@ -127,13 +135,13 @@ var changelogCitePin = map[string]map[int]string{
 		1487: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
 	},
 	"daemon.go": {
-		2469: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2]
-		2155: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1]
-		2388: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1]
-		818:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка]
-		2103: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2]
-		2402: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1]
-		3671: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5]
+		2492: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G 2469->2492 (+23, ноги B/D выше)]
+		2178: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1; волна-G +23]
+		2411: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1; волна-G +23]
+		841:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка; волна-G 818->841 (+23 выше структуры: ноги B/D)]
+		2126: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2; волна-G 2103->2126 (+23)]
+		2425: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1; волна-G +23]
+		3694: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5; волна-G +23]
 	},
 	"security_chains.go": {
 		582:  "func (r ksRuleLine) ksDerivedMod(mod string) bool {",                            // модуль из опций вербы, печатный алиас незначим [wave-e C5a print-canon]
@@ -144,8 +152,8 @@ var changelogCitePin = map[string]map[int]string{
 		1049: "func (b ksFamilyBits) good(kill ksKill) bool {",                                 // set-сверка desired-вербов (content-completeness) [wave-e C1 F-2, сводка]
 	},
 	"tun_apply.go": {
-		536: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7]
-		380: "d.ksClearWarn(\"sig-unknown\")",                                 // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7]
+		545: "st.scopeV4Only = ok4 && !bad4 && !ok6 && !d.v6KillApplicable()", // scope-форма observed (v6 вне обязанности) [wave-e C4a F-7; волна-G 536->545 (+9, щеколды G5 ноги D выше)]
+		389: "d.ksClearWarn(\"sig-unknown\")",                                 // снятие sig-unknown на scope-форме [wave-e C4a N4/design-F7; волна-G 380->389 (+9)]
 	},
 	"reinstall_survivor.go": {
 		648: "ОТКАТ НЕ ИСПОЛНЯЕТСЯ", // снятие владения будущим штампом без отката [wave-e C8a design-F1]
@@ -154,7 +162,7 @@ var changelogCitePin = map[string]map[int]string{
 		524: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5; C16 +1 (A17 свип client.go выше)]
 	},
 	"doctor.go": {
-		492: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b]
+		529: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b; волна-G 492->529 (+37, G5-2 hygiene-секция ноги D)]
 	},
 }
 
@@ -184,7 +192,7 @@ var proposalsCitePin = map[string]map[int]string{
 		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
-		1324: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше)
+		1329: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря)
 	},
 	"backup.go": {
 		160: "backupStatePath",    // P17: digest-state .new публикация
@@ -197,7 +205,12 @@ var proposalsCitePin = map[string]map[int]string{
 		172: "func TestSelfStop_DeployInFlight_FailOpenPinned(t *testing.T) {", // P4: fail-open-пин штампа
 	},
 	"dns_tun_test.go": {
-		344: "проба detour-апстрима в прод-seam должна идти на", // P26: негерметичная цель детекта (KNOWN-LIMITS, KGATE/P26)
+		// P26: негерметичная цель детекта (KNOWN-LIMITS, KGATE/P26). Волна-G
+		// нога C герметизировала блок (closedPort/in-process listener): прежний
+		// якорь «проба detour-апстрима в прод-seam должна идти на» переписан
+		// легитимно; строка та же (:344), токен — живой комментарий нового тела
+		// с тем же смыслом пина (адресация прод-seam пробы detour-апстрима).
+		344: "Прод-seam монитора: detour-апстрим пробуется на",
 	},
 	// R16 (D4-арбитраж TL в S6): строка реестра KGATE/P31 (docs/proposals-kgate.md)
 	// цитирует сайты живого ребра deployer→cli — таблица догоняет документ
@@ -821,8 +834,8 @@ var adrCitePin = map[string]map[int]string{
 		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
 	},
 	"daemon.go": {
-		635:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",
-		5053: "ClientAuth:   tls.RequireAndVerifyClientCert,",
+		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), ADR-0004
+		5129: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), ADR-0004
 	},
 	"deploy.go": {
 		318:  "// месте, без дубля 1800 в ассерте.",
@@ -842,8 +855,8 @@ var adrCitePin = map[string]map[int]string{
 		10: "//go:embed kgate.yaml.example", // ADR-0006:112: embed-носитель шаблона после F3
 	},
 	"doctor.go": {
-		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
-		493: "for _, art := range decl.KgateChannelArtifacts() {",
+		451: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {", // волна-G 414->451 (+37 ноги D), ADR-0006
+		530: "for _, art := range decl.KgateChannelArtifacts() {",  // волна-G 493->530 (+37 ноги D), ADR-0006
 	},
 	"internal/bindings/bindings.go": {
 		199: "return r.Class != ClassC0 && r.Class != ClassC1",
@@ -855,7 +868,7 @@ var adrCitePin = map[string]map[int]string{
 		26: "func httpc(c *model.Config) *http.Client {",
 	},
 	"internal/client/doctor.go": {
-		414: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {",
+		451: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {", // волна-G 414->451, ADR-0006 twin
 	},
 	"internal/client/policy_set.go": {
 		82: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —",
@@ -867,11 +880,11 @@ var adrCitePin = map[string]map[int]string{
 		203: "// K6 24.12: guard-правила (pin/throw) рендерятся назначением через",
 	},
 	"internal/daemon/daemon.go": {
-		635:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",
-		2042: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус",
+		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",       // волна-G 635->658, ADR-0004
+		2065: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус", // волна-G 2042->2065, ADR-0002
 	},
 	"internal/daemon/routes.go": {
-		296: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})",
+		301: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), ADR-0003
 	},
 	"deployer/internal/deploy/deploy.go": {
 		318: "// месте, без дубля 1800 в ассерте.",
@@ -924,7 +937,7 @@ var adrCitePin = map[string]map[int]string{
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
 	},
 	"routes.go": {
-		460: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT",
+		465: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
 	},
 	"routes_netlink.go": {
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
