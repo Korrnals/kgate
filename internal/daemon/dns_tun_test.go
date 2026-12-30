@@ -6,12 +6,16 @@ package daemon
 // декларацией, remediation ndm-поверхности = единственный мост.
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"kgate/internal/dnsprobe"
 	"kgate/internal/model"
 )
 
@@ -336,11 +340,73 @@ func TestDNSProbeDetour_ChainTarget(t *testing.T) {
 	if len(probed) != 2 {
 		t.Fatalf("проб Detour-апстримов: %d (want 2)", len(probed))
 	}
-	// прод-seam монитора: detour-апстрим пробуется на <host>:<dns-in>
-	// (проверяем прод-realisацию напрямую: probeUpstream не для detour;
-	// TEST-NET-адрес не маршрутизируется — probe гарантированно падает)
+
+	// Прод-seam монитора: detour-апстрим пробуется на <host>:<dns-in>
+	// (probeUpstream не для detour). Цель локализована in-process
+	// loopback-слушателем (KGATE/P26): прежняя ставка на «192.0.2.1:5354
+	// нерутируем» краснела на машинах, где tun-интерфейс перехватывает
+	// TEST-NET и снаружи на него отвечают. bridgeHost подставлен напрямую
+	// (прецедент поля: osc_toggle_test.go); деривация bridgeHost из
+	// декларации (включая loopback-отказ) запинена отдельно —
+	// TestDNSHealth_InvalidBridgeHost_FailClosed (эта пакета) и
+	// model.TestDNSBridgeHostValidation.
 	up := model.DNSUpstream{Server: "1.1.1.1", Proto: model.DNSProtoDOT, Detour: model.DNSDetourTunnel}
-	if _, err := newDNSHealthMonitor(cfg, func(string) string { return "" }, func(string) {}).probeFn(up, time.Second); err == nil {
-		t.Fatal("проба detour-апстрима в прод-seam должна идти на <host>:<dns-in> (в тесте нет слушателя — ожидается ошибка)")
+	prod := newDNSHealthMonitor(cfg, func(string) string { return "" }, func(string) {})
+	if prod.bridgeHost != testBridgeHost {
+		t.Fatalf("bridgeHost обязан сойти из декларации host=%q, получен %q", cfg.Host, prod.bridgeHost)
+	}
+	prod.bridgeHost = "127.0.0.1"
+	target := model.DNSInboundAddr(prod.bridgeHost)
+
+	// (а) цепь жива: in-process dns-in listener принимает реальный
+	// canary-запрос и отвечает (ID эхом, QR=1). Пинирует и цель (запрос
+	// прилетает на <host>:<dns-in>, а не напрямую апстриму), и форму
+	// запроса (dnsprobe-canary).
+	pc, err := net.ListenPacket("udp", target)
+	if err != nil {
+		t.Fatalf("bind локальной цепи dns-in %s: %v (порт занят вне теста — среда негерметична)", target, err)
+	}
+	seen := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 1024)
+		n, peer, rerr := pc.ReadFrom(buf)
+		if rerr != nil {
+			return
+		}
+		seen <- append([]byte(nil), buf[:n]...)
+		resp := append([]byte(nil), buf[:n]...)
+		resp[2] |= 0x80 // QR=1; ID уже совпадает эхом — критерий dnsprobe.respOK
+		_, _ = pc.WriteTo(resp, peer)
+	}()
+	if _, err := prod.probeFn(up, time.Second); err != nil {
+		pc.Close()
+		t.Fatalf("живая цепь dns-in на %s: прод-proba detour обязана проходить: %v", target, err)
+	}
+	var q []byte
+	select {
+	case q = <-seen:
+	case <-time.After(3 * time.Second):
+		pc.Close()
+		t.Fatalf("listener %s не увидел ни одного запроса: прод-proba пошла мимо цепи dns-in", target)
+	}
+	pc.Close()
+	zone := dnsprobe.CanaryName()
+	zone = zone[strings.IndexByte(zone, '.')+1:] // зона canary — из того же источника, без хардкода
+	var want []byte
+	for _, lb := range strings.Split(zone, ".") {
+		want = append(want, byte(len(lb)))
+		want = append(want, lb...)
+	}
+	want = append(want, 0) // корень имени
+	if len(q) < 12 || binary.BigEndian.Uint16(q[4:6]) != 1 || !bytes.Contains(q, want) {
+		t.Fatalf("listener принял не dnsprobe-canary-запрос (QDCOUNT/QNAME): % x", q)
+	}
+
+	// (б) цепь мертва: слушателя на цели нет — честный отказ на локализованной
+	// цели (loopback port unreachable либо таймаут), маршрутная таблица хоста
+	// не задействована. Если бы на 127.0.0.1:5354 отвечал кто-то вне теста —
+	// нога краснеет как есть: среда занята, это верный вердикт, а не ложный зелёный.
+	if _, err := prod.probeFn(up, time.Second); err == nil {
+		t.Fatalf("мёртвая цепь dns-in: прод-proba обязана падать, получен успех — на %s отвечает кто-то вне теста", target)
 	}
 }
