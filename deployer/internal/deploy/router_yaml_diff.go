@@ -26,18 +26,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// warnRouterYamlLosses — stdout-гейт перед выкатом: одна WARN-строка на
-// каждый удаляемый блок. Не-деликт-пути молчат: dry-run (роутер по
-// конвенции не трогается), нечитаемый/пустой старый yaml (о нечитаемости
-// уже сказали merge/routerConfig), «новая установка» (терять нечего).
-func (r *Runner) warnRouterYamlLosses(yml []byte) {
-	if r.dry || !r.routerCfgRead || r.routerCfgErr != nil || len(r.routerCfgRaw) == 0 {
-		return
-	}
-	for _, d := range removedRouterSections(r.routerCfgRaw, yml) {
-		fmt.Printf("  %s deploy: yaml перезаписан, блок %s\n", r.warnMark(), d.notice())
-	}
-}
+// stdout-гейт выката живёт в gateRouterYamlRewrite (router_yaml_backup.go,
+// L7/H9): таблица этих деликтов + бэкап/вопрос перед upload. Файл ниже —
+// чистый дифф (пины removedRouterSections/notice не ослаблены).
 
 // yamlSectionDelta — один деликт: путь секции (dot-форма) и размеры блоков
 // до/после выката.

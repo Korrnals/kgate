@@ -94,6 +94,13 @@ type Runner struct {
 	// исходного файла — модель знает секции, владелец мог оставить и своё).
 	routerCfgRaw []byte
 
+	// payloadSel — ветка embed-payload, выбранная под arch цели на
+	// preflight/reinstall g3b (L6, v1.19.8; payload_select.go). nil —
+	// селекция не выполнялась (dry, тестовые пути без пробы) → основной
+	// слот Payload. Только та ветка, что прошла ELF-гейт H6, уезжает
+	// в Files()/staging/engine-pin.
+	payloadSel []byte
+
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
 	// поверхности честно пропускаются громко (TL §8.4).
@@ -1158,25 +1165,44 @@ func (r *Runner) Preflight() {
 	fmt.Println("→ preflight")
 	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
 	// H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный payload» по тому же
-	// выводу preflight, ДО первой передачи payload (files/reinstall несут
-	// единственный embed-слот kgate-arm64 — см. payload_arch.go). Заглушка-
-	// payload остаётся на собственном fatal стадии Files() (там адрес
-	// точнее); dry с роутером не контактирует (конвенция deploy).
-	if !r.dry && !payloadIsPlaceholder() {
-		if err := payloadArchMismatch(out); err != nil {
-			r.fatal(err.Error())
+	// выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в бинаре
+	// может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
+	// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
+	// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
+	// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
+	// Files() (там адрес точнее); dry с роутером не контактирует
+	// (конвенция deploy).
+	if !r.dry {
+		if msg := r.selectPayloadForTarget(out); msg != "" {
+			r.fatal(msg)
+		}
+		if !payloadBranchPlaceholder(r.payloadSel) {
+			if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
+				r.fatal(err.Error())
+			}
+			// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
+			// (payloadForTarget), строка честная:
+			if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
+				fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
+			}
 		}
 	}
 }
 
 func (r *Runner) Files() {
-	if payloadIsPlaceholder() && !r.dry {
+	// L6 (v1.19.8): на роутер уезжает ВЫБРАННАЯ по arch ветка (payloadSel из
+	// preflight; без селекции — основной слот Payload). Имя remote-слота и
+	// члены тара не параметризуются arch'ом: mipsel-тгз несёт mipsle в члене
+	// kgate-arm64 (пин payload_arch.go — ELF-истина, имя не переименовываем).
+	sel := r.payload()
+	if payloadBranchPlaceholder(sel) && !r.dry {
 		fmt.Println("→ deploy: files")
-		r.fatal("встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate deploy")
+		r.fatal("встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate deploy" + payloadBranchHint())
 	}
 	fmt.Println("→ deploy: files")
-	r.upload(Payload, `cat > /tmp/payload.tgz`, "передача payload на роутер")
-	// coordination: exempt — embed-носитель (upload go:embed Payload выше): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
+	r.upload(sel, `cat > /tmp/payload.tgz`, "передача payload на роутер")
+	// coordination: exempt — embed-носитель (upload ветки payload выше —
+	// go:embed Payload/PayloadMipsel через селектор): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
 	// ТОЛЬКО при активной подписке (состояние subscribe.json существует) и
 	// валидном JSON. Протухшая копия после subscribe remove больше не
 	// воскресает подписку (wave-1 review MAJOR-6/MINOR-1); fallback на файл
@@ -1436,10 +1462,12 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	// E4-F4 (KN-1810 28.12): громкий diff-at-apply — таблица блоков
 	// роутерного yaml, которые ЭТИМ выкатом удаляются/усыхают (ru_exit и
 	// policies уже смёржены выше; всё остальное — на совести клиента).
-	// Перезапись не отменяется (декларация = источник истины), она ГОВОРИТ:
-	// «yaml перезаписан, блок N→0» раньше не печаталось ни при каком
-	// размере потери (router_yaml_diff.go).
-	r.warnRouterYamlLosses(yml)
+	// L7/H9 (31.12): предупреждение получило тело — путь волнового бэкапа в
+	// каждой строке, tty-вопрос [y]/[n] и ОБЯЗАТЕЛЬНЫЙ бэкап затираемого
+	// файла ДО upload (router_yaml_backup.go). Перезапись не отменяется по
+	// умолчанию (декларация = источник истины), но руки владельца больше не
+	// исчезают без точки возврата.
+	r.gateRouterYamlRewrite(yml)
 	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
 	// кэш routerConfig обновлён содержимым выката: стадия Policies читает
 	// ТУ ЖЕ декларацию, что легла на роутер (v1.19.2 D1b; без этого кэш

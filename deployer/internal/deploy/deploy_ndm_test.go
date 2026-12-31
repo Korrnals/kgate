@@ -78,13 +78,20 @@ func (f *fakeTransport) run(script string) (string, error) {
 }
 
 // windowGateTransportDefault — дефолтные verdict'ы координационных проб на
-// fakeTransport (см. run).
+// fakeTransport (см. run). L7/H9: волновой бэкап kgate.yaml
+// (gateRouterYamlRewrite) на неконфигурированном транспорте = «бэкап
+// успешен» (симуляция зелёного шага; красные ветки — «отказ бэкапа =
+// отказа нет»/«нет маркера = отказ» — пиннятся ЯВНЫМ respond в своих
+// тестах, не молчанием дефолта).
 func windowGateTransportDefault(script string) (string, error) {
 	if strings.Contains(script, reinstallPhaseMarker+"winprobe") {
 		return "REINSTALL_WINDOW:ABSENT", nil
 	}
 	if strings.Contains(script, "REINSTALL_BLUE:") {
 		return "REINSTALL_BLUE:ABSENT", nil
+	}
+	if strings.Contains(script, "kgate.yaml.bak-wave-") {
+		return "KGATE_YAML_BAK:OK (fake)", nil
 	}
 	return "", nil
 }
