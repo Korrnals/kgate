@@ -118,11 +118,16 @@ var changelogCitePin = map[string]map[int]string{
 	// ноги D); dns_tun_test.go 344 — токен обновлён на живой комментарий
 	// герметичного тела P26 (нога C переписала блок; строка та же, смысл пина —
 	// адресация прод-seam пробы detour'а — сохранён) ----
+	// ---- волна-H L4 (v1.19.8, гейты H1/H2): deploy.go сдвинут +1 (import),
+	// +9 (standby-verify усиление), +347 (гейт-нога перед Preflight):
+	// 499->500 (+1), 847->1283, 985->1421, 1870->2315 (+436/+436/+445);
+	// [Unreleased] цитат-слеп, скан на [1.19.6] — токены секции перепинуты
+	// тем же актом (прецедент C4a/C4b и волны-G close) ----
 	"deploy.go": {
-		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		985:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1870: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		500:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3; wave-H +1 import]
+		1283: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283]
+		1421: "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; C4a 726->798; wave-H L4 985->1421]
+		2315: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -186,10 +191,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
-		1517: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
-		1601: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
-		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+		1295: "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 1295–1298; wave-H L4 859->1295, гейты H1/H2 выше)
+		1962: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано); wave-H L4 1517->1962
+		2046: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп; wave-H L4 1601->2046
+		2095: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца; wave-H L4 1650->2095
 	},
 	"internal/daemon/routes.go": {
 		1332: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1, волна-G +5 (fdbeaec); волна-H H5 1329->1332 (+3, док rollbackRoutes про 96/97 выше якоря)
@@ -838,13 +843,16 @@ var adrCitePin = map[string]map[int]string{
 		5501: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), волна-H L5 5129->5500 (+371) ->5501 (+1 комм. хвост), ADR-0004
 	},
 	"deploy.go": {
-		318:  "// месте, без дубля 1800 в ассерте.",
-		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
-		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
-		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
-		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		319:  "// месте, без дубля 1800 в ассерте.",
+		325:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
+		498:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
+		501:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
+		1295: "mv -f kgate-arm64 /opt/sbin/kgate",
+		1437: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		2098: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		// wave-H L4 re-pin (гейты H1/H2 в deploy.go): 318->319/324->325 (+1 import),
+		// 497->498/500->501 (+1), 859->1295/1001->1437 (+436), 1653->2098 (+445);
+		// docs-хвост (ADR-0004/0005) ре-пиннут тем же актом, координаты сверены grep.
 	},
 	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
 	// жива, цитаты сайтов запинены тем же актом, что и правка ADR (нога X2).
@@ -887,7 +895,7 @@ var adrCitePin = map[string]map[int]string{
 		301: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), ADR-0003
 	},
 	"deployer/internal/deploy/deploy.go": {
-		318: "// месте, без дубля 1800 в ассерте.",
+		319: "// месте, без дубля 1800 в ассерте.", // wave-H L4: 318->319 (+1 import)
 	},
 	"deployer/internal/deploy/healthgate.go": {
 		180: "return fmt.Errorf(\"health-gate: сеамы daemonUp/waitUp/probe/confirm не",

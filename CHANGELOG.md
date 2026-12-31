@@ -199,6 +199,50 @@
   Снос/перевязка HS-ключей (wiped) голосует за откат КАК ПРЕЖДЕ; оси
   proxy0/dns-in/ndnproxy/egress/ndm не тронуты. Прежний класс «2 подключившихся
   устройства валят PV-контур в rollback_failed» закрыт.
+### Added
+
+- **KGATE/H1+H2 (волна H, нога L4): гейты деплоя «never-placeholder» и
+  «default=ISP» (инцидент 30.12)** — стадия `ndm` в deployer получила два
+  read-only гейта вокруг ndm-мутаций. **Гейт Ф0** (`gateF0NeverPlaceholder`,
+  перед `ndm-commands.sh` — до первого ndmc-верба):
+  конфиг туннеля на роутере с плейсхолдерами `HY2_PASSWORD`/`hy2.example.com`
+  (тот же маркер-сет, что `warnPlaceholders` демона — синхронность пинит
+  `TestGatePlaceholderMarkersSyncDaemon`), либо туннель нечем поднимать
+  (config.json пуст/нет и подписка не настроена ни на одном слое) →
+  ГРОМКИЙ аборд rc≠0 с маршрутами восстановления (`kgate subscribe update`,
+  re-supply URL по `backup.state` digest в `/opt/etc/kgate-backup`) и строкой
+  «состояние роутера НЕ тронуто»; G-ISP-A: kernel `main` default обязан
+  существовать и не смотреть в туннельное устройство (`t2s0`/`utkg`/`Proxy0`
+  — busybox-safe `/proc/net/route`, без ip/чисел таблиц, урок ГЭП-3).
+  Нечитаемая проба = fail-closed. **Гейт Ф2** (`gateISPPostSave`, после
+  `system configuration save`): main-default всё ещё ISP (композиция 0/0-строк
+  ndm + kernel-факт, не только присутствие standby); флип → ремедиация по
+  прецеденту toggle-down (`intent=down` до верба + `interface Proxy0 down`)
+  + останов rc≠0; зелёный → вердикт-блок «база/туннель» из строк фактов
+  (минимальный, полный рендер — H7). Ground truth решения — ядро: полевые
+  рендеры `show ip route` двусмысленны (fieldRouteTable vs ndm-commands.sh),
+  ndm-композиция — громкая INFO/факт вердикта. Тесты-прецеденты: порядок
+  журнала транспорта (аборд ДО ndm-вербов, `TestGateF0_PlaceholderAbortsBeforeAnyNDMVerb`),
+  красный A = ноль мутаций, флип после save ловится Ф2 с ремедиацией,
+  happy-path без регрессов (`deploy_default_isp_gate_test.go`); мок-транспорт
+  расширен перехватом гейт-скриптов (`fakeTransport.gate`).
+- **KGATE/H2 (волна H, нога L4): усиление standby-verify** —
+  `standbyVerifyScript` помимо присутствия `0/0 via Proxy0` (pin-подстрока и
+  MISSING-маркер контракта E3-B не тронуты) проверяет kernel-ногу
+  композиции: default dev ∈ {t2s0, utkg, Proxy0} → собственный маркер
+  `MAIN-DEFAULT-FLIP` (без MISSING-подстроки — окно материализации его не
+  глотает, честный красный `TestStandbyVerify_FlipVerdictNotSwallowedByWindow`).
+
+### Changed
+
+- **Ре-пин координат deploy.go-цитат (побочный эффект ноги L4, сдвиги
+  +1/+436/+445)** — строки ре-пиннуты в `docs/proposals-kgate.md` (KGATE/P17),
+  `docs/adr/0004-kgate-setup-bootstrap.md` и
+  `docs/adr/0005-zero-outage-destructive-ops.md`; каждая новая координата
+  сверена grep-ом по содержимому строки (класс устаревших координат закрыт
+  тестами цитат — таблицы `adrCitePin`/`proposalsCitePin` обновлены тем же
+  актом). Frozen-секции CHANGELOG не тронуты (перепиновка токенов — акт
+  фриза).
 
 ## [1.19.7] - 2026-12-30
 
@@ -599,6 +643,7 @@
   отсутствует — чек пропущен (легаси-инсталляция)»: защита подмены
   `/opt/sbin/sing-box` была мертва на деплой-стеке. Теперь стадия files
   (deploy.go:857 → engine_pin.go:733) считает sha256 движка ИЗ PAYLOAD
+  (deploy.go:1283 → engine_pin.go:733) считает sha256 движка ИЗ PAYLOAD
   (декларативный артефакт, не полевое измерение), снимает одной пробой живой
   пин и версию движка и пишет пин в том же формате, что ipk
   («version=<v> sha256=<hex>», общий FormatPin/ParsePin engineguard;
@@ -615,6 +660,7 @@
   running-config: `no ip policy <absent>` — это ndm «argument parse
   error»[7405602] при лживом rc=0 (шум в верbatim-поверхности, E2 поймала то
   же на purge). Вербы removal-стадии (deploy.go:1880) теперь рендерит общий
+  же на purge). Вербы removal-стадии (deploy.go:2315) теперь рендерит общий
   помощник с purge (purge.go:1329) по тому же валидированному снимку конфига:
   же на purge). Вербы removal-стадии (deploy.go:1870) теперь рендерит общий
   помощник с purge (purge.go:1864) по тому же валидированному снимку конфига:
@@ -635,6 +681,7 @@
   dns.upstreams владельца исчезал при выкате без единой строки, а демон
   честно отдрейфовывал ndm к пустой декларации (семантика заявлена —
   наблюдаемости ноль). Перед upload (deploy.go:995) деплой печатает
+  наблюдаемости ноль). Перед upload (deploy.go:1421) деплой печатает
   WARN-таблицу потерянных блоков роутерного yaml («yaml перезаписан, блок
   dns.upstreams: 3 → 0 …») — до первой записи kgate.yaml (стадия files
   мутирует раньше); перезапись не отменяется
@@ -932,7 +979,7 @@
   (version-evidence/S99 status), но первая строка engine.pin или `sing-box
   version` чужого бинаря несли ESC/OSC/BEL/CR — escape-канал в консоль
   оператора (тот же класс, что S1 у пина); общий рендер printStepEcho
-  (deploy.go:499) пропускает эх через stripRouterControl (линия F6sec):
+  (deploy.go:500) пропускает эх через stripRouterControl (линия F6sec):
   вывод виден, управляющие последовательности — нет.
 - **S99: публикация штампа подтверждена read-back (каскад-Е C4b F-4)** —
   если путь штампа уже занят КАТАЛОГОМ, `mv -f` даёт ложный успех rc=0 и
