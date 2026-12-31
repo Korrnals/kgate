@@ -1512,3 +1512,22 @@ func shortFP(fp string) string {
 	}
 	return fp
 }
+
+// liveVPNBindingsCount — H13 (поле 31.12, Netcraze): число живых привязок в
+// VPN-классе по HS-захвату osc pre-HS (host-биндинги + сегментно-унаследованные,
+// policy.CaptureRideThrough). VPN-класс = policy-v2 «VPN» + legacy VPN-семейство
+// (kgatePolicyNameOrder purge.go); «NO-VPN»/«DIRECT-NOVPN»/«none» — не VPN.
+// known=false — HS-захват не снят (osc.taken=false) или деградировал (bindErr):
+// счётчик неизвестен → вызывающий остаётся fail-closed (verify не пропускается).
+func (r *Runner) liveVPNBindingsCount() (n int, known bool) {
+	if !r.osc.taken || r.osc.bindErr != "" {
+		return 0, false
+	}
+	vpnClass := map[string]bool{"VPN": true, "VPN-TV": true, "VPN-Laptops-Phones": true}
+	for _, pol := range r.osc.bindings {
+		if vpnClass[pol] {
+			n++
+		}
+	}
+	return n, true
+}

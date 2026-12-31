@@ -1223,6 +1223,12 @@ type purgeState struct {
 	kernelUnver   []string // поверхности «не измерено» прогона (ГЭП-6 — финальный вердикт красит)
 	kernelDefFail bool     // main-default=ISP не доказан пост-ndm (ГЭП-1 — вердикт FAIL)
 	verbMissing   bool     // /opt/sbin/kgate routes purge-kernel недоступен (старое поколение)
+	// h12RulesCleared — H12 (поле 31.12, CR-041 владельца): stale-правила в
+	// таблицы 5401-5404 сняты sh-путём ДО стопа стека, re-scan = 0. Апгрейдит
+	// формулировки kernelUnver: класс правил (блэкхол 31.12) закрыт sh-путём
+	// даже на демоне без netlink-верба; таблицы/def остаются честно «не
+	// подтверждены» (верб недоступен), но недостижимы без правил.
+	h12RulesCleared bool
 }
 
 // collectPurgeState — чтение ВСЕХ data-driven источников ДО удаления файлов:
@@ -2440,6 +2446,17 @@ func (r *Runner) Purge() error {
 		return fmt.Errorf("purge: G-ISP-D не пройден: %w — роутер НЕ тронут (стек/ndm/файлы целы), бэкап %s", gerr, bkNote)
 	}
 
+	// --- фаза 1c: H12 no-blackhole (поле 31.12, слово владельца «отвала от
+	// сети НЕ ПРИ КАКОМ раскладе»): stale-правила в таблицы 5401-5404 обязаны
+	// быть сняты ДО стопа стека и ndm-ревербов — правила старого поколения на
+	// демоне без netlink-верба переживали снос и уводили ВСЮ локалку в пустые
+	// таблицы. Не снято/не измерено — ABORT (туннель ещё жив, И2). ---
+	if herr := r.clearStalePolicyRulesGate(st); herr != nil {
+		r.failures++
+		fmt.Printf("  %s %v\n", r.mark(false), herr)
+		return fmt.Errorf("purge: H12 no-blackhole не пройден: %w — роутер НЕ тронут (стек/ndm/файлы целы, туннель жив), бэкап %s", herr, ternary(bkLine == "", "(не подтверждён)", bkLine))
+	}
+
 	// --- фаза 2: стоп стека (verified dead) ---
 	r.phase("purge: стоп стека")
 	if out, err := r.ssh.run(purgeStopStackScript()); err != nil || !strings.Contains(out, "stack stopped (verified dead)") {
@@ -2806,8 +2823,12 @@ func (r *Runner) purgeKernelPhase(st *purgeState) error {
 	sweepRep := parseKGPKReport(vout)
 	if sweepRep.Missing {
 		st.verbMissing = true
-		st.kernelUnver = appendUniqueStr(st.kernelUnver, "правила/таблицы: netlink-верб недоступен (старое поколение kgate на роутере) — снятие НЕ подтверждено")
-		fmt.Printf("  %s netlink-верб недоступен — правила ourPrefs/таблицы 5401-5404 НЕ подтверждены к снятию; remedy: opkg upgrade kgate (≥ v1.19.8) и перепрогнать purge, либо ip rule del/ip reboot вручную (RAM-состояние)\n", r.warnMark())
+		if st.h12RulesCleared {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "таблицы 5401-5404: netlink-верб недоступен — снятие НЕ подтверждено; правила сняты sh-путём (H12, re-scan=0) — blackhole-класс закрыт, остатки таблиц недостижимы")
+		} else {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "правила/таблицы: netlink-верб недоступен (старое поколение kgate на роутере) — снятие НЕ подтверждено")
+		}
+		fmt.Printf("  %s netlink-верб недоступен — %s; remedy: opkg upgrade kgate (≥ v1.19.8) и перепрогнать purge, либо ip rule del/ip reboot вручную (RAM-состояние)\n", r.warnMark(), ternary(st.h12RulesCleared, "таблицы 5401-5404 НЕ подтверждены к снятию (правила уже сняты sh-путём H12 — блэкхол-класс исключён)", "правила ourPrefs/таблицы 5401-5404 НЕ подтверждены к снятию"))
 	} else if sweepRep.Verdict != "ok" {
 		// mixed/left/unverified — смешанная пара (фикс 3) НЕ считается чистой
 		fmt.Printf("  %s netlink-свип: вердикт %s (post-факты глагола)\n", r.warnMark(), sweepRep.Verdict)
@@ -2825,7 +2846,11 @@ func (r *Runner) purgeKernelPhase(st *purgeState) error {
 	if verb == nil {
 		// re-probe верба мимо — поверхности не измерены (НЕ «остатков нет»)
 		st.verbMissing = true
-		st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности (rules/tables/def): netlink-верб не отвечает — чистота не подтверждена")
+		if st.h12RulesCleared {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности (tables/def): netlink-верб не отвечает — чистота не подтверждена; правила сняты sh-путём (H12) — blackhole-класс закрыт")
+		} else {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности (rules/tables/def): netlink-верб не отвечает — чистота не подтверждена")
+		}
 	} else {
 		for _, u := range verb.Unverified {
 			st.kernelUnver = appendUniqueStr(st.kernelUnver, "netlink-верб: "+u)
@@ -3023,7 +3048,7 @@ func (r *Runner) purgeKernelTruthPhase(st *purgeState) {
 	}
 	if pre.Missing && rep.Missing {
 		st.verbMissing = true
-		st.kernelUnver = appendUniqueStr(st.kernelUnver, "kernel-правда пост-ndm: netlink-верб недоступен — t2s0/hev/rules/tables/def НЕ подтверждены")
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, ternary(st.h12RulesCleared, "kernel-правда пост-ndm: netlink-верб недоступен — t2s0/hev/tables/def НЕ подтверждены (правила сняты sh-путём H12)", "kernel-правда пост-ndm: netlink-верб недоступен — t2s0/hev/rules/tables/def НЕ подтверждены"))
 		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
 			"netlink-верб недоступен — post-ndm поверхности НЕ ПОДТВЕРЖДЕНЫ (remedy — upgrade kgate/перепрогон/reboot, см. итоговый факт-лист)"))
 		// sysfs/proc fallback — остатки всё же видно: t2s0/hev из probe-скрипта
@@ -3109,7 +3134,7 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	if verr != nil || verb.Missing {
 		verb.Missing = true
 		st.verbMissing = true
-		st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности свипа: netlink-верб недоступен — правила/таблицы/main-default/t2s0/hev НЕ ИЗМЕРЕНЫ (не измерено = FAIL)")
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, ternary(st.h12RulesCleared, "routing-поверхности свипа: netlink-верб недоступен — tables/def/main-default/t2s0/hev НЕ ИЗМЕРЕНЫ (правила сняты sh-путём H12; не измерено = FAIL)", "routing-поверхности свипа: netlink-верб недоступен — правила/таблицы/main-default/t2s0/hev НЕ ИЗМЕРЕНЫ (не измерено = FAIL)"))
 	}
 	leftovers := []string{}
 	// ЛЮБОЙ путь с маркером P:1 (включая лог-глоб kgate*.log и run-state

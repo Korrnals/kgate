@@ -144,6 +144,11 @@ kgate_authorized_keys одной маркерной строкой (старый
 				fmt.Println("DRY-RUN — изменений не будет.")
 				return nil
 			}
+			// H10 (поле 31.12): destroy payload НЕ передаёт — общий Preflight
+			// звал гейт L6/H6 и на нём; снятие стека не имеет права зависеть от
+			// встроенного payload (битый/чужой embed блокировал побег). Probe
+			// (Entware/uptime/arch) остаётся.
+			r.SkipPayloadGate = true
 			r.Preflight()
 			if !assumeYes {
 				if !stdinIsTTY() {
@@ -204,6 +209,9 @@ pid при следующем прогоне). Lease межкомандный: d
 				return nil
 			}
 			r := deploy.New(c, false)
+			// H10 (поле 31.12): purge payload НЕ передаёт — тот же класс, что
+			// destroy: снятие не зависит от встроенного payload; probe цела.
+			r.SkipPayloadGate = true
 			r.Preflight()
 			// каскад A1 #2 / волна 3B security P3-2: живой/протухший штамп окна
 			// reinstall = отказ ДО любых фаз — гейт переехал внутрь Runner.Purge

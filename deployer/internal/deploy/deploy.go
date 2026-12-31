@@ -101,6 +101,15 @@ type Runner struct {
 	// в Files()/staging/engine-pin.
 	payloadSel []byte
 
+	// SkipPayloadGate — H10 (полевой инцидент 31.12): flows, которые НИКОГДА
+	// не передают payload на роутер (destroy/purge — только снятие стека),
+	// не платят гейт «arch цели vs встроенный payload» в Preflight. L6/H6
+	// задуман стражем ПЕРЕДАЧИ (громкий отказ до первой мутации, уезжающей
+	// стек); на несъёмных потоках он блокировал удаление битым/чужим embed —
+	// purge не должен требовать живого payload. Transfer-пути (deploy stages,
+	// reinstall) флаг НЕ ставят: их сверка остаётся в силе.
+	SkipPayloadGate bool
+
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
 	// поверхности честно пропускаются громко (TL §8.4).
@@ -1166,27 +1175,39 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 func (r *Runner) Preflight() {
 	r.phase("deploy: preflight")
 	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
-	// H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный payload» по тому же
-	// выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в бинаре
-	// может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
-	// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
-	// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
-	// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
-	// Files() (там адрес точнее); dry с роутером не контактирует
-	// (конвенция deploy).
-	if !r.dry {
-		if msg := r.selectPayloadForTarget(out); msg != "" {
-			r.fatal(msg)
+	r.preflightPayloadGate(out)
+}
+
+// preflightPayloadGate — H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный
+// payload» по выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в
+// бинаре может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
+// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
+// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
+// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
+// Files() (там адрес точнее); dry с роутером не контактирует
+// (конвенция deploy).
+//
+// H10 (полевой инцидент 31.12): гейт — страж ПЕРЕДАЧИ, поэтому у него есть
+// честный выключатель SkipPayloadGate для destroy/purge: эти flows payload не
+// передают и не выбирают, но общий Preflight звал гейт у всех вызывающих —
+// purge встал насмерть на обрезанном embed («чтение ELF-заголовка: EOF»)
+// ровно тогда, когда обязан снимать стек. Вынос гейта из Preflight в метод —
+// адрес флага; логика сверки не изменена ни на байт.
+func (r *Runner) preflightPayloadGate(out string) {
+	if r.dry || r.SkipPayloadGate {
+		return
+	}
+	if msg := r.selectPayloadForTarget(out); msg != "" {
+		r.fatal(msg)
+	}
+	if !payloadBranchPlaceholder(r.payloadSel) {
+		if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
+			r.fatal(err.Error())
 		}
-		if !payloadBranchPlaceholder(r.payloadSel) {
-			if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
-				r.fatal(err.Error())
-			}
-			// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
-			// (payloadForTarget), строка честная:
-			if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
-				fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
-			}
+		// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
+		// (payloadForTarget), строка честная:
+		if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
+			fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
 		}
 	}
 }
@@ -1698,6 +1719,17 @@ func (r *Runner) NDM() {
 	if proxy0Missing(probe) {
 		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.warnMark())
 		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
+	} else if n, known := r.liveVPNBindingsCount(); known && n == 0 {
+		// H13 (поле 31.12, Netcraze): при нуле живых VPN-привязок (HS-захват
+		// osc pre-HS: host+segment) таблице политики VPN дефолт не нужен —
+		// ndm его не рендерит, финальный вердикт сам классифицирует отсутствие
+		// standby как «fallback-режим легитимен». Прежний безусловный verify
+		// ронял ЗДОРОВЫЙ деплой rc=1 («deploy завершён С ОШИБКАМИ») ровно на
+		// чистой установке с дефолт-политикой И1 (никто не привязан). Счётчик
+		// неизвестен (osc не снят/деградировал) или привязки есть — verify
+		// остаётся fail-closed (класс KN-1810: привязанный ПК без standby =
+		// чёрная дыра).
+		fmt.Printf("  %s verify standby 0/0 via Proxy0 ПРОПУЩЕН честно: живых VPN-привязок 0 (HS-захват osc) — таблице политики VPN дефолт не нужен, fallback-режим легитимен (H13); после привязки устройства в VPN переприми kgate deploy\n", r.warnMark())
 	} else {
 		// standby-default verify (field 2026-12-05, инвертировано): маршрут
 		// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
@@ -2250,6 +2282,13 @@ func (r *Runner) Destroy() {
 	serverIP := ""
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
+	}
+	// H12 (поле 31.12, CR-041 владельца «отвала НЕ ПРИ КАКОМ раскладе»):
+	// destroy сносит стек/ndm тем же классом, что purge — stale-правила в
+	// таблицы 5401-5404 обязаны уйти ДО стопа стека (busybox-safe sh-путь);
+	// не снято/не измерено — громкий отказ до первой мутации (И2).
+	if herr := r.clearStalePolicyRulesGate(nil); herr != nil {
+		r.fatal("H12 no-blackhole: " + herr.Error() + " — destroy ОТМЕНЁН до первой мутации, роутер в рабочем состоянии")
 	}
 	fmt.Println("→ destroy: остановка и пакет")
 	r.step("S99kgate stop (Proxy0 down) + opkg remove kgate", `/opt/etc/init.d/S99kgate stop 2>/dev/null
