@@ -21,8 +21,10 @@
 //     (сам читает ipk-канал с v1.19.8, internal/update H6), либо сборку
 //     деплойера с mipsle-payload: `make build-mipsel`.
 //
-// Полное решение (mipsle-payload в релизном embed) требует тега сборки
-// payload-mipsel в релизном цикле — follow-up, см. CHANGELOG H6 и отчёт ноги.
+// Полное решение (mipsle-payload в релизном embed) ИСПОЛНЕНО L6 (v1.19.8):
+// второй embed-слот payload-mipsel.tgz под тегом kgate_real_payload_mipsel
+// (deploy_real_mipsel.go), выбор ветки по arch цели — payload_select.go;
+// этот гейт остаётся стражем выбранной ветки.
 package deploy
 
 import (
@@ -149,8 +151,19 @@ const mipselChannelAdvice = "штатный канал mipsel (KN-1810): opkg in
 
 // payloadArchMismatch вердикт H6: «архитектура цели из вывода пробы vs
 // встроенный payload». nil — сверка пройдена; иначе — готовый текст
-// громкого отказа (nil = payload подходит, НЕ «не проверено»).
+// громкого отказа (nil = payload подходит, НЕ «не проверено»). Прежняя
+// сигнатура (главный слот Payload) сохранена обёрткой над
+// payloadArchMismatchFor — пины H6 не ослаблены (L6, v1.19.8).
 func payloadArchMismatch(probeOut string) error {
+	return payloadArchMismatchFor(Payload, probeOut)
+}
+
+// payloadArchMismatchFor — вердикт H6 над КОНКРЕТНЫМИ байтами payload
+// (L6: селектор payload_select.go отдаёт ветку, выбранную под цель;
+// двухветочный бинарь сверяет выбранную ветку, а не «главный слот»).
+// Тот же страж, те же тексты отказа: селекция не снимает гейт — она сужает
+// его адрес до байтов, которые реально поедут на роутер.
+func payloadArchMismatchFor(payload []byte, probeOut string) error {
 	uname := routerArchFromOutput(probeOut)
 	if uname == "" {
 		return errors.New("архитектура роутера не прочитана из пробы (нет строки «arch: <uname -m>»/сбой транспорта) — передача payload ОТМЕНЕНА до первой мутации (гейт H6; fail-loud: вслепую сверять payload нельзя)")
@@ -159,7 +172,7 @@ func payloadArchMismatch(probeOut string) error {
 	if want == "" {
 		return fmt.Errorf("архитектура роутера %q вне матрицы поддержки (aarch64 / mipsel по uname mips*) — payload не подходит ни под одну собираемую ветку; передача ОТМЕНЕНА", uname)
 	}
-	archs, err := payloadELFArchs(Payload)
+	archs, err := payloadELFArchs(payload)
 	if err != nil {
 		return fmt.Errorf("архитектура встроенного payload не читается (%w) — передача ОТМЕНЕНА (fail-loud, H6)", err)
 	}
