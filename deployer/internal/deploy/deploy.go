@@ -1677,6 +1677,23 @@ func (r *Runner) NDM() {
 	// Инцидент 30.12: шаблонный конфиг + поднятый Proxy0 = мёртвый дефолт при
 	// живом ISP; red = ГРОМКИЙ баннер + fatal, ни одного ndmc-верба не ушло.
 	f0 := r.gateF0NeverPlaceholder()
+	// H14 (правило владельца 31.12): NDM-стадия — связь-рвущая мутация
+	// (Proxy0, пины, DNS, политики policy-v2) под страховкой на всю стадию.
+	// Откат v0 = Proxy0 up + снятие туннельного дефолта + ISP-литералы из
+	// Ф0-фактов (h14ISPLiteralsFromFacts; netlink-верб в deploy-контексте
+	// недоступен — мутации верба авторизованы purge-lease, поэтому ndm-форма).
+	// Пробы — build-набор (egress/fwd/dns; правила в 5401-5404 при создании
+	// стек легитимен — stale-проба не участвует). Ошибка арма = стадия НЕ
+	// выполняется: связь-рвущая мутация без страховки запрещена.
+	h14Via, h14Dev := h14ISPLiteralsFromFacts(f0)
+	snH14, h14Err := r.armSafetyNetH14(SafetyNetSpec{
+		Title:        "deploy: NDM-стадия (Proxy0, пины, DNS, политики)",
+		RevertScript: h14DefaultRevertScript(h14Via, h14Dev, ""),
+		ProbeSet:     h14ProbeSetBuild,
+	})
+	if h14Err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, h14Err))
+	}
 	// все ndmc-шаги стадии — через ndmStep (per-call watchdog + ретрай,
 	// hotfix3 P2: два полевых клина 20.12 по 12+ мин без таймаута); любая
 	// ошибка watchdog = финальный fail-loud: продолжать деплой на
@@ -1766,6 +1783,12 @@ echo up > /opt/etc/kgate/intent`, ndmSaveBudget); err != nil {
 	// обязан ОСТАТЬСЯ на ISP (композиция, не только присутствие standby);
 	// флип → ремедиация toggle-down-прецедентом + останов + вердикт-блок.
 	r.gateISPPostSave(f0)
+	// H14: disarm страховки стадии — после успешного Ф2-гейта. Не-confirmed
+	// вердикт = деплой прерван: rolled_back вернул до-стадийное состояние,
+	// rollback_channel_dead = ручное вмешательство (fail-loud, не молча).
+	if v := snH14.Disarm(); v != VerdictConfirmed {
+		r.fatal(fmt.Sprintf("%s: страховка H14 NDM-стадии вернула %s — живость после мутаций не подтверждена, деплой прерван (И2)", ndmStageFailMsg, v))
+	}
 }
 
 func (r *Runner) Services() {
@@ -2251,6 +2274,23 @@ func (r *Runner) Destroy() {
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
 	}
+	// H14 (правило владельца 31.12): destroy — связь-рвущая мутация
+	// (стоп стека → Proxy0 опустится, снос пинов/объектов ndm) под
+	// страховкой. Откат v0 = вернуть базу: Proxy0 up (если объект ещё
+	// существует — mid-destroy) + снятие туннельного дефолта; ISP-литералы
+	// в v0 не снимаются (routeBefore в destroy не читается — ndm-only форма,
+	// приоритетная схема ndm возвращает ISP=700 при снятии туннельного
+	// дефолта; честное ограничение зафиксировано в safetynet.go). Пробы —
+	// teardown-набор (рост правил в 5401-5404 относительно базы = регресс
+	// 31.12). Ошибка арма = destroy НЕ выполняется.
+	snH14, h14Err := r.armSafetyNetH14(SafetyNetSpec{
+		Title:        "destroy: стоп и снос стека",
+		RevertScript: h14DefaultRevertScript("", "", ""),
+		ProbeSet:     h14ProbeSetTeardown,
+	})
+	if h14Err != nil {
+		r.fatal(fmt.Sprintf("destroy прерван ДО первой мутации: %v", h14Err))
+	}
 	fmt.Println("→ destroy: остановка и пакет")
 	r.step("S99kgate stop (Proxy0 down) + opkg remove kgate", `/opt/etc/init.d/S99kgate stop 2>/dev/null
 if opkg list-installed | grep -q "^kgate "; then opkg remove kgate; fi
@@ -2417,6 +2457,14 @@ echo "pins removed"`
 		fmt.Printf("  %s cleanliness-гейт не рендерится (%v) — проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false), err)
 	} else {
 		r.step("следы kgate в running-config (ожидаем 0)", gate)
+	}
+	// H14: disarm страховки destroy — в конце (после cleanliness-гейта).
+	// Не-confirmed вердикт красит failures громко: destroy при неподтверждённой
+	// живости не считается завершённым (rolled_back = снос частично откатился,
+	// rollback_channel_dead = ручное вмешательство).
+	if v := snH14.Disarm(); v != VerdictConfirmed {
+		r.failures++
+		fmt.Printf("  %s страховка H14 destroy вернула %s — живость не подтверждена/снос откачен; проверь роутер руками (правило владельца 31.12)\n", r.mark(false), v)
 	}
 	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
 }
