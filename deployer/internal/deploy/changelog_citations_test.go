@@ -192,7 +192,7 @@ var proposalsCitePin = map[string]map[int]string{
 		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
-		1329: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря)
+		1335: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря), волна-H H8 +6 (seam-оверлей hosts)
 	},
 	"backup.go": {
 		160: "backupStatePath",    // P17: digest-state .new публикация
@@ -871,7 +871,7 @@ var adrCitePin = map[string]map[int]string{
 		451: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {", // волна-G 414->451, ADR-0006 twin
 	},
 	"internal/client/policy_set.go": {
-		82: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —",
+		85: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —", // волна-H H8 +3 (resolved.hostname + перестройка хвоста)
 	},
 	"internal/client/stackhealth.go": {
 		27: "func StackHealth(c *model.Config) decl.StackHealth {",
@@ -884,7 +884,7 @@ var adrCitePin = map[string]map[int]string{
 		2065: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус", // волна-G 2042->2065, ADR-0002
 	},
 	"internal/daemon/routes.go": {
-		301: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), ADR-0003
+		307: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), волна-H H8 +6 (seam-оверлей hosts), ADR-0003
 	},
 	"deployer/internal/deploy/deploy.go": {
 		318: "// месте, без дубля 1800 в ассерте.",
@@ -897,7 +897,7 @@ var adrCitePin = map[string]map[int]string{
 		330: "drift := bindings.DecisionRows(rows)",
 	},
 	"deployer/internal/deploy/policies_drift.go": {
-		169: "// прежнему поведению: маркер обязан быть доказан, а не предположен).",
+		170: "// прежнему поведению: маркер обязан быть доказан, а не предположен).", // волна-H H8 +1 (импорт ruexit)
 	},
 	"deployer/internal/deploy/ssh.go": {
 		45: "if home, err := os.UserHomeDir(); err == nil {",
@@ -937,7 +937,7 @@ var adrCitePin = map[string]map[int]string{
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
 	},
 	"routes.go": {
-		465: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
+		471: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), волна-H H8 +6 (seam-оверлей hosts), ADR-0004
 	},
 	"routes_netlink.go": {
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",

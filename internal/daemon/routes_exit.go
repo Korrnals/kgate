@@ -52,11 +52,30 @@ package daemon
 // 1–99 свободен на поле. Приоритеты — собственность kgate: sweep снимает
 // с них всё чужое/устаревшее (ourPrefs), вывод устройства из списка
 // подчищает правила автоматом (diffOps).
+//
+// ЖИВОЙ ГАРД v1.19.8 (H8, инцидент core-51 31.12): декларация kgate.yaml
+// может дрейфовать от живой ndm-политики (deployed-зеркало отметило core-51
+// VPN при намерении оператора NO-VPN), и правило 97 — приоритетом ВЫШЕ
+// ndm-марок 1150–1153 — перебивало живую политику: весь трафик устройства
+// форсился в utkg, где sing-box терминирует те же сервера, к которым
+// стучится клиент устройства → самопетля/блэкхол (имитация ISP-блока).
+// Guard v1.18.9 смотрел только декларацию — дрейф её обходил. Теперь
+// ЕДИНЫЙ резолв проверяет и ЖИВОЙ источник (tbl с overlay running-config):
+// живая эффективная политика NO-VPN (явная host-привязка > сегментная) —
+// гранула/правила/exit-nat-исключение НЕ рендерятся, одна loud-строка
+// через щеколду семейства (loudTracker/ksLoudPass). Приоритеты не
+// переставлялись (решение Product Architect: ru-exit не перебивает
+// политику — вариант (в) + config-гигиена на входах). Честно-VPN-устройства
+// (декларация ∩ live) рендерятся как прежде; live нечитаем = fail-closed
+// на гранульно-правовой surface (конвейер тика пересоберёт, когда ndm
+// ответит). Дрейф виден оператору: ru status/devices list и policy drift
+// (exit_devices_drift) — exitDevicesDrift.
 
 import (
 	"net"
 	"sort"
 	"strconv"
+	"strings"
 
 	"kgate/internal/model"
 	"kgate/internal/policy"
@@ -75,7 +94,10 @@ type exitDeviceHost struct {
 // resolveTunSegments, v1.18.9): имя → host → политика → сегмент. Не
 // резолвится в host-таблицу/IP или политика не VPN — громкая строка с именем,
 // резолв не валится (offline/аренда ушла — транзиент; молчаливый пропуск
-// запрещён, решение владельца, инцидент 2e7193f4). Сегмент вне tun.segments —
+// запрещён, решение владельца, инцидент 2e7193f4). Живая эффективная
+// политика NO-VPN (overlay running-config в tbl, v1.19.8 H8) — тоже отказ с
+// loud-строкой: ru-exit не перебивает живую политику (инцидент core-51).
+// Сегмент вне tun.segments —
 // громко (гранулы не будет НИГДЕ). Эффективные оси без гео-ветки
 // (split=off / ru=tunnel — оверрайды владельца) — громко, opt-in неприменим
 // по форме гранулы; запись при этом резолвится (гранула/правила существуют —
@@ -98,6 +120,13 @@ func resolveExitDeviceHosts(cfg *model.Config, tbl policy.Table) (hosts []exitDe
 				shown = "не задана"
 			}
 			warns = append(warns, "tun: exit_devices: устройство "+strconv.Quote(devName)+" — политика "+strconv.Quote(shown)+", ru-exit рендерится только для VPN-устройств (громкая строка вместо молчаливого пропуска)")
+			continue
+		}
+		// Живой гард (v1.19.8 H8, И3): декларация VPN не даёт право перебивать
+		// живую ndm-политику NO-VPN — гранула/97/exit-nat не рендерятся,
+		// дрейф звучит одной loud-строкой (щеколда семейства — у потребителей).
+		if live := exitLivePolicy(tbl, h.MAC, h.Segment); live == policy.PolicyNoVPN {
+			warns = append(warns, exitLiveDriftLine(devName))
 			continue
 		}
 		inTun := false
@@ -128,6 +157,59 @@ func resolveExitDeviceHosts(cfg *model.Config, tbl policy.Table) (hosts []exitDe
 		hosts = append(hosts, exitDeviceHost{Name: devName, IP: h.IP, MAC: h.MAC, Segment: h.Segment})
 	}
 	return hosts, macs, warns
+}
+
+// exitLivePolicy — ЖИВАЯ эффективная политика устройства по ndm-источнику
+// (tbl с overlay привязок running-config — hotspotTable/hotspotTableFull/
+// hosts seam route-engine): явная host-привязка > сегментная привязка >
+// "" (unbound — претензии NO-VPN нет; честный дефолт ISP наследует main).
+// Доктрина та же, что на декларации (карточка 9092bdce «явное > сегмент >
+// дефолт»), но источник — LIVE, а не kgate.yaml: источник правды —
+// живая политика ∩ декларация, конфликт loud (И3, инцидент core-51 31.12).
+// Первое непустое хост-значение решает (алиасы ассоциаций ndm).
+func exitLivePolicy(tbl policy.Table, mac, segment string) string {
+	m := normMAC(mac)
+	for i := range tbl.Hosts {
+		if normMAC(tbl.Hosts[i].MAC) == m && tbl.Hosts[i].Policy != "" {
+			return tbl.Hosts[i].Policy
+		}
+	}
+	for i := range tbl.Segments {
+		if tbl.Segments[i].Name == segment {
+			return tbl.Segments[i].Policy
+		}
+	}
+	return ""
+}
+
+// exitLiveDriftLine — loud-строка живого гарда (один текст на resolve и на
+// статусные поверхности — семья ключей щеколды стабильна).
+func exitLiveDriftLine(devName string) string {
+	return "ru-exit: устройство " + strconv.Quote(devName) + " исключено из рендера — живая политика " +
+		policy.PolicyNoVPN + ", правило 97 перебило бы её (декларация: " + policy.PolicyVPN +
+		"); согласуй kgate policy set device " + devName + " none или пересмотри exit_devices"
+}
+
+// exitDevicesDrift — дрейф opt-in списка против живого ndm: имена из
+// exit_devices, у которых декларация резолвится в VPN, а ЖИВАЯ политика
+// NO-VPN (гранула/правила подавлены живым гардом — запись в списке мертва
+// до починки декларации/живого). Нерезолвленное имя (offline) — НЕ дрейф:
+// транзиент, его кричит resolve. Порядок — порядок декларации.
+func exitDevicesDrift(cfg *model.Config, tbl policy.Table) []string {
+	var out []string
+	for _, devName := range cfg.Subscription.RUExit.ExitDevices {
+		h := hostByName(tbl, devName)
+		if h == nil || h.IP == "" {
+			continue
+		}
+		if exitDevicePolicy(cfg.Policies, h.MAC, h.Segment) != policy.PolicyVPN {
+			continue // не-VPN декларация — отказ и так слышен из resolve
+		}
+		if exitLivePolicy(tbl, h.MAC, h.Segment) == policy.PolicyNoVPN {
+			out = append(out, exitLiveDriftLine(devName))
+		}
+	}
+	return out
 }
 
 // exitRouteRules — пара ip-rule одного exit-устройства (routes_exit, шапка):
@@ -173,11 +255,110 @@ func (e *routeEngine) exitDeviceHosts(logger func(string)) []exitDeviceHost {
 	for _, w := range warns {
 		lines = append(lines, "routes: "+w)
 	}
+	// Второй живой источник (архком H8-2, netlink-проба): ядро обязано быть
+	// услышано даже когда running-config слеп (панельная запись без
+	// host-строки, протухший рендер ассоциаций). Подавление ЯДРОМ — строго
+	// в безопасную сторону (меньше захвата); гранула/exit-nat при этом
+	// живут (они без правил не вредят: без 97 трафик NO-VPN-устройства
+	// вообще не входит в utkg) — ЕДИНЫЙ резолв не расходится в
+	// опасную сторону «правило без декларации/живого-ndm» по построению.
+	// ReadLive-сбой = гард молчит (apply всё равно не состоится без
+	// живого снапшота — тот же транспорт).
+	if e.transport != nil {
+		if live, lerr := e.transport.ReadLive(); lerr == nil {
+			hosts = filterKernelNovpn(hosts, exitKernelNovpnIPs(live.rules), &lines)
+		}
+	}
 	e.loud.pass(logger, lines)
 	// детерминизм плана: порядок декларации → порядок IP (дрейф декларации
 	// не меняет форму свёрки; diffOps дополнительно сортирует операции)
 	sort.SliceStable(hosts, func(i, j int) bool { return compareIP(hosts[i].IP, hosts[j].IP) < 0 })
 	return hosts
+}
+
+// exitNdmMarkBands — полосы ndm-префиксов, читаемые на поле (design-note
+// routes.go:79-80; проба 22.12: 100/101/1150–1153). Полоса exit-правил
+// kgate (96/97) в неё не входит — own-правила на гард не смотрятся.
+func exitNdmMarkBand(pref int) bool {
+	return (pref >= 100 && pref <= 105) || (pref >= 1150 && pref <= 1153)
+}
+
+// exitKernelNovpnIPs — ЖИВОЙ источник №2 (netlink-проба transport.ReadLive,
+// архком H8-2): ip→ndm-префикс для per-IP правил ndm-полосы с
+// `lookup main`. lookup main в ndm-полосе = эскейп устройства на
+// провайдерский маршрут = семантика NO-VPN («permit ISP», policy.go);
+// VPN-форма несёт lookup туннельной таблицы, в множество не попадает.
+// «from all»/fwmark-формы без IP-атрибуции устройствам не приписываются
+// (mark→device маппинг — поле-проба, KGATE/P39) — гард по ядру conservatism
+// only: доказанный эскейп глушит, недоказанное не глушит и не включает.
+// Возврат: ip → pref первого совпадения (детерминизм: обход снапшота
+// транспорт-порядком, первое вхождение решает).
+func exitKernelNovpnIPs(rules []liveRule) map[string]int {
+	out := map[string]int{}
+	for _, r := range rules {
+		if r.fam != famV4 || !exitNdmMarkBand(r.pref) {
+			continue
+		}
+		if !ruleHasLookupMain(r.tail) {
+			continue
+		}
+		if ip, ok := ruleFromIP(r.tail); ok && ip != "" {
+			if _, seen := out[ip]; !seen {
+				out[ip] = r.pref
+			}
+		}
+	}
+	return out
+}
+
+// ruleHasLookupMain / ruleFromIP — морфология хвоста `ip rule show`
+// (routes_netlink.go:319-320: "from X [to Y] [fwmark M[/mask]] [iif I]
+// [oif O] lookup T"): токен-парсинг, не подстрока — «main» внутри
+// hostname-подобного хвоста матчиться не должен.
+func ruleHasLookupMain(tail string) bool {
+	f := strings.Fields(tail)
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "lookup" && f[i+1] == tblMain {
+			return true
+		}
+		if f[i] == "lookup" { // lookup <таблица> — единственный смысл токена
+			return false
+		}
+	}
+	return false
+}
+
+func ruleFromIP(tail string) (string, bool) {
+	f := strings.Fields(tail)
+	if len(f) < 2 || f[0] != "from" || f[1] == "all" {
+		return "", false
+	}
+	tok := f[1]
+	if i := strings.IndexByte(tok, '/'); i >= 0 {
+		tok = tok[:i]
+	}
+	if net.ParseIP(tok) == nil || strings.ContainsRune(tok, ':') {
+		return "", false // v6-хосты списка не рендерятся (v4-нога, routes_exit шапка)
+	}
+	return tok, true
+}
+
+// filterKernelNovpn — носители: hosts без ядровых NO-VPN; строки loud —
+// с ядровым доказательством в хвосте.
+func filterKernelNovpn(hosts []exitDeviceHost, novpn map[string]int, lines *[]string) []exitDeviceHost {
+	if len(novpn) == 0 {
+		return hosts
+	}
+	out := make([]exitDeviceHost, 0, len(hosts))
+	for _, h := range hosts {
+		if pref, ok := novpn[h.IP]; ok {
+			*lines = append(*lines, "routes: "+exitLiveDriftLine(h.Name)+
+				" [ядро: правило "+strconv.Itoa(pref)+" from "+h.IP+" lookup main]")
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // Nudge — неблокирующий сигнал пересборки: смена декларации exit_devices

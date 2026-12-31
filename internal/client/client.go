@@ -928,7 +928,26 @@ func formatRUDevices(b []byte) string {
 	for _, n := range names {
 		lines = append(lines, "  "+n)
 	}
+	lines = append(lines, ruExitDriftRender(m)...)
 	return strings.Join(lines, "\n")
+}
+
+// ruExitDriftRender — блок дрейфа ru-exit-списка (v1.19.8 H8, И3): строки
+// exit_devices_drift от демона (declared VPN ∩ живая NO-VPN — живой гард
+// глушит правило 97/гранулу). Пустое поле — ничего не печатаем (список
+// чист или демон старше поля); нечитаемый live — честная строка ошибки.
+func ruExitDriftRender(m map[string]any) []string {
+	var out []string
+	if errStr, ok := m["exit_devices_drift_error"].(string); ok && errStr != "" {
+		out = append(out, "  [WARN] живой дрейф ru-exit не проверить (host-таблица/running-config не читается): "+errStr)
+	}
+	drift, _ := m["exit_devices_drift"].([]any)
+	for _, raw := range drift {
+		if line, ok := raw.(string); ok && line != "" {
+			out = append(out, "  ДРЕЙФ: "+line)
+		}
+	}
+	return out
 }
 
 func formatRU(b []byte) string {
@@ -978,6 +997,7 @@ func formatRU(b []byte) string {
 		} else {
 			lines = append(lines, fmt.Sprintf("ru-exit:    %d устройств через российский узел: %s", len(names), strings.Join(names, ", ")))
 		}
+		lines = append(lines, ruExitDriftRender(m)...)
 	}
 	if reject, _ := m["reject"].(bool); reject {
 		lines = append(lines, "прямой путь: мёртв — RU в reject (включите route ru auto|ru-node)")

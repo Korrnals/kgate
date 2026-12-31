@@ -252,15 +252,21 @@ func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
 		transport: transportForEnv(),
 	}
 	e.hotspot = func() ([]routeSegment, error) { return hotspotSegments(ndm) }
-	// exit-правила (v1.18.9, routes_exit.go): та же ndmc-команда, отдельный
-	// парс — host-таблица нужна целиком (имя→IP/MAC/сегмент), а не только
-	// сегменты; зовётся лениво — только при непустом opt-in списке
+	// exit-правила (v1.18.9, routes_exit.go): та же ndmc-команда + оверлей
+	// привязок running-config — host-таблица нужна целиком
+	// (имя→IP/MAC/сегмент), а не только сегменты; зовётся лениво — только
+	// при непустом opt-in списке. v1.19.8 H8: оверлей обязан (живой гард
+	// ru-exit читает ЖИВУЮ политику; ассоциационный рендер — display-only:
+	// пуст на 11.11, эффективен на 13.11 — без overlay NO-VPN-дрейф класса
+	// core-51 на правил-поверхности незаметен). Нечитаемый running-config =
+	// ошибка сеама: fail-closed правил (тот же контракт, что у самой
+	// host-таблицы, TestRouteExitRules_HostsSeamFailure).
 	e.hosts = func() (policy.Table, error) {
-		out := ndm(policy.ShowHotspotCmd)
-		if ndmExecFailed(out) {
-			return policy.Table{}, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
+		tbl, _, _, err := hotspotTableOverlay(ndm)
+		if err != nil {
+			return policy.Table{}, err
 		}
-		return policy.ParseHotspot(out), nil
+		return tbl, nil
 	}
 	return e
 }
