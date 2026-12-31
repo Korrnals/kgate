@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.19.8] - 2026-12-31
+
 ### Fixed
 
 - **KGATE/H13 (волна H, поле 31.12, Netcraze): деплой на чистой установке
@@ -5574,7 +5576,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.7...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.8...HEAD
+[1.19.8]: https://github.com/Korrnals/kgate/compare/v1.19.7...v1.19.8
 [1.19.7]: https://github.com/Korrnals/kgate/compare/v1.19.6...v1.19.7
 [1.19.6]: https://github.com/Korrnals/kgate/compare/v1.19.5...v1.19.6
 [1.19.5]: https://github.com/Korrnals/kgate/compare/v1.19.4...v1.19.5

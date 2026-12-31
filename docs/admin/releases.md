@@ -75,6 +75,16 @@ git pull && make build             # в каталоге клона репози
 
 ### Особенности версий
 
+- **1.19.8** (2026-12-31) — волна H «безопасная установка/удаление + честный
+  дефолт + mipsel»: страховка rollback-or-revert на связи-рвущих операциях
+  (H14); гейты деплоя «never-placeholder» и «default=ISP» (H1/H2); живой
+  гард ru-exit против перебивания NO-VPN-политики (H8); рантайм-контур
+  dead-egress демона (H3/H4); purge «как будто утилиты не было» + гейты
+  чёрной дыры (H5/H10–H13); штатный `kgate update`/deploy на mipsel (H6)
+  и **релизный деплойер несёт обе payload-ветки** (arm64 + mipsle embed,
+  выбор по arch цели) — деплой на KN-1810 без ручной сборки. Состав
+  артефактов — как v1.19.7 (aarch64 + mipsel, 11 ассетов). Детали —
+  [CHANGELOG](../../CHANGELOG.md).
 - **1.19.7** (2026-12-30) — волна G «полевая доводка»: лог-гигиена G5
   (свёртка тик-повторов «повторено ×M», классификация ERROR sing-box +
   секция «Гигиена логов» в doctor, фикс `supervisor: <nil>` в verify);
@@ -145,6 +155,7 @@ cosign verify-blob --key cosign.pub --bundle kgate_1.17.0_linux_arm64.tar.gz.sig
 
 | Поезд | cosign `cosign.pub` (fpr = sha256 DER публичной части) | gpg (fpr, uid) |
 |---|---|---|
+| **v1.19.8** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.7** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.6** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
 | **v1.19.5** | `08ca4ea004ae77f1a0d80355b39ab975bf5c9ed9fe91deb93daf443c25861d59` | `7382EC253AF12383F96BD36877C8248669A15145` (`release-pipeline`, K3s abyss-ai-agent) |
