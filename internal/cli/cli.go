@@ -31,6 +31,7 @@ import (
 	"kgate/internal/update"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // Assets — встроенные ассеты, приходящие из main.go: go:embed не ходит
@@ -710,4 +711,25 @@ kgate-004. Идёт ровно путём LAN-клиентов: cmd=5 0.0.0.0:0 
 	root.AddCommand(ver)
 
 	return root
+}
+
+// RoutePurgeKernelFlagNames — канонический набор имён флагов верба
+// `kgate routes purge-kernel`, выводимый из ЖИВОГО парсера (cobra/pflag
+// флагсет реально собранной команды), не ручная таблица — single source
+// of truth (нога H15, INC 31.12: деплойер волны H рендерил --for-purge,
+// которого в вербе v1.19.8 нет → KGPK_RC=1 abort mid-purge; рендер
+// почищен, паритет держит контрактный тест
+// deployer/internal/deploy/verb_flags_h15_test.go: каждый флаг любого
+// рендера обязан лежать в этом наборе; набор, выведенный из самого
+// парсера, не может разойтись с тем, что парсер реально принимает).
+// nil = команду найти не удалось (структурный регресс — тест красит).
+func RoutePurgeKernelFlagNames() map[string]struct{} {
+	root := NewRootCmd(Assets{})
+	pk, _, err := root.Find([]string{"routes", "purge-kernel"})
+	if err != nil || pk == nil || pk.Name() != "purge-kernel" {
+		return nil
+	}
+	names := make(map[string]struct{})
+	pk.Flags().VisitAll(func(f *pflag.Flag) { names[f.Name] = struct{}{} })
+	return names
 }
