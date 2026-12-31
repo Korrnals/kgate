@@ -16,6 +16,12 @@ before:
     # user then fills server/password on the router (first-run flow). Real
     # credentials never enter release builds (the v1.3.1 lesson).
     - make -s payload-release
+    # L6 (v1.19.8): second embed slot — mipsel payload (KN-1810 legacy). The
+    # release deployer carries BOTH branches (tags kgate_real_payload +
+    # kgate_real_payload_mipsel); payload_select.go picks the branch by the
+    # target arch probe. Slot-loyal: this hook pours payload-mipsel.tgz only,
+    # the arm64 payload.tgz from the hook above is untouched.
+    - make -s payload-mipsel-release
     # builds the ipk into .goreleaser-ipk/ (NOT dist/ — goreleaser owns dist
     # and requires it empty before its own builds; the ipk is attached via
     # release.extra_files)
@@ -51,6 +57,10 @@ builds:
     # встраиваем санитизированный payload: релизный бинарь умеет деплоить стек
     tags:
       - kgate_real_payload
+      # L6 (v1.19.8): mipsel embed slot (payload-mipsel.tgz from the
+      # payload-mipsel-release before-hook); missing slot = honest go:embed
+      # compile error, never a silent stub
+      - kgate_real_payload_mipsel
     goos:
       - linux
     goarch:
