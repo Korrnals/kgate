@@ -824,6 +824,9 @@ func atoi(s string) int {
 // (круг 13 C17 A22): гейт краснеет на дрейфе строк/переименовании; исторические
 // координаты — adrHistoricalCites (не резолвятся с диска, честная аннотация).
 var adrCitePin = map[string]map[int]string{
+	"backup.go": {
+		34: "// DIGEST-ПИН (класс OWNERKEY sha256, прецедент purge.go collectPurgeState):", // ADR-0007 H1 re-supply вето
+	},
 	"certs.go": {
 		19: "// создаётся ТОЛЬКО если его нет — существующий корень НИКОГДА не пере",
 	},
@@ -834,6 +837,7 @@ var adrCitePin = map[string]map[int]string{
 		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
 	},
 	"daemon.go": {
+		577:  "func (d *Daemon) warnPlaceholders(logger func(string)) {",         // ADR-0007: прецедент громкого вердикта (H1)
 		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), ADR-0004
 		5129: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), ADR-0004
 	},
@@ -842,8 +846,10 @@ var adrCitePin = map[string]map[int]string{
 		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
 		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
+		611:  "const standbyVerifyScript = `set -e", // ADR-0007: presence-only verify (И2/Ф2)
 		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
 		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1185: "ndm-commands.sh идемпотентным прогоном", // ADR-0007: сайт переноса Ф0-гейта (И2)
 		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
 	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
@@ -918,7 +924,10 @@ var adrCitePin = map[string]map[int]string{
 		948: "// &&-дисциплина: прежняя",
 	},
 	"ndm-commands.sh": {
+		4:  "# ЧЕСТНЫЙ ДЕФОЛТ: Proxy0 в глобальной цепочке НИЖЕ провайдера (1200 > 700) →", // ADR-0007: декларация honest-default (И1)
 		26: "ndmc -c \"interface Proxy0 description \\\"HYST VPN (sing-box)\\\"\"",
+		30: "policy-v2: 1200 (было 800). Дефолт забирает интерфейс с МЕНЬШИМ приоритетом:", // ADR-0007: схема приоритетов 700<1200 (И1)
+		39: "ndmc -c \"interface Proxy0 ip global 1200\"",                                  // ADR-0007: установка Proxy0 ниже ISP (И1)
 	},
 	"osc_deploy.go": {
 		129: "type StackHealth = decl.StackHealth",
@@ -930,17 +939,32 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
+		537:  "func purgeKernelCountScript(redirectPorts []string) string {", // ADR-0007: ГЭП-2 — счётчик видит только utkg
 		624:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3)
+		923:  "ip rule del pref $pref 2>/dev/null || true",                               // ADR-0007: ГЭП-3/4 — busybox del-once + подавленная ошибка
+		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3)
+		1176: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта
+		1354: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only
+		2298: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
 	},
 	"routes.go": {
-		465: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
+		87:   "prefExitLAN = 96",                                                       // ADR-0007: дизайн pref 96 v1.18.9 (отказ H8-б)
+		88:   "prefExitTun = 97",                                                       // ADR-0007: дизайн pref 97 v1.18.9 (отказ H8-б)
+		465:  "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
+		1069: "flush таблиц 5401-5404",                                                 // ADR-0007: rollbackRoutes без 96/97 — расширяется H5
+	},
+	"routes_exit.go": {
+		50: "// Приоритеты 96/97: выше ndm-марок (ADR: 100–105; живое поле 22.12 читает", // ADR-0007: замысел v1.18.9 (отказ H8-б)
+		94: "pol := exitDevicePolicy(cfg.Policies, h.MAC, h.Segment)",                    // ADR-0007: guard читает декларацию — корень дрейфа 31.12
 	},
 	"routes_netlink.go": {
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
+	},
+	"routes_sh.go": {
+		9: "// shTransport — легаси-транспорт route-engine: sh-вербы /opt/sbin/ip одним", // ADR-0007: sh-путь не busybox-safe (H5 netlink-only)
 	},
 	"scripts/deploy-keenetic.sh": {
 		36: "# KGATE/P9 (архком 2026-12-29; с волны F Phase 3 — ТРИПВАЙР, mipsel возвращён:",
@@ -966,6 +990,7 @@ var adrCitePin = map[string]map[int]string{
 		65: "if iptablesApplyFailed(out) {",
 	},
 	"update.go": {
+		187: "func (r *Release) pickAsset(goos, goarch string) *Asset {", // ADR-0007: role-mix — селектор по GOOS/GOARCH сборки (H6)
 		909: "for _, a := range rel.Assets {",
 		948: "// &&-дисциплина: прежняя",
 	},
