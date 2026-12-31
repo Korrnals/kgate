@@ -310,6 +310,62 @@ func TestRideThroughClose_SkipsOperatorRebind(t *testing.T) {
 	}
 }
 
+// H4 (v1.19.8, инцидент 30.12): закрытие окна деплоем — по egress-green,
+// НЕ по автогейт-исходу «ЛЮБОЙ»: ПОДТВЕРЖДЁННО красная egress-проба держит
+// окно открытым (устройства на direct) — возврат в мёртвый туннель запрещён.
+// Файл окна не снимается, возвратных вербов нет, loud-строка передаёт закрытие
+// тику демона.
+func TestRideThroughClose_EgressRed_HoldsWindow(t *testing.T) {
+	stateBody, err := policy.MarshalRideThroughState(policy.RideThroughState{
+		Captured: map[string]string{"aa:bb:cc:dd:ee:01": policy.PolicyVPN},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rtRunner(t, rtRespond(depRTCfgWindowed, depRTHotspot, string(stateBody)))
+	r.SetOscEgressProbe(func() bool { return false })
+	r.RideThroughClose()
+	if ranScriptContaining(trScripts(r), "ip hotspot host aa:bb:cc:dd:ee:01 policy VPN") {
+		t.Fatal("возврат в мёртвый туннель выпущен (H4 запрещает)")
+	}
+	if ranScriptContaining(trScripts(r), "rm -f "+rtStatePath) {
+		t.Fatal("файл окна снят при красном egress — привязки потеряны без возврата")
+	}
+}
+
+// Зелёная проба — закрытие штатное (тот же пин, что RestoresFromState, плюс
+// отсутствие hold-ветки). Seam не подан (старый вызывающий) — легаси-закрытие:
+// вердикта нет ≠ мёртв (доктрина alreadyUpEgressDead).
+func TestRideThroughClose_EgressGreen_Closes(t *testing.T) {
+	stateBody, err := policy.MarshalRideThroughState(policy.RideThroughState{
+		Captured: map[string]string{"aa:bb:cc:dd:ee:01": policy.PolicyVPN},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rtRunner(t, rtRespond(depRTCfgWindowed, depRTHotspot, string(stateBody)))
+	r.SetOscEgressProbe(func() bool { return true })
+	r.RideThroughClose()
+	if !ranScriptContaining(trScripts(r), "ip hotspot host aa:bb:cc:dd:ee:01 policy VPN") ||
+		!ranScriptContaining(trScripts(r), "rm -f "+rtStatePath) {
+		t.Fatalf("зелёная проба не закрыла окно: %v", trScripts(r))
+	}
+}
+
+func TestRideThroughClose_EgressSeamNil_LegacyClose(t *testing.T) {
+	stateBody, err := policy.MarshalRideThroughState(policy.RideThroughState{
+		Captured: map[string]string{"aa:bb:cc:dd:ee:01": policy.PolicyVPN},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rtRunner(t, rtRespond(depRTCfgWindowed, depRTHotspot, string(stateBody)))
+	r.RideThroughClose()
+	if !ranScriptContaining(trScripts(r), "rm -f "+rtStatePath) {
+		t.Fatal("без seam окно не закрылось (легаси-семантика обязана жить)")
+	}
+}
+
 func TestRideThroughClose_AbsentIsNoOp(t *testing.T) {
 	r := rtRunner(t, rtRespond(depRTCfg, depRTHotspot, ""))
 	r.RideThroughClose()
