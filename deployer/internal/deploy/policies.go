@@ -357,6 +357,10 @@ func (r *Runner) Policies() {
 			return
 		}
 		adoptUpdates = updates
+		// v1.19.8 H8 (И3): итог решений по devic-строкам с живой NO-VPN
+		// синхронизируется с ru_exit.exit_devices — deployed-расхождение
+		// класса core-51 не переживает deploy (loud, см. policies_drift.go).
+		r.syncExitDevicesAfterDrift(drift, decisions, live)
 	}
 
 	// 2. пересчёт плана в том же прогоне: ин-мемори декларация уже с

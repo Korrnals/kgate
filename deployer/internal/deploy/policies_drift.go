@@ -19,6 +19,7 @@ import (
 	"kgate/internal/decl"
 	"kgate/internal/model"
 	"kgate/internal/policy"
+	"kgate/internal/ruexit"
 )
 
 // PolicyResolution — bulk-решение по ВСЕМ дрейф-строкам сразу (спека:
@@ -428,4 +429,82 @@ func adoptIntoYaml(path string, edits []adoptEdit) error {
 		}
 	}
 	return nil
+}
+
+// syncExitDevicesAfterDrift — v1.19.8 H8 (И3, инцидент core-51 31.12):
+// итог дрейф-решений обязан доехать до ru_exit.exit_devices. Источник
+// правды — живая политика ∩ декларация: устройство, чьё разрешённое
+// пост-решение значение NO-VPN (keep/adopt → live, revert → декларация),
+// НЕ может остаться в списке exit_devices — правило 97 на роутере и так
+// подавлено живым гардом демона (routes_exit.go), а пережившая deploy
+// строка списка законсервирует deployed-расхождение (именно оно и было
+// корнем: yaml «VPN» при живом NO-VPN). Снятие: kgate.yaml ноутбука
+// единым писателя ruexit.SetExitDevices (тот же барьер валидации имён) +
+// зеркало в памяти (r.c — дальше по стадиям/плану ходит по нему).
+// Конфликт — loud, молчаливый adopt списка недопустим; живой таблица
+// нечитаема — дрейф НЕ угадывается (список остаётся, WARN).
+func (r *Runner) syncExitDevicesAfterDrift(drift []bindings.Row, decisions map[bindings.Key]policyDecision, live bindings.Snapshot) {
+	if r.c == nil || len(r.c.Subscription.RUExit.ExitDevices) == 0 {
+		return
+	}
+	noVPN := map[string]bool{}
+	for _, row := range drift {
+		if !row.Key.IsDevice() {
+			continue
+		}
+		truth := live[row.Key]
+		if decisions[row.Key] == decisionRevert {
+			truth = row.D
+		}
+		if truth == policy.PolicyNoVPN {
+			noVPN[strings.ToLower(strings.TrimSpace(row.Key.Raw()))] = true
+		}
+	}
+	if len(noVPN) == 0 {
+		return
+	}
+	// имя → MAC: exit_devices несёт hostname-токены, дрейф — MAC-ключи;
+	// мост — живая host-таблица (одна ndmc-читка, только при дрейфе; тот же
+	// идиом верба, что у стадии: r.ssh.run несёт shell-скрипт `ndmc -c …`).
+	raw, cls := readNdmShow(func(script string) (string, error) {
+		return r.ssh.run(`ndmc -c '` + script + `'`)
+	}, policy.ShowHotspotCmd)
+	if cls != policy.ReadOK {
+		fmt.Printf("  %s ru-exit-сверка не выполнена (%s: класс чтения %s) — записи exit_devices остались; разбери после починки ndm (kgate policy drift)\n",
+			r.warnMark(), policy.ShowHotspotCmd, cls)
+		return
+	}
+	tbl := policy.ParseHotspot(raw)
+	kept := make([]string, 0, len(r.c.Subscription.RUExit.ExitDevices))
+	removed := make([]string, 0, 2)
+	for _, name := range r.c.Subscription.RUExit.ExitDevices {
+		mac := ""
+		if h, err := policy.ResolveHost(tbl, name); err == nil {
+			mac = strings.ToLower(strings.TrimSpace(h.MAC))
+		}
+		if mac != "" && noVPN[mac] {
+			removed = append(removed, name)
+			continue
+		}
+		kept = append(kept, name)
+	}
+	if len(removed) == 0 {
+		return
+	}
+	if r.cfgPath != "" {
+		if err := ruexit.SetExitDevices(r.cfgPath, kept); err != nil {
+			fmt.Printf("  %s ru_exit.exit_devices НЕ синхронизирован (%v) — записи для %v мертвы (живой NO-VPN), сними руками или повтори deploy\n",
+				r.mark(false), err, removed)
+			return
+		}
+	}
+	r.c.Subscription.RUExit.ExitDevices = kept
+	where := "декларация ноутбука не задана — снято только в памяти прогона"
+	if r.cfgPath != "" {
+		where = r.cfgPath
+	}
+	for _, name := range removed {
+		fmt.Printf("  %s ru-exit: устройство %q снято из exit_devices — живая политика %s после разрешения дрейфа, ru-exit её не перебивает (И3-синхронизация; %s)\n",
+			r.mark(true), name, policy.PolicyNoVPN, where)
+	}
 }

@@ -34,6 +34,8 @@ import (
 	"kgate/internal/bindings"
 	"kgate/internal/decl"
 	"kgate/internal/model"
+	"kgate/internal/policy"
+	"kgate/internal/ruexit"
 )
 
 // setDeclAdopt — adopt значения set-верба в декларацию НА НОУТБУКЕ
@@ -44,8 +46,9 @@ func setDeclAdopt(c *model.Config, kind string, body []byte, wErr io.Writer) {
 	var rep struct {
 		Osc      string `json:"osc"`
 		Resolved struct {
-			MAC  string `json:"mac"`
-			Name string `json:"name"`
+			MAC      string `json:"mac"`
+			Name     string `json:"name"`
+			Hostname string `json:"hostname"`
 		} `json:"resolved"`
 		Policy string `json:"policy"`
 	}
@@ -85,8 +88,42 @@ func setDeclAdopt(c *model.Config, kind string, body []byte, wErr io.Writer) {
 	}
 	if !changed {
 		fmt.Printf("  декларация ноутбука (%s): уже задекларировано (без записи)\n", c.SourcePath)
+	} else {
+		fmt.Printf("  декларация ноутбука (%s): %s %s → %s — set/drift/deploy видят одно значение\n",
+			c.SourcePath, strings.ToLower(key.Type()), key.Raw(), rep.Policy)
+	}
+	// v1.19.8 H8 (И3, «ru-exit не перебивает политику»): device NO-VPN —
+	// устройство убирается и из НОУТБУЧНОЙ секции ru_exit.exit_devices
+	// (роутерную снимает демон в policySetDevice; без этой ветки ноутбучный
+	// kgate.yaml пережил бы следующий deploy с мёртвой записью списка).
+	if kind == "device" && rep.Policy == policy.PolicyNoVPN {
+		unlistExitDevice(c, rep.Resolved.Hostname, rep.Resolved.MAC, wErr)
+	}
+}
+
+// unlistExitDevice — снятие устройства из exit_devices ноутбука (тот же
+// единый писатель ruexit.SetExitDevices, barьер валидации имён). Совпадение:
+// hostname (без учёта регистра) или MAC-токен записи. Отказ записи —
+// громкий WARN без смены rc (живая привязка уже применена).
+func unlistExitDevice(c *model.Config, hostname, mac string, wErr io.Writer) {
+	cur := c.Subscription.RUExit.ExitDevices
+	kept := make([]string, 0, len(cur))
+	removed := ""
+	for _, n := range cur {
+		if removed == "" && (strings.EqualFold(n, hostname) || strings.EqualFold(n, mac)) {
+			removed = n
+			continue
+		}
+		kept = append(kept, n)
+	}
+	if removed == "" {
 		return
 	}
-	fmt.Printf("  декларация ноутбука (%s): %s %s → %s — set/drift/deploy видят одно значение\n",
-		c.SourcePath, strings.ToLower(key.Type()), key.Raw(), rep.Policy)
+	if err := ruexit.SetExitDevices(c.SourcePath, kept); err != nil {
+		fmt.Fprintf(wErr, "[WARN] exit_devices ноутбука (%s) НЕ синхронизирован: %v — запись %q мертва (живой NO-VPN), сними руками: kgate ru devices remove %s\n",
+			c.SourcePath, err, removed, removed)
+		return
+	}
+	c.Subscription.RUExit.ExitDevices = kept
+	fmt.Printf("  exit_devices (%s): %s снято из списка — ru-exit не перебивает живую NO-VPN (v1.19.8 H8)\n", c.SourcePath, removed)
 }

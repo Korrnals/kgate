@@ -59,6 +59,23 @@ func (d *Daemon) policyDriftSnapshot() (map[string]any, error) {
 	} else if rejected != nil {
 		out["rejected"] = rejected // map[Key]string → Snapshot (единый тип в ответе)
 	}
+	// v1.19.8 H8 (И3): ru-exit-дрейф списка против живого — declared VPN ∧
+	// live NO-VPN (тот же exitDevicesDrift, что у ruPublic). Live = overlay
+	// УЖЕ прочитанного running-config на show ip hotspot; вторая ndmc-читка
+	// (hotspot) — только при непустом exit_devices (пустой список = ноль
+	// лишних вызовов, та же дисциплина сеама hosts). Read-only, мутаций нет.
+	if d.cfg != nil && len(d.cfg.Subscription.RUExit.ExitDevices) > 0 {
+		hs := d.ndm(policy.ShowHotspotCmd)
+		if ndmExecFailed(hs) {
+			out["exit_devices_drift_error"] = fmt.Sprintf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(hs))
+		} else {
+			tbl := policy.ParseHotspot(hs)
+			applyRunCfgOverlay(&tbl, policy.ParseHotspotBindings(runCfg), policy.ParseSegmentBindings(runCfg))
+			if lines := exitDevicesDrift(d.cfg, tbl); len(lines) > 0 {
+				out["exit_devices_drift"] = lines
+			}
+		}
+	}
 	return out, nil
 }
 
