@@ -154,7 +154,7 @@ func purgeRegistry() []purgeItem {
 		{ID: "legacy-s24xray", Kind: purgeInit, Path: "/opt/etc/init.d/S24xray.disabled", Source: "internal/deploy/deploy.go:531 (Migrate)"},
 		{ID: "legacy-rc-unslung", Kind: purgeVerify, Path: "/opt/etc/init.d/rc.unslung", Source: "internal/deploy/deploy.go:529 (Migrate вычистил kgate-строки)", Note: "verify-only: kgate-строки обязаны отсутствовать; прежний контент невосстановим"},
 		// --- логи ---
-		{ID: "log-kgate", Kind: purgeLog, Path: "/opt/var/log/kgate*.log", Source: "examples/S99kgate (LOG/BOOTLOG) + internal/update/update.go:966", Note: "kgate.log, kgate-boot.log"},
+		{ID: "log-kgate", Kind: purgeLog, Path: "/opt/var/log/kgate*.log", Source: "examples/S99kgate (LOG/BOOTLOG) + internal/update/update.go:1166", Note: "kgate.log, kgate-boot.log"},
 		{ID: "log-singbox", Kind: purgeLog, Path: "/opt/var/log/singbox.log", Source: "internal/deploy/deploy.go:1278"},
 		{ID: "log-xray", Kind: purgeLog, Path: "/opt/var/log/xray.log", Source: "internal/deploy/deploy.go:531,872 (legacy xray эпохи)"},
 		// --- run-state ---
