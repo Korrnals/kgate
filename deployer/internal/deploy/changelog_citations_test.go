@@ -135,13 +135,13 @@ var changelogCitePin = map[string]map[int]string{
 		1487: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
 	},
 	"daemon.go": {
-		2492: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G 2469->2492 (+23, ноги B/D выше)]
-		2178: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1; волна-G +23]
-		2411: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1; волна-G +23]
-		841:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка; волна-G 818->841 (+23 выше структуры: ноги B/D)]
-		2126: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2; волна-G 2103->2126 (+23)]
-		2425: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1; волна-G +23]
-		3694: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5; волна-G +23]
+		2521: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G +23; волна-H L5 2492->2521 (+29)]
+		2207: "func windowMTLive(mtAge, ttl time.Duration) bool {",                    // общая mtime-граница readers↔survivor [wave-e C8a design-F1; волна-G +23; волна-H L5 2178->2207 (+29)]
+		2440: "const quietRecheckMaxRearms = 3",                                       // граница тихого skip: bounded re-arm [wave-e C5a design-1; волна-G +23; волна-H L5 2411->2440 (+29)]
+		870:  "onEngineSpawn func()",                                                  // хук спавна: собственные перезапуски взводят прогрев [wave-e C1 design F-2, сводка; волна-G +23; волна-H L5 841->870 (+29)]
+		2155: "func readWindowStamp(path string, ttl time.Duration, body windowBody,", // общий примитив читателей окна с mtime-границей [wave-e C4a D2-F2; волна-G +23; волна-H L5 2126->2155 (+29)]
+		2454: "func (d *Daemon) armQuietSkipRecheck(logger func(string)) {",           // граница тихого skip: отложенная сверка [wave-e C4a D2-F1; волна-G +23; волна-H L5 2425->2454 (+29)]
+		4058: "func (d *Daemon) killSwitchObservedField(now time.Time) string {",      // observed-формы: scope + per-family возраст [wave-e C4a F-7/W2-5; волна-G +23; волна-H L5 3694->4058 (+364, секция dead-egress выше)]
 	},
 	"security_chains.go": {
 		582:  "func (r ksRuleLine) ksDerivedMod(mod string) bool {",                            // модуль из опций вербы, печатный алиас незначим [wave-e C5a print-canon]
@@ -834,8 +834,8 @@ var adrCitePin = map[string]map[int]string{
 		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
 	},
 	"daemon.go": {
-		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), ADR-0004
-		5129: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), ADR-0004
+		687:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), волна-H L5 +29, ADR-0004
+		5500: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), волна-H L5 +371, ADR-0004
 	},
 	"deploy.go": {
 		318:  "// месте, без дубля 1800 в ассерте.",
@@ -880,8 +880,8 @@ var adrCitePin = map[string]map[int]string{
 		203: "// K6 24.12: guard-правила (pin/throw) рендерятся назначением через",
 	},
 	"internal/daemon/daemon.go": {
-		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",       // волна-G 635->658, ADR-0004
-		2065: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус", // волна-G 2042->2065, ADR-0002
+		687:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после",       // волна-G 635->658, волна-H L5 +29, ADR-0004
+		2094: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус", // волна-G 2042->2065, волна-H L5 +29, ADR-0002
 	},
 	"internal/daemon/routes.go": {
 		301: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), ADR-0003

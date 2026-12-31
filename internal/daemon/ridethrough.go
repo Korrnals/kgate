@@ -24,11 +24,13 @@ package daemon
 // ОКНО (кто открывает/закрывает):
 //   - toggle off → open ДО опускания Proxy0 (устройства уходят на direct,
 //     переживают выключенный туннель); toggle on → close ПОСЛЕ успешного
-//     подъёма (возврат в VPN);
+//     подъёма и egress-green пробы (возврат в VPN; H4 v1.19.8 — admin-up при
+//     красной пробе окно держит, возврат в мёртвый туннель запрещён);
 //   - deploy CLI открывает окно СВОЙ (до рестарта Services, ssh-путь,
-//     internal/deploy/ridethrough.go) и закрывает после финального автогейта;
-//     крах CLI посреди окна закрывает rideThroughTick: демон после
-//     рестарта (S99) видит файл окна и возвращает привязки при Proxy0 up;
+//     internal/deploy/ridethrough.go) и закрывает после финального автогейта
+//     при зелёной egress-пробе (H4); крах CLI посреди окна закрывает
+//     rideThroughTick: демон после рестарта (S99) видит файл окна и возвращает
+//     привязки при Proxy0 up + egress-green;
 //   - rideThroughTick в supervisorTick — гарантия закрытия для ВСЕХ окон
 //     (в т.ч. toggle off при отклонённом ndm-вербе — окно закрылось бы
 //     зря: тик вернёт всё на место за один интервал).
@@ -53,8 +55,10 @@ package daemon
 // ridethrough.go); offline-устройство под VPN-сегментом без host-биндинга
 // неперечислимо; ride-through открывают только ОПЕРАЦИИ (toggle/deploy) —
 // движковые крэши НЕ окно (флап-шторм ndm-записей хуже болезни; тикет
-// отдельно); вердикт «поднялся» — Proxy0 up (здоровье туннеля ведут
-// DNS-FAILOVER/RU-FAILOVER — их домен).
+// отдельно); вердикт «поднялся» — Proxy0 up + egress-green (H4 v1.19.8:
+// админ-ап при мёртвом egress — инцидентный класс 30.12, возврат по нему
+// запрещён; здоровье туннеля ведут DNS-FAILOVER/RU-FAILOVER — их домен,
+// рантайм-деградацию мёртвого up — dead-egress контур daemon.go H3).
 
 import (
 	"fmt"
@@ -399,7 +403,18 @@ func (d *Daemon) rideThroughClose(logger func(string)) error {
 }
 
 // rideThroughTick — тиковая гарантия закрытия: файл окна есть + deploy не в
-// окне + Proxy0 up → закрыть. Дешёво при закрытом окне (один os.Stat).
+// окне + Proxy0 up + egress-green (H4 v1.19.8) → закрыть. Дешёво при закрытом
+// окне (один os.Stat); egress-проба — только на пороге закрытия (admin-up окно
+// уже держит, probe ≤5s добавляется лишь к up-тикам).
+//
+// H4 (v1.19.8, инцидент 30.12): закрытие по admin-up возвращало устройства в
+// МЁРТВЫЙ туннель — ровно то состояние, в котором инцидент воспроизводится.
+// Критерий закрытия — egress-green: ПОДТВЕРЖДЁННО красная проба (тот же seam
+// egressProbeFn, тот же floor endpoint) держит окно открытым (устройства
+// честно остаются на direct) с loud-строкой ожидания log-once на эпизод;
+// зелёная или вердикта нет (seam nil/адрес пуст) — закрытие как прежде
+// («неизвестно ≠ мёртв», доктрина alreadyUpEgressDead: вечное незакрываемое
+// окно хуже).
 func (d *Daemon) rideThroughTick(logger func(string)) {
 	if _, err := os.Stat(d.rideThroughPath()); err != nil {
 		return // окна нет
@@ -408,8 +423,17 @@ func (d *Daemon) rideThroughTick(logger func(string)) {
 		return // deploy-окно: закроет CLI после автогейта (или тик — после окна)
 	}
 	if !strings.Contains(d.proxyState(), "state: up") {
-		return // туннель ещё не поднялся — устройства честно остаются на direct
+		d.rtEgHoldWarned = false // окно до подъёма — следующий hold обязан звенеть снова
+		return                   // туннель ещё не поднялся — устройства честно остаются на direct
 	}
+	if d.egressConfirmedRed() {
+		if !d.rtEgHoldWarned {
+			d.rtEgHoldWarned = true
+			logger("ride-through: Proxy0 up, но egress-проба красная — окно НЕ закрываю, устройства остаются на direct (возврат в мёртвый туннель — класс инцидента 30.12; H4 v1.19.8). Закрытие — зелёной пробой на следующем тике.")
+		}
+		return
+	}
+	d.rtEgHoldWarned = false
 	if err := d.rideThroughClose(logger); err != nil {
 		logger("ride-through: закрытие не завершено (ретрай на следующем тике): " + err.Error())
 	}

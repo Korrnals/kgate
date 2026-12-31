@@ -116,6 +116,35 @@ type Daemon struct {
 	// (сброс на тике без живого штампа). Единственный писатель — supervisor-
 	// горoutine тика (тот же контракт, что autoupNeverUpWarned).
 	selfStopWarned bool
+	// ---- H3 (v1.19.8) dead-egress контур: runtime-поля ----
+	// Единственный писатель — supervisor-горoutine тика (deadEgressTick /
+	// rideThroughTick), паттерн selfStopWarned: параллельных читателей нет,
+	// статусное поле не выставляется (наблюдаемость — громкие строки лога
+	// + маркер-файл dead-egress).
+	// deadEgStreak — подряд идущие красные egress-пробы при Proxy0 admin-up
+	// (гистерезис подтверждения; сброс на зелёной/смене состояния/окне).
+	deadEgStreak int
+	// deadEgCycles/deadEgLastDown — лестница анти-карусели: число деградаций
+	// и момент последней (окно флапа deadEgressFlapWindow).
+	deadEgCycles   int
+	deadEgLastDown time.Time
+	// deadEgSticky — лестница исчерпана: авто-подъём по green снят, возврат
+	// решает оператор (флап-шторм ndm-записей хуже болезни — шапка ridethrough.go).
+	deadEgSticky bool
+	// deadEgDegraded — деградация живёт (in-memory зеркало маркер-файла;
+	// с диска поднимается лениво при первом тике после рестарта демона).
+	deadEgDegraded bool
+	// deadEgGreenAt — первая зелёная проба в окне деградации (hold лестницы);
+	// красная проба обнуляет (_HOLD_ обязана быть непрерывной).
+	deadEgGreenAt time.Time
+	// deadEgWaitWarned / deadEgStickyWarned / deadEgNoAddrWarned — log-once
+	// строки ожидания/липучки/без-адреса (reset на смене эпизода).
+	deadEgWaitWarned   bool
+	deadEgStickyWarned bool
+	deadEgNoAddrWarned bool
+	// rtEgHoldWarned — log-once hold-строки rideThroughTick (H4 v1.19.8):
+	// окно держится на красном egress; reset на закрытии/уходе окна-вниз.
+	rtEgHoldWarned bool
 	// route-pin: источник истины — фактический `show ip route`; pins содержит
 	// только пины, которые мы сами подтвердили (ip → хост-владелец из конфига;
 	// "" = seed ServerIP от deploy до первой сверки)
@@ -2908,6 +2937,25 @@ func (d *Daemon) egressProbe(addr string) error {
 	return err
 }
 
+// egressConfirmedRed — ОДНОПРОБНЫЙ runtime-вердикт «egress мёртв ПОДТВЕРЖДЁННО»
+// (H4 v1.19.8): true только при подключённом сеаме, заданном адресе и КРАСНОЙ
+// пробе. false = зелёная проба ИЛИ вердикта нет (seam nil / адрес пуст —
+// «неизвестно ≠ мёртв», доктрина alreadyUpEgressDead: интерфейс/окно по
+// невердикту НЕ трогаем, легаси-поведение сохраняется). Потребители:
+// rideThroughTick (закрытие окна — только не-красное), toggle-on возврат,
+// лестница подтверждения деградации (deadEgressStreakBar — независимые пробы
+// по тикам, не одна серия: гистерезис против флапа).
+func (d *Daemon) egressConfirmedRed() bool {
+	if d.egressProbeFn == nil {
+		return false
+	}
+	addr := d.egressProbeAddr()
+	if addr == "" {
+		return false
+	}
+	return d.egressProbeFn(addr) != nil
+}
+
 // alreadyUpEgressDead — вердикт «Proxy0 up, а egress мёртв»: окно проб
 // bootEgressProbeAttempts с паузой, первая зелёная закрывает (строка в лог —
 // результат пробы виден и на зелёном пути). false = жив ИЛИ вердикта нет:
@@ -3218,6 +3266,322 @@ func (d *Daemon) confirmReraiseCancel(logger func(string), v reraiseStop) {
 	case reraiseByIntent:
 		logger("autoup: отложенная egress-серия отменена — intent=down (off-клик владельца уважён, вербов нет)")
 	}
+}
+
+// ---- H3 (v1.19.8): dead-egress рантайм-контур — детект/деградация/возврат ----
+//
+// Инцидент 30.12: «Proxy0 up» был административным, egress мёртв (плейсхолдер
+// подписки/шторм), и весь default держался на мёртвом туннеле — тотальный
+// отказ интернета при живом ISP. flapSelfHeal видит только state:down
+// (adoption/heal на опущенный интерфейс) и пропускает класс «up + мёртв»;
+// уже-up гейт (alreadyUpEgressDead/alreadyUpReraiseNeeded) покрывает СТАРТ.
+// Контур закрывает рантайм: Proxy0 admin-up + ПОДТВЕРЖДЁННО мёртвый egress →
+// ГРОМКО «ДЕГРАДАЦИЯ» + ремедиация — опустить Proxy0 (intent down + interface
+// Proxy0 down), чтобы ndm вернул main-default на ISP (И1 «база священна»:
+// приоритеты ISP 700 < Proxy0 1200). ТОЛЬКО main/Proxy0: привязки/политики/
+// цепи НЕ трогаются НИ ОДНИМ вербом — bound-устройства остаются fail-closed
+// своими правилами 7900/8000/5402 и цепями (Security-условие архкома);
+// unbound/direct устройства возвращают интернет через ISP.
+//
+// Восстановление — egress-green проба (тот же seam egressProbeFn, тот же
+// floor endpoint: relay → движок → туннель), НЕ admin-up (H4): подъём тем же
+// штатным порядком (intent=up ДО верба, markSelfToggle — прецедент
+// alreadyUpReraiseNeeded/autoupDropStaleUp).
+//
+// Гейты (байт-прецеденты flapSelfHeal/autoupDropStaleUp): сериализация под
+// tickMu в supervisorTick (stopping-гейт уже в начале тика — Code-F3), живое
+// операционное окно (deploy/reinstall владеет машиной — молчание + сброс
+// streak, вердикт обязан быть свежим после окна), autoupReraiseActive
+// (стартовый переподъём в полёте), selfToggleFresh (grace собственных вербов
+// 30с), engineWarmAt (KN-1810: красные пробы в окне прогрева — серая зона,
+// не отказ), intent=down (off-клик оператора сильнее контура — деградации нет).
+//
+// Гистерезис: мёртвость подтверждается deadEgressStreakBar НЕЗАВИСИМЫМИ
+// прогобами ПОДРЯД (пробы разделены тиком — мерцание egress не даёт верб);
+// бар деградации = streakBar×(тик+проба) ≈ 40s при дефолтах 15s/5s ≤ 60s —
+// пин TestDeadEgress_DetectBarWithinSpec.
+//
+// Анти-карусель (лестница, поле 23.12 «флап-шторм ndm-записей хуже болезни»):
+// цикл 1 — авто-подъём на первой зелёной; цикл 2 в окне deadEgressFlapWindow —
+// зелёная обязана держатся deadEgressRaiseHold (60s, зеркало
+// reraiseConfirmDelay E6-F2) перед подъёмом; цикл ≥ deadEgressStickyCycles —
+// sticky: авто-подъём снят, возврат решает оператор (loud-строка warn-once).
+// Состояние контура — маркер-файл dead-egress рядом с intent (crash-safety,
+// паттерн autoup-failed): после рестарта демона bootAutoup уважает наш
+// intent=down, а маркер объясняет причину и держит лестницу. Передача
+// оператору: intent≠down при живом маркере — маркер снят громко, контур
+// начинает с чистого streak.
+
+// deadEgressStreakBar — порог подтверждения мёртвости: ≥2 независимые
+// красные пробы подряд (спека H3 v1.19.8; гистерезис против флапа).
+const deadEgressStreakBar = 2
+
+// deadEgressFlapWindow/deadEgressStickyCycles — лестница анти-карусели:
+// циклы деградация→возврат, уместившиеся в окно; после потолка авто-подъём
+// снимается оператору.
+const (
+	deadEgressFlapWindow   = 15 * time.Minute
+	deadEgressStickyCycles = 3
+)
+
+// deadEgressRaiseHold — удержание непрерывно-зелёного перед авто-подъёмом на
+// 2-м цикле в окне (лестница; на первом цикле подъём по первой зелёной —
+// спека H3 «egress-green проба → авто-подъём»). var — тестовый шов (паттерн
+// reraiseConfirmDelay).
+var deadEgressRaiseHold = 60 * time.Second
+
+// deadEgressMaxDetectBar — расчётный бар «смерть egress → деградация» для
+// данного тика/пробы: streakBar тиков, каждый с пробой до probeCeiling.
+// Тест-пин SPEC-бара ≤60s живёт на дефолтах (supervisorTickDefault,
+// fetchExitIP-потолок 5s), не на этом помощнике.
+func deadEgressMaxDetectBar(interval, probeCeiling time.Duration) time.Duration {
+	return time.Duration(deadEgressStreakBar) * (interval + probeCeiling)
+}
+
+// deadEgressMarkerFile — маркер деградации рядом с intent (тот же каталог,
+// что rideThrough/deploy.epoch/autoup-failed; intentPath-сеам тестов переносит).
+func (d *Daemon) deadEgressMarkerFile() string {
+	return filepath.Join(filepath.Dir(d.intentFile()), "dead-egress")
+}
+
+// writeDeadEgressMarker — состояние лестницы на диск (crash-safe). Провал
+// записи громок, но НЕ откатывает уже принятый down-верб: деградацияlive —
+// факт состояния ndm, маркер — его свидетельство (паттерн writeAutoupMarker).
+func (d *Daemon) writeDeadEgressMarker(logger func(string)) {
+	body := fmt.Sprintf("cycles=%d last=%d sticky=%d\n",
+		d.deadEgCycles, d.deadEgLastDown.Unix(), map[bool]int{true: 1, false: 0}[d.deadEgSticky])
+	if err := os.WriteFile(d.deadEgressMarkerFile(), []byte(body), 0644); err != nil {
+		logger("dead-egress: ГРОМКО: маркер " + d.deadEgressMarkerFile() + " не записан: " + err.Error() +
+			" — после рестарта демона лестница начнётся заново, подъём решит оператор по intent")
+	}
+}
+
+// clearDeadEgressMarker — снятие маркера (возврат/передача оператору).
+// Отсутствие файла — успех (идемпотентно).
+func (d *Daemon) clearDeadEgressMarker(logger func(string)) {
+	if err := os.Remove(d.deadEgressMarkerFile()); err != nil && !os.IsNotExist(err) {
+		logger("dead-egress: маркер не снят (" + d.deadEgressMarkerFile() + "): " + err.Error())
+	}
+}
+
+// loadDeadEgressMarker — ленивый подъём состояния с диска после рестарта
+// демона (один раз на жизнь маркера: deadEgDegraded ставится здесь же).
+// Битый маркер = fail-safe: лестница «исчерпана» (sticky), авто-подъём вслепую
+// не делается — вердикт и вербы остаются за тиком/оператором.
+func (d *Daemon) loadDeadEgressMarker(logger func(string)) {
+	b, err := os.ReadFile(d.deadEgressMarkerFile())
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		logger("dead-egress: ГРОМКО: маркер не читается (" + d.deadEgressMarkerFile() + "): " + err.Error() +
+			" — авто-подъём снят оператору (sticky fail-safe)")
+		d.deadEgDegraded, d.deadEgSticky = true, true
+		return
+	}
+	var cycles, last, sticky int
+	if _, perr := fmt.Sscanf(string(b), "cycles=%d last=%d sticky=%d", &cycles, &last, &sticky); perr != nil {
+		logger("dead-egress: ГРОМКО: маркер битой формы (" + firstLine(string(b)) + ") — авто-подъём снят оператору (sticky fail-safe)")
+		d.deadEgDegraded, d.deadEgSticky = true, true
+		return
+	}
+	d.deadEgDegraded = true
+	d.deadEgCycles = cycles
+	d.deadEgLastDown = time.Unix(int64(last), 0)
+	d.deadEgSticky = sticky != 0
+	logger("dead-egress: маркер поднят после рестарта: цикл " + strconv.Itoa(cycles) +
+		", деградация с " + d.deadEgLastDown.Format("2006-01-02 15:04:05") + map[bool]string{true: ", sticky", false: ""}[d.deadEgSticky] +
+		" — возврат решается по egress-green (лестница жива)")
+}
+
+// deadEgressTick — тело H3-контура (вызывается из supervisorTick под tickMu).
+// Две ветки: не-деградированная — детект (streak красных проб при admin-up →
+// деградация), деградированная — ожидание egress-green с лестницей.
+func (d *Daemon) deadEgressTick(logger func(string)) {
+	// Seam не подключён (юнит-сборки без H3 / легаси-демоны) — вердикта нет,
+	// мутаций нет (доктрина alreadyUpEgressDead).
+	if d.egressProbeFn == nil {
+		return
+	}
+	if _, owns := d.operationWindowOwns(); owns {
+		// Живое окно владеет машиной (deploy/reinstall): контур нем, streak
+		// сбрасывается — вердикт после окна обязан быть свежим (P2-2, design P2).
+		d.deadEgStreak = 0
+		return
+	}
+	if d.autoupReraiseActive.Load() || d.selfToggleFresh() {
+		return // стартовый переподъём в полёте / собственный верб в grace-окне
+	}
+	if !d.deadEgDegraded {
+		if _, err := os.Stat(d.deadEgressMarkerFile()); err == nil {
+			d.loadDeadEgressMarker(logger)
+		}
+	}
+	if d.deadEgDegraded {
+		d.deadEgressRecover(logger)
+		return
+	}
+	// ---- детект ----
+	if d.intentDown() {
+		d.deadEgStreak = 0 // off-клик оператора: контур не воюет с intent
+		return
+	}
+	if d.engineWarmAt(time.Now()) {
+		return // KN-1810: серая зона прогрева — красные пробы не вердикт
+	}
+	if !strings.Contains(d.proxyState(), "state: up") {
+		d.deadEgStreak = 0 // не admin-up (down/unknown) — класс не H3
+		return
+	}
+	addr := d.egressProbeAddr()
+	if addr == "" {
+		if !d.deadEgNoAddrWarned {
+			d.deadEgNoAddrWarned = true
+			logger("dead-egress: egress проверить нечем (relay_listen/relay_upstream не заданы) — контур молчит, Proxy0 не трогаю")
+		}
+		return
+	}
+	d.deadEgNoAddrWarned = false
+	if err := d.egressProbeFn(addr); err == nil {
+		d.deadEgStreak = 0 // зелёная проба обнуляет streak (подтверждение — подряд)
+		return
+	}
+	d.deadEgStreak++
+	if d.deadEgStreak < deadEgressStreakBar {
+		logger("dead-egress: egress-проба через " + addr + " красная (" + strconv.Itoa(d.deadEgStreak) +
+			"/" + strconv.Itoa(deadEgressStreakBar) + ") — подтверждаю следующей пробой, вербов нет")
+		return
+	}
+	d.deadEgressDegrade(logger, addr)
+}
+
+// deadEgressDegrade — деградация: лестница-счётчик, intent=down ДО верба
+// (паттерн toggleHandler/wave-2 F4: unrecorded down не удержится), штатный
+// toggle("down") + markSelfToggle. Привязки/политики/цепи НЕ трогаются.
+// Отклонённый ndm down = маркер НЕ пишется (интерфейс не опущен — вердикт
+// переснимется), ГРОМКО с руками remedy.
+func (d *Daemon) deadEgressDegrade(logger func(string), addr string) {
+	now := time.Now()
+	if d.deadEgLastDown.IsZero() || now.Sub(d.deadEgLastDown) > deadEgressFlapWindow {
+		d.deadEgCycles = 1
+	} else {
+		d.deadEgCycles++
+	}
+	d.deadEgLastDown = now
+	d.deadEgSticky = d.deadEgCycles >= deadEgressStickyCycles
+	if err := d.writeIntent("down"); err != nil {
+		logger("dead-egress: ГРОМКО: intent=down не записан (" + err.Error() + ") — верба не шлю, Proxy0 не трогаю (off-switch без записи не удержится, wave-2 F4)")
+		return
+	}
+	out := d.toggle("down")
+	d.markSelfToggle()
+	if ndmcFailed(out) {
+		logger("dead-egress: ГРОМКО: ndm ОТКЛОНИЛ down Proxy0 (" + strings.TrimSpace(out) +
+			") — main-default остаётся на мёртвом туннеле; remedy руками: kgate toggle off + interface Proxy0 down в ndm")
+		return
+	}
+	d.deadEgDegraded = true
+	d.deadEgStreak = 0
+	d.deadEgGreenAt = time.Time{}
+	d.deadEgWaitWarned = false
+	d.deadEgStickyWarned = false
+	d.writeDeadEgressMarker(logger)
+	logger("dead-egress: ДЕГРАДАЦИЯ (цикл " + strconv.Itoa(d.deadEgCycles) + ") — Proxy0 был admin-up, а egress мёртв подтверждённо (" +
+		intPlural(deadEgressStreakBar, "красная проба", "красные пробы", "красных проб") + " подряд через " + addr +
+		"): опустил Proxy0 (intent down + interface Proxy0 down), чтобы ndm вернул main-default на ISP; " +
+		"привязки/политики/цепи НЕ тронуты — bound-устройства остаются fail-closed (7900/8000/5402), unbound/direct живы через ISP. " +
+		"Remedy: починить туннель (kgate subscribe update, kgate verify); возврат автоматический по egress-green" +
+		map[bool]string{true: "; ВНИМАНИЕ: цикл ≥3 за окно — включён sticky-режим, авто-подъём снят оператору", false: ""}[d.deadEgSticky])
+}
+
+// deadEgressRecover — ветка живой деградации: ждём egress-green. Сначала —
+// проверка передачи оператору (intent≠down при нашем маркере = внешняя рука:
+// kgate toggle off/on, adoption flapSelfHeal или ручная правка — лестница
+// начинается заново). Зелёная проба: цикл 1 — подъём сразу; цикл 2 — hold
+// непрерывной зелёной deadEgressRaiseHold; sticky — подъёма нет, warn-once.
+func (d *Daemon) deadEgressRecover(logger func(string)) {
+	if !d.intentDown() {
+		d.clearDeadEgressMarker(logger)
+		d.deadEgDegraded = false
+		d.deadEgCycles, d.deadEgLastDown, d.deadEgSticky = 0, time.Time{}, false
+		d.deadEgStreak = 0
+		d.deadEgGreenAt = time.Time{}
+		logger("dead-egress: intent≠down при маркере деградации — состояние передано оператору, маркер снят, контур начинает с чистого streak")
+		return
+	}
+	addr := d.egressProbeAddr()
+	if addr == "" {
+		return // пробать нечем — деградация живёт, вербов нет («неизвестно ≠ мёртв»)
+	}
+	now := time.Now()
+	if err := d.egressProbeFn(addr); err != nil {
+		d.deadEgGreenAt = time.Time{} // мерцание: hold требует НЕПРЕРЫВНОЙ зелёной
+		// Ре-raise при живом маркере: Proxy0 снова admin-up (рука оператора
+		// через ndm-веб при мёртвом движке — adoption молчит; либо crash-gap
+		// между down-вербом и маркером) — снова инцидентное состояние
+		// «default на мёртвом туннеле». Опускаю обратно ТЕМ же вербом (тот же
+		// эпизод: цикл не растёт; шторм гасится grace selfToggleFresh 30с).
+		if strings.Contains(d.proxyState(), "state: up") {
+			out := d.toggle("down")
+			d.markSelfToggle()
+			if ndmcFailed(out) {
+				logger("dead-egress: ГРОМКО: ре-raise Proxy0 при живой деградации, но ndm ОТКЛОНИЛ повторный down (" + strings.TrimSpace(out) + ") — main-default снова на мёртвом туннеле, remedy руками: kgate toggle off")
+			} else {
+				logger("dead-egress: ГРОМКО: Proxy0 поднят повторно при живом маркере деградации и красном egress — снова опустил (тот же цикл " + strconv.Itoa(d.deadEgCycles) + ", инцидентный класс «default на мёртвом» не оставляю)")
+			}
+		}
+		if !d.deadEgWaitWarned {
+			d.deadEgWaitWarned = true
+			logger("dead-egress: жду egress-green (проба через " + addr + " всё ещё красная) — main-default на ISP, direct жив, bound fail-closed; вербов нет")
+		}
+		return
+	}
+	if d.deadEgSticky {
+		if !d.deadEgStickyWarned {
+			d.deadEgStickyWarned = true
+			logger("dead-egress: ГРОМКО: egress снова зелёное, НО авто-подъём снят лестницей флапа (цикл " + strconv.Itoa(d.deadEgCycles) +
+				" за окно " + deadEgressFlapWindow.String() + ") — решает оператор: kgate toggle on после починки подписки (sticky до его действия)")
+		}
+		return
+	}
+	hold := time.Duration(0)
+	if d.deadEgCycles >= 2 {
+		hold = deadEgressRaiseHold
+	}
+	if d.deadEgGreenAt.IsZero() {
+		d.deadEgGreenAt = now
+	}
+	if hold > 0 && now.Sub(d.deadEgGreenAt) < hold {
+		logger("dead-egress: egress зелёное, но цикл " + strconv.Itoa(d.deadEgCycles) +
+			" в окне флапа — держу зелёную " + hold.String() + " перед авто-подъёмом (анти-карусель)")
+		return
+	}
+	// Возврат: штатная дисциплина подъёма — intent=up ДО верба (паттерн
+	// toggleHandler), ровно один toggle("up") + markSelfToggle; подтверждение
+	// — следующие тики (state up + зелёная → no-op; красная → новый streak).
+	if err := d.writeIntent("up"); err != nil {
+		logger("dead-egress: ГРОМКО: intent=up не записан (" + err.Error() + ") — верба подъёма не шлю")
+		return
+	}
+	out := d.toggle("up")
+	d.markSelfToggle()
+	if ndmcFailed(out) {
+		logger("dead-egress: egress зелёное, но ndm отклонил подъём Proxy0 (" + strings.TrimSpace(out) + ") — повторю на следующем тике (маркер жив)")
+		return
+	}
+	logger("dead-egress: возврат — Proxy0 поднят по egress-green (цикл " + strconv.Itoa(d.deadEgCycles) +
+		" завершён), main-default снова на Proxy0; счётчик циклов ЖИВЁТ до выхода за окно флапа (лестница анти-карусели), сбрасывается передачей оператору")
+	d.clearDeadEgressMarker(logger)
+	// ВНИМАНИЕ: deadEgCycles/deadEgLastDown/deadEgSticky НЕ сбрасываются —
+	// лестница считает именно чередования деградация→возврат (merцание egress
+	// не должно уходить в карусель down/up-вербов). Полный сброс — только при
+	// передаче оператору (intent≠down при маркере) или по истечении окна
+	// (следующая деградация начнёт счёт заново).
+	d.deadEgDegraded = false
+	d.deadEgStreak = 0
+	d.deadEgGreenAt = time.Time{}
+	d.deadEgWaitWarned = false
+	d.deadEgStickyWarned = false
 }
 
 // waitProxyState — ограниченное ожидание состояния Proxy0 (шаг
@@ -4658,7 +5022,8 @@ func (d *Daemon) supervisorTick(logger func(string)) {
 		logger("supervisor: " + l)
 	}
 	d.flapSelfHeal(logger)
-	d.rideThroughTick(logger)       // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up)
+	d.rideThroughTick(logger)       // ride-through (v1.18.9 б1): гарантия закрытия окна рестарта (файл + Proxy0 up + egress-green гейт H4 v1.19.8)
+	d.deadEgressTick(logger)        // H3 (v1.19.8): dead-egress детект/деградация/возврат — только main/Proxy0 (intent+toggle), привязки/цепи не трогаются
 	d.reinstallSurvivorTick(logger) // survivor-гард окна reinstall (ADR-0005 P3): TTL-истечение штампа → локальный откат к blue (single-shot, detached)
 	d.syncServerPin(logger)
 	if d.proxyUnavailable() {
@@ -5042,10 +5407,16 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		}
 		// RIDE-THROUGH: туннель поднялся — захваченные привязки возвращаются
 		// сразу; при провале (ndmc-клин) файл остаётся, тик повторит.
+		// H4 (v1.19.8, инцидент 30.12): возврат — по egress-green, НЕ по
+		// admin-up: красная проба = мёртвый туннель, устройства честно
+		// остаются на direct (окно живёт, rideThroughTick закроет зелёной
+		// пробой). Вердикта нет (seam nil/адрес пуст) — легаси-закрытие.
 		if in.State == "on" {
 			rtLog := func(s string) { fmt.Println("kgate: " + s) }
-			if err := d.rideThroughClose(rtLog); err != nil {
-				fmt.Printf("kgate: ride-through закрытие не завершено (%v) — тик повторит при Proxy0 up\n", err)
+			if d.egressConfirmedRed() {
+				fmt.Printf("kgate: ride-through: Proxy0 up, но egress-проба красная — возврат привязок ОТЛОЖЕН зелёной пробе (окно живёт, устройства на direct; H4 v1.19.8)\n")
+			} else if err := d.rideThroughClose(rtLog); err != nil {
+				fmt.Printf("kgate: ride-through закрытие не завершено (%v) — тик повторит при Proxy0 up + egress-green\n", err)
 			}
 		}
 		// OSC POST-PV (оси §2) вместо «sleep 1 + save + sleep 5 + proxyState»:
