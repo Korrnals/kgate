@@ -149,9 +149,10 @@ var changelogCitePin = map[string]map[int]string{
 		829: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657; L6 +3 (коммент sha-ветки выше) 826->829]
 	},
 	"purge.go": {
-		291:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6; волна-H H5 239->291 (+52, шапка/реестр/H5-секции выше якоря)]
-		1870: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b 1387->1397; C16 +1; волна-H H5 1329->1864] H12 1864->1870
-		2028: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; C4b 1545->1555; C16 +1; волна-H H5 1487->2022] H12 2022->2028
+		291: "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222", // план purge: снос канала :2222 предупреждён [wave-e E4-F6; волна-H H5 239->291 (+52, шапка/реестр/H5-секции выше якоря); H15 без сдвига (якорь выше зоны рендеров)]
+		// purge.go 1870/2028 ушли в changelogHistoricalCites (H15: +13 выше
+		// якорей — снос мёртвого --for-purge из рендеров INC 31.12; секция
+		// [1.19.8] заморожена, текст не чинится — прецедент переходов циклов)
 	},
 	"daemon.go": {
 		2521: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G +23; волна-H L5 2492->2521 (+29)]
@@ -623,6 +624,13 @@ var changelogHistoricalCites = map[string]string{
 	// daemon.go:1714 -> 1727 (+13, ctObs + Conntrack + строка status());
 	// прочие 10 пинов не сдвинуты — нога их файлы не трогает сверх
 	// supervisorTick-хука ниже :2175) ----
+	// ---- нога H15 (fix/h15-verb-contract, INC 31.12): purge.go +13 выше
+	// якорей (H15-заметка о сносе мёртвого --for-purge из рендеров
+	// purgeVerbSweepScript/purgeVerbFixDefaultScript); секция [1.19.8]
+	// заморожена, текст не чинится — обе цитаты в historical (токены живы
+	// на диске, номера информационные) ----
+	"purge.go:1870": "цитата [1.19.8] (frozen; общий помощник вербов purge↔destroy kgatePolicyRevertVerbs; строку сместила нога H15 (INC 31.12, снос --for-purge из рендеров, +13 выше якоря) -> 1883)",
+	"purge.go:2028": "цитата [1.19.8] (frozen; flat-классификатор dns-proxy dnsProxyFlatUpstream; строку сместила нога H15 (INC 31.12, снос --for-purge из рендеров, +13 выше якоря) -> 2041)",
 }
 
 func TestChangelogGoLineCitationsResolve(t *testing.T) {
@@ -963,13 +971,12 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
-		624:  "// `ip route show table 5401 … || true` ронял ошибку в подавленный stderr и", // ADR-0007: ГЭП-3 busybox-ложный ноль — код удалён H5-netlink-вербом, жив сайт записи гэпа (close 923->624)
-		633:  "func purgeKernelCountScript(redirectPorts []string, ndmTorn bool) string {",  // ADR-0007: ГЭП-2 — счётчик видел только utkg (close 537->633; t2s0/hev добавлены H5 в этой же функции)
-		790:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1613: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607) merge-H13+H14 1607->1613
-		1717: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта (close 1176->1711) merge-H13+H14 1711->1717
-		1895: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only (close 1354->1889) merge-H13+H14 1889->1895
-		3263: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184; H7 +4; H14 3188->3238 (+50: страховка фазы 4 + G-ISP-D-ремонта выше)) merge-H13+H14 3238->3263
+		624: "// `ip route show table 5401 … || true` ронял ошибку в подавленный stderr и", // ADR-0007: ГЭП-3 busybox-ложный ноль — код удалён H5-netlink-вербом, жив сайт записи гэпа (close 923->624; H15 без сдвига)
+		633: "func purgeKernelCountScript(redirectPorts []string, ndmTorn bool) string {",  // ADR-0007: ГЭП-2 — счётчик видел только utkg (close 537->633; t2s0/hev добавлены H5 в этой же функции; H15 без сдвига)
+		790: "case strings.HasPrefix(l, \"OWNERKEY:\"):",
+		// 1613/1717/1895/3263 ушли в adrHistoricalCites (H15: +13 выше якорей —
+		// заметка о сносе мёртвого --for-purge из рендеров INC 31.12;
+		// ADR-0007-текст заморожен [1.19.8] — прецедент adrHistoricalCites)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
@@ -1044,6 +1051,14 @@ var adrHistoricalCites = map[string]string{
 	"selfkey.go:104":                         "append-only установка (grep -qF) по f081b83; ныне скрипт-контур :226 — re-пин docs-ногой (KGATE/P28)",
 	"selfkey.go:147":                         "never-clobber по HEAD f081b83; ныне installMarkedKey :191+ — re-пин docs-ногой (KGATE/P28)",
 	"deployer/internal/deploy/selfkey.go:26": "то же, path-форма ADR-0004 :118; факт-база HEAD f081b83 (26.12), ре-пин семантики — KGATE/P28",
+	// ---- нога H15 (fix/h15-verb-contract, INC 31.12): purge.go +13 выше
+	// якорей (заметка о сносе мёртвого --for-purge из рендеров верба);
+	// ADR-текст заморожен [1.19.8], координаты в historical — токены живы на
+	// диске, номера информационные (прецедент selfkey-класса) ----
+	"purge.go:1613": "md5-инвариант purgeAccountScript (ADR-0005 :143, ADR-0007 :114) по HEAD cea864b; строку сместила нога H15 (INC 31.12, +13 выше якоря) -> 1626",
+	"purge.go:1717": "снос Proxy0 без предшествующего возврата дефолта (ADR-0007 L1) по HEAD cea864b; строку сместила нога H15 (INC 31.12, +13 выше якоря) -> 1730",
+	"purge.go:1895": "вердикт ndm-only checkPurgeCleanliness (ADR-0007 ГЭП-1/6) по HEAD cea864b; строку сместила нога H15 (INC 31.12, +13 выше якоря) -> 1908",
+	"purge.go:3263": "ложный чистый вердикт без kernel-фактов (ADR-0007 ГЭП-1/6) по HEAD cea864b; строку сместила нога H15 (INC 31.12, +13 выше якоря) -> 3276",
 }
 
 // adrLineCarries — резолв координаты ADR-цитаты по ls-files-скоупу:

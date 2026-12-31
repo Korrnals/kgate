@@ -1096,8 +1096,19 @@ func purgeVerbCheckScript(badVia []string) string {
 // Все литералы — реконструированные Go-валидированные токены (purgeCanonicalDefault/
 // purgeRestoreCandidate/isPidTokenLocal-классы); вывод роутера в аргументы
 // никогда не прокидывается вербатим.
+//
+// H15 (INC-релиз 31.12): волна H рендерила здесь "--for-purge" — флага в
+// роутерном вербе `routes purge-kernel` нет (0 упоминаний в verb-коммите
+// 212b356; в релизном payload v1.19.8 строки нет — поле), верб отказывал
+// (unknown flag, KGPK_RC=1, abort mid-purge). Авторизация мутаций у верба
+// чисто lease-файловая (RoutesPurgeKernelCoordinationRefusal читает
+// /opt/var/run/kgate-purge.lock), флаг не нёс ничего — убран из рендера,
+// а не добавлен в верб: добавление лечило бы поле только новой сборкой
+// РОУТЕРА (установленный ipk v1.19.8 продолжал бы отказ), снос из рендера
+// чинит purge пересборкой ноутбучного CLI против установленного ipk.
+// Паритет рендер↔verb держит verb_flags_h15_test.go (H15).
 func purgeVerbSweepScript(postNDM bool, delDefaults []string, badVia []string, via, dev string, delLinks []string, killHev bool) string {
-	args := []string{"--sweep", "--for-purge"}
+	args := []string{"--sweep"}
 	if postNDM {
 		args = append(args, "--post-ndm")
 	}
@@ -1133,9 +1144,11 @@ func purgeVerbSweepScript(postNDM bool, delDefaults []string, badVia []string, v
 
 // purgeVerbFixDefaultScript — preflight-ремонт базы (G-ISP-D, фикс 2): ONLY
 // default-мутации при живом движке (rules не трогаем — engine переставит;
-// таблицы не трогаем — routing-поверхности не тронуты).
+// таблицы не трогаем — routing-поверхности не тронуты). "--for-purge" не
+// рендерится по той же причине, что и в purgeVerbSweepScript (H15, INC
+// 31.12: флага в вербе нет, авторизация — lease).
 func purgeVerbFixDefaultScript(delDefaults []string, badVia []string, via, dev string) string {
-	args := []string{"--fix-default", "--for-purge"}
+	args := []string{"--fix-default"}
 	for _, d := range delDefaults {
 		if c := purgeCanonicalDefault(d); c != "" {
 			args = append(args, "--del-default", shellSingleQuote(c))
