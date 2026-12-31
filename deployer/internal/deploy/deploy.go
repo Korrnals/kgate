@@ -101,6 +101,15 @@ type Runner struct {
 	// в Files()/staging/engine-pin.
 	payloadSel []byte
 
+	// SkipPayloadGate — H10 (полевой инцидент 31.12): flows, которые НИКОГДА
+	// не передают payload на роутер (destroy/purge — только снятие стека),
+	// не платят гейт «arch цели vs встроенный payload» в Preflight. L6/H6
+	// задуман стражем ПЕРЕДАЧИ (громкий отказ до первой мутации, уезжающей
+	// стек); на несъёмных потоках он блокировал удаление битым/чужим embed —
+	// purge не должен требовать живого payload. Transfer-пути (deploy stages,
+	// reinstall) флаг НЕ ставят: их сверка остаётся в силе.
+	SkipPayloadGate bool
+
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
 	// поверхности честно пропускаются громко (TL §8.4).
@@ -1166,27 +1175,39 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 func (r *Runner) Preflight() {
 	r.phase("deploy: preflight")
 	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
-	// H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный payload» по тому же
-	// выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в бинаре
-	// может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
-	// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
-	// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
-	// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
-	// Files() (там адрес точнее); dry с роутером не контактирует
-	// (конвенция deploy).
-	if !r.dry {
-		if msg := r.selectPayloadForTarget(out); msg != "" {
-			r.fatal(msg)
+	r.preflightPayloadGate(out)
+}
+
+// preflightPayloadGate — H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный
+// payload» по выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в
+// бинаре может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
+// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
+// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
+// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
+// Files() (там адрес точнее); dry с роутером не контактирует
+// (конвенция deploy).
+//
+// H10 (полевой инцидент 31.12): гейт — страж ПЕРЕДАЧИ, поэтому у него есть
+// честный выключатель SkipPayloadGate для destroy/purge: эти flows payload не
+// передают и не выбирают, но общий Preflight звал гейт у всех вызывающих —
+// purge встал насмерть на обрезанном embed («чтение ELF-заголовка: EOF»)
+// ровно тогда, когда обязан снимать стек. Вынос гейта из Preflight в метод —
+// адрес флага; логика сверки не изменена ни на байт.
+func (r *Runner) preflightPayloadGate(out string) {
+	if r.dry || r.SkipPayloadGate {
+		return
+	}
+	if msg := r.selectPayloadForTarget(out); msg != "" {
+		r.fatal(msg)
+	}
+	if !payloadBranchPlaceholder(r.payloadSel) {
+		if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
+			r.fatal(err.Error())
 		}
-		if !payloadBranchPlaceholder(r.payloadSel) {
-			if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
-				r.fatal(err.Error())
-			}
-			// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
-			// (payloadForTarget), строка честная:
-			if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
-				fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
-			}
+		// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
+		// (payloadForTarget), строка честная:
+		if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
+			fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
 		}
 	}
 }
