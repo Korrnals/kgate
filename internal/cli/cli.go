@@ -98,10 +98,12 @@ func NewRootCmd(a Assets) *cobra.Command {
 
 Две части (kgate-017):
   1) маршруты/таблицы — движковая netlink-очистка (github.com/vishvananda/
-     netlink, без ip-бинаря): снять правила 7850/7900/8000 (v4+v6), flush
-     таблиц 5401-5404. Выполняется ТОЛЬКО при исполнении на роутере (поле
+     netlink, без ip-бинаря): снять правила ourPrefs = 96/97/7850/7900/8000
+     (v4+v6; 96/97 — exit-правила v1.18.9, в свипе с ним же), flush таблиц
+     5401-5404. Выполняется ТОЛЬКО при исполнении на роутере (поле
      16.12: Entware busybox ip table-семантики не имеет — ip-вербы из скрипта
-     убраны вовсе);
+     убраны вовсе). Для ПОЛНОГО ядерного снаряда purge (non-default остатки
+     таблиц, utkg/t2s0, main-default, hev) — kgate routes purge-kernel;
   2) sh-хвост: снять KILLSWITCH-цепочки iptables, вернуть легаси sing-box
      конфиг (tun-инбаунд → redirect-in :1081), поднять Proxy0, re-bind
      VPN-сегментов, вернуть deny-форму DNS-цепочки.
@@ -170,6 +172,74 @@ func NewRootCmd(a Assets) *cobra.Command {
 	}
 	routesRollback.Flags().BoolVar(&rollbackPrint, "print", false, "только напечатать скрипт (для | ssh router sh)")
 	routesCmd.AddCommand(routesRollback)
+
+	// purge-kernel (v1.19.8 H5, директива архкома wave-H): роутерный
+	// kernel-движок purge поверх NETLINK-транспорта (правила 96/97/7850/7900/
+	// 8000, таблицы 5401-5404 поштучно, utkg/t2s0, main-default, hev по
+	// /proc). sh-путь для чистки/счёта routing-поверхностей НЕ используется
+	// (Entware busybox не имеет table-семантики — поле 16.12; «не измерено»
+	// = FAIL, ложного нуля нет). Основной писатель-вызыватель — kgate purge
+	// (deployer-ядро, ssh); ручная диагностика — --check-only (read-only).
+	var pkCheck bool
+	var pkOpts daemon.PurgeKernelOpts
+	routesPurgeKernel := &cobra.Command{
+		Use:   "purge-kernel",
+		Short: "ядро purge routing-поверхностей (netlink): факты и снятие; штатный вызов — kgate purge",
+		Long: `Kernel-движок purge на роутере (v1.19.8 H5, И1/И2/И3).
+
+Режимы:
+  --check-only  read-only дамп фактов (KGPK-PRE-*/KGPK-POST-* строки:
+                main-default, правила ourPrefs, таблицы 5401-5404, utkg/t2s0,
+                hev-процессы). Мутаций нет, гейт не требуется.
+  --sweep       снятие: правила 96/97/7850/7900/8000 (v4+v6, каждое живой
+                идентичностью — множественные pref 97 снимаются все), flush
+                таблиц 5401-5404 ПОЛНЫЙ (non-default остатки тоже), снос
+                --del-link utkg|t2s0 (t2s0 только с --post-ndm), ремонт
+                main-default (--del-default строки из фактов, затем
+                --default-via/--default-dev). Требует живой purge-lease
+                (/opt/var/run/kgate-purge.lock): глагол легитимен внутри
+                ` + "`kgate purge`" + ` (окна reinstall/deploy гейтит сам
+                purge); ручной мутирующий вызов вне purge отказан — для
+                отката данных путей есть kgate routes rollback.
+
+Вердикт KGPK=ok|left=N|unverified печатается последней строкой; exit≠0 при
+любом вердикте, кроме ok («не измерено» = FAIL, не чистота).`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mutations := pkOpts.Sweep || pkOpts.FixDefault
+			if pkCheck == mutations {
+				return fmt.Errorf("purge-kernel: нужен ровно один режим — --check-only (read-only) либо --sweep/--fix-default (мутации)")
+			}
+			if mutations {
+				// router-guard (прецедент rollback): мутации только на роутере
+				if _, err := os.Stat(routerIptablesPath); err != nil {
+					return fmt.Errorf("это не роутер (%s отсутствует) — purge-kernel --sweep отказан", routerIptablesPath)
+				}
+				if err := daemon.RoutesPurgeKernelCoordinationRefusal(); err != nil {
+					return err
+				}
+			}
+			verdict, report := daemon.PurgeKernel(pkOpts, func(s string) { fmt.Println("  " + s) })
+			for _, l := range report {
+				fmt.Println(l)
+			}
+			if verdict != "ok" {
+				return fmt.Errorf("purge-kernel: вердикт %s (не ok) — см. KGPK-* строки выше", verdict)
+			}
+			return nil
+		},
+	}
+	routesPurgeKernel.Flags().BoolVar(&pkCheck, "check-only", false, "read-only дамп фактов без мутаций")
+	routesPurgeKernel.Flags().BoolVar(&pkOpts.Sweep, "sweep", false, "снятие kgate-артефактов (нужен живой purge-lease)")
+	routesPurgeKernel.Flags().BoolVar(&pkOpts.FixDefault, "fix-default", false, "только ремонт main-default (G-ISP-D preflight; нужен живой purge-lease)")
+	routesPurgeKernel.Flags().BoolVar(&pkOpts.PostNDM, "post-ndm", false, "Proxy0 уже снесён: t2s0-линк и hev считаются остатками")
+	routesPurgeKernel.Flags().BoolVar(&pkOpts.KillHev, "kill-hev", false, "TERM→KILL hev-socks5-tunnel (легитимно только с --post-ndm)")
+	routesPurgeKernel.Flags().StringSliceVar(&pkOpts.DelLinks, "del-link", nil, "точные имена линков на снос (utkg|t2s0)")
+	routesPurgeKernel.Flags().StringSliceVar(&pkOpts.DelDefault, "del-default", nil, "канонические строки default-маршрутов на снос (round-trip KDEFLINE)")
+	routesPurgeKernel.Flags().StringVar(&pkOpts.DefaultVia, "default-via", "", "IPv4-шлюз восстановления main-default (И1)")
+	routesPurgeKernel.Flags().StringVar(&pkOpts.DefaultDev, "default-dev", "", "point-to-point dev-форма восстановления main-default")
+	routesPurgeKernel.Flags().StringSliceVar(&pkOpts.BadVia, "bad-via", nil, "next-hop'ы множества kgate для классификации main-default")
+	routesCmd.AddCommand(routesPurgeKernel)
 	root.AddCommand(routesCmd)
 
 	root.AddCommand(&cobra.Command{
