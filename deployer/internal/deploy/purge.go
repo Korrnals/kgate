@@ -2476,6 +2476,30 @@ func (r *Runner) Purge() error {
 
 	// --- фаза 4: ndm-ревербы (data-driven; каждый с verify) ---
 	r.phase("purge: ndm-ревербы")
+	// H14 (правило владельца 31.12): фаза сносит Proxy0/пины/политики/dns —
+	// связь-рвущая мутация под страховкой на ВСЮ фазу (включая kernel-правду
+	// и save). Откат v0 = восстановить базу: Proxy0 up + снятие туннельного
+	// дефолта + ISP-литералы routeBefore (netlink-верб при живом бинаре —
+	// lease purge жив на всей фазе, мутации авторизованы). Полный ndm-реверс
+	// снесённого в v0 НЕ входит (ограничение safetynet.go). Набор проб —
+	// teardown: рост правил в 5401-5404 относительно базы = регресс 31.12.
+	// Ошибка арма = фаза НЕ выполняется (связь-рвущая мутация без страховки
+	// запрещена); разрушений фазы ещё нет, стек уже остановлен (фаза 2) —
+	// роутер в состоянии до фазы 4.
+	purgeRevertVia, purgeRevertDev := purgeRestoreCandidate(st.routeBefore)
+	purgeRevertVerb := ""
+	if !st.verbMissing {
+		purgeRevertVerb = purgeVerbFixDefaultScript(nil, st.verbBadVia(), purgeRevertVia, purgeRevertDev)
+	}
+	snH14, armErr := r.armSafetyNetH14(SafetyNetSpec{
+		Title:        "purge: ndm-ревербы (снос политик/пинов/dns/Proxy0)",
+		RevertScript: h14DefaultRevertScript(purgeRevertVia, purgeRevertDev, purgeRevertVerb),
+		ProbeSet:     h14ProbeSetTeardown,
+	})
+	if armErr != nil {
+		r.failures++
+		return fmt.Errorf("purge: %w — ndm-ревербы НЕ выполняются (связь-рвущая фаза без страховки запрещена; правило владельца 31.12)", armErr)
+	}
 	// привязки политик (D∪B) — ДО удаления политик (ndm-контракт: ndm
 	// отказывается удалять политику с активными привязками); baseline прочитан
 	// в collectPurgeState ДО удаления /opt/etc/kgate
@@ -2552,6 +2576,14 @@ func (r *Runner) Purge() error {
 		fmt.Printf("  %s system configuration save — удаление НЕ зафиксировано (воскреснет при ребуте)\n", r.mark(false))
 	} else {
 		fmt.Printf("  %s system configuration save (дифф верифицирован чистым — фиксируем)\n", r.mark(true))
+	}
+	// H14: disarm страховки фазы — ПОСЛЕ успешного save (мутационное окно
+	// закрыто). Не-confirmed вердикт (rolled_back/rollback_channel_dead) =
+	// продолжать purge запрещено: rolled_back вернул до-фазовое состояние
+	// (снесённое воскресло), rollback_channel_dead = ручное вмешательство.
+	if v := snH14.Disarm(); v != VerdictConfirmed {
+		r.failures++
+		return fmt.Errorf("purge: страховка H14 фазы ndm-ревербов вернула %s — продолжать разрушения при неподтверждённой живости запрещено (И2); состояние см. строки страховки выше, снапшот до ревербов: %s", v, st.snapPathOr("нет"))
 	}
 
 	// --- фаза 5: инстанс :2222 + критерий openssh-server ---
@@ -2991,6 +3023,20 @@ func (r *Runner) purgeISPDefaultGate(st *purgeState) error {
 		if st.verbMissing {
 			return fmt.Errorf("main-default=%s (не ISP): ремонт требует netlink-верба (directives архкома: routing-поверхности — только netlink), а он недоступен — upgrade kgate на роутере (opkg install/upgrade kgate ≥ v1.19.8) либо восстанови ISP-дефолт руками (web «Приоритеты доступов»; снапшот %s) и перепрогони purge", def, st.snapPathOr("нет"))
 		}
+		// H14 (правило владельца 31.12): ремонт дефолта — связь-рвущая
+		// мутация, обязана идти под страховкой. Откат возвращает ТОЧНО
+		// претест-строки дефолта (DefLines верба = состояние до ремонта,
+		// h14RevertRepairScript); пробы — build-набор (egress/fwd/dns).
+		// Ошибка арма (single-flight, мёртвый канал проб) = ремонт НЕ
+		// выполняется: связь-рвущая мутация без страховки запрещена.
+		snH14, aerr := r.armSafetyNetH14(SafetyNetSpec{
+			Title:        "G-ISP-D: ремонт main-default (возврат дефолта)",
+			RevertScript: h14RevertRepairScript(rep.DefLines, via, dev),
+			ProbeSet:     h14ProbeSetBuild,
+		})
+		if aerr != nil {
+			return fmt.Errorf("G-ISP-D: %w — purge ПРЕРВАН до разрушений", aerr)
+		}
 		out := r.step("возврат main-default на ISP (netlink, до ndm-ревербов)", purgeVerbFixDefaultScript(del, st.verbBadVia(), via, dev))
 		_ = out
 		vout2, verr2 := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
@@ -3000,7 +3046,11 @@ func (r *Runner) purgeISPDefaultGate(st *purgeState) error {
 			if !rep2.Missing {
 				got = rep2.Def
 			}
+			snH14.StandDown()
 			return fmt.Errorf("main-default после ремонта = %s (ожидался ISP) — G-ISP-D: purge ПРЕРВАН до разрушений (И2); проверь «Приоритеты доступов» (Proxy0=1200 ниже ISP=700), статический 0/0 Proxy0 и состояние ISP-интерфейса; снапшот до ревербов: %s", got, st.snapPathOr("нет"))
+		}
+		if v := snH14.Disarm(); v != VerdictConfirmed {
+			return fmt.Errorf("G-ISP-D: страховка H14 вернула %s — живость после ремонта не подтверждена, продолжать разрушения запрещено (И2); purge ПРЕРВАН до разрушений", v)
 		}
 		fmt.Printf("  %s main-default восстановлен на ISP (%q) — ремонт подтверждён перечитыванием (G-ISP-D)\n", r.mark(true), firstOf(rep2.DefLines))
 		return nil
