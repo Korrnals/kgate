@@ -6,13 +6,14 @@
 // печатаются дословно, label = имя поля JSON).
 //
 // Честность границ: СОСТОЯНИЕ: ✗ отказ — только доказанный отказ стека
-// (движок мёртв / стек не читается как таковой); ! деградация — любой
-// красный/неполный сигнал из существующих словарей (fallback, dns
-// degraded/dead/starting, blocked/pending failover, pressure, autoup
-// failed, osc-вердикт не зелёный, kill-гард снесён, conntrack-триггер);
-// ✓ норма — остальное. Туннель, выключенный тумблером (proxy0 down при
-// живом движке), — НЕ отказ и НЕ деградация: факт пишется в строке
-// состояния, смысл (intent) статус не несёт — не додумываем.
+// (движок мёртв); ! деградация — любой красный/неполный сигнал из
+// существующих словарей (fallback, dns degraded/dead/starting,
+// blocked/pending failover, pressure, autoup failed, osc-вердикт не
+// зелёный, kill-гард снесён, conntrack-триггер; review P2: relay DEAD при
+// поднятом туннеле, tun down при proxy0 up, нерасслабленный relay_guard,
+// нечитаемые pins); ✓ норма — остальное. Туннель, выключенный тумблером
+// (proxy0 down при живом движке), — НЕ отказ: строка честно перечисляет
+// выключенные поверхности (intent в статусе не живёт — не додумываем).
 //
 // Легаси-демон (ответ без dns_state/tun/stack/proxy0) — секции не строим:
 // вызывающий откатывается на прежний flat-render (деградация рендера
@@ -227,6 +228,23 @@ func statusVerdict(m map[string]any) (string, []string) {
 	if c := str("conntrack"); strings.Contains(c, "TRIG") {
 		degs = append(degs, "conntrack: "+c)
 	}
+	// review P2 (лидер-вердикт по ноге, 31.12): красные поля, которые раньше
+	// проходили под «✓ норма»: мёртвый relay-слушатель, уснувший utkg при
+	// поднятом Proxy0, нерасслабленные rebirth-эпизоды, нечитаемые пины.
+	// Философия b83f0d40: красим только доказанными значениями полей.
+	off := strings.Contains(str("proxy0"), "state: down") // намеренный тумблер-выкл
+	if r := str("relay"); r == "DEAD" && !off {
+		degs = append(degs, "relay: DEAD — accept-слушатель не жив (смерть после accept-листенера; рестарт без демона: kgate relay restart)")
+	}
+	if str("tun") == "down" && strings.Contains(str("proxy0"), "state: up") {
+		degs = append(degs, "tun: down при proxy0 state: up — data-path utkg мёртв (сегментный путь в туннель лежит)")
+	}
+	if rg := str("relay_guard"); strings.HasPrefix(rg, "rebirth:") {
+		degs = append(degs, "relay_guard: эпизоды не расслаблены — "+rg)
+	}
+	if p := str("pins"); strings.Contains(p, "pins: err") {
+		degs = append(degs, "pins: ndm-пины не читаются — "+p)
+	}
 	switch {
 	case fail:
 		head := fmt.Sprintf("СОСТОЯНИЕ: ✗ отказ (%d сигналов, из них критических: движок мёртв)", len(degs))
@@ -234,8 +252,15 @@ func statusVerdict(m map[string]any) (string, []string) {
 	case len(degs) > 0:
 		return fmt.Sprintf("СОСТОЯНИЕ: ! деградация (%d) — детали в блоке «деградации»", len(degs)), degs
 	}
-	if strings.Contains(str("proxy0"), "state: down") {
-		return "СОСТОЯНИЕ: ✓ норма · туннель выключен (proxy0 state: down) — штатный off, не отказ", degs
+	if off {
+		// Намеренный off — не отказ и не «вслепую норма»: честно
+		// перечисляем выключенные поверхности (новых полей-источников
+		// намерения в статусе нет — только факт-строки существующих).
+		s := "СОСТОЯНИЕ: ✓ норма · выключено намеренно: туннель (proxy0 state: down)"
+		if str("relay") == "DEAD" {
+			s += ", relay-слушатель не поднят (relay DEAD)"
+		}
+		return s, degs
 	}
 	return "СОСТОЯНИЕ: ✓ норма", degs
 }

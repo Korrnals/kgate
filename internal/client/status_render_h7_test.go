@@ -2,6 +2,9 @@
 // (v1.19.8 L8/H7, п.7): СОСТОЯНИЕ из существующих полей, блоки туннель/
 // default/dns/политики/деградации, легаси-демон — откат на flat-рендер без
 // паники; dns chain-view — таблица апстримов (п.3), кейсы 0/1/N.
+// Review P2: красные полосы relay DEAD / tun down при proxy0 up /
+// нерасслабленный relay_guard / pins err + ветка намеренного off
+// (TestH7_StatusVerdict_P2RedBands).
 
 package client
 
@@ -89,11 +92,90 @@ func TestH7_StatusVerdict_Bands(t *testing.T) {
 	// ✓ норма + штатный off (не отказ, не деградация — факт в строке)
 	off := strings.Replace(statusModernJSON, `"proxy0":"state: up"`, `"proxy0":"state: down"`, 1)
 	out, ok = renderStatusSections([]byte(off))
-	if !ok || !strings.HasPrefix(out, "СОСТОЯНИЕ: ✓ норма · туннель выключен") {
+	if !ok || !strings.HasPrefix(out, "СОСТОЯНИЕ: ✓ норма · выключено намеренно: туннель (proxy0 state: down)") {
 		t.Fatalf("штатный off окрашен неверно:\n%s", out)
 	}
 }
 
+// review P2 (вердикт лидера по ноге): красные поля существующего словаря не
+// должны проходить под «✓ норма»: relay DEAD, tun down при proxy0 up,
+// нерасслабленный relay_guard, pins err-рендер; намеренный off — не отказ
+// и не слепая норма.
+func TestH7_StatusVerdict_P2RedBands(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(string) string
+		want   string
+		bad    string
+	}{
+		{"relay-DEAD",
+			func(x string) string { return strings.Replace(x, `"relay":"running"`, `"relay":"DEAD"`, 1) },
+			"СОСТОЯНИЕ: ! деградация", "СОСТОЯНИЕ: ✓ норма"},
+		{"tun-down-proxy0-up",
+			func(x string) string { return strings.Replace(x, `"tun":"up"`, `"tun":"down"`, 1) },
+			"СОСТОЯНИЕ: ! деградация", "СОСТОЯНИЕ: ✓ норма"},
+		{"relay-guard-rebirth",
+			func(x string) string {
+				return strings.Replace(x, `"relay_guard":"quiet (нет активных эпизодов)"`, `"relay_guard":"rebirth: 3 tracked / 1 в backoff; quiet: 2 ключей с событиями в окне"`, 1)
+			},
+			"СОСТОЯНИЕ: ! деградация", "СОСТОЯНИЕ: ✓ норма"},
+		{"pins-err",
+			func(x string) string {
+				return strings.Replace(x, `"pins":"pins: 2"`, `"pins":"pins: err: \"NDMC_RC=\""`, 1)
+			},
+			"СОСТОЯНИЕ: ! деградация", "СОСТОЯНИЕ: ✓ норма"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, ok := renderStatusSections([]byte(c.mutate(statusModernJSON)))
+			if !ok {
+				t.Fatal("не секционирован")
+			}
+			if !strings.HasPrefix(out, c.want) {
+				t.Fatalf("вердикт не краснеет (%s):\n%s", c.name, out)
+			}
+			if strings.HasPrefix(out, c.bad) {
+				t.Fatalf("ложная «норма» прошла (%s):\n%s", c.name, out)
+			}
+		})
+	}
+	// красный сигнал назван полем-источником (разбор без доков)
+	out, _ := renderStatusSections([]byte(strings.Replace(statusModernJSON, `"relay":"running"`, `"relay":"DEAD"`, 1)))
+	if !strings.Contains(out, "! relay: DEAD") {
+		t.Errorf("деградация не названа полем:\n%s", out)
+	}
+	out, _ = renderStatusSections([]byte(strings.Replace(statusModernJSON, `"tun":"up"`, `"tun":"down"`, 1)))
+	if !strings.Contains(out, "tun: down при proxy0 state: up") {
+		t.Errorf("data-path смерть не названа:\n%s", out)
+	}
+	// смешанный кейс: два красных поля → счётчик (2), обе строки в блоке
+	mixed := strings.Replace(statusModernJSON, `"relay":"running"`, `"relay":"DEAD"`, 1)
+	mixed = strings.Replace(mixed, `"tun":"up"`, `"tun":"down"`, 1)
+	if out, _ := renderStatusSections([]byte(mixed)); !strings.HasPrefix(out, "СОСТОЯНИЕ: ! деградация (2)") {
+		t.Fatalf("смешанный кейс не досчитал сигналов:\n%s", out)
+	}
+	// намеренный off + tun down + relay DEAD: НЕ отказ и не слепая норма —
+	// честное перечисление выключенных поверхностей
+	off := strings.Replace(statusModernJSON, `"proxy0":"state: up"`, `"proxy0":"state: down"`, 1)
+	off = strings.Replace(off, `"relay":"running"`, `"relay":"DEAD"`, 1)
+	off = strings.Replace(off, `"tun":"up"`, `"tun":"down"`, 1)
+	out, _ = renderStatusSections([]byte(off))
+	if !strings.HasPrefix(out, "СОСТОЯНИЕ: ✓ норма · выключено намеренно: туннель (proxy0 state: down), relay-слушатель не поднят (relay DEAD)") {
+		t.Fatalf("intent-off ветка нечестна:\n%s", out)
+	}
+	if strings.Contains(out, "СОСТОЯНИЕ: ✗") || strings.Contains(out, "СОСТОЯНИЕ: !") {
+		t.Error("намеренный off окрашен отказом/деградацией вслепую")
+	}
+	// регресс false-positive: чистый фикстурок остаётся зелёным
+	if out, _ := renderStatusSections([]byte(statusModernJSON)); !strings.HasPrefix(out, "СОСТОЯНИЕ: ✓ норма") || strings.Contains(out, "! relay") {
+		t.Errorf("зелёный фикстурок покраснел:\n%s", out)
+	}
+	// отказ не ослаблен: singbox DEAD по-прежнему ✗ даже с новыми полями
+	dead := strings.Replace(statusModernJSON, `"singbox":"running"`, `"singbox":"DEAD"`, 1)
+	if out, _ := renderStatusSections([]byte(dead)); !strings.HasPrefix(out, "СОСТОЯНИЕ: ✗ отказ") {
+		t.Error("✗ отказ деградировал в !")
+	}
+}
 func TestH7_StatusSections_LegacyAndGarbage(t *testing.T) {
 	// легаси-демон (≤1.18.x форма) — секции нет, вызывающий держит flat;
 	// паники нет, prettyStatus обязан остаться пригодным
