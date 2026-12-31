@@ -64,7 +64,15 @@ func NewRootCmd(a Assets) *cobra.Command {
 	policy   — политики трафика устройств/сегментов: VPN / NO-VPN / напрямую (policy-v2)
 	dns      — dns list/pin/unpin/probe: апстримы, статические A-записи, проба цепи
 	relay    — релей: status/restart (рестарт слушателя без демона)
-	status/verify/toggle/ru/ruexit/logs/reboot — mTLS-клиент с ноутбука`,
+	status/verify/toggle/ru/ruexit/logs/reboot — mTLS-клиент с ноутбука
+
+Маркеры вывода (легенда одна на всю утилиту, не в каждом выводе):
+  ✓/[OK]      шаг зелёный — успех;
+  ✗/[FAIL]    провал — у deploy/purge/автогейта красит rc≠0;
+  [WARN]      предупреждение, не провал (rc не меняет);
+  ── фаза ──  видимая граница стадии в deploy/purge;
+  ══ итог ══  финальный отчёт/вердикт команды;
+  →           строка-действие под предупреждением (remedy/совет).`,
 		SilenceUsage: true,
 	}
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", defaultCfgPath(), "yaml-конфиг (или $KGATE_CONFIG)")

@@ -112,7 +112,7 @@ func pretty(b []byte) string {
 
 func Status(c *model.Config) {
 	b, code := api(c, "GET", "/api/v1/status", nil)
-	fmt.Println("=== status (mTLS", code, ") ===")
+	fmt.Println(statusRule("═", fmt.Sprintf("status (mTLS %d)", code)))
 	fmt.Println(prettyStatus(b))
 	if blk := formatDNSChain(b); blk != "" {
 		fmt.Println(blk)
@@ -125,8 +125,12 @@ func Status(c *model.Config) {
 // демона (поля нет) выводит как pretty(b) байт-в-байт.
 func prettyStatus(b []byte) string {
 	var m map[string]any
-	if json.Unmarshal(b, &m) != nil {
-		return pretty(b)
+	if json.Unmarshal(b, &m) == nil && isModernStatusShape(m) {
+		// H7 (v1.19.8, п.7): секционный рендер нового демона; легаси-форма
+		// идёт прежним flat-путём ниже (деградация рендера, не паника).
+		if sec, ok := renderStatusSections(b); ok {
+			return sec
+		}
 	}
 	if _, ok := m["dns_chain"]; !ok {
 		return pretty(b)
@@ -233,21 +237,32 @@ func formatDNSChain(b []byte) string {
 		} else {
 			lines = append(lines, "dns-in:   нет в конфиге (detour-апстримов нет)")
 		}
-		for _, u := range ch.Upstreams {
-			since := ""
-			if u.Since != "" {
-				since = " since " + hhmmss(u.Since)
+		// H7 (v1.19.8, п.3): таблица апстримов через text/tabwriter
+		// (дисциплина dnsview.go) вместо ручных %-Ns — колонки не разъезжаются
+		// на длинных id; все прежние поля целы (state/since/p50/ring/backoff).
+		// Пустой список — никакой таблицы: header без строк только шумит.
+		if len(ch.Upstreams) > 0 {
+			var ub strings.Builder
+			tw := tabwriter.NewWriter(&ub, 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "  АПСТРИМ\tПУТЬ\tСОСТОЯНИЕ\tP50\tКОЛЬЦО\tБЭКОФФ\tПРОБА")
+			for _, u := range ch.Upstreams {
+				since := ""
+				if u.Since != "" {
+					since = " since " + hhmmss(u.Since)
+				}
+				p50 := "—"
+				if u.P50Ms > 0 {
+					p50 = fmt.Sprintf("%dms", u.P50Ms)
+				}
+				backoff := "—"
+				if u.Backoff > 0 {
+					backoff = fmt.Sprintf("backoff %dр", u.Backoff)
+				}
+				fmt.Fprintf(tw, "  %s\t%s\t%s%s\t%s\t%s\t%s\t%s\n",
+					u.ID, u.Detour, u.State, since, p50, dash(u.Loss), backoff, hhmmss(u.Last))
 			}
-			p50 := "—"
-			if u.P50Ms > 0 {
-				p50 = fmt.Sprintf("%dms", u.P50Ms)
-			}
-			backoff := ""
-			if u.Backoff > 0 {
-				backoff = fmt.Sprintf(" backoff %dр", u.Backoff)
-			}
-			lines = append(lines, fmt.Sprintf("  %-24s %-6s %-8s p50 %-5s ring %s%s%s (проба %s)",
-				u.ID, u.Detour, u.State, p50, dash(u.Loss), backoff, since, hhmmss(u.Last)))
+			tw.Flush()
+			lines = append(lines, strings.TrimRight(ub.String(), "\n"))
 		}
 		if ch.Ndn.State == "degraded" {
 			lines = append(lines, fmt.Sprintf("ndn:      degraded since %s (p50 %dms, провалов подряд %d)", hhmmss(ch.Ndn.Since), ch.Ndn.P50Ms, ch.Ndn.Fails))
@@ -701,7 +716,15 @@ func PolicyList(c *model.Config) {
 	if !ok {
 		return
 	}
-	fmt.Println("политики:", strings.Join(rep.Policies, ", "))
+	// H7 (v1.19.8, п.2): один объект = одна строка вместо comma-join.
+	if len(rep.Policies) == 0 {
+		fmt.Println("политики (0): нет объектов ndm policy")
+	} else {
+		fmt.Printf("политики (%d):\n", len(rep.Policies))
+		for _, p := range rep.Policies {
+			fmt.Println("  " + p)
+		}
+	}
 	policyPrintHosts(rep.Hosts, rep.Segments)
 	policyPrintSegments(rep.Segments)
 	policyShadowWarn(c.Policies.Devices, rep)
@@ -995,7 +1018,12 @@ func formatRU(b []byte) string {
 		if len(names) == 0 {
 			lines = append(lines, "ru-exit:    список устройств пуст — ru-exit-правил нет (по умолчанию все устройства RU напрямую)")
 		} else {
-			lines = append(lines, fmt.Sprintf("ru-exit:    %d устройств через российский узел: %s", len(names), strings.Join(names, ", ")))
+			// H7 (v1.19.8, п.2): построчно (тот же view, что dedicated
+			// formatRUDevices), comma-join списка устройств не читаем.
+			lines = append(lines, fmt.Sprintf("ru-exit:    %d устройств через российский узел (остальные — RU напрямую):", len(names)))
+			for _, n := range names {
+				lines = append(lines, "            "+n)
+			}
 		}
 		lines = append(lines, ruExitDriftRender(m)...)
 	}

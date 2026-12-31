@@ -993,7 +993,7 @@ func (r *Runner) ndmDefaultRouteRows() (rows []string, readable bool) {
 // (продолжать мутации с неподтверждённым инвариантом запрещено — канон
 // cleanliness-гейта). Возвращает факты Ф0 — их несёт вердикт-блок на Ф2.
 func (r *Runner) gateF0NeverPlaceholder() ispGateFacts {
-	fmt.Println("→ deploy: гейт Ф0 (H1 never-placeholder + G-ISP-A default=ISP, read-only)")
+	r.phase("deploy: гейт Ф0 (H1 never-placeholder + G-ISP-A default=ISP, read-only)")
 	if r.dry {
 		fmt.Printf("  %s гейт Ф0 (dry-run: пробы пропущены, роутер не читается)\n", r.mark(true))
 		return ispGateFacts{readable: true}
@@ -1031,8 +1031,10 @@ func (r *Runner) gateF0NeverPlaceholder() ispGateFacts {
 	// (деплой писал его из локального шаблона; туннель живой — H1 не нарушен,
 	// но `kgate subscribe update` роутеру будет нечем запустить — ГЭП-5).
 	if len(f.yamlMarks) > 0 {
-		fmt.Printf("  %s роутерный kgate.yaml несёт плейсхолдеры (%s) при чистом конфиге туннеля — самообновление подписки на роутере не работает; восстановите kgate subscribe update (URL: backup.state digest в %s)\n",
-			r.warnMark(), strings.Join(f.yamlMarks, ", "), backupPersistentDir)
+		// H7 (v1.19.8, п.4): длинный WARN перенесён — факт первой строкой,
+		// действие продолжением с отступом; ядро маркера целое.
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			fmt.Sprintf("роутерный kgate.yaml несёт плейсхолдеры (%s) при чистом конфиге туннеля — самообновление подписки на роутере не работает; восстановите kgate subscribe update (URL: backup.state digest в %s)", strings.Join(f.yamlMarks, ", "), backupPersistentDir)))
 	}
 	// G-ISP-A: kernel main-default — ground truth «база священна» (И1).
 	def, haveDef := f.activeDefault()
@@ -1078,7 +1080,7 @@ func (r *Runner) gateF0NeverPlaceholder() ispGateFacts {
 // не fatal. Зелёный → вердикт-блок фактов (минимальный; H7 полный рендер —
 // отдельная нога).
 func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
-	fmt.Println("→ deploy: гейт Ф2 (H2 G-ISP-B: main-default всё ещё ISP, read-only)")
+	r.phase("deploy: гейт Ф2 (H2 G-ISP-B: main-default всё ещё ISP, read-only)")
 	if r.dry {
 		fmt.Printf("  %s гейт Ф2 (dry-run: пробы пропущены)\n", r.mark(true))
 		return
@@ -1086,8 +1088,8 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 	f := r.ispGateProbe()
 	if !f.readable {
 		r.failures++
-		fmt.Printf("  %s гейт Ф2 (G-ISP-B): состояние НЕ ПРОЧИТАНО (%s) — default=ISP после мутаций не подтверждён, вердикт красный (финальный автогейт перепроверит стек)\n",
-			r.mark(false), f.reason)
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.mark(false)),
+			fmt.Sprintf("гейт Ф2 (G-ISP-B): состояние НЕ ПРОЧИТАНО (%s) — default=ISP после мутаций не подтверждён, вердикт красный (финальный автогейт перепроверит стек)", f.reason)))
 		return
 	}
 	if onTunnel, bad := f.activeDevOnTunnel(); bad {
@@ -1154,7 +1156,7 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 	case standbyRow:
 		compo = "0/0 только Proxy0-строки — kernel default решает (" + def.dev + ", INFO: полевые рендеры двусмысленны)"
 	}
-	fmt.Println("→ deploy: вердикт — база/туннель (факты гейтов Ф0/Ф2; полный рендер — H7):")
+	r.phase("deploy: вердикт — база/туннель (факты гейтов Ф0/Ф2; полный рендер — H7):")
 	fmt.Printf("  база:    main-default = ISP ✓ · kernel default dev %s (gw %s) · ndm 0/0: %s\n",
 		def.dev, gwHexToIP(def.gwHex), compo)
 	fmt.Printf("  туннель: конфиг без плейсхолдеров ✓ · подписка: state=%v url=%v · %s · egress — финальный автогейт\n",
@@ -1162,7 +1164,7 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 }
 
 func (r *Runner) Preflight() {
-	fmt.Println("→ preflight")
+	r.phase("deploy: preflight")
 	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
 	// H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный payload» по тому же
 	// выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в бинаре
@@ -1196,10 +1198,10 @@ func (r *Runner) Files() {
 	// kgate-arm64 (пин payload_arch.go — ELF-истина, имя не переименовываем).
 	sel := r.payload()
 	if payloadBranchPlaceholder(sel) && !r.dry {
-		fmt.Println("→ deploy: files")
+		r.phase("deploy: files")
 		r.fatal("встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate deploy" + payloadBranchHint())
 	}
-	fmt.Println("→ deploy: files")
+	r.phase("deploy: files")
 	r.upload(sel, `cat > /tmp/payload.tgz`, "передача payload на роутер")
 	// coordination: exempt — embed-носитель (upload ветки payload выше —
 	// go:embed Payload/PayloadMipsel через селектор): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
@@ -1404,7 +1406,7 @@ echo "$v" | head -n 1`
 }
 
 func (r *Runner) Migrate() {
-	fmt.Println("→ deploy: migrate (legacy под замок)")
+	r.phase("deploy: migrate (legacy под замок)")
 	// retire a previous routerctl install (if any); the kgate daemon takes over the stack
 	r.step("retire S99routerctl, глушение S99sing-box/S24xray, чистка rc.unslung", `set -e
 # set -e (wave-2 F2): retire мутирует init-скрипты — тихий частичный провал
@@ -1421,7 +1423,7 @@ echo "legacy disabled"`)
 }
 
 func (r *Runner) ConfigAndCerts(cfg *model.Config) {
-	fmt.Println("→ deploy: config + mTLS certs")
+	r.phase("deploy: config + mTLS certs")
 	// router-variant yaml: api paths point into /opt/etc/kgate (the daemon
 	// web_root) so the router-side CLI (kgate status) finds the certs. The
 	// operator's ~/.kgate paths don't exist on the router: /root is a
@@ -1616,7 +1618,8 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 	}
 	// per-key union: ключи локальной секции неприкосновенны, роутерная
 	// фиксация докатывает СВОИ ключи в рендер/классификацию
-	adopted := []string{}
+	type adoptedEntry struct{ obj, name, pol string }
+	adopted := []adoptedEntry{}
 	for seg, pol := range cur.Policies.Segments {
 		if _, ok := dst.Segments[seg]; ok {
 			continue // локальная побеждает по ключу
@@ -1625,7 +1628,7 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 			dst.Segments = map[string]string{}
 		}
 		dst.Segments[seg] = pol
-		adopted = append(adopted, "сегмент "+seg)
+		adopted = append(adopted, adoptedEntry{"сегмент " + seg, "", pol})
 	}
 	for seg, sp := range cur.Policies.SegmentBindings {
 		if _, ok := dst.Segments[seg]; ok {
@@ -1649,20 +1652,26 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 			continue // локальная побеждает по ключу
 		}
 		dst.Devices = append(dst.Devices, dev)
-		adopted = append(adopted, "устройство "+mac)
+		adopted = append(adopted, adoptedEntry{"устройство " + mac, "", dev.Policy})
 	}
 	if len(adopted) == 0 {
 		return false
 	}
-	sort.Strings(adopted)
-	fmt.Printf("  %s deploy: adopted из роутерной фиксации: %s — локальная секция побеждает по своим ключам (утилитную привязку снимает kgate policy set <объект> none, не удаление из ноутбука)\n",
-		r.mark(true), strings.Join(adopted, ", "))
+	// H7 (v1.19.8, п.2): ОДИН объект = ОДНА строка «объект | имя |
+	// политика | источник» вместо comma-join простыни; порядок — по ключу
+	// (детерминизм diff-гигиены).
+	sort.Slice(adopted, func(i, j int) bool { return adopted[i].obj < adopted[j].obj })
+	fmt.Printf("  %s deploy: adopted из роутерной фиксации (%d) — локальная секция побеждает по своим ключам (утилитную привязку снимает kgate policy set <объект> none, не удаление из ноутбука):\n",
+		r.mark(true), len(adopted))
+	for _, e := range adopted {
+		fmt.Println(objectRow(e.obj, e.name, e.pol, "роутерная фиксация"))
+	}
 	return true
 }
 
 func (r *Runner) NDM() {
 	serverIP := r.serverIPOrFatal()
-	fmt.Println("→ deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
+	r.phase("deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
 	// Гейт Ф0 (v1.19.8, H1 + G-ISP-A): ПОСЛЕДНЕЕ read-only чтение перед первой
 	// ndm-мутацией (ndm-commands.sh ниже — первый мутирующий шаг стадии).
 	// Инцидент 30.12: шаблонный конфиг + поднятый Proxy0 = мёртвый дефолт при
@@ -1760,7 +1769,7 @@ echo up > /opt/etc/kgate/intent`, ndmSaveBudget); err != nil {
 }
 
 func (r *Runner) Services() {
-	fmt.Println("→ deploy: services")
+	r.phase("deploy: services")
 	// stop+start, не restart: у S99, развёрнутого старыми версиями kgate,
 	// restart-кейса нет — --only services обязан работать с любой генерацией скрипта
 	// kgate-1.4.4: принудительно свежий sing-box — живой старый процесс

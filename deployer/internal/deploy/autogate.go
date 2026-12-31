@@ -216,14 +216,14 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 		return fmt.Errorf("автогейт: сеамы daemonUp/waitUp/probe не поданы — гейт обязателен, тихий пропуск недопустим")
 	}
 	if !r.stackRunnable() {
-		fmt.Println("→ автогейт: движок не несёт туннель — проверяю окно бута демона (API, retry с бэкоффом)")
+		r.phase("deploy: автогейт — движок не несёт туннель, проверяю окно бута демона (API, retry с бэкоффом)")
 		if !r.waitDaemonBoot(daemonUp) {
 			fmt.Printf("  %s автогейт: движок не несёт туннель и API демона не ожил за %v (нет живого конфига или sing-box не запущен — staged/partial-установка ДОКАЗАНА) — гейт пропущен ГРОМКО\n", r.warnMark(), gateBootDeadline)
 			return nil
 		}
 		fmt.Println("  демон поднимается (API ожил в окне бута) — гейт вердиктит штатно, а не скипает")
 	}
-	fmt.Println("→ автогейт деплоя: жду демона и подъём туннеля (proxy0 up + egress жив)")
+	r.phase("deploy: автогейт — жду демона и подъём туннеля (proxy0 up + egress жив)")
 	raised := waitUp()
 	if !raised {
 		fmt.Printf("  %s демон не подтвердил подъём за %v (API недоступен или движок не поднялся) — решают пробы автогейта\n", r.warnMark(), GateWaitUpTimeout)
@@ -242,7 +242,8 @@ func (r *Runner) PostDeployGate(daemonUp, waitUp, probe func() bool) error {
 			}
 		}
 		if first.state == "unknown" {
-			fmt.Printf("  %s автогейт ПРОЙДЕН по финальной сверке с egress: собственное чтение Proxy0 недостоверно (класс %s) — класс ndm-PTY-флака, зафиксирован в вердикте\n", r.warnMark(), first.quality)
+			fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+				fmt.Sprintf("автогейт ПРОЙДЕН по финальной сверке с egress: собственное чтение Proxy0 недостоверно (класс %s) — класс ndm-PTY-флака, зафиксирован в вердикте", first.quality)))
 		}
 		fmt.Println("  ✓ автогейт пройден: proxy0 up, egress жив — туннель подтверждён")
 		return nil

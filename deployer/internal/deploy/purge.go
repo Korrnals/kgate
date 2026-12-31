@@ -2347,6 +2347,9 @@ func (r *Runner) Purge() error {
 	}
 	// --- фаза 0a: платформа (OpenWrt → честный отказ; прецедент destroy
 	// deploy.go:1236-1247 — rm /opt/* на OpenWrt идёт мимо симлинков) ---
+	// H7 (v1.19.8): видимая граница первой фазы — до неё шли только
+	// самогейты, и «платформа/lease/снимок» тонули в простыне шагов.
+	r.phase("purge: старт (платформа, lease, снимок состояния)")
 	out := r.step("детект платформы (OpenWrt → честный отказ)", `[ -f /etc/openwrt_release ] && echo openwrt || echo non-openwrt`)
 	if !platformDetectKnown(out) {
 		r.failures++
@@ -2387,7 +2390,7 @@ func (r *Runner) Purge() error {
 	// --- фаза 1: бэкап-тар (P1 ADR-0005: ПЕРВАЯ мутация — до стопа стека,
 	// ndm-ревербов и любых удалений; провал = честный ABORT, туннель и стек
 	// ещё живы, роутер не тронут) ---
-	fmt.Println("→ purge: бэкап (до стопа и удалений)")
+	r.phase("purge: бэкап (до стопа и удалений)")
 	bkOut, bkErr := r.ssh.run(sharedBackupScript())
 	bkLine := ""
 	for _, l := range strings.Split(bkOut, "\n") {
@@ -2438,7 +2441,7 @@ func (r *Runner) Purge() error {
 	}
 
 	// --- фаза 2: стоп стека (verified dead) ---
-	fmt.Println("→ purge: стоп стека")
+	r.phase("purge: стоп стека")
 	if out, err := r.ssh.run(purgeStopStackScript()); err != nil || !strings.Contains(out, "stack stopped (verified dead)") {
 		r.failures++
 		fmt.Printf("  %s стоп стека не подтвердил смерть процессов (%v) — purge прерван (fail-loud: полумёртвый стек под purge недопустим)\n", r.mark(false), err)
@@ -2447,7 +2450,7 @@ func (r *Runner) Purge() error {
 	fmt.Printf("  %s стек остановлен (verified dead)\n", r.mark(true))
 
 	// --- фаза 3: kernel-остатки (probe → cleanup sh+netlink → re-probe) ---
-	fmt.Println("→ purge: kernel-артефакты (iptables — sh; правила/таблицы/default — netlink-верб)")
+	r.phase("purge: kernel-артефакты (iptables — sh; правила/таблицы/default — netlink-верб)")
 	if err := r.purgeKernelPhase(st); err != nil {
 		r.failures++
 		fmt.Printf("  %s %v\n", r.mark(false), err)
@@ -2455,7 +2458,7 @@ func (r *Runner) Purge() error {
 	}
 
 	// --- фаза 4: ndm-ревербы (data-driven; каждый с verify) ---
-	fmt.Println("→ purge: ndm-ревербы")
+	r.phase("purge: ndm-ревербы")
 	// привязки политик (D∪B) — ДО удаления политик (ndm-контракт: ndm
 	// отказывается удалять политику с активными привязками); baseline прочитан
 	// в collectPurgeState ДО удаления /opt/etc/kgate
@@ -2535,7 +2538,7 @@ func (r *Runner) Purge() error {
 	}
 
 	// --- фаза 5: инстанс :2222 + критерий openssh-server ---
-	fmt.Println("→ purge: инстанс :2222 (ревизия ADR-0004)")
+	r.phase("purge: инстанс :2222 (ревизия ADR-0004)")
 	if out, err := r.ssh.run(purgeChanStopScript()); err != nil || !strings.Contains(out, "chan:stopped-verified") {
 		r.failures++
 		// netstat-гвард отдельной строкой (волна-3 P3, волна-4 уточнение):
@@ -2585,7 +2588,7 @@ func (r *Runner) Purge() error {
 	}
 
 	// --- фаза 6: учётка (passwd/group/home/spool, md5-инвариант) ---
-	fmt.Println("→ purge: учётка kgate (passwd/group/home/spool)")
+	r.phase("purge: учётка kgate (passwd/group/home/spool)")
 	if out, err := r.ssh.run(purgeAccountScript()); err != nil || strings.Contains(out, "acct:ERR") {
 		r.failures++
 		// F-2 (security, C6): acct-ERR эхоит атакерской passwd-строки (тот же
@@ -2596,7 +2599,7 @@ func (r *Runner) Purge() error {
 	fmt.Printf("  %s учётка удалена (passwd/group/home/spool; md5-инвариант чужих строк — ок)\n", r.mark(true))
 
 	// --- фаза 7: файлы ---
-	fmt.Println("→ purge: файлы")
+	r.phase("purge: файлы")
 	// opkg remove kgate (каскад волна-2 P2, паритет destroy deploy.go:1254):
 	// стек мог ставиться ipk-пакетом — rm-фаза не видит метаданные
 	// /opt/lib/opkg/info/kgate.*; остаток поймает свип (probe-глоб)
@@ -2613,7 +2616,7 @@ func (r *Runner) Purge() error {
 	r.step("удаление файлов инвентаря (бинари, init, конфиги, логи, run-state)", purgeFilesScript())
 
 	// --- фаза 8: финальный свип ---
-	fmt.Println("→ purge: финальный свип")
+	r.phase("purge: финальный свип")
 	return r.purgeSweep(st, bkLine)
 }
 
@@ -2929,7 +2932,7 @@ func kgpkPtr(rep kgpkReport) *kgpkReport {
 // Флип/отсутствие → явный ремонт (--fix-default с литералами routeBefore) →
 // перечитать; не доказано → error (purge абортит ДО разрушений, P1-паттерн).
 func (r *Runner) purgeISPDefaultGate(st *purgeState) error {
-	fmt.Println("→ purge: G-ISP-D preflight (main-default=ISP до сноса Proxy0/standby) — И1/И2")
+	r.phase("purge: G-ISP-D preflight (main-default=ISP до сноса Proxy0/standby) — И1/И2")
 	vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
 	rep := parseKGPKReport(vout)
 	def, prov := "", "netlink-верб"
@@ -3002,7 +3005,7 @@ func ternary(cond bool, a, b string) string {
 // (при флипе/отсутствии — ремонт литералами routeBefore). Не подтверждено —
 // громкие FAIL-строки (вердикт-факт-лист свипа красит, маркер не пишется).
 func (r *Runner) purgeKernelTruthPhase(st *purgeState) {
-	fmt.Println("→ purge: kernel-правда после ndm (t2s0/hev снятие, main-default=ISP verify) — H5")
+	r.phase("purge: kernel-правда после ndm (t2s0/hev снятие, main-default=ISP verify) — H5")
 	vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
 	pre := parseKGPKReport(vout)
 	del := verbDelDefaults(&pre)
@@ -3021,7 +3024,8 @@ func (r *Runner) purgeKernelTruthPhase(st *purgeState) {
 	if pre.Missing && rep.Missing {
 		st.verbMissing = true
 		st.kernelUnver = appendUniqueStr(st.kernelUnver, "kernel-правда пост-ndm: netlink-верб недоступен — t2s0/hev/rules/tables/def НЕ подтверждены")
-		fmt.Printf("  %s netlink-верб недоступен — post-ndm поверхности НЕ ПОДТВЕРЖДЕНЫ (remedy — upgrade kgate/перепрогон/reboot, см. итоговый факт-лист)\n", r.warnMark())
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			"netlink-верб недоступен — post-ndm поверхности НЕ ПОДТВЕРЖДЕНЫ (remedy — upgrade kgate/перепрогон/reboot, см. итоговый факт-лист)"))
 		// sysfs/proc fallback — остатки всё же видно: t2s0/hev из probe-скрипта
 		pout, perr := r.ssh.run(purgeKernelCountScript(st.redirectPorts, true))
 		if perr == nil {
@@ -3203,7 +3207,7 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	// H5 ГЭП-6: факт-лист kernel-поверхностей (каждая строка — чем
 	// подтверждена; egress-проба не обязательна, интернет-база роутера
 	// с ноутбука НЕ перепроверяется — только факты здесь).
-	fmt.Println("→ purge: факт-лист kernel-поверхностей (И1/И2/И3, H5)")
+	r.phase("purge: факт-лист kernel-поверхностей (И1/И2/И3, H5)")
 	pf := func(ok bool, s string) { fmt.Printf("  %s %s\n", r.mark(ok), s) }
 	if verb.Missing {
 		pf(false, "main-default/rules/tables/t2s0/hev: НЕ ПОДТВЕРЖДЕНО — netlink-верб недоступен (старое поколение kgate); remedy: opkg upgrade kgate → перепрогнать purge, либо reboot (RAM-состояние) + ручной разбор ip rule show")
@@ -3230,7 +3234,7 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	}
 
 	// do-not-touch верификация
-	fmt.Println("→ purge: do-not-touch верификация")
+	r.phase("purge: do-not-touch верификация")
 	dtFail := false
 	// (1) владельческие authorized_keys — sha256 байт-инвариант
 	// (каскад P2-8: УДАЛЕНИЕ ключа тоже нарушение — раньше «now == ""»
@@ -3287,7 +3291,7 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 			ternary(len(unverified) > 0 || st.kernelDefFail || vLeft > 0, " и/или НЕ ПОДТВЕРЖДЕНО", ""))
 	}
 	// итоговый отчёт
-	fmt.Println("\n=== ОТЧЁТ PURGE ===")
+	r.summary("ОТЧЁТ PURGE")
 	fmt.Println("УДАЛЕНО/РЕНЕРСИРОВАНО: полный инвентарь (см. план выше) — свип " + verdict)
 	fmt.Println("СОХРАНЕНО (решение C7): пакет iptables (общий зависимость Entware), openssh-server — по критерию (см. шаг выше)")
 	fmt.Println("НЕ ТРОНУТО (владельческое): NVRAM-статики (атрибуция диффа — см. шаг ndm), authorized_keys (sha256-инвариант), :22/:222 (tcp-пробы), чужие пакеты, всё вне инвентаря")
