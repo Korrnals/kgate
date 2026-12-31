@@ -501,8 +501,22 @@ func (r *Runner) OscInterStageBindings() {
 		fmt.Printf("  %s osc: сверка после NDM — биндинги = HS (%d устройств)\n", r.mark(true), len(r.osc.bindings))
 		return
 	}
-	// §4: снос при известном захвате = класс U4 → авто-RESTORE громко
-	fmt.Printf("  %s osc: NDM СНЕС привязки (%d) — auto-RESTORE из HS-захвата: %s\n", r.warnMark(), len(wiped), strings.Join(wiped, ", "))
+	// §4: снос при известном захвате = класс U4 → авто-RESTORE громко.
+	// H7 (v1.19.8, п.2): ОДИН объект = ОДНА строка «MAC | имя | политика |
+	// источник» (HS-захват имён не несёт — честный «—») вместо comma-join.
+	fmt.Printf("  %s osc: NDM СНЕС привязки (%d) — auto-RESTORE из HS-захвата (объект | имя | политика | источник):\n", r.warnMark(), len(wiped))
+	{
+		wm := make([]string, 0, len(wiped))
+		for mac, want := range r.osc.bindings {
+			if cur[mac] != want {
+				wm = append(wm, mac)
+			}
+		}
+		sortedOscStrings(wm) // тот же детерминированный порядок, что у diffOscBindings
+		for _, mac := range wm {
+			fmt.Println(objectRow(mac, "", r.osc.bindings[mac], "HS-захват (живьём: "+oscDash(cur[mac])+")"))
+		}
+	}
 	restored, err := r.oscRestoreBindings(r.osc.bindings, cur)
 	if err != nil {
 		r.fatal(fmt.Sprintf("osc: restore биндингов не подтвердился (%v) — деплой прерван на полуприменённом ndm (fail-loud); верни руками: kgate policy set device <mac> VPN|NO-VPN по списку выше", err))
@@ -521,7 +535,8 @@ func (r *Runner) oscLogRestoredU4(restored []string) {
 		fmt.Printf("      osc: U4: %s → %s — восстановлен из HS-захвата\n", mac, oscDash(r.osc.bindings[mac]))
 	}
 	if len(restored) > 0 {
-		fmt.Printf("  %s osc: U4-семантика для владельца: панельный снос отличим от инцидентного не будет — реставрируем декларацию; несогласен — kgate policy set device <mac> none\n", r.warnMark())
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			"osc: U4-семантика для владельца: панельный снос отличим от инцидентного не будет — реставрируем декларацию; несогласен — kgate policy set device <mac> none"))
 	}
 }
 

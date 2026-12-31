@@ -303,6 +303,9 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 	// блок; rc≠0 несут существующие пути failures/gateErr ниже)
 	r.OscFinally()
 	if r.Failures() > 0 {
+		// H7 (v1.19.8, п.5): финальный вердикт deploy — в итоговой рамке
+		// (текст-ядро строки цел, обрамление добавлено).
+		fmt.Printf("\n%s\n", deploy.SummaryRule("deploy: итог"))
 		fmt.Printf("deploy завершён С ОШИБКАМИ (%d стадий/шагов) — см. лог выше\n", r.Failures())
 		os.Exit(1)
 	}
@@ -311,7 +314,7 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 		// быть не должен — гейт всегда оканчивается вердиктом и rc != 0
 		var gf *deploy.DeployGateFailure
 		if errors.As(gateErr, &gf) {
-			fmt.Println("=== DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН ===")
+			fmt.Println("\n" + deploy.SummaryRule("DEPLOY-АВТОГЕЙТ НЕ ПРОЙДЕН"))
 			fmt.Println(gateErr.Error())
 		} else {
 			fmt.Println("deploy завершён с ошибкой автогейта:", gateErr)
@@ -319,7 +322,7 @@ func runDeployStages(c *model.Config, afterStage func(stage string) error) error
 		os.Exit(1)
 	}
 	if !dryRun && onlyStage == "all" {
-		fmt.Println("=== туннель подтверждён автогейтом — финальная верификация ===")
+		fmt.Println("\n" + deploy.SummaryRule("туннель подтверждён автогейтом — финальная верификация"))
 		time.Sleep(3 * time.Second)
 		client.Status(c)
 		client.Verify(c)

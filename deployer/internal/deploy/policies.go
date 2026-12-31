@@ -279,7 +279,7 @@ func (r *Runner) readPolicyState() (rc, ipPolicy, baselineRaw, resultRaw string,
 // исполняет план (декларационные дельты + revert-решения), один save, запись
 // baseline (успешный apply) и deploy.result (вердикт этого прогона).
 func (r *Runner) Policies() {
-	fmt.Println("→ deploy: hotspot policies (declarative, drift-aware)")
+	r.phase("deploy: hotspot policies (declarative, drift-aware)")
 	// v1.19.2 D1 (mergeRouterPolicies, по образцу ru_exit-merge): локальный
 	// конфиг без секции policies принимает роутерный источник истины —
 	// иначе стадия не увидела бы утилитных привязок вовсе, и их снос не

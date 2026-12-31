@@ -139,9 +139,9 @@ var changelogCitePin = map[string]map[int]string{
 	// policies_drift 169->170) ----
 	"deploy.go": {
 		507:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3; wave-H +1 import; L6 +7 (payloadSel/preflight-селектор выше)]
-		1330: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283; close +10/+11 ->1304; L6 +25 (Files() ветка выбранной payload) ->1330]
-		1470: "r.gateRouterYamlRewrite(yml)",        // loud diff-at-apply + волновой бэкап перед выкатом kgate.yaml [wave-e E4-F4 726->798; wave-H L4 985->1421, close ->1442; W2-A/L7 1442->1470 + токен (warnRouterYamlLosses → gateRouterYamlRewrite, router_yaml_backup.go)]
-		2364: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close ->2336; L6/L7 +28 ->2364]
+		1332: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283; close +10/+11 ->1304; L6 +25 (Files() ветка выбранной payload) ->1330; H7 +2 (рамки/перенос Ф0 выше)]
+		1472: "r.gateRouterYamlRewrite(yml)",        // loud diff-at-apply + волновой бэкап перед выкатом kgate.yaml [wave-e E4-F4 726->798; wave-H L4 985->1421, close ->1442; W2-A/L7 1442->1470 + токен (warnRouterYamlLosses → gateRouterYamlRewrite, router_yaml_backup.go); H7 +2]
+		2373: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close ->2336; L6/L7 +28 ->2364; H7 +9 (adopted построчно выше)]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -178,7 +178,7 @@ var changelogCitePin = map[string]map[int]string{
 		648: "ОТКАТ НЕ ИСПОЛНЯЕТСЯ", // снятие владения будущим штампом без отката [wave-e C8a design-F1]
 	},
 	"client.go": {
-		524: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5; C16 +1 (A17 свип client.go выше)]
+		539: "func toggleHeartbeat(c *model.Config, k, n int) {", // heartbeat-пробы ожидания OSC-круга toggle [wave-e E4-F5; C16 +1 (A17 свип client.go выше); H7 +15 (dns-таблица/секции выше)]
 	},
 	"doctor.go": {
 		529: "func kgateChannelArtifactsAbsent(deps doctorDeps) (bool, error) {", // У9 N/A по факту артефактов канала [wave-e E4-F5b; волна-G 492->529 (+37, G5-2 hygiene-секция ноги D)]
@@ -205,10 +205,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		1342: "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 1305–1308; wave-H L4 859->1295 гейтами H1/H2; close +10/+11 ->1316; L6 +26 (Files() селектор ветки + хвост-коммент) ->1342)
-		2011: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано); wave-H L4 1517->1962; close +10; L6/L7 +28 ->2011
-		2095: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп; wave-H L4 1601->2046; close +10; L6/L7 +28 ->2095
-		2144: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца; wave-H L4 1650->2095; close +10; L6/L7 +28 ->2144
+		1344: "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 1305–1308; wave-H L4 859->1295 гейтами H1/H2; close +10/+11 ->1316; L6 +26 (Files() селектор ветки + хвост-коммент) ->1342; H7 +2)
+		2020: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано); wave-H L4 1517->1962; close +10; L6/L7 +28 ->2011; H7 +9
+		2104: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп; wave-H L4 1601->2046; close +10; L6/L7 +28 ->2095; H7 +9
+		2153: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца; wave-H L4 1650->2095; close +10; L6/L7 +28 ->2144; H7 +9
 	},
 	"internal/daemon/routes.go": {
 		1338: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1, волна-G +5 (fdbeaec); волна-H H5 1329->1332 (+3); close +6 (нога H8 live-guard выше якоря) 1332->1338
@@ -862,11 +862,11 @@ var adrCitePin = map[string]map[int]string{
 		332:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
 		505:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		508:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		628:  "const standbyVerifyScript = `set -e", // ADR-0007: presence-only verify (И2/Ф2); волна-H L4 611->621 (усиление), close: без дальнейшего дрейфа (вставки H5 ниже якоря); W2-A/L7 +7 (payloadSel/preflight-селектор выше) ->628
-		1342: "mv -f kgate-arm64 /opt/sbin/kgate",   // ADR-0004/0007 бинарь-своп: L4 859->1295, close +10 (H5 merge); ADR-0007 deploy.go:859 → сюда же; W2-A/L6 +26 (Files() выбранная ветка) ->1342
-		1486: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1675: "ndm-commands.sh идемпотентным прогоном", // ADR-0007: сайт переноса Ф0-гейта (И2); close: L4 гейт-секция + H5 сдвиги, факт merged-дерева; W2-A +28 (волновой бэкап выше) ->1675
-		2147: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		628:  "const standbyVerifyScript = `set -e",                                    // ADR-0007: presence-only verify (И2/Ф2); волна-H L4 611->621 (усиление), close: без дальнейшего дрейфа (вставки H5 ниже якоря); W2-A/L7 +7 (payloadSel/preflight-селектор выше) ->628
+		1344: "mv -f kgate-arm64 /opt/sbin/kgate",                                      // ADR-0004/0007 бинарь-своп: L4 859->1295, close +10 (H5 merge); ADR-0007 deploy.go:859 → сюда же; W2-A/L6 +26 (Files() выбранная ветка) ->1342; H7 +2
+		1488: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",        // H7 +2
+		1684: "ndm-commands.sh идемпотентным прогоном",                                 // ADR-0007: сайт переноса Ф0-гейта (И2); close: L4 гейт-секция + H5 сдвиги, факт merged-дерева; W2-A +28 (волновой бэкап выше) ->1675; H7 +9
+		2156: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя", // H7 +9
 		// wave-H L4 re-pin (гейты H1/H2 в deploy.go): 318->319/324->325 (+1 import),
 		// 497->498/500->501 (+1), 859->1295/1001->1437 (+436), 1653->2098 (+445);
 		// docs-хвост (ADR-0004/0005) ре-пиннут тем же актом, координаты сверены grep.
@@ -969,7 +969,7 @@ var adrCitePin = map[string]map[int]string{
 		1607: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607)
 		1711: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта (close 1176->1711)
 		1889: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only (close 1354->1889)
-		3184: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184)
+		3188: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184; H7 +4)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
