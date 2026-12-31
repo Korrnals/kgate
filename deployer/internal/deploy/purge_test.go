@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,18 +49,29 @@ import (
 // iptables/ip-правила, процессы, opkg. Скрипты диспетчируются по фазовым
 // маркерам purge (echo "phase:kgate-purge-…"), неизвестный скрипт = fail-loud.
 type purgeRouter struct {
-	t                   *testing.T
-	files               map[string]string
-	dirs                map[string]bool
-	events              []string
-	runningCfg          []string            // строки show running-config
-	routeRows           []string            // строки show ip route
-	ipt4nat             []string            // specs nat
-	ipt4filter          []string            // specs filter
-	ipt6filter          []string            // specs filter ip6tables
-	ipRules             []string            // строки ip rule show
-	ipTables            map[string][]string // таблица → маршруты
-	utkg                bool
+	t          *testing.T
+	files      map[string]string
+	dirs       map[string]bool
+	events     []string
+	runningCfg []string            // строки show running-config
+	routeRows  []string            // строки show ip route
+	ipt4nat    []string            // specs nat
+	ipt4filter []string            // specs filter
+	ipt6filter []string            // specs filter ip6tables
+	ipRules    []string            // строки ip rule show
+	ipTables   map[string][]string // таблица → маршруты
+	utkg       bool
+	// --- v1.19.8 H5: netlink-верб `kgate routes purge-kernel` (модель) ---
+	t2s0                bool     // /sys/class/net/t2s0 + netlink-линк (Proxy0 data-path)
+	hevPids             []string // живые hev-socks5-tunnel (/proc)
+	kernelDefLines      []string // main-default строки ядра (verb DefaultRoutes)
+	verbMissing         bool     // старый kgate на роутере: глагола нет (unknown command)
+	verbTablesUnread    bool     // ReadLive таблиц отказывает (unverified-класс)
+	verbSweepRefuses    bool     // Apply flush/refused (смешанная пара plant)
+	verbGateRefusal     bool     // нет purge-lease: глагол отказан
+	verbCheckOnlyLeft   int      // M7 plant (wave-H close): финальный --check-only self-report KGPK=left=N при зелёном POST-дампе
+	t2s0Survives        bool     // --del-link t2s0 не снимает линк (post-ndm residue, ГЭП-2 plant)
+	procRouteReadable   *bool    // nil = читается; false — /proc/net/route закрыт (fallback-класс)
 	psLines             []string // строки ps w (первый токен = pid)
 	installed           []string // opkg list-installed (имена)
 	listening2222       bool
@@ -361,6 +373,35 @@ func (rr *purgeRouter) seedInstalled() {
 	rr.ipTables["5401"] = []string{"default dev utkg"}
 	rr.ipTables["5402"] = []string{"unreachable"}
 	rr.utkg = true
+	// v1.19.8 H5: Proxy0-данные живьём (ndm порождает t2s0 + hev-процесс);
+	// kernel main-default ЗДОРОВ (policy-v2 штатно: standby ниже ISP) —
+	// инцидентный флип моделируется отдельными фикстурами (def flip tests)
+	rr.t2s0 = true
+	rr.hevPids = []string{"911"}
+	rr.kernelDefLines = []string{"default via 192.168.1.254 dev ppp0"} // канон verb-формы (canonicalDefaultLine)
+}
+
+// emuSubURLFromYAML — зеркало awk-барьера sharedBackupScript: url первой
+// секции subscription: (Go-разбор вместо busybox awk — эмулятор shell не
+// исполняет, прецедент opkgInstalledHas).
+func emuSubURLFromYAML(y string) string {
+	inSec := false
+	for _, l := range strings.Split(y, "\n") {
+		if strings.HasPrefix(l, "subscription:") {
+			inSec = true
+			continue
+		}
+		if inSec && strings.TrimSpace(l) != "" && !strings.HasPrefix(l, " ") && !strings.HasPrefix(l, "\t") {
+			inSec = false
+		}
+		if inSec {
+			t := strings.TrimSpace(l)
+			if v, ok := strings.CutPrefix(t, "url:"); ok {
+				return strings.TrimSpace(strings.ReplaceAll(v, `"`, ""))
+			}
+		}
+	}
+	return ""
 }
 
 // seedClientConfig — ноутбучный конфиг (декларации purge).
@@ -371,6 +412,9 @@ func seedClientConfig() *model.Config {
 		SSHUser:  "root",
 		ServerIP: "203.0.113.77",
 	}
+	// H5 ГЭП-5: реальный вид subscription URL в kgate.yaml ( unit-значения,
+	// не секрет; домен за пределами example-барьера purgeSubURLOK)
+	c.Subscription.URL = "https://feed.acme-units.test/s/7d99f2?token=UNITTEST-ONLY"
 	c.DNS.Hosts = map[string]string{"nas.local": "192.168.1.55"}
 	c.DNS.Upstreams = []model.DNSUpstream{{Server: "77.88.8.8"}, {Server: "1.1.1.1", Proto: "dot"}}
 	c.Policies.Segments = map[string]string{"lan": "VPN"}
@@ -414,11 +458,14 @@ func shaOf(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// kernelLeftCount — счётчик остатков (зеркало purgeKernelCountScript; порты —
-// множество purgeRedirectPorts роутер ∪ локальный: чужие OUTPUT-редиректы НЕ
-// считаются — каскад P1-4; ТОЧНАЯ граница токена --to-ports/--dport —
-// волна-2 P2-2: substring матчил --to-ports 53990 под 5399 и --dport 5300
-// под 53).
+// kernelLeftCount — счётчик остатков PRE-NDM семантики (зеркало
+// purgeKernelCountScript + verbRuleTabLeft: iptables/utkg/правила/таблицы;
+// порты — множество purgeRedirectPorts роутер ∪ локальный: чужие
+// OUTPUT-редиректы НЕ считаются — каскад P1-4; ТОЧНАЯ граница токена
+// --to-ports/--dport — волна-2 P2-2: substring матчил --to-ports 53990 под
+// 5399 и --dport 5300 под 53). t2s0/hev сюда НЕ входят: до ndm-ревербов это
+// легитимный штатный data-path Proxy0 (H5); пост-ndm остаток считает
+// kernelLeftCountFull.
 func (rr *purgeRouter) kernelLeftCount(ports ...string) int {
 	n := 0
 	for _, s := range rr.ipt4nat {
@@ -464,8 +511,368 @@ func (rr *purgeRouter) kernelLeftCount(ports ...string) int {
 	return n
 }
 
-// probeOutput — вывод purgeProbeScript.
-func (rr *purgeRouter) probeOutput() string {
+// kernelLeftCountFull — пост-ndm взгляд (ГЭП-2): плюс t2s0-линк и живые
+// hev-процессы (после сноса Proxy0 — остатки, не легитимность).
+func (rr *purgeRouter) kernelLeftCountFull(ports ...string) int {
+	n := rr.kernelLeftCount(ports...)
+	if rr.t2s0 {
+		n++
+	}
+	n += len(rr.hevPids)
+	return n
+}
+
+// defStateClass — классификация main-default (зеркало роутерной: dev ∈
+// {utkg,t2s0} либо via ∈ badVia-множества скрипта → kgate; пусто → none;
+// иначе isp).
+func (rr *purgeRouter) defStateClass(badVia []string) string {
+	bad := map[string]bool{}
+	for _, ip := range badVia {
+		bad[ip] = true
+	}
+	for _, l := range rr.kernelDefLines {
+		f := strings.Fields(l)
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "dev" && (f[i+1] == "utkg" || f[i+1] == "t2s0") {
+				return "kgate"
+			}
+			if f[i] == "via" && bad[f[i+1]] {
+				return "kgate"
+			}
+		}
+	}
+	if len(rr.kernelDefLines) == 0 {
+		return "none"
+	}
+	return "isp"
+}
+
+// scriptBadVia — разбор --bad-via a,b,c из глагольного скрипта.
+func scriptBadVia(script string) []string {
+	i := strings.Index(script, "--bad-via ")
+	if i < 0 {
+		return nil
+	}
+	rest := strings.Fields(script[i+len("--bad-via "):])
+	if len(rest) == 0 {
+		return nil
+	}
+	return strings.Split(rest[0], ",")
+}
+
+// countScriptLines — зеркало purgeKernelCountScript (KLINK/KHEV/KPROC_RULES/
+// KROUTEPROC/KERNEL_LEFT): ndmTorn=true включает t2s0/hev-остатки (post-ndm
+// свип и fallback-чтения гейта), иначе KLINK=t2s0=legit.
+func (rr *purgeRouter) countScriptLines(ndmTorn bool) string {
+	var b strings.Builder
+	if rr.utkg {
+		b.WriteString("KLINK=utkg=present\n")
+	} else {
+		b.WriteString("KLINK=utkg=absent\n")
+	}
+	if ndmTorn {
+		if rr.t2s0 {
+			b.WriteString("KLINK=t2s0=present\n")
+		} else {
+			b.WriteString("KLINK=t2s0=absent\n")
+		}
+		for _, pid := range rr.hevPids {
+			fmt.Fprintf(&b, "KHEVPID=%s\n", pid)
+		}
+		if len(rr.hevPids) > 0 {
+			fmt.Fprintf(&b, "KHEV=running=%d\n", len(rr.hevPids))
+		} else {
+			b.WriteString("KHEV=absent\n")
+		}
+	} else {
+		b.WriteString("KLINK=t2s0=legit\n")
+	}
+	nr := 0
+	for _, r := range rr.ipRules {
+		for _, pref := range []string{"96:", "97:", "7850:", "7900:", "8000:"} {
+			if strings.HasPrefix(r, pref) {
+				nr++
+			}
+		}
+	}
+	fmt.Fprintf(&b, "KPROC_RULES=%d\n", nr)
+	if rr.procRouteReadable != nil && !*rr.procRouteReadable {
+		b.WriteString("KROUTEPROC=unreadable\n")
+	} else {
+		b.WriteString("KROUTEPROC-BEGIN\n")
+	}
+	for _, l := range rr.kernelDefLines {
+		// каноническая proc-форма: "<iface> <gwhex-LE>" (dev-only → 00000000)
+		f := strings.Fields(l)
+		iface, gw := "", "00000000"
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "dev" {
+				iface = f[i+1]
+			}
+			if f[i] == "via" {
+				gw = hexLEIPv4(f[i+1])
+			}
+		}
+		fmt.Fprintf(&b, "%s %s\n", iface, gw)
+	}
+	if rr.procRouteReadable == nil || *rr.procRouteReadable {
+		b.WriteString("KROUTEPROC-END\n")
+	}
+	n := rr.kernelLeftCount(rr.redirectPorts...)
+	if ndmTorn {
+		n = rr.kernelLeftCountFull(rr.redirectPorts...)
+	}
+	fmt.Fprintf(&b, "KERNEL_LEFT=%d\n", n)
+	return b.String()
+}
+
+// hexLEIPv4 — gateway в формате /proc/net/route (little-endian hex).
+func hexLEIPv4(ip string) string {
+	f := strings.Split(ip, ".")
+	if len(f) != 4 {
+		return "00000000"
+	}
+	oct := make([]int, 4)
+	for i, p := range f {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 || n > 255 {
+			return "00000000"
+		}
+		oct[i] = n
+	}
+	return fmt.Sprintf("%02X%02X%02X%02X", oct[3], oct[2], oct[1], oct[0])
+}
+
+// kgpkVerbReport — модель вывода `kgate routes purge-kernel`: PRE-снимок →
+// мутации по флагам (sweep: правила/таблицы/линки/hev; del/add default;
+// fix-default — только дефолт) → POST-снимок → вердикт. Контракт строк —
+// internal/daemon/routes_purgekernel.go emitFacts/RunPurgeKernel.
+func (rr *purgeRouter) kgpkVerbReport(script string) string {
+	pre := rr.kgpkSnapshot(script)
+	var ops []string
+	mut := func(cond bool, fn func()) {
+		if cond {
+			fn()
+		}
+	}
+	sweep := strings.Contains(script, "--sweep")
+	fixDef := strings.Contains(script, "--fix-default")
+	postNDM := strings.Contains(script, "--post-ndm")
+	mut(sweep, func() {
+		if !rr.verbSweepRefuses {
+			rr.ipRules = nil
+			rr.ipTables = map[string][]string{}
+		}
+	})
+	mut(sweep && strings.Contains(script, "--del-link utkg"), func() { rr.utkg = false })
+	mut(sweep && postNDM && strings.Contains(script, "--del-link t2s0"), func() {
+		if !rr.t2s0Survives {
+			rr.t2s0 = false
+		}
+	})
+	mut(sweep && postNDM && strings.Contains(script, "--kill-hev"), func() { rr.hevPids = nil })
+	if sweep || fixDef {
+		for {
+			i := strings.Index(script, "--del-default '")
+			if i < 0 {
+				break
+			}
+			rest := script[i+len("--del-default '"):]
+			j := strings.Index(rest, "'")
+			if j < 0 {
+				break
+			}
+			target := rest[:j]
+			script = rest[j+1:]
+			out := rr.kernelDefLines[:0]
+			n := 0
+			for _, l := range rr.kernelDefLines {
+				if strings.TrimSpace(l) == target {
+					n++
+					continue
+				}
+				out = append(out, l)
+			}
+			rr.kernelDefLines = out
+			ops = append(ops, fmt.Sprintf("KGPK-OP=default-del=%d %q", n, target))
+		}
+		via, dev := "", ""
+		if i := strings.Index(script, "--default-via "); i >= 0 {
+			via = strings.Fields(script[i+len("--default-via "):])[0]
+		}
+		if i := strings.Index(script, "--default-dev "); i >= 0 {
+			dev = strings.Fields(script[i+len("--default-dev "):])[0]
+		}
+		if via != "" || dev != "" {
+			line := "default"
+			if via != "" {
+				line += " via " + via
+			}
+			if dev != "" {
+				line += " dev " + dev
+			}
+			rr.kernelDefLines = []string{line}
+			ops = append(ops, fmt.Sprintf("KGPK-OP=default-add via=%q dev=%q", via, dev))
+		}
+	}
+	if sweep {
+		ops = append(ops, "KGPK-OP=rules/tables=refused(4)")
+		if !rr.verbSweepRefuses {
+			ops = ops[:len(ops)-1]
+			ops = append(ops, "KGPK-OP=rules/tables=4")
+		}
+	}
+	post := rr.kgpkSnapshot(script)
+	var b strings.Builder
+	b.WriteString("KGPK-REPORT v1\nKGPK-TRANSPORT=netlink\n")
+	b.WriteString(pre.render("PRE"))
+	for _, o := range ops {
+		b.WriteString(o + "\n")
+	}
+	b.WriteString(post.render("POST"))
+	for _, u := range post.unverified {
+		b.WriteString("KGPK-UNVERIFIED=" + u + "\n")
+	}
+	vd := post.verdict(postNDM)
+	// M7 (волна-H close): plant расхождения отчёта — self-report left=N при
+	// зелёном POST-дампе; только финальный --check-only свип (мутирующий
+	// вызов живёт по обычным правилам фикстуры).
+	if rr.verbCheckOnlyLeft > 0 && strings.Contains(script, "--check-only") {
+		vd = fmt.Sprintf("left=%d", rr.verbCheckOnlyLeft)
+	}
+	b.WriteString("KGPK=" + vd + "\nKGPK_RC=0\n")
+	return b.String()
+}
+
+type kgpkSnapshot struct {
+	def        string
+	defLines   []string
+	rules      string
+	tables     map[string]string
+	utkg, t2s0 bool
+	hev        string
+	unverified []string
+}
+
+func (rr *purgeRouter) kgpkSnapshot(script string) kgpkSnapshot {
+	s := kgpkSnapshot{def: rr.defStateClass(scriptBadVia(script)), tables: map[string]string{}}
+	s.defLines = append(s.defLines, rr.kernelDefLines...)
+	if rr.verbReadLiveFails() {
+		s.rules = "unreadable"
+		s.unverified = append(s.unverified, "rules: RTNETLINK answers: transport down (mock)")
+	} else {
+		n := 0
+		for _, r := range rr.ipRules {
+			for _, pref := range []string{"96:", "97:", "7850:", "7900:", "8000:"} {
+				if strings.HasPrefix(r, pref) {
+					n++
+				}
+			}
+		}
+		s.rules = fmt.Sprint(n)
+	}
+	for _, id := range []string{"5401", "5402", "5403", "5404"} {
+		if rr.verbTablesUnread {
+			s.tables[id] = "unreadable"
+			s.unverified = append(s.unverified, "таблица "+id+": Invalid argument to \"table ID\" (mock busybox)")
+			continue
+		}
+		if n := len(rr.ipTables[id]); n == 0 {
+			s.tables[id] = "empty"
+		} else {
+			s.tables[id] = fmt.Sprintf("left=%d", n)
+		}
+	}
+	s.utkg = rr.utkg
+	s.t2s0 = rr.t2s0
+	switch {
+	case len(rr.hevPids) > 0:
+		s.hev = fmt.Sprintf("running=%d", len(rr.hevPids))
+	default:
+		s.hev = "absent"
+	}
+	return s
+}
+
+// verbReadLiveFails — модель ReadLive-отказа (mixed-pair plant): только при
+// verbTablesUnread (sh-транспорт ReadLive рвётся таблицей; netlink-фейк —
+// отдельный флаг ниже не нужен).
+func (rr *purgeRouter) verbReadLiveFails() bool { return rr.verbTablesUnread }
+
+func (s kgpkSnapshot) render(tag string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "KGPK-%s-DEF=%s\n", tag, s.def)
+	for _, l := range s.defLines {
+		fmt.Fprintf(&b, "KGPK-%s-KDEFLINE=%s\n", tag, l)
+	}
+	fmt.Fprintf(&b, "KGPK-%s-RULES=%s\n", tag, s.rules)
+	for _, id := range []string{"5401", "5402", "5403", "5404"} {
+		fmt.Fprintf(&b, "KGPK-%s-KTABT=%s=%s\n", tag, id, s.tables[id])
+	}
+	if s.rules == "unreadable" {
+		fmt.Fprintf(&b, "KGPK-%s-TABLES=unreadable\n", tag)
+	}
+	st := "absent"
+	if s.utkg {
+		st = "present"
+	}
+	fmt.Fprintf(&b, "KGPK-%s-KLINK=utkg=%s\n", tag, st)
+	st = "absent"
+	if s.t2s0 {
+		st = "present"
+	}
+	fmt.Fprintf(&b, "KGPK-%s-KLINK=t2s0=%s\n", tag, st)
+	fmt.Fprintf(&b, "KGPK-%s-HEV=%s\n", tag, s.hev)
+	return b.String()
+}
+
+func (s kgpkSnapshot) verdict(postNDM bool) string {
+	if len(s.unverified) > 0 {
+		return "unverified"
+	}
+	left := 0
+	if s.rules != "unreadable" {
+		if n, err := strconv.Atoi(s.rules); err == nil {
+			left += n
+		}
+	}
+	for _, v := range s.tables {
+		if c, ok := strings.CutPrefix(v, "left="); ok {
+			if n, err := strconv.Atoi(c); err == nil {
+				left += n
+			}
+		}
+	}
+	if s.utkg {
+		left++
+	}
+	if s.def == "kgate" {
+		left++
+	}
+	if postNDM {
+		if s.t2s0 {
+			left++
+		}
+		if strings.HasPrefix(s.hev, "running=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(s.hev, "running=")); err == nil {
+				left += n
+			}
+		}
+		if s.def == "none" {
+			left++
+		}
+	}
+	if left > 0 {
+		return fmt.Sprintf("left=%d", left)
+	}
+	return "ok"
+}
+
+// probeOutput — вывод purgeProbeScript (pre-ndm взгляд; тесты, которым нужен
+// пост-ndm, зовут probeOutputMode(true)).
+func (rr *purgeRouter) probeOutput() string { return rr.probeOutputMode(false) }
+
+func (rr *purgeRouter) probeOutputMode(ndmTorn bool) string {
 	var b strings.Builder
 	paths := purgePaths()
 	for _, p := range paths {
@@ -514,7 +921,7 @@ func (rr *purgeRouter) probeOutput() string {
 		}
 	}
 	fmt.Fprintf(&b, "RCU_LEFT=%d\n", rr.rcUnslung)
-	fmt.Fprintf(&b, "KERNEL_LEFT=%d\n", rr.kernelLeftCount(rr.redirectPorts...))
+	b.WriteString(rr.countScriptLines(ndmTorn))
 	fmt.Fprintf(&b, "ACCT:opt=%d group=%d\n", o, g)
 	switch {
 	case rr.noNetstat:
@@ -672,7 +1079,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return "DEPLOY_EPOCH:ABSENT", nil
 
 	case strings.Contains(script, purgePhaseMarker+"probe"):
-		return rr.probeOutput(), nil
+		return rr.probeOutputMode(strings.Contains(script, "/sys/class/net/t2s0")), nil
 
 	case strings.Contains(script, purgePhaseMarker+"lock"):
 		if rr.lockErrRaw != "" {
@@ -723,12 +1130,33 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		}
 		return "stack stopped (verified dead)", nil
 
+	// v1.19.8 H5: netlink-верб роутера `kgate routes purge-kernel` (чистка/
+	// счёт правил ourPrefs, таблиц, main-default, t2s0/hev — директива
+	// архкома: sh-вербы на этих поверхностях запрещены). Модель
+	// исполняет мутации по флагам скрипта и печатает KGPK-* отчёт по
+	// контракту internal/daemon/routes_purgekernel.go:emitFacts.
+	case strings.Contains(script, purgePhaseMarker+"routes-verb"):
+		if rr.verbMissing {
+			rr.event("routes-verb-missing")
+			return "Error: unknown command \"purge-kernel\" for \"kgate routes\"\nKGPK_RC=1", nil
+		}
+		mutating := strings.Contains(script, "--sweep") || strings.Contains(script, "--fix-default")
+		if mutating && rr.verbGateRefusal {
+			// копия прод-формы: гейт отказывает ДО отчёта (строк KGPK нет)
+			rr.event("routes-verb-refused")
+			return "Error: routes purge-kernel: живого purge-lease нет — мутирующий режим отказан\nKGPK_RC=1", nil
+		}
+		rr.event("routes-verb")
+		return rr.kgpkVerbReport(script), nil
+
 	case strings.Contains(script, purgePhaseMarker+"kernel"):
-		// зеркальная семантика purgeKernelCleanScript: цепочки демона сносятся
-		// целиком, OUTPUT-specs — по -D argv ПОСЛЕ shell-разбора (см.
-		// outputDelArgv). Слитый argv (одна пара кавычек на весь spec —
-		// P1-дефект волны 3) xtables отвергает: правило ВЫЖИВАЕТ, re-probe
-		// красит — эмулятор моделирует отказ, а не притворяется успешным -D.
+		// зеркальная семантика purgeKernelCleanScript (H5: ТОЛЬКО iptables
+		// зона + линк utkg; правила ourPrefs/таблицы — netlink-верб выше):
+		// цепочки демона сносятся целиком, OUTPUT-specs — по -D argv ПОСЛЕ
+		// shell-разбора (см. outputDelArgv). Слитый argv (одна пара кавычек
+		// на весь spec — P1-дефект волны 3) xtables отвергает: правило
+		// ВЫЖИВАЕТ, re-probe красит — эмулятор моделирует отказ, а не
+		// притворяется успешным -D.
 		delArgv := outputDelArgv(script)
 		nat := []string{}
 		for _, s := range rr.ipt4nat {
@@ -757,10 +1185,6 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		rr.ipt4nat = nat
 		rr.ipt4filter = nil
 		rr.ipt6filter = nil
-		rr.ipRules = nil
-		for t := range rr.ipTables {
-			rr.ipTables[t] = nil
-		}
 		rr.utkg = false
 		rr.event("kernel-clean")
 		return "kernel cleanup issued", nil
@@ -824,6 +1248,20 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 			}
 			return "PURGE_BACKUP=NONE (нечего бэкапить)", nil
 		}
+		// H5 ГЭП-5 зеркало sharedBackupScript: subscription URL → recovery-файл
+		// (персистентный + staged-копия в таросостав) + строки стейта sub=/subfile=.
+		subLine := "\nsub=absent\nsubfile="
+		subMark := ""
+		if u := purgeSubURLOK(emuSubURLFromYAML(rr.files["/opt/etc/kgate/kgate.yaml"])); u != "" {
+			rec := "url: " + u + "\nsource: /opt/etc/kgate/kgate.yaml\n"
+			subfile := backupPersistentDir + "/subscription.recovery"
+			rr.files[subfile] = rec
+			if rr.dirs["/opt/etc/kgate"] {
+				rr.files["/opt/etc/kgate/subscription.recovery"] = rec
+			}
+			subLine = "\nsub=present\nsubfile=" + subfile
+			subMark = "BK_SUBRECOVERY=present\n"
+		}
 		members, data := snapshotBackupInventory(rr)
 		// C9 P2-1: backupRawName — атакерский фрагмент (control bytes) в имени
 		// тара: едет в эх PURGE_BACKUP= и в итоговый отчёт БЭКАП:
@@ -831,7 +1269,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		rr.dirs[backupPersistentDir] = true
 		rr.backups[bk] = &fakeBackupTar{Members: members, Data: data}
 		digest := fakeTarDigest(rr.backups[bk])
-		rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s\n", backupStateFormat, backupFormatFloor, bk, digest)
+		rr.files[backupStatePath] = fmt.Sprintf("format=%s\nfloor=%s\ncreator=1.19.6-test\ncreated=1767000000\ntar=%s\ndigest=%s%s\n", backupStateFormat, backupFormatFloor, bk, digest, subLine)
 		rr.event("backup-state")
 		if rr.corruptBackup {
 			// подмена тара ПОСЛЕ записи стейта — sha256sum на реальном роутере
@@ -861,7 +1299,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 				expired++
 			}
 		}
-		line := fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
+		line := subMark + fmt.Sprintf("PURGE_BACKUP=%s size=20480 digest=%s", bk, digest)
 		line += fmt.Sprintf("\nBK_RETENTION=kept=%d removed=%d expired=%d", kept, removed, expired) + rr.backupRawRetention
 		return line, nil
 
@@ -1062,7 +1500,7 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return "ndm objects reverted", nil
 
 	case strings.Contains(script, "KERNEL_LEFT="):
-		return fmt.Sprintf("KERNEL_LEFT=%d", rr.kernelLeftCount(rr.redirectPorts...)), nil
+		return rr.countScriptLines(strings.Contains(script, "/sys/class/net/t2s0")), nil
 
 	case strings.Contains(script, "iptables -t nat -S OUTPUT"):
 		var b strings.Builder
@@ -1318,6 +1756,16 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		out.WriteString("BK_FILES=done")
 		return out.String(), nil
 
+	}
+	// H12 (поле 31.12): скан stale-правил по fib_rules. Дефолт эмулятора —
+	// чистый роутер (ссылок в 5401-5404 нет: класс не представлен, гейт
+	// проходит [OK]); del-ветка отвечает сведением счётчика к нулю (контент
+	// мусорного роутера эмулятор не моделирует — см. TestH12_* на fakeTransport).
+	if strings.Contains(script, "proc/net/fib_rules") {
+		if strings.Contains(script, "rule del pref") {
+			return "IPB=/opt/sbin/ip\nKSTALEA=0\n", nil
+		}
+		return "KSTALE=0\n", nil
 	}
 	rr.t.Fatalf("эмулятор: неизвестный скрипт (первые 120 байт): %.120q", script)
 	return "", nil
@@ -1786,9 +2234,27 @@ func TestPurge_FullRun(t *testing.T) {
 			t.Errorf("kgate-строка running-config %q осталась после purge", kgateLine)
 		}
 	}
-	// kernel чист (наш OUTPUT-редирект снят)
-	if n := rr.kernelLeftCount("5399"); n != 0 {
+	// kernel чист (наш OUTPUT-редирект снят; H5: полный взгляд — t2s0/hev тоже)
+	if n := rr.kernelLeftCountFull("5399"); n != 0 {
 		t.Errorf("kernel-остатки после purge: %d", n)
+	}
+	// H5 ГЭП-2: Proxy0-данные сняты пост-ndm (t2s0-линк, hev-процесс)
+	if rr.t2s0 {
+		t.Error("t2s0 жив после purge (ГЭП-2)")
+	}
+	if len(rr.hevPids) > 0 {
+		t.Errorf("hev-socks5-tunnel живы после purge: %v (ГЭП-2)", rr.hevPids)
+	}
+	// H5 ГЭП-1: main-default=ISP жив и подтверждён (И1)
+	if len(rr.kernelDefLines) == 0 || strings.Contains(strings.Join(rr.kernelDefLines, " "), "dev t2s0") {
+		t.Errorf("main-default после purge не ISP: %v", rr.kernelDefLines)
+	}
+	// H5 фикс 2: netlink-верб вызывался; G-ISP-D preflight — ДО стопа стека
+	if !rr.saw("routes-verb") {
+		t.Error("netlink-верб routes purge-kernel не вызывался за весь прогон (ГЭП-3/4 — sh не чистит таблицы)")
+	}
+	if rr.eventIndex("routes-verb") > rr.eventIndex("stack-stop") {
+		t.Errorf("G-ISP-D preflight обязан идти ДО стопа стека (фикс 2): %v", rr.events)
 	}
 	// do-not-touch: ЧУЖОЙ OUTPUT-редирект владельца жив (каскад P3-19)
 	foreignAlive := false
@@ -2106,7 +2572,7 @@ func TestPurge_KernelLeftoverCleanup(t *testing.T) {
 		t.Fatal("seed обязан содержать kernel-артефакты")
 	}
 	r := newPurgeTestRunner(t, rr, seedClientConfig())
-	if err := r.purgeKernelPhase([]string{"5399"}); err != nil {
+	if err := r.purgeKernelPhase(&purgeState{redirectPorts: []string{"5399"}, kgateIPs: map[string]bool{purgeDNSPin: true, "203.0.113.77": true}}); err != nil {
 		t.Fatalf("kernel-фаза провалена: %v", err)
 	}
 	if !rr.saw("kernel-clean") {
@@ -2795,7 +3261,7 @@ func TestPurge_PinsScriptDataDriven(t *testing.T) {
 // purgeProbeScript (RCU_LEFT раньше эмитился только тестом), и каждый echo
 // маркера скрипта имеет парсер-ветку.
 func TestPurge_ProbeMarkerParity(t *testing.T) {
-	script := purgeProbeScript([]string{"5399"})
+	script := purgeProbeScript([]string{"5399"}, false)
 	// направление 1: парсер потребляет → скрипт эмитит
 	for _, m := range []string{"P:1:", "P:0:", "KERNEL_LEFT=", "ACCT:opt=", "CHAN:", "PS:", "RCU_LEFT=", "OWNERKEY:"} {
 		if !strings.Contains(script, m) {
@@ -3287,6 +3753,7 @@ func TestPurge_RegistryScriptParity(t *testing.T) {
 		"persistent-backup-tar":           true, // СОЗДАЁТСЯ purge (P4 персистентный), retention сносит только старые
 		"persistent-backup-state":         true, // digest-стейт тара, живёт вместе с таром
 		"persistent-backup-state-transit": true, // mv-транзит стейта (чистит сам бэкап-скрипт)
+		"persistent-backup-subfile":       true, // H5 ГЭП-5: recovery-файл остаётся владельцу/H1 (как тар/стейт)
 		"legacy-rc-unslung":               true, // verify-only: kgate-строки должны отсутствовать
 	}
 	for _, it := range purgeRegistry() {
@@ -3624,8 +4091,8 @@ func TestPurge_NetstatMissingFailClosed(t *testing.T) {
 // граница токена по всему множеству портов.
 func TestPurge_KernelCountParity(t *testing.T) {
 	ports := []string{"5399", "5599"}
-	probe := purgeProbeScript(ports)
-	count := purgeKernelCountScript(ports)
+	probe := purgeProbeScript(ports, false)
+	count := purgeKernelCountScript(ports, false)
 	if !strings.Contains(probe, count) {
 		t.Fatal("probe-скрипт не содержит единый kernel-счётчик — две копии дрейфуют (волна-2 P3-9)")
 	}
@@ -3743,6 +4210,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "PURGE_LEASE:BUSY pid=4242", nil
 		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
+		}
 		return "", nil
 	})
 	if !busy.PurgeLeaseBusy() {
@@ -3752,6 +4222,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "PURGE_LEASE:FREE", nil
 		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
+		}
 		return "", nil
 	})
 	if free.PurgeLeaseBusy() {
@@ -3760,6 +4233,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 	errT := mk(func(s string) (string, error) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "", fmt.Errorf("transport down")
+		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
 		}
 		return "", nil
 	})
@@ -3778,6 +4254,8 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		switch {
 		case strings.Contains(s, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(s, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер
 		case strings.Contains(s, "PURGE_LEASE"):
 			return "PURGE_LEASE:FREE", nil
 		case strings.Contains(s, "show running-config"):

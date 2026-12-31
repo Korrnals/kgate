@@ -217,7 +217,7 @@ func DNSUpstreamsPlan(runCfg string, ups []model.DNSUpstream, bridgeHost string)
 // running-config, только недостающие bind-вербы, один save (если было что
 // писать). Вызывается сразу после DNSHosts() (структурный близнец).
 func (r *Runner) DNSUpstreams() {
-	fmt.Println("→ deploy: dns upstreams (declarative)")
+	r.phase("deploy: dns upstreams (declarative)")
 	if err := r.c.DNS.Validate(); err != nil {
 		r.fatal("конфиг dns: " + err.Error())
 	}

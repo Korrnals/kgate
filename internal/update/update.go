@@ -1,7 +1,8 @@
 // Package update implements the `kgate update` self-update flow:
-// GitHub Releases API -> version compare -> download the platform archive
-// (long-budget body read, stall watchdog, Range resume, retry — sized for
-// slow/flapping channels, ticket db3185a6) -> sha256 verify over the
+// GitHub Releases API -> version compare -> download the platform artifact
+// (tar.gz archive; on linux/mipsle the Entware ipk of the wave-G release
+// channel — H6; long-budget body read, stall watchdog, Range resume, retry —
+// sized for slow/flapping channels, ticket db3185a6) -> sha256 verify over the
 // assembled file -> atomic replace of the running binary -> (on the
 // router) restart of the S99kgate service.
 // Pure net/http over TLS: no curl/wget dependency.
@@ -68,6 +69,10 @@ var (
 	backoffMax  = 30 * time.Second
 	// progressEvery throttles stderr progress lines.
 	progressEvery = 2 * time.Second
+	// opkgTimeout bounds `opkg install` of the ipk router leg (H6): tar+unpack
+	// of a ~40MB package on slow mipsel flash; a package manager that hangs
+	// past this is a failed install, not a slow success.
+	opkgTimeout = 10 * time.Minute
 )
 
 // Release mirrors the fields of GET /repos/{repo}/releases/latest we need.
@@ -87,6 +92,63 @@ type Asset struct {
 // (kgate_<ver>_<os>_<arch>.tar.gz, ver without the "v" prefix).
 func ArchiveName(ver, goos, goarch string) string {
 	return "kgate_" + ver + "_" + goos + "_" + goarch + ".tar.gz"
+}
+
+// IpkRouterName builds the Entware ipk asset name for a ROUTER architecture,
+// mirroring scripts/build-ipk.sh (`kgate_${VER}-1_${ARCH}.ipk`):
+//   - arm64  router → VER=<ver>,              ARCH=aarch64-3.10  → kgate_<ver>-1_aarch64-3.10.ipk
+//   - mipsle router → VER=<ver>-mipsel (field note: the VERSION SUFFIX moves
+//     inside the package version), ARCH=mipsel-3.4 → kgate_<ver>-mipsel-1_mipsel-3.4.ipk
+//
+// goreleaser binaries only linux amd64/arm64 tarballs; BOTH router legs update
+// through the wave-G ipk channel (release extra_files + checksums-sha256.txt,
+// P32 + opkg feed). Names pinned against the published v1.19.7 assets (field
+// report KN-1810, 30.12). ok=false — no ipk leg for that arch (amd64 и т.п.).
+func IpkRouterName(goarch, ver string) (name string, ok bool) {
+	switch goarch {
+	case "arm64":
+		return "kgate_" + ver + "-1_aarch64-3.10.ipk", true
+	case "mipsle":
+		return "kgate_" + ver + "-mipsel-1_mipsel-3.4.ipk", true
+	}
+	return "", false
+}
+
+// IpkMipselName — mipsel-форма ipk-имени (публичная pin-точка тестов и
+// сообщений отказа; см. IpkRouterName).
+func IpkMipselName(ver string) string {
+	n, _ := IpkRouterName("mipsle", ver)
+	return n
+}
+
+// Artifact kinds of a release download — what applyUpdate installs:
+// kindTarGZ — the laptop/client goreleaser archive (atomic binary swap);
+// kindIPK   — the Entware/opkg router package (opkg install, postinst
+// engine-guard included — archcom H6: package semantics, не ручная распаковка).
+const (
+	kindTarGZ = "tar.gz"
+	kindIPK   = "ipk"
+)
+
+// pickArtifact selects the release artifact for a platform together with its
+// kind (H6 + корректив архкома — ROLE-MIX гейт):
+//   - роутер-нога (S99kgate стоит) НИКОГДА не берёт ноутбуковый tar.gz: на
+//     aarch64-роутере прежний селектор отдавал linux_arm64.tar.gz =
+//     deployer-бинарь вместо роутерного (дефект, закрыт здесь). Роутер идёт
+//     через ipk-канал своей архитектуры;
+//   - linux/mipsle — всегда ipk-канал (tar.gz для mipsle не существует в
+//     принципе; второй артефакт этой ноге просто недоступен);
+//   - остальные платформы — прежний goreleaser tar.gz без изменений.
+func (r *Release) pickArtifact(goos, goarch string, routerLeg bool) (*Asset, string) {
+	ver := strings.TrimPrefix(r.TagName, "v")
+	if goos == "linux" && (goarch == "mipsle" || (routerLeg && goarch == "arm64")) {
+		name, ok := IpkRouterName(goarch, ver)
+		if !ok {
+			return nil, kindIPK
+		}
+		return r.assetByName(name), kindIPK
+	}
+	return r.pickAsset(goos, goarch), kindTarGZ
 }
 
 // parseVer turns "v1.2.0", "1.2.0-1" or "1.2.0-dev.2" into a triple plus
@@ -723,12 +785,17 @@ func stderrProgress(done, total int64) {
 	fmt.Fprintf(os.Stderr, "  скачивание: %s МБ\n", mb(done))
 }
 
-// applyUpdate fetches the checksum file, downloads the archive (resume +
-// retry via downloadArchive), verifies sha256 over the assembled file and
-// atomically swaps the packaged binary over exe. Integrity is mandatory and
-// unchanged by the resume machinery: any checksum trouble aborts before
-// extraction/install.
-func applyUpdate(exe string, rel *Release, asset *Asset, progress progressFn) error {
+// applyUpdate fetches the checksum file, downloads the artifact (resume +
+// retry via downloadArchive) and verifies sha256 over the assembled file —
+// integrity is mandatory and unchanged by the resume machinery: any checksum
+// trouble aborts before install. kind selects the install shape (H6):
+// kindTarGZ — atomic swap of the packaged binary over exe (прежняя механика);
+// kindIPK — router leg: pre-install проверка распакованного бинаря (exec +
+// version, анти-INC-1712 ДО мутаций), затем opkg install (пакетная семантика:
+// control-зависимости, postinst engine-guard), затем post-update проверка
+// живого exe. Любой провал = живой бинарь не тронут (или не перезапущен),
+// громкая инструкция в выводе.
+func applyUpdate(exe string, rel *Release, asset *Asset, kind string, progress progressFn) error {
 	sumsAsset := rel.assetByName(checksumAsset)
 	if sumsAsset == nil {
 		return fatalf("в релизе нет %s — целостность проверить нельзя, установка отменена", checksumAsset)
@@ -759,7 +826,46 @@ func applyUpdate(exe string, rel *Release, asset *Asset, progress progressFn) er
 		return fatalf("sha256 не совпал (ожидалось %s, получено %s) — файл удалён", shortSha(want), shortSha(got))
 	}
 
-	// unpack the binary and atomically swap it in
+	if kind == kindIPK {
+		// Router-leg install (H6, корректив архкома): пакетная семантика —
+		// opkg install несёт preinst/postinst (engine-guard вало-25.12 живёт
+		// в postinst, зависимости объявлены в control), поэтому установка НЕ
+		// ручная раскладка бинаря. Порядок гейтов:
+		//  1. pre-install проверка РАСПАКОВАННОГО бинаря (exec + version) —
+		//     INC-1712-класс (чужая арх в пакете) ловится ДО любых мутаций:
+		//     живой /opt/sbin/kgate остаётся целым;
+		//  2. opkg install ipk;
+		//  3. post-update проверка живого exe — пак реально положил версию
+		//     релиза (провал = громкий FAIL до S99-рестарта ветки ниже).
+		// Анти-downgrade floor: сюда доходит только строго более свежий
+		// релиз (Compare-гейт в Run; локально-новее = отказ), force-флагов
+		// (--force-downgrade/--force-architecture) в дереве глаголов нет
+		// и не появляется (конструктивный запрет, cmdtree-пин волны G).
+		bin := filepath.Join(filepath.Dir(exe), ".kgate-new.tmp")
+		os.Remove(bin)
+		if err := extractIPKBinary(tmp, bin); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("распаковка ipk (pre-install проверка): %w", err)
+		}
+		if err := verifyNewBinary(bin, rel.TagName); err != nil {
+			os.Remove(bin)
+			os.Remove(tmp)
+			return fmt.Errorf("pre-install проверка нового бинаря: %w", err)
+		}
+		os.Remove(bin)
+		if err := installIPK(tmp, exe); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("установка ipk: %w", err)
+		}
+		os.Remove(tmp)
+		if err := verifyNewBinary(exe, rel.TagName); err != nil {
+			return fmt.Errorf("пост-update проверка после opkg: %w (стек ещё на старых процессах; S99kgate stop && start только после починки пакета)", err)
+		}
+		return nil
+	}
+
+	// unpack the binary and atomically swap it in (client tar.gz path —
+	// байт-в-байт прежняя механика, H6 её не трогает)
 	bin := filepath.Join(filepath.Dir(exe), ".kgate-new.tmp")
 	os.Remove(bin)
 	if err := extractMember(tmp, "kgate", bin); err != nil {
@@ -772,6 +878,80 @@ func applyUpdate(exe string, rel *Release, asset *Asset, progress progressFn) er
 		return fmt.Errorf("замена бинарника: %w", err)
 	}
 	return nil
+}
+
+// extractIPKBinary pulls the kgate binary out of an Entware ipk (pre-install
+// проверка applyUpdate). The ipk is gzip(tar){./debian-binary,
+// ./control.tar.gz, ./data.tar.gz} (classic Debian ar is NOT readable by this
+// opkg — format note in scripts/build-ipk.sh); the binary lives in
+// data.tar.gz at opt/sbin/kgate (cp target line there), so unpacking is two
+// tar.gz hops. extractMember's suffix match handles both "./data.tar.gz" and
+// "opt/sbin/kgate" spellings.
+func extractIPKBinary(ipkPath, dst string) error {
+	data := dst + ".data"
+	os.Remove(data)
+	defer os.Remove(data)
+	if err := extractMember(ipkPath, "data.tar.gz", data); err != nil {
+		return fmt.Errorf("data.tar.gz внутри ipk: %w", err)
+	}
+	return extractMember(data, "kgate", dst)
+}
+
+// installIPK — сеам установки ipk-ноги: прод — `opkg install <файл>` (Entware:
+// зависимости control, preinst/postinst engine-guard исполняет пакетник;
+// целевой путь пакета — /opt/sbin/kgate). Тесты подменяют (реальный opkg в
+// юнитах не дёргается). exe передаётся, чтобы отказ/эмуляция были привязаны
+// к цели, но прод его не переопределяет (путь владеет opkg).
+var installIPK = func(ipkPath, exe string) error {
+	// PATH апдейтера может не знать /opt/bin (запуск вне интерактивной сессии
+	// Entware): штатные места — PATH, затем /opt/bin/opkg; нет обоих =
+	// честный отказ с ручной инструкцией (CR-019: без скрытых костылей).
+	bin, lerr := exec.LookPath("opkg")
+	if lerr != nil {
+		if _, serr := os.Stat("/opt/bin/opkg"); serr == nil {
+			bin = "/opt/bin/opkg"
+		} else {
+			return &fatalError{errors.New("opkg не найден (ни в PATH, ни /opt/bin/opkg) — установить ipk нечем; проверь Entware или поставь руками: opkg install <ipk> (sha по checksums-sha256.txt того же релиза)")}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), opkgTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "install", ipkPath).CombinedOutput()
+	if err != nil {
+		return &fatalError{fmt.Errorf("opkg install %s: %v — %s (ipk-временщик удалён; живой бинарь не перезапускался — после починки пакета повтори kgate update)",
+			filepath.Base(ipkPath), err, firstLine(string(out)))}
+	}
+	return nil
+}
+
+// verifyNewBinary runs `<path> version` and requires the release version
+// (kgate version emits "kgate <ver> (serve + mTLS client + deployer)"). Used
+// by the ipk leg twice (H6): BEFORE opkg install on the freshly unpacked
+// binary (exec format error = чужая архитектура в пакете, класс INC-1712) and
+// AFTER the install on the live exe (post-update проверка: пакет действительно
+// положил версию релиза). Package-level var so tests can stub the exec (the
+// same knob convention as the timing vars above).
+var verifyNewBinary = func(path, tag string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("новый бинарь не исполняется на этой машине (%v: %s)", err, firstLine(string(out)))
+	}
+	want := "kgate " + strings.TrimPrefix(tag, "v")
+	if s := string(out); !strings.Contains(s, want) {
+		return fmt.Errorf("новый бинарь рапортует %q, ожидалось %q — ассет не соответствует этой машине/релизу", firstLine(s), want)
+	}
+	return nil
+}
+
+// firstLine trims output to its first line (loud strings stay one-liners even
+// when a remote/script prints a stack).
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
 }
 
 // wantedSha extracts the checksum line for name from goreleaser's
@@ -903,9 +1083,30 @@ func Run(appVersion string) int {
 		return 0
 	}
 
-	asset := rel.pickAsset(runtime.GOOS, runtime.GOARCH)
+	// H6 + корректив архкома (role-mix гейт): нога определяется ДО выбора
+	// артефакта. Роутер-нога НИКОГДА не берёт ноутбуковый tar.gz — на
+	// aarch64-роутере прежний селектор отдавал linux_arm64.tar.gz, т.е.
+	// deployer-бинарь поверх роутерного (находка SysEng 31.12). Роутер идёт
+	// только ipk-каналом своей архитектуры (arm64→aarch64-3.10, mipsle→
+	// mipsel-3.4); mipsle — ipk всегда; остальные платформы — прежний
+	// goreleaser tar.gz без изменений.
+	_, statErr := os.Stat("/opt/etc/init.d/S99kgate")
+	isRouter := statErr == nil
+	asset, kind := rel.pickArtifact(runtime.GOOS, runtime.GOARCH, isRouter)
 	if asset == nil {
-		fmt.Printf("FAIL: в релизе %s нет артефакта для %s/%s. Доступны:\n", rel.TagName, runtime.GOOS, runtime.GOARCH)
+		switch {
+		case kind == kindIPK && isRouter:
+			want, _ := IpkRouterName(runtime.GOARCH, strings.TrimPrefix(rel.TagName, "v"))
+			fmt.Printf("FAIL: релиз %s не несёт роутерный ipk %s — роутер-нога обновляется ТОЛЬКО ipk-каналом (ассеты релиза + checksums-sha256.txt + opkg-фид); ноутбуковый tar.gz на роутер не ставится (role-mix, v1.19.8). Доступны:\n", rel.TagName, want)
+		case kind == kindIPK:
+			// честный отказ вместо прежнего «нет артефакта linux/mipsle»:
+			// имя ожидаемого ipk по номенклатуре фида — оператор видит, что
+			// именно отсутствует в релизе.
+			fmt.Printf("FAIL: в релизе %s нет mipsel-артефакта %s (ipk-канал: ассеты релиза + checksums-sha256.txt + opkg-фид). Доступны:\n",
+				rel.TagName, IpkMipselName(strings.TrimPrefix(rel.TagName, "v")))
+		default:
+			fmt.Printf("FAIL: в релизе %s нет артефакта для %s/%s. Доступны:\n", rel.TagName, runtime.GOOS, runtime.GOARCH)
+		}
 		for _, a := range rel.Assets {
 			fmt.Println("  -", a.Name)
 		}
@@ -915,7 +1116,7 @@ func Run(appVersion string) int {
 
 	// download (resume/retry), checksum-verify and atomic swap — integrity
 	// is mandatory: no matching checksum, no install.
-	if err := applyUpdate(exe, rel, asset, stderrProgress); err != nil {
+	if err := applyUpdate(exe, rel, asset, kind, stderrProgress); err != nil {
 		fmt.Println("FAIL:", err)
 		return 1
 	}
@@ -924,8 +1125,7 @@ func Run(appVersion string) int {
 	// on the router: restart the service detached — S99 stop does killall kgate,
 	// which would otherwise kill THIS process mid-flight. Proxy0 опускается при
 	// stop и поднимется автоматически (boot_autoup) через ~25-40с.
-	_, statErr := os.Stat("/opt/etc/init.d/S99kgate")
-	isRouter := statErr == nil
+	// (isRouter посчитан выше — тот же стат нужен селектору артефакта, H6.)
 	if isRouter {
 		// ENGINE-ГАРД (k8-план v1.19.4 P1-2, инцидент 25.12): полевой движок
 		// против объявленного пина engine.pin — restore-подсказка живёт в

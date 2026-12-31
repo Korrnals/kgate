@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"kgate/internal/model"
+	"kgate/internal/policy"
 	"kgate/internal/ruexit"
 
 	"golang.org/x/sys/unix"
@@ -534,7 +535,9 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 			http.Error(w, "статус ru не собран: "+sanitizeRUErr(err), http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(d.ruPublic(res))
+		pub := d.ruPublic(res)
+		d.attachExitDrift(pub)
+		json.NewEncoder(w).Encode(pub)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -592,7 +595,9 @@ func (d *Daemon) handleRU(w http.ResponseWriter, r *http.Request, logger func(st
 		http.Error(w, "RU-EXIT: FAIL-LOUD: в применённом конфиге нет outbound ru-exit — режим не подтверждаю", http.StatusInternalServerError)
 		return
 	}
-	json.NewEncoder(w).Encode(d.ruPublic(res))
+	pub := d.ruPublic(res)
+	d.attachExitDrift(pub)
+	json.NewEncoder(w).Encode(pub)
 }
 
 func sanitizeRUErr(err error) string {
@@ -640,8 +645,30 @@ func (d *Daemon) handleRUDevices(w http.ResponseWriter, op, name string, logger 
 			d.respondRUDevices(w, "устройство "+name+" уже в списке — список не изменился")
 			return
 		}
+		// Guard на входе (v1.19.8 H8, вариант «а», инцидент core-51 31.12):
+		// устройство с ЖИВОЙ политикой NO-VPN в список не пускаем — add
+		// молча породил бы запись, которую живой гард resolve всё равно
+		// глушит (deployed-дрейф И3). Нечитаемая живая таблица НЕ банит
+		// (транзит не цель guard'а) — предупреждаем и пишем, детект
+		// доедет через exit_devices_drift статуса/резолва.
+		tbl, terr := d.hotspotTable()
+		if terr == nil {
+			if h := hostByName(tbl, name); h != nil && exitLivePolicy(tbl, h.MAC, h.Segment) == policy.PolicyNoVPN {
+				line := "ru-exit: устройство " + strconv.Quote(name) + " не добавлено — живая политика " + policy.PolicyNoVPN +
+					", ru-exit её не перебивает (инцидент 31.12: правило 97 замкнуло бы туннель устройства на себя). " +
+					"Сначала kgate policy set device " + name + " VPN (или сними NO-VPN), потом повтори add"
+				logger(line)
+				http.Error(w, line, http.StatusBadRequest)
+				return
+			}
+		} else {
+			logger("RU-EXIT: devices-add " + name + ": живая таблица не читается (" + terr.Error() + ") — guard входа пропущен, список записан")
+		}
 		names = append(cur, name)
 		note = "устройство " + name + " в списке ru-exit"
+		if terr != nil {
+			note += "; живая политика не прочитана — guard входа пропущен, сверка: kgate policy drift"
+		}
 		if !d.cfg.Subscription.RUExit.Enabled {
 			note += "; режим ru off — ru-exit-правил нет, включите kgate ru on"
 		}
@@ -687,10 +714,32 @@ func (d *Daemon) respondRUDevices(w http.ResponseWriter, note string) {
 		return
 	}
 	resp := d.ruPublic(res)
+	d.attachExitDrift(resp)
 	if note != "" {
 		resp["note"] = note
 	}
 	json.NewEncoder(w).Encode(resp)
+}
+
+// attachExitDrift — детект дрейфа ru-exit-списка (v1.19.8 H8, И3):
+// exit_devices ∩ живая политика NO-VPN — записи, которые живой гард
+// resolve глушит; оператор обязан видеть это в status/`ru devices list`,
+// а не в логе демона. Нечитаемая живая таблица — честное поле ошибки
+// (fail-soft: статус от отдаём, дрейф помечен неизвестным). Пустой список
+// — ноль ndmc-вызовов (типичный ландшафт, та же дисциплина что у seама
+// hosts: exitDeviceHosts).
+func (d *Daemon) attachExitDrift(pub map[string]any) {
+	if d.cfg == nil || len(d.cfg.Subscription.RUExit.ExitDevices) == 0 {
+		return
+	}
+	tbl, err := d.hotspotTable()
+	if err != nil {
+		pub["exit_devices_drift_error"] = err.Error()
+		return
+	}
+	if lines := exitDevicesDrift(d.cfg, tbl); len(lines) > 0 {
+		pub["exit_devices_drift"] = lines
+	}
 }
 
 func resAccountRef(d *Daemon) string {

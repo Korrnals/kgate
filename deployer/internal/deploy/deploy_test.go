@@ -377,6 +377,8 @@ func TestDestroyWiring_BarriersAndBridgeSweep(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\nNDMC_RC=0\n", nil // осиротевший мост + rc-маркер (контент-гвард волны-6/7)
 		}
@@ -455,6 +457,8 @@ dns:
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			// безмостовый конфиг (не пустой и с rc-маркером: пустой/без
 			// маркера = провал попытки readStateValidated с бэкоффом 6с —
@@ -501,6 +505,8 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
@@ -540,6 +546,8 @@ func TestDestroyWiring_CleanlinessGate5354(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server fd00::1:5354\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
@@ -573,6 +581,8 @@ func TestDestroyWiring_BlindSweepFailLoud(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			// нечитаемый running-config: 3 попытки у КАЖДОГО потребителя
 			// (матч по Contains: команды несут хвост `; echo "NDMC_RC=$?"`
@@ -619,6 +629,8 @@ func TestDestroyWiring_NS35GateShellExecuted(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\x1b[K\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
@@ -712,6 +724,8 @@ func TestDestroyWiring_MixedSweepSkippedAdvisory(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\nip name-server fd00::1:5354\nNDMC_RC=0\n", nil
 		}
@@ -750,6 +764,9 @@ func TestDestroy_AssertPidofSemantics(t *testing.T) {
 	tr := &fakeTransport{respond: func(script string) (string, error) {
 		if strings.Contains(script, "openwrt_release") {
 			return "non-openwrt\n", nil
+		}
+		if strings.Contains(script, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		}
 		return "", nil
 	}}
@@ -796,6 +813,9 @@ func TestDestroy_AssertLiveShellNoSelfMatch(t *testing.T) {
 		}
 		if strings.Contains(script, "openwrt_release") {
 			return "non-openwrt\n", nil
+		}
+		if strings.Contains(script, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		}
 		return "", nil
 	}}
@@ -950,6 +970,8 @@ func TestDestroy_WindowAbsentProceeds(t *testing.T) {
 		switch {
 		case strings.Contains(s, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(s, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер без stale-правил
 		case strings.Contains(s, reinstallPhaseMarker+"winprobe"):
 			return "REINSTALL_WINDOW:ABSENT", nil
 		case strings.Contains(s, "show running-config"):

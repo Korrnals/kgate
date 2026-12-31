@@ -38,8 +38,12 @@ func TestApiAssertOK_OKPassthrough(t *testing.T) {
 // без аларма (легальное состояние по умолчанию).
 func TestFormatRU_ExitDevices(t *testing.T) {
 	nonEmpty := formatRU([]byte(`{"mode":"on","exit_devices":["abyss","phone"]}`))
-	if !strings.Contains(nonEmpty, "2 устройств") || !strings.Contains(nonEmpty, "abyss, phone") {
-		t.Fatalf("непустой список не отрендерился: %s", nonEmpty)
+	// H7 (v1.19.8, п.2) ре-пин: имена — построчно (один объект = одна
+	// строка), comma-join простыня запрещена; усиление против старой формы.
+	if !strings.Contains(nonEmpty, "2 устройств") ||
+		!strings.Contains(nonEmpty, "\n            abyss\n            phone") ||
+		strings.Contains(nonEmpty, "abyss, phone") {
+		t.Fatalf("непустой список не отрендерился построчно: %q", nonEmpty)
 	}
 	empty := formatRU([]byte(`{"mode":"on","exit_devices":[]}`))
 	if !strings.Contains(empty, "список устройств пуст") || !strings.Contains(empty, "все устройства RU напрямую") {

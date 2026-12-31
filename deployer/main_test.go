@@ -79,6 +79,12 @@ func dumpCommandTree(root *cobra.Command) string {
 //     дереве перепрогоняются TestCommandRegistryGolden и
 //     TestAllCommandsResolveAndHelp;
 //  5. worktree снимается (git worktree remove — гигиена CR-037).
+//
+// Переморозка волны-H H5 (директива архкома, docs/plan-v1198.md): +1 строка
+// «kgate routes purge-kernel» (новый глагол роутерного kernel-движка purge).
+// Дифф переморозки проверен самим тестом: не хватает 0 / лишние 1 — иного
+// дрейфа реестра нет; порядок п.3-4 штатного рецепта соблюдён (на базе
+// 5aa8d5e дельта отсутствует by construction — глагол добавлен волной-H).
 func TestCommandRegistryGolden(t *testing.T) {
 	want, err := os.ReadFile("testdata/golden_commands.txt")
 	if err != nil {

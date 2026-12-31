@@ -735,7 +735,10 @@ func (r *Runner) enginePinStep() {
 		fmt.Printf("  %s engine-guard: пин движка (dry-run, пропущен)\n", r.mark(true))
 		return
 	}
-	sha, err := payloadEngineSHA(Payload)
+	// L6 (v1.19.8): пин считаем с ВЫБРАННОЙ ветки payload (r.payload()) —
+	// sha движка должен описывать тот sing-box, что реально лег на роутер
+	// (иначе гард пинует чужую ветку).
+	sha, err := payloadEngineSHA(r.payload())
 	if err != nil {
 		r.failures++
 		fmt.Printf("  %s engine-guard: sha256 sing-box из payload не вычислен (%v) — engine.pin НЕ записан: подмена движка на этом стеке невидима гарду\n", r.mark(false), err)

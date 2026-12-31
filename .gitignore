@@ -7,6 +7,9 @@ kgate
 # payload'а в публичный репо — история отскраблена, релиз отозван)
 # wave F F3: payload живёт в модуле ./deployer (деплой-семья вынесена из root)
 deployer/internal/deploy/payload.tgz
+# L6 (v1.19.8): mipsel embed-слот payload-mipsel.tgz — ТОТ ЖЕ класс: несёт
+# local/etc при make payload-mipsel, gitignored НАВСЕГДА (v1.3.1 урок)
+deployer/internal/deploy/payload-mipsel.tgz
 # payload.embed.tgz = 45-байтовая заглушка, КОММИТИТСЯ: //go:embed требует
 # файл на свежем checkout (иначе verify/lint-гейты падают); make ensure-empty
 # копирует её в payload.tgz

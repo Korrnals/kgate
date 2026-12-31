@@ -26,7 +26,9 @@ package deploy
 // Стейт-файл — ТОТ ЖЕ формат, что у демона (policy.RideThroughStateFile,
 // /opt/etc/kgate/): крах CLI посреди окна оставляет файл, и демон после
 // рестарта (S99 start в Services) закрывает окно тиком (rideThroughTick)
-// при Proxy0 up. Двойное закрытие (CLI + тик) безопасно: отсутствующий файл
+// при Proxy0 up + egress-green (H4 v1.19.8: инцидент 30.12 — возврат по
+// admin-up в мёртвый туннель; закрытие и здесь, и на тике — по зелёной
+// пробе). Двойное закрытие (CLI + тик) безопасно: отсутствующий файл
 // = идемпотентный no-op; легаси-стейты v1.18.9 (только "VPN") новый
 // исполнитель закрывает честно (guard в daemon/ridethrough.go), паразитные
 // повторные bind-вербы ndm исполняет без записи (set to the ALREADY-BOUND
@@ -109,7 +111,8 @@ func (r *Runner) RideThroughOpen() {
 		// сужается до host-биндингов running-config (поведение v1.18.9).
 		// Честно громко: сегментно-наследованные устройства в этом окне
 		// не видны.
-		fmt.Printf("  %s ride-through: рендер hotspot — текст ошибки ndmc — захват сужен до host-биндингов running-config (сегментно-наследованные VPN-устройства невидимы)\n", r.warnMark())
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			"ride-through: рендер hotspot — текст ошибки ndmc — захват сужен до host-биндингов running-config (сегментно-наследованные VPN-устройства невидимы)"))
 	} else {
 		hosts = policy.ParseHotspot(hotspot).Hosts
 	}
@@ -156,11 +159,28 @@ func (r *Runner) RideThroughOpen() {
 	}
 	sb.WriteString("ndmc -c 'system configuration save'\necho rt-open-ok\n")
 	if err := r.stepErr(fmt.Sprintf("ride-through: %d VPN-устройств → direct (NO-VPN, окно рестарта)", len(macs)), sb.String()); err != nil {
-		fmt.Printf("  %s ride-through: перепривязка не подтверждена (%v) — VPN-устройства переживают рестарт как прежде (без пути)\n", r.warnMark(), err)
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			fmt.Sprintf("ride-through: перепривязка не подтверждена (%v) — VPN-устройства переживают рестарт как прежде (без пути)", err)))
 		return
 	}
 	fmt.Printf("  %s ride-through: окно открыто — %d устройств на direct (NO-VPN), в т.ч. сегментно-наследованных %d, возврат после автогейта (или тиком демона)\n",
 		r.mark(true), len(macs), countCapturedClass(captured, policy.PolicyNone))
+	// H7 (v1.19.8, п.2): роспись окна построчно — «MAC | имя | политика |
+	// источник захвата»; имена берутся из hotspot-рендера (на fallback-ветке
+	// захвата их нет — честный «—»).
+	rtNames := make(map[string]string, len(hosts))
+	for _, h := range hosts {
+		if h.Hostname != "" {
+			rtNames[strings.ToLower(strings.TrimSpace(h.MAC))] = h.Hostname
+		}
+	}
+	for _, mac := range macs {
+		src := "явная host-привязка"
+		if captured[mac] == policy.PolicyNone {
+			src = "наследование сегмента"
+		}
+		fmt.Println(objectRow(mac, rtNames[mac], captured[mac], src))
+	}
 }
 
 // RideThroughClose закрывает окно: возврат захваченных привязок ПО КЛАССАМ
@@ -171,11 +191,21 @@ func (r *Runner) RideThroughOpen() {
 // она сильнее окна. Легаси-окна v1.18.9 (стейт "VPN", биндинг в окне отсутствует
 // — старый верб был unbind) закрываются тем же rebind VPN. Отсутствующий
 // файл — честный no-op (окно не открывалось или уже закрыто тиком демона).
-// Возврат выполняется при ЛЮБОМ исходе гейта: деплой не меняет policy-стейт
-// молча.
+// Возврат выполняется при ЛЮБОМ исходе гейта, КРОМЕ подтверждённо мёртвого
+// egress (H4 v1.19.8): деплой не меняет policy-стейт молча, но и не возвращает
+// устройства в мёртвый туннель — при красной egress-пробе окно ОСТАЁТСЯ
+// (устройства на direct), закрытие передаётся тику демона с зелёной пробой.
+// Seam пробы — тот же oscEgressProbeF, что у самоверификации отката (D-5);
+// не подан (старый вызывающий) — вердикта нет, закрытие как прежде.
 func (r *Runner) RideThroughClose() {
 	if r.dry {
 		fmt.Printf("  %s ride-through: закрытие окна (dry-run: возврат пропущен)\n", r.mark(true))
+		return
+	}
+	// H4 gate — ДО любых чтений/вербов окна: красная проба = окно живёт.
+	if r.oscEgressProbeF != nil && !r.oscEgressProbeF() {
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			"ride-through: egress-проба красная — возврат НЕ делаем, окно остаётся открытым (устройства на direct; возврат в мёртвый туннель — класс инцидента 30.12, H4 v1.19.8). Закрытие — зелёной пробой: тик демона (rideThroughTick) или kgate toggle после починки туннеля."))
 		return
 	}
 	out, ok := r.readState(rideThroughFetchStateScript)
@@ -200,7 +230,7 @@ func (r *Runner) RideThroughClose() {
 		// провал: ложный [FAIL] здесь звал бы «проверь на роутере» на ровном
 		// месте. Скромная строка, файл остаётся — тик демона закроет окно
 		// при Proxy0 up (crash-safety-путь).
-		fmt.Printf("  %s ride-through: стейт окна пуст (чтение попало в окно записи) — возврат отложен тику демона (Proxy0 up → close)\n", r.warnMark())
+		fmt.Printf("  %s ride-through: стейт окна пуст (чтение попало в окно записи) — возврат отложен тику демона (Proxy0 up + egress-green → close; H4 v1.19.8)\n", r.warnMark())
 		return
 	}
 	st, err := policy.ParseRideThroughState([]byte(body))

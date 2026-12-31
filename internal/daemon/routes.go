@@ -252,15 +252,21 @@ func newRouteEngine(cfg *model.Config, ndm func(string) string) *routeEngine {
 		transport: transportForEnv(),
 	}
 	e.hotspot = func() ([]routeSegment, error) { return hotspotSegments(ndm) }
-	// exit-правила (v1.18.9, routes_exit.go): та же ndmc-команда, отдельный
-	// парс — host-таблица нужна целиком (имя→IP/MAC/сегмент), а не только
-	// сегменты; зовётся лениво — только при непустом opt-in списке
+	// exit-правила (v1.18.9, routes_exit.go): та же ndmc-команда + оверлей
+	// привязок running-config — host-таблица нужна целиком
+	// (имя→IP/MAC/сегмент), а не только сегменты; зовётся лениво — только
+	// при непустом opt-in списке. v1.19.8 H8: оверлей обязан (живой гард
+	// ru-exit читает ЖИВУЮ политику; ассоциационный рендер — display-only:
+	// пуст на 11.11, эффективен на 13.11 — без overlay NO-VPN-дрейф класса
+	// core-51 на правил-поверхности незаметен). Нечитаемый running-config =
+	// ошибка сеама: fail-closed правил (тот же контракт, что у самой
+	// host-таблицы, TestRouteExitRules_HostsSeamFailure).
 	e.hosts = func() (policy.Table, error) {
-		out := ndm(policy.ShowHotspotCmd)
-		if ndmExecFailed(out) {
-			return policy.Table{}, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
+		tbl, _, _, err := hotspotTableOverlay(ndm)
+		if err != nil {
+			return policy.Table{}, err
 		}
-		return policy.ParseHotspot(out), nil
+		return tbl, nil
 	}
 	return e
 }
@@ -1066,7 +1072,10 @@ func (e *routeEngine) diffOps(plan routePlan, live liveSnapshot, logger func(str
 }
 
 // rollbackRoutes — движковая netlink-очистка маршрутов tun data-path
-// (kgate-017): снять правила 7850/7900/8000 (v4+v6), flush таблиц 5401-5404 —
+// (kgate-017): снять правила ourPrefs = 96/97/7850/7900/8000 (v4+v6 —
+// exit-правила 96/97 входят с v1.18.9, покрытие pinned тестом; полный
+// kernel-снаряд purge с non-default остатками таблиц/линками/default —
+// routes_purgekernel.go, v1.19.8 H5), flush таблиц 5401-5404 —
 // тот же diffOps с пустым desired, что downgrade-путь rebuild. Идемпотентен:
 // без артефактов — 0 операций. Отказ транспорта — error наверх: CLI громко
 // прервётся ДО sh-хвоста (повтор идемпотентен), нет частичного отката, где

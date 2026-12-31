@@ -281,6 +281,21 @@ func (d *Daemon) toggleProbes(proxyUp, egressAlive bool, pre osc.Snapshot, preEg
 			if len(wiped) == 0 && len(extra) == 0 {
 				return osc.Axis{OK: true, Detail: fmt.Sprintf("биндинги = HS (%d VPN-устройств)", len(cur))}
 			}
+			if len(wiped) == 0 {
+				// H4 (v1.19.8, инцидент 30.12): новые/незнакомые устройства,
+				// появившиеся в окне (присоединились/унаследовали VPN-сегмент),
+				// — изменение среды, НЕ регрессия мутации: голос отката не дают,
+				// loud-строка в детали оси обязана (GV-наблюдаемость). Зеркало
+				// deploy-осци oscBindingsProbe (фикс каскада P1-2 v1.19.6 extra
+				// уже легальна там). Снос/перевязка (wiped) голосует КАК ПРЕЖДЕ —
+				// ось не ослаблена; прочие оси (proxy0/dns-in/ndnproxy/egress/ndm)
+				// не тронуты.
+				// test-change: power-reducing src-verification (причина B —
+				// директива спеки H4 v1.19.8, ратифицирована архкомом;
+				// TL-verdict при хендоффе).
+				return osc.Axis{OK: true, Detail: fmt.Sprintf("биндинги = HS, +%d новых живых ключей вне HS (%s) — незнакомые устройства в окне НЕ регрессия (голос отката не дают, зеркало deploy-осци v1.19.8), снесено/изменено: 0",
+					len(extra), strings.Join(extra, ", "))}
+			}
 			return osc.Axis{Detail: fmt.Sprintf("биндинги ≠ HS: снесено/изменено %d (%s), появилось %d (%s)",
 				len(wiped), strings.Join(wiped, ", "), len(extra), strings.Join(extra, ", "))}
 		},

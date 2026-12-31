@@ -14,11 +14,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"kgate/internal/bindings"
 	"kgate/internal/osc"
 	"kgate/internal/policy"
+	"kgate/internal/ruexit"
 )
 
 // policyUserErr marks 400-grade failures (bad enum, unknown device/segment/
@@ -59,29 +61,48 @@ func (d *Daemon) hotspotTable() (policy.Table, error) {
 // наследованием сегмента, а не host-биндингом). Та же пара чтений, ноль
 // лишних ndm-вызовов.
 func (d *Daemon) hotspotTableFull() (policy.Table, map[string]string, map[string]string, error) {
-	out := d.ndm(policy.ShowHotspotCmd)
+	return hotspotTableOverlay(d.ndm)
+}
+
+// hotspotTableOverlay — ЕДИНАЯ пара чтений (show ip hotspot + show
+// running-config) с биндинг-оверлеем; сеам для route-engine hosts (v1.19.8
+// H8: живой гард ru-exit обязан видеть живую политику, а не дисплейный
+// ассоциационный рендер) и для Daemon.hotspotTableFull (та же пара чтений,
+// ноль расходящихся копий оверлея). Ошибки — прежняя формулировка
+// hotspotTableFull (wave-1 C1/wave-2 F5 семантика сохранена бит-в-бит).
+func hotspotTableOverlay(ndm func(string) string) (policy.Table, map[string]string, map[string]string, error) {
+	out := ndm(policy.ShowHotspotCmd)
 	if ndmExecFailed(out) { // wave-2 F5: SHOW-путь — только exec-сбой, не вербальный матч
 		return policy.Table{}, nil, nil, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowHotspotCmd, strings.TrimSpace(out))
 	}
 	tbl := policy.ParseHotspot(out)
 
-	cfg := d.ndm(policy.ShowRunningConfigCmd)
+	cfg := ndm(policy.ShowRunningConfigCmd)
 	if ndmExecFailed(cfg) {
 		return policy.Table{}, nil, nil, fmt.Errorf("ndmc не ответил на %q: %s", policy.ShowRunningConfigCmd, strings.TrimSpace(cfg))
 	}
 	bindings := policy.ParseHotspotBindings(cfg)
+	segBinds := policy.ParseSegmentBindings(cfg)
+	applyRunCfgOverlay(&tbl, bindings, segBinds)
+	return tbl, bindings, segBinds, nil
+}
+
+// applyRunCfgOverlay — ЕДИНЫЙ оверлей привязок running-config на рендер
+// show ip hotspot (host-явные > display; сегментные — тем же проходом).
+// Носители: hotspotTableOverlay (полная пара чтений) и policy-drift
+// (already-read running-config, без второго show). Семантика — прежняя
+// инлайн-петля hotspotTableFull (бит-в-бит тот же порядок применения).
+func applyRunCfgOverlay(tbl *policy.Table, hostBinds, segBinds map[string]string) {
 	for i := range tbl.Hosts {
-		if p, ok := bindings[strings.ToLower(tbl.Hosts[i].MAC)]; ok {
+		if p, ok := hostBinds[strings.ToLower(tbl.Hosts[i].MAC)]; ok {
 			tbl.Hosts[i].Policy = p
 		}
 	}
-	segBinds := policy.ParseSegmentBindings(cfg)
 	for i := range tbl.Segments {
 		if p, ok := segBinds[tbl.Segments[i].Name]; ok {
 			tbl.Segments[i].Policy = p
 		}
 	}
-	return tbl, bindings, segBinds, nil
 }
 
 // policyNames lists the policy objects ndm currently knows (error surface:
@@ -255,6 +276,11 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 			},
 			"policy": pol, "ndmc": "(уже привязан — ndmc-записей не было)", "save": "", "already": true,
 		}
+		if pol == policy.PolicyNoVPN {
+			if line := d.exitDevicesUnlistNoVPN(tbl, key); line != "" {
+				out["exit_devices"] = line
+			}
+		}
 		d.persistPolicySet(out, bindings.DeviceKey(key), bind, pol)
 		d.policySetFinish(out, op)
 		return out, nil
@@ -274,9 +300,59 @@ func (d *Daemon) policySetDevice(target, pol string) (map[string]any, error) {
 		"ndmc":   cmd,
 		"save":   d.policySave(),
 	}
+	if pol == policy.PolicyNoVPN {
+		if line := d.exitDevicesUnlistNoVPN(tbl, key); line != "" {
+			out["exit_devices"] = line
+		}
+	}
 	d.persistPolicySet(out, bindings.DeviceKey(key), bind, pol)
 	d.policySetFinish(out, op)
 	return out, nil
+}
+
+// exitDevicesUnlistNoVPN — config-гигиена «ru-exit не перебивает политику»
+// (v1.19.8 H8, вариант «а», инцидент core-51 31.12): на `policy set device
+// … NO-VPN` устройство, состоящее в ru_exit.exit_devices, АВТОМАТИЧЕСКИ
+// снимается из списка — демону некуда встать интерактивом [k/r/a] (tty нет,
+// интерактив живёт на deploy-стороне), это детерминированная ветка
+// «non-tty — снимает с loud». Снятие: yaml через ЕДИНОГО писателя
+// ruexit.SetExitDevices (персист ДО памяти — дисциплина ru-ветки: отказ
+// записи не расходит память с диском), память демона, Nudge route-engine
+// (правила снимаются без ожидания тика; гранулы — на ближайшем рендере).
+// Совпадение списка — через host-таблицу (алиасы имён), не строковое.
+// Возврат: loud-строка в ответ (пусто — устройства в списке нет).
+// Отказ записи НЕ отменяет применённый NO-VPN-верб (привязка старше
+// списка: правило 97 и так подавлено живым гардом) — честная строка.
+func (d *Daemon) exitDevicesUnlistNoVPN(tbl policy.Table, mac string) string {
+	if d.cfg == nil || len(d.cfg.Subscription.RUExit.ExitDevices) == 0 {
+		return ""
+	}
+	cur := d.cfg.Subscription.RUExit.ExitDevices
+	kept := make([]string, 0, len(cur))
+	removed := ""
+	for _, n := range cur {
+		if strings.EqualFold(n, mac) {
+			removed = n
+			continue
+		}
+		if hh := hostByName(tbl, n); hh != nil && normMAC(hh.MAC) == normMAC(mac) {
+			removed = n
+			continue
+		}
+		kept = append(kept, n)
+	}
+	if removed == "" {
+		return ""
+	}
+	if d.cfg.SourcePath != "" {
+		if err := ruexit.SetExitDevices(d.cfg.SourcePath, kept); err != nil {
+			return "ru-exit: устройство " + strconv.Quote(removed) + " НЕ снято из exit_devices — список не записан: " + err.Error() +
+				"; правило 97 подавлено живым гардом, синхронизируй yaml (kgate ru devices remove " + removed + ")"
+		}
+	}
+	d.cfg.Subscription.RUExit.ExitDevices = kept
+	d.routeEng.Nudge()
+	return "ru-exit: устройство " + strconv.Quote(removed) + " снято из exit_devices автоматически — NO-VPN живая политика, ru-exit её не перебивает (v1.19.8 H8); правила/гранулы сняты, декларация синхронизирована"
 }
 
 // policySetSegment binds target (bridge/ap token or description) to

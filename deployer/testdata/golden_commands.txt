@@ -56,6 +56,7 @@ kgate route ru node|aliases=|flags=|run=RunE
 kgate route ru proxy|aliases=|flags=|run=RunE
 kgate route ru ru-node|aliases=|flags=|run=RunE
 kgate route ru|aliases=|flags=|run=-
+kgate routes purge-kernel|aliases=|flags=bad-via,check-only,default-dev,default-via,del-default,del-link,fix-default,kill-hev,post-ndm,sweep|run=RunE
 kgate routes rollback|aliases=|flags=print|run=RunE
 kgate routes|aliases=|flags=|run=-
 kgate route|aliases=|flags=|run=RunE

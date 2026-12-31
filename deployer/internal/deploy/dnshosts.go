@@ -365,7 +365,7 @@ func (r *Runner) readStateValidated(cmd string) (string, bool) {
 // исполняет ТОЛЬКО недостающие bind-вербы, затем один save (если было что
 // писать). Вызывается сразу после Policies().
 func (r *Runner) DNSHosts() {
-	fmt.Println("→ deploy: static dns hosts (declarative)")
+	r.phase("deploy: static dns hosts (declarative)")
 	if err := r.c.DNS.Validate(); err != nil {
 		r.fatal("конфиг dns: " + err.Error())
 	}

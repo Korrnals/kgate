@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -92,6 +93,22 @@ type Runner struct {
 	// loud diff-at-apply сравнивает НЕ парсенную моделью, а БЛОК В БЛОК
 	// исходного файла — модель знает секции, владелец мог оставить и своё).
 	routerCfgRaw []byte
+
+	// payloadSel — ветка embed-payload, выбранная под arch цели на
+	// preflight/reinstall g3b (L6, v1.19.8; payload_select.go). nil —
+	// селекция не выполнялась (dry, тестовые пути без пробы) → основной
+	// слот Payload. Только та ветка, что прошла ELF-гейт H6, уезжает
+	// в Files()/staging/engine-pin.
+	payloadSel []byte
+
+	// SkipPayloadGate — H10 (полевой инцидент 31.12): flows, которые НИКОГДА
+	// не передают payload на роутер (destroy/purge — только снятие стека),
+	// не платят гейт «arch цели vs встроенный payload» в Preflight. L6/H6
+	// задуман стражем ПЕРЕДАЧИ (громкий отказ до первой мутации, уезжающей
+	// стек); на несъёмных потоках он блокировал удаление битым/чужим embed —
+	// purge не должен требовать живого payload. Transfer-пути (deploy stages,
+	// reinstall) флаг НЕ ставят: их сверка остаётся в силе.
+	SkipPayloadGate bool
 
 	// OSC деплоя (фаза-1 К2, osc_deploy.go): pre-HS (ssh-снапшот) + сеам осей
 	// финального PV + конверт вердикта. osc.taken=false (dry/--yes-эскейп) —
@@ -608,8 +625,18 @@ func stripRouterControl(s string) string {
 // Тело байт-в-байт идентично скрипту до появления окна (E3-B): pin-подстрока
 // deploy_ndm_test `grep -c "0.0.0.0/0.*Proxy0"` и MISSING-маркер — контракт
 // вердикта.
+//
+// Усиление v1.19.8 (H2, инцидент 30.12): присутствие 0/0 via Proxy0 больше
+// НЕ единственный вердикт шага — композиция «standby ЕСТЬ, но активный
+// дефолт НЕ на туннеле». Тело presence-ноги и MISSING-маркер не тронуты
+// (окно материализации E3-B привязано к MISSING); вторая нога — kernel
+// main-default (/proc/net/route, busybox-safe, без ip/таблиц — урок ГЭП-3):
+// default dev ∈ {t2s0, utkg, Proxy0} = MAIN-DEFAULT-FLIP. Собственный маркер
+// отказа БЕЗ MISSING-подстроки → ndmVerifyStandby ведёт себя как с честной
+// rc-ошибкой (failures++, НЕ глотает окно): фlip — не гонка материализации.
 const standbyVerifyScript = `set -e
 ndmc -c "show ip route" | grep -c "0.0.0.0/0.*Proxy0" >/dev/null || { echo "0/0 via Proxy0 MISSING — таблица политики VPN без дефолта"; exit 1; }
+awk '$2=="00000000"{print $1}' /proc/net/route 2>/dev/null | grep -Eq '^(t2s0|utkg|[Pp]roxy0)$' && { echo "MAIN-DEFAULT-FLIP: kernel default смотрит в туннельное устройство — активный дефолт не ISP"; exit 1; }
 echo "standby default via Proxy0 present (активный дефолт = ISP по приоритетам)"`
 
 // standbyMissingVerdict — СОБСТВЕННЫЙ маркер отказа скрипта: rc=1 с этим
@@ -707,19 +734,498 @@ func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) er
 	}
 }
 
+// ================= Гейты H1/H2 — v1.19.8 (инцидент 30.12) =================
+//
+// Инцидент: purge→opkg install→deploy оставил на роутере шаблонный конфиг
+// (плейсхолдеры HY2_PASSWORD / hy2.example.com); ndm-commands.sh поднял
+// Proxy0 на мёртвый хост, main-default перевернулся на Proxy0 — роутер без
+// интернета при живом ISP, деплой «успешен». Демон гасит Proxy0 на
+// плейсхолдере только ПОСЛЕ подъёма (warnPlaceholders,
+// internal/daemon/daemon.go) — эти гейты закрывают дыру ДО мутаций и
+// проверяют композицию ПОСЛЕ:
+//
+//	Гейт Ф0 (перед ndm-commands.sh, H1 + G-ISP-A): конфиг туннеля на роутере
+//	  несёт плейсхолдеры (тот же маркер-сет, что warnPlaceholders — пин
+//	  TestGatePlaceholderMarkersSyncDaemon) ИЛИ источник туннеля нет вовсе
+//	  (config.json пуст/нет и подписка не настроена) → ГРОМКИЙ АБОРТ rc≠0.
+//	  Плюс G-ISP-A: kernel main default обязан существовать и НЕ смотреть в
+//	  туннельное устройство. Красный = НИ ОДНОГО ndmc-верба не выпущено
+//	  (порядок пинится тестами по журналу транспорта).
+//	Гейт Ф2 (после system configuration save, G-ISP-B): main-default всё ещё
+//	  ISP (композиция, не только присутствие standby-строки); флип →
+//	  ремедиация по прецеденту toggle-down (Proxy0 down + intent=down) +
+//	  останов. Плюс финальный вердикт-блок фактов (минимальный; полный
+//	  рендер — H7, отдельная нога).
+//
+// Ground truth решения — ядро (/proc/net/route): два полевых рендера
+// `show ip route` противоречат друг другу, обязан ли здоровый дом нести
+// 0/0 ISP-строку (content_guard.fieldRouteTable — в «здоровом окне» только
+// Proxy0; комментарий examples/ndm-commands.sh утверждает ISP). Строка ядра
+// однозначна: busybox-safe чтение /proc — без ip/чисел таблиц (урок ГЭП-3:
+// busybox ip молча лжёт). Композиция 0/0-строк ndm — громкая INFO-строка
+// на Ф0 (защита от cry-wolf на двусмысленной форме) и факт вердикта на Ф2.
+
+// gatePlaceholderMarkers — тот же маркер-сет, что warnPlaceholders
+// (internal/daemon/daemon.go): синхронность пинит TestGatePlaceholderMarkersSyncDaemon
+// (кросс-модульное чтение исходника демона — deployer-модуль не импортирует daemon).
+var gatePlaceholderMarkers = []string{"HY2_PASSWORD", "hy2.example.com"}
+
+// gateTunnelDefaultDevs — dev'ы kernel main-default, нарушающие I1 (слой
+// туннеля вместо ISP): t2s0 (hev-socks5-tunnel, поднимается вместе с ndm
+// Proxy0), utkg (kgate tun, ADR-0002), Proxy0 (device ndm-интерфейса).
+// Проверка регистронезависимая (ndm имя точное, но рендеры разнятся).
+var gateTunnelDefaultDevs = map[string]bool{"t2s0": true, "utkg": true, "proxy0": true}
+
+// ispGateProbeScript — ЕДИНАЯ read-only факт-проба обоих гейтов (ни одного
+// ndmc-верба, ни одной мутации): плейсхолдер-маркеры на обеих конфиг-
+// поверхностях туннеля, факт настроенности подписки, kernel main-default
+// строки из /proc/net/route (dev/gw hex/metric — active = минимальный
+// metric), best-effort пинг шлюза БЕЗ -W (busybox-пинг флаг не обязан знать;
+// INFO: ICMP-блок провайдера ≠ красный вердикт — TSPU-класс). Границы
+// BEGIN/END — форма образца (вывод без границ = нечитаем, fail-closed на
+// Ф0). grep -c, а не -o: busybox-safe.
+const ispGateProbeScript = `echo KGATE_ISPGATE_BEGIN
+for f in /opt/etc/sing-box/config.json /opt/etc/kgate/kgate.yaml; do
+  if [ -s "$f" ]; then
+    a=$(grep -c "HY2_PASSWORD" "$f" 2>/dev/null); [ -n "$a" ] || a=0
+    b=$(grep -c "hy2.example.com" "$f" 2>/dev/null); [ -n "$b" ] || b=0
+    echo "KGATE_ISPGATE_MARKS $f password=$a host=$b"
+  else
+    echo "KGATE_ISPGATE_MARKS $f ABSENT_OR_EMPTY"
+  fi
+done
+if [ -s /opt/etc/kgate/subscribe-state.json ]; then echo KGATE_ISPGATE_SUBSTATE=present; else echo KGATE_ISPGATE_SUBSTATE=absent; fi
+awk 'BEGIN{insec=0;found=0} /^subscription:/{insec=1;next} insec && /^[^[:space:]]/{insec=0} insec && /^[[:space:]]+url:[[:space:]]*[^[:space:]]/{found=1} END{print (found ? "KGATE_ISPGATE_SUBURL=present" : "KGATE_ISPGATE_SUBURL=absent")}' /opt/etc/kgate/kgate.yaml 2>/dev/null || echo KGATE_ISPGATE_SUBURL=absent
+awk '$2=="00000000"{print "KGATE_ISPGATE_KDEF dev="$1" gw="$3" metric="$7}' /proc/net/route 2>/dev/null
+DEFVIA=$(ip route 2>/dev/null | awk '$1=="default" && $3=="via"{print $2; exit}')
+if [ -n "$DEFVIA" ]; then
+  if ping -c 1 "$DEFVIA" >/dev/null 2>&1; then echo KGATE_ISPGATE_PING=ok; else echo KGATE_ISPGATE_PING=fail; fi
+else
+  echo KGATE_ISPGATE_PING=skip
+fi
+echo KGATE_ISPGATE_END`
+
+// ispFlipRemediationScript — ремедиация флипа на Ф2 по прецеденту toggle-down
+// (снимание активности туннеля; зеркало gateToggleScript, наоборот):
+// intent=down ДО верба (дисциплина маршрутизатора интенций — супервизор/
+// автообнов не должны обогнать снятие и поднять Proxy0 обратно в mid-deploy),
+// interface Proxy0 down — активный дефолт возвращается на ISP-цепочку
+// (приоритеты 700<1200, ndm-commands.sh). Провал верба = rc=1 (step красит,
+// fatal гейта всё равно наступает — останемся с красным, не с тихим).
+const ispFlipRemediationScript = `set -e
+mkdir -p /opt/etc/kgate
+echo down > /opt/etc/kgate/intent
+ndmc -c "interface Proxy0 down" || { echo "Proxy0 down FAILED — ремедиация не удалась"; exit 1; }
+echo "REMEDIATION-OK: Proxy0 снят с активности, intent=down (прецедент toggle-down)"`
+
+// ispGateDefault — строка default из kernel main-таблицы (/proc/net/route,
+// Destination==00000000). gwHex — little-endian hex (gwHexToIP), metric —
+// поле Metric ($7), active-выбор = минимальный metric.
+type ispGateDefault struct {
+	dev    string
+	gwHex  string
+	metric int
+}
+
+// ispGateFacts — разобранный вывод ispGateProbeScript. readable=false —
+// образец без маркерных границ или транспорт упал (reason различает).
+type ispGateFacts struct {
+	readable     bool
+	reason       string
+	configAbsent bool
+	configMarks  []string
+	yamlAbsent   bool
+	yamlMarks    []string
+	subState     bool // /opt/etc/kgate/subscribe-state.json непустой
+	subURLRouter bool // subscription.url в роутерном kgate.yaml
+	ping         string
+	defaults     []ispGateDefault
+}
+
+// parseISPGateFacts — разбор маркерного вывода. Требование обеих границ
+// (BEGIN+END) — хвостовой обрезок (обрыв ssh посреди скрипта) не читается
+// как полный набор фактов: «файлов нет» выглядел бы как ABSENT-вердикты.
+func parseISPGateFacts(out string) ispGateFacts {
+	f := ispGateFacts{}
+	started, ended := false, false
+	for _, l := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(l)
+		switch {
+		case t == "KGATE_ISPGATE_BEGIN":
+			started = true
+		case t == "KGATE_ISPGATE_END":
+			ended = true
+		case strings.HasPrefix(t, "KGATE_ISPGATE_MARKS "):
+			fields := strings.Fields(strings.TrimPrefix(t, "KGATE_ISPGATE_MARKS "))
+			if len(fields) < 2 {
+				continue
+			}
+			path := fields[0]
+			var marks []string
+			absent := fields[1] == "ABSENT_OR_EMPTY"
+			if !absent {
+				for _, kvf := range fields[1:] {
+					kv := strings.SplitN(kvf, "=", 2)
+					if len(kv) != 2 {
+						continue
+					}
+					n, err := strconv.Atoi(kv[1])
+					if err != nil || n <= 0 {
+						continue
+					}
+					switch kv[0] {
+					case "password":
+						marks = append(marks, gatePlaceholderMarkers[0])
+					case "host":
+						marks = append(marks, gatePlaceholderMarkers[1])
+					}
+				}
+			}
+			switch path {
+			case "/opt/etc/sing-box/config.json":
+				f.configAbsent, f.configMarks = absent, marks
+			case "/opt/etc/kgate/kgate.yaml":
+				f.yamlAbsent, f.yamlMarks = absent, marks
+			}
+		case strings.HasPrefix(t, "KGATE_ISPGATE_SUBSTATE="):
+			f.subState = strings.TrimPrefix(t, "KGATE_ISPGATE_SUBSTATE=") == "present"
+		case strings.HasPrefix(t, "KGATE_ISPGATE_SUBURL="):
+			f.subURLRouter = strings.TrimPrefix(t, "KGATE_ISPGATE_SUBURL=") == "present"
+		case strings.HasPrefix(t, "KGATE_ISPGATE_PING="):
+			f.ping = strings.TrimPrefix(t, "KGATE_ISPGATE_PING=")
+		case strings.HasPrefix(t, "KGATE_ISPGATE_KDEF "):
+			d := ispGateDefault{}
+			for _, kvf := range strings.Fields(strings.TrimPrefix(t, "KGATE_ISPGATE_KDEF ")) {
+				kv := strings.SplitN(kvf, "=", 2)
+				if len(kv) != 2 {
+					continue
+				}
+				switch kv[0] {
+				case "dev":
+					d.dev = kv[1]
+				case "gw":
+					d.gwHex = kv[1]
+				case "metric":
+					d.metric, _ = strconv.Atoi(kv[1])
+				}
+			}
+			if d.dev != "" {
+				f.defaults = append(f.defaults, d)
+			}
+		}
+	}
+	if !started || !ended {
+		f.reason = "проба без полных маркерных границ KGATE_ISPGATE_BEGIN/END (обрыв/мусор)"
+		return f
+	}
+	f.readable = true
+	return f
+}
+
+// activeDefault — активный kernel default: минимальный metric (kernel FIB
+// выбирает ровно один default по нему; несколько 0/0-строк — штатная
+// multi-WAN форма, standby-строки с бо́льшим metric не решают).
+func (f ispGateFacts) activeDefault() (ispGateDefault, bool) {
+	if len(f.defaults) == 0 {
+		return ispGateDefault{}, false
+	}
+	best := f.defaults[0]
+	for _, d := range f.defaults[1:] {
+		if d.metric < best.metric {
+			best = d
+		}
+	}
+	return best, true
+}
+
+func (f ispGateFacts) activeDevOnTunnel() (ispGateDefault, bool) {
+	d, ok := f.activeDefault()
+	if !ok {
+		return d, false
+	}
+	return d, gateTunnelDefaultDevs[strings.ToLower(d.dev)]
+}
+
+// gwHexToIP — little-endian hex из /proc/net/route в dotted-quad (для
+// консоли; 00000000 = on-link).
+func gwHexToIP(h string) string {
+	if len(h) != 8 {
+		return h
+	}
+	v, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return h
+	}
+	return fmt.Sprintf("%d.%d.%d.%d", v&0xff, (v>>8)&0xff, (v>>16)&0xff, (v>>24)&0xff)
+}
+
+// ispGateProbe — read-only факт-чтение обоих гейтов (plain run: скрипт —
+// файлы + /proc, ndmc не зовёт; бюджетный шов общий с stepBudget).
+func (r *Runner) ispGateProbe() ispGateFacts {
+	out, err := r.runTransport(ispGateProbeScript, 0)
+	if err != nil {
+		return ispGateFacts{reason: fmt.Sprintf("транспорт: %v", err)}
+	}
+	return parseISPGateFacts(policy.StripANSI(out))
+}
+
+// ndmDefaultRouteRows — композиционный факт 0/0 из валидированного
+// readStateValidated show ip route: имена интерфейсов строк дефолта
+// (Proxy0 / прочее). readable=false — чтение не прошло контент-гвард
+// (крик, но НЕ вердикт гейта на Ф0: ground truth — kernel-нога).
+func (r *Runner) ndmDefaultRouteRows() (rows []string, readable bool) {
+	out, ok := r.readStateValidated(`ndmc -c "show ip route"`)
+	if !ok {
+		return nil, false
+	}
+	for _, l := range strings.Split(policy.StripANSI(out), "\n") {
+		t := strings.TrimSpace(l)
+		if !strings.HasPrefix(t, "0.0.0.0/0") {
+			continue
+		}
+		if strings.Contains(t, "Proxy0") {
+			rows = append(rows, "Proxy0")
+		} else if fields := strings.Fields(t); len(fields) > 2 {
+			rows = append(rows, fields[2])
+		} else {
+			rows = append(rows, "?")
+		}
+	}
+	return rows, true
+}
+
+// gateF0NeverPlaceholder — Гейт Ф0 (H1 never-placeholder + G-ISP-A):
+// последний read-only гейт ДО первой ndm-мутации (ndm-commands.sh — первый
+// мутирующий шаг стадии NDM). Красный = ГРОМКИЙ баннер + r.fatal (rc≠0):
+// к этому моменту не выпущено НИ ОДНОГО ndmc-верба, состояние маршрутизации
+// роутера не тронуто, интернет на ISP. Nечитаемая проба = fail-closed
+// (продолжать мутации с неподтверждённым инвариантом запрещено — канон
+// cleanliness-гейта). Возвращает факты Ф0 — их несёт вердикт-блок на Ф2.
+func (r *Runner) gateF0NeverPlaceholder() ispGateFacts {
+	r.phase("deploy: гейт Ф0 (H1 never-placeholder + G-ISP-A default=ISP, read-only)")
+	if r.dry {
+		fmt.Printf("  %s гейт Ф0 (dry-run: пробы пропущены, роутер не читается)\n", r.mark(true))
+		return ispGateFacts{readable: true}
+	}
+	f := r.ispGateProbe()
+	if !f.readable {
+		r.fatal(fmt.Sprintf("гейт Ф0 (H1/G-ISP-A): состояние роутера НЕ ПРОЧИТАНО (%s) — ndm-мутации с неподтверждёнными "+
+			"плейсхолдерами/дефолтом запрещены (fail-closed); роутер НЕ тронут", f.reason))
+	}
+	// H1 (а): живой конфиг туннеля на плейсхолдере = гарантированный
+	// инцидент 30.12 (мёртвый Proxy0 вместо интернета).
+	if len(f.configMarks) > 0 {
+		fmt.Printf("  %s ДЕПЛОЙ ЗАБЛОКИРОВАН: конфиг туннеля на роутере — шаблон (плейсхолдеры %s в %s).\n",
+			r.mark(false), strings.Join(f.configMarks, ", "), liveConfigPath)
+		fmt.Println("      Туннель, поднятый на шаблоне, = мёртвый дефолт: инцидент 30.12 (Proxy0 на hy2.example.com, роутер без интернета при живом ISP).")
+		fmt.Println("      Восстановите подписку ДО деплоя: kgate subscribe update <URL>")
+		fmt.Printf("        re-supply URL: digest-пин последнего тара — %s/backup.state (restore — только с digest-вето).\n", backupPersistentDir)
+		fmt.Printf("      Либо впишите реальные server/password в %s и повторите kgate deploy.\n", liveConfigPath)
+		fmt.Println("      Состояние роутера НЕ тронуто: НИ ОДНОЙ ndm-мутации не выполнено, main-default = ISP, интернет на ISP.")
+		r.fatal("гейт Ф0 (H1 never-placeholder): конфиг туннеля — шаблон (" + strings.Join(f.configMarks, ", ") + ") — deploy отменён до первой ndm-мутации")
+	}
+	// H1 (б): источника туннеля нет вовсе — ни живого конфига, ни подписки
+	// (ни роутерного subscribe-state/url, ни локального URL). «не мёртвый
+	// туннель» иначе не обеспечить: поднимать нечего, а стадия всё равно
+	// вернёт «деплой успешен».
+	if f.configAbsent && !f.subState && !f.subURLRouter && strings.TrimSpace(r.c.Subscription.URL) == "" {
+		fmt.Printf("  %s ДЕПЛОЙ ЗАБЛОКИРОВАН: конфиг туннеля отсутствует/пуст (%s) И подписка не настроена "+
+			"(ни subscribe-state на роутере, ни subscription.url в kgate.yaml, ни локально) — поднимать туннель нечем.\n",
+			r.mark(false), liveConfigPath)
+		fmt.Println("      Восстановите подписку: kgate subscribe update <URL> (re-supply URL: backup.state digest в " + backupPersistentDir + ").")
+		fmt.Println("      Состояние роутера НЕ тронуто: НИ ОДНОЙ ndm-мутации не выполнено, main-default = ISP, интернет на ISP.")
+		r.fatal("гейт Ф0 (H1 never-placeholder): подписка не настроена и конфиг туннеля пуст — deploy отменён до первой ndm-мутации")
+	}
+	// шаблонный kgate.yaml при чистом конфиге туннеля — предупреждение
+	// (деплой писал его из локального шаблона; туннель живой — H1 не нарушен,
+	// но `kgate subscribe update` роутеру будет нечем запустить — ГЭП-5).
+	if len(f.yamlMarks) > 0 {
+		// H7 (v1.19.8, п.4): длинный WARN перенесён — факт первой строкой,
+		// действие продолжением с отступом; ядро маркера целое.
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.warnMark()),
+			fmt.Sprintf("роутерный kgate.yaml несёт плейсхолдеры (%s) при чистом конфиге туннеля — самообновление подписки на роутере не работает; восстановите kgate subscribe update (URL: backup.state digest в %s)", strings.Join(f.yamlMarks, ", "), backupPersistentDir)))
+	}
+	// G-ISP-A: kernel main-default — ground truth «база священна» (И1).
+	def, haveDef := f.activeDefault()
+	if onTunnel, bad := f.activeDevOnTunnel(); bad {
+		fmt.Printf("  %s ДЕПЛОЙ ЗАБЛОКИРОВАН (G-ISP-A): main-default роутера НЕ на ISP — kernel main-таблица: default dev %s (gw %s), туннельное устройство.\n",
+			r.mark(false), onTunnel.dev, gwHexToIP(onTunnel.gwHex))
+		fmt.Println("      Поднятие Proxy0 поверх такого дефолта воспроизводит инцидент 30.12 (мёртвый туннель вместо интернета).")
+		fmt.Println("      Снимите флип: kgate toggle off (или ndmc -c \"interface Proxy0 down\") и проверьте, почему дефолт ушёл в туннель; затем повторите kgate deploy.")
+		fmt.Println("      Состояние роутера НЕ тронуто это командой: НИ ОДНОЙ ndm-мутации не выполнено.")
+		r.fatal("гейт Ф0 (G-ISP-A): kernel main-default = " + onTunnel.dev + " (туннель) — deploy отменён до первой ndm-мутации")
+	}
+	if !haveDef {
+		fmt.Printf("  %s ДЕПЛОЙ ЗАБЛОКИРОВАН (G-ISP-A): в kernel main-таблице НЕТ default-маршрута (WAN не поднят?) — инвариант И1 (main-default=ISP) не выполнен ещё до деплоя.\n", r.mark(false))
+		fmt.Println("      ndm-пины ставятся ЧЕРЕЗ шлюз дефолтного маршрута (ndm-commands.sh) — без дефолта деплой дал бы полуконфиг; поднимите WAN и повторите.")
+		fmt.Println("      Состояние роутера НЕ тронуто: НИ ОДНОЙ ndm-мутации не выполнено.")
+		r.fatal("гейт Ф0 (G-ISP-A): default-маршрут в main-таблице отсутствует — deploy отменён до первой ndm-мутации")
+	}
+	// Композиция ndm — факт рядом с ground truth (см. преамблу про
+	// противоречивые полевые рендеры): крик при нечитаемости, не отказ.
+	rows, ndmOK := r.ndmDefaultRouteRows()
+	if !ndmOK {
+		fmt.Printf("  %s ndm show ip route не прочитан за 3 попытки (контент-гвард) — композиция 0/0 не подтверждена; решение по kernel-факту\n", r.warnMark())
+	} else if len(rows) == 0 {
+		fmt.Printf("  %s ndm 0/0 строк нет — активный дефолт держит kernel (%s)\n", r.warnMark(), def.dev)
+	}
+	pingNote := map[string]string{"ok": "шлюз пингуется", "fail": "шлюз НЕ пингуется (INFO: ICMP может блокироваться провайдером — не вердикт)", "skip": "шлюз/пинг недоступен (INFO)"}[f.ping]
+	if pingNote == "" {
+		pingNote = "пинг шлюза: нет данных"
+	}
+	fmt.Printf("  %s гейт Ф0: конфиг туннеля без плейсхолдеров · kernel default dev %s gw %s metric %d (не туннель) · подписка: state=%v url(роутер)=%v · %s · ndm 0/0: %v\n",
+		r.mark(true), def.dev, gwHexToIP(def.gwHex), def.metric, f.subState, f.subURLRouter, pingNote, rows)
+	return f
+}
+
+// gateISPPostSave — Гейт Ф2 (H2, G-ISP-B): после `system configuration save`
+// (после ВСЕХ ndm-мутаций стадии) main-default обязан ОСТАТЬСЯ на ISP —
+// проверяется композиция, не только присутствие standby-строки (прежний
+// verify умел только grep присутствия, инцидент 30.12 прошёл именно сквозь
+// неё). Флип на туннельное устройство → ремедиация по прецеденту toggle-down
+// (Proxy0 down + intent=down) + ГРОМКИЙ останов (И1: продолжать — значит
+// поднять мёртвый туннель обратно). Нечитаемая проба на Ф2 — честный
+// failures++ (мутации уже сделаны; финальный автогейт перепроверит стек),
+// не fatal. Зелёный → вердикт-блок фактов (минимальный; H7 полный рендер —
+// отдельная нога).
+func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
+	r.phase("deploy: гейт Ф2 (H2 G-ISP-B: main-default всё ещё ISP, read-only)")
+	if r.dry {
+		fmt.Printf("  %s гейт Ф2 (dry-run: пробы пропущены)\n", r.mark(true))
+		return
+	}
+	f := r.ispGateProbe()
+	if !f.readable {
+		r.failures++
+		fmt.Println(wrapLongWarn(fmt.Sprintf("  %s ", r.mark(false)),
+			fmt.Sprintf("гейт Ф2 (G-ISP-B): состояние НЕ ПРОЧИТАНО (%s) — default=ISP после мутаций не подтверждён, вердикт красный (финальный автогейт перепроверит стек)", f.reason)))
+		return
+	}
+	if onTunnel, bad := f.activeDevOnTunnel(); bad {
+		prev := "—"
+		if d, ok := f0.activeDefault(); ok {
+			prev = d.dev
+		}
+		fmt.Printf("  %s MAIN-DEFAULT-FLIP (G-ISP-B): после ndm-мутаций kernel default ушёл в туннельное устройство: dev %s gw %s (на гейте Ф0 было dev %s).\n",
+			r.mark(false), onTunnel.dev, gwHexToIP(onTunnel.gwHex), prev)
+		// P3 честность (wave-H close): «Proxy0 снят» утверждается ТОЛЬКО при
+		// подтверждении шага (REMEDIATION-OK sentinel — set -e + || exit 1 внутри);
+		// на utkg/t2s0-флипе верб мог пасть, а флип — остаться: иначе честная
+		// форма «запрошено, не подтверждено» (оговорка подписи L4).
+		remOut := r.step("ремедиация: снятие Proxy0 с активности (intent=down, прецедент toggle-down)", ispFlipRemediationScript)
+		remDone := strings.Contains(remOut, "REMEDIATION-OK")
+		remLine := "      Снятие Proxy0 НЕ ПОДТВЕРЖДЕНО (нет REMEDIATION-OK в выводе шага) — дефолт может оставаться на туннеле. Деплой ОСТАНОВЛЕН намеренно (И1)."
+		remClaim := "снятие Proxy0 запрошено, но НЕ подтверждено rc шага (туннель может оставаться активным)"
+		if remDone {
+			remLine = "      Дефолт возвращается на ISP-цепочку (приоритеты 700<1200). Деплой ОСТАНОВЛЕН намеренно (И1): продолжение подняло бы мёртвый туннель обратно."
+			remClaim = "Proxy0 снят (intent=down)"
+		}
+		fmt.Println(remLine)
+		fmt.Println("      Разберитесь, почему main-default переключился на туннель (WAN-линк? приоритеты ndm? веб «Приоритеты доступов» вернула статику?), затем: kgate toggle on и повторный kgate deploy.")
+		r.fatal("гейт Ф2 (H2 G-ISP-B): main-default перевернулся на " + onTunnel.dev + " — " + remClaim + ", deploy остановлен")
+	}
+	def, haveDef := f.activeDefault()
+	rows, ndmOK := r.ndmDefaultRouteRows()
+	standbyRow := false
+	nonTunRow := false
+	for _, iface := range rows {
+		if strings.EqualFold(iface, "Proxy0") {
+			standbyRow = true
+		} else {
+			nonTunRow = true
+		}
+	}
+	if !haveDef {
+		prev := "—"
+		if d, ok := f0.activeDefault(); ok {
+			prev = d.dev
+		}
+		r.failures++
+		fmt.Printf("  %s гейт Ф2: default-маршрут в kernel main-таблице ПРОПАЛ (на гейте Ф0 был dev %s) — WAN-линк лёг посреди деплоя? main-default=ISP не подтверждён, вердикт красный\n",
+			r.mark(false), prev)
+		return
+	}
+	if !ndmOK {
+		fmt.Printf("  %s гейт Ф2: ndm show ip route не прочитан за 3 попытки — композиция 0/0 не подтверждена (kernel default %s в порядке, вердикт по нему)\n", r.warnMark(), def.dev)
+	}
+	// Вердикт-блок (минимальный, И4-форма без полного H7-рендера): строки фактов.
+	standbyNote := "standby-строки 0/0 Proxy0 нет (fallback-режим легитимен)"
+	if standbyRow {
+		standbyNote = "standby 0/0 via Proxy0 есть"
+	}
+	if !ndmOK {
+		standbyNote = "standby 0/0 Proxy0: ndm не прочитан"
+	}
+	compo := "дефолтных строк ndm нет"
+	switch {
+	case nonTunRow && standbyRow:
+		compo = "ISP-дефолт + standby Proxy0 (композиция целая)"
+	case nonTunRow:
+		compo = "не-Proxy0 дефолт есть, standby-строки нет"
+	case standbyRow:
+		compo = "0/0 только Proxy0-строки — kernel default решает (" + def.dev + ", INFO: полевые рендеры двусмысленны)"
+	}
+	r.phase("deploy: вердикт — база/туннель (факты гейтов Ф0/Ф2; полный рендер — H7):")
+	fmt.Printf("  база:    main-default = ISP ✓ · kernel default dev %s (gw %s) · ndm 0/0: %s\n",
+		def.dev, gwHexToIP(def.gwHex), compo)
+	fmt.Printf("  туннель: конфиг без плейсхолдеров ✓ · подписка: state=%v url=%v · %s · egress — финальный автогейт\n",
+		f.subState, f.subURLRouter, standbyNote)
+}
+
 func (r *Runner) Preflight() {
-	fmt.Println("→ preflight")
-	r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
+	r.phase("deploy: preflight")
+	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
+	r.preflightPayloadGate(out)
+}
+
+// preflightPayloadGate — H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный
+// payload» по выводу preflight, ДО первой передачи payload. L6 (v1.19.8): в
+// бинаре может быть ДВЕ ветки (payload_select.go) — сначала селектор по arch
+// цели (mipsle→PayloadMipsel, arm64→Payload), затем ELF-гейт H6 над
+// ВЫБРАННОЙ веткой: страж не снят, он сверяет те байты, что поедут.
+// Заглушка- payload (обе ветки) остаётся на собственном fatal стадии
+// Files() (там адрес точнее); dry с роутером не контактирует
+// (конвенция deploy).
+//
+// H10 (полевой инцидент 31.12): гейт — страж ПЕРЕДАЧИ, поэтому у него есть
+// честный выключатель SkipPayloadGate для destroy/purge: эти flows payload не
+// передают и не выбирают, но общий Preflight звал гейт у всех вызывающих —
+// purge встал насмерть на обрезанном embed («чтение ELF-заголовка: EOF»)
+// ровно тогда, когда обязан снимать стек. Вынос гейта из Preflight в метод —
+// адрес флага; логика сверки не изменена ни на байт.
+func (r *Runner) preflightPayloadGate(out string) {
+	if r.dry || r.SkipPayloadGate {
+		return
+	}
+	if msg := r.selectPayloadForTarget(out); msg != "" {
+		r.fatal(msg)
+	}
+	if !payloadBranchPlaceholder(r.payloadSel) {
+		if err := payloadArchMismatchFor(r.payloadSel, out); err != nil {
+			r.fatal(err.Error())
+		}
+		// want==mipsle + live mipsel-ветка ⇒ селектор взял именно её
+		// (payloadForTarget), строка честная:
+		if want := mapRouterArch(routerArchFromOutput(out)); want == "mipsle" && !payloadBranchPlaceholder(PayloadMipsel) {
+			fmt.Printf("  %s payload: выбрана mipsel-ветка (payload-mipsel.tgz embed; член kgate-arm64 несёт mipsle ELF — H6 сверяет ELF, не имя)\n", r.mark(true))
+		}
+	}
 }
 
 func (r *Runner) Files() {
-	if payloadIsPlaceholder() && !r.dry {
-		fmt.Println("→ deploy: files")
-		r.fatal("встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate deploy")
+	// L6 (v1.19.8): на роутер уезжает ВЫБРАННАЯ по arch ветка (payloadSel из
+	// preflight; без селекции — основной слот Payload). Имя remote-слота и
+	// члены тара не параметризуются arch'ом: mipsel-тгз несёт mipsle в члене
+	// kgate-arm64 (пин payload_arch.go — ELF-истина, имя не переименовываем).
+	sel := r.payload()
+	if payloadBranchPlaceholder(sel) && !r.dry {
+		r.phase("deploy: files")
+		r.fatal("встроенный payload — заглушка; релизный бинарь не несёт стек. Собери локально: make payload, затем повтори kgate deploy" + payloadBranchHint())
 	}
-	fmt.Println("→ deploy: files")
-	r.upload(Payload, `cat > /tmp/payload.tgz`, "передача payload на роутер")
-	// coordination: exempt — embed-носитель (upload go:embed Payload выше): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
+	r.phase("deploy: files")
+	r.upload(sel, `cat > /tmp/payload.tgz`, "передача payload на роутер")
+	// coordination: exempt — embed-носитель (upload ветки payload выше —
+	// go:embed Payload/PayloadMipsel через селектор): отдельным глаголом не открыт, единственный вызов — stages.go из-под choke'а runDeployStages (lease→window→epoch до стадий); каталог c16CoordinationCatalog (R16 D9). Режим подписки: локальный merged-конфиг едет на роутер ВМЕСТО шаблона
 	// ТОЛЬКО при активной подписке (состояние subscribe.json существует) и
 	// валидном JSON. Протухшая копия после subscribe remove больше не
 	// воскресает подписку (wave-1 review MAJOR-6/MINOR-1); fallback на файл
@@ -921,7 +1427,7 @@ echo "$v" | head -n 1`
 }
 
 func (r *Runner) Migrate() {
-	fmt.Println("→ deploy: migrate (legacy под замок)")
+	r.phase("deploy: migrate (legacy под замок)")
 	// retire a previous routerctl install (if any); the kgate daemon takes over the stack
 	r.step("retire S99routerctl, глушение S99sing-box/S24xray, чистка rc.unslung", `set -e
 # set -e (wave-2 F2): retire мутирует init-скрипты — тихий частичный провал
@@ -938,7 +1444,7 @@ echo "legacy disabled"`)
 }
 
 func (r *Runner) ConfigAndCerts(cfg *model.Config) {
-	fmt.Println("→ deploy: config + mTLS certs")
+	r.phase("deploy: config + mTLS certs")
 	// router-variant yaml: api paths point into /opt/etc/kgate (the daemon
 	// web_root) so the router-side CLI (kgate status) finds the certs. The
 	// operator's ~/.kgate paths don't exist on the router: /root is a
@@ -979,10 +1485,12 @@ func (r *Runner) ConfigAndCerts(cfg *model.Config) {
 	// E4-F4 (KN-1810 28.12): громкий diff-at-apply — таблица блоков
 	// роутерного yaml, которые ЭТИМ выкатом удаляются/усыхают (ru_exit и
 	// policies уже смёржены выше; всё остальное — на совести клиента).
-	// Перезапись не отменяется (декларация = источник истины), она ГОВОРИТ:
-	// «yaml перезаписан, блок N→0» раньше не печаталось ни при каком
-	// размере потери (router_yaml_diff.go).
-	r.warnRouterYamlLosses(yml)
+	// L7/H9 (31.12): предупреждение получило тело — путь волнового бэкапа в
+	// каждой строке, tty-вопрос [y]/[n] и ОБЯЗАТЕЛЬНЫЙ бэкап затираемого
+	// файла ДО upload (router_yaml_backup.go). Перезапись не отменяется по
+	// умолчанию (декларация = источник истины), но руки владельца больше не
+	// исчезают без точки возврата.
+	r.gateRouterYamlRewrite(yml)
 	r.upload(yml, `mkdir -p /opt/etc/kgate && cat > /opt/etc/kgate/kgate.yaml`, "рендер kgate.yaml на роутер (router-вариант api-путей)")
 	// кэш routerConfig обновлён содержимым выката: стадия Policies читает
 	// ТУ ЖЕ декларацию, что легла на роутер (v1.19.2 D1b; без этого кэш
@@ -1131,7 +1639,8 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 	}
 	// per-key union: ключи локальной секции неприкосновенны, роутерная
 	// фиксация докатывает СВОИ ключи в рендер/классификацию
-	adopted := []string{}
+	type adoptedEntry struct{ obj, name, pol string }
+	adopted := []adoptedEntry{}
 	for seg, pol := range cur.Policies.Segments {
 		if _, ok := dst.Segments[seg]; ok {
 			continue // локальная побеждает по ключу
@@ -1140,7 +1649,7 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 			dst.Segments = map[string]string{}
 		}
 		dst.Segments[seg] = pol
-		adopted = append(adopted, "сегмент "+seg)
+		adopted = append(adopted, adoptedEntry{"сегмент " + seg, "", pol})
 	}
 	for seg, sp := range cur.Policies.SegmentBindings {
 		if _, ok := dst.Segments[seg]; ok {
@@ -1164,20 +1673,48 @@ func (r *Runner) mergeRouterPolicies(dst *model.Policies) bool {
 			continue // локальная побеждает по ключу
 		}
 		dst.Devices = append(dst.Devices, dev)
-		adopted = append(adopted, "устройство "+mac)
+		adopted = append(adopted, adoptedEntry{"устройство " + mac, "", dev.Policy})
 	}
 	if len(adopted) == 0 {
 		return false
 	}
-	sort.Strings(adopted)
-	fmt.Printf("  %s deploy: adopted из роутерной фиксации: %s — локальная секция побеждает по своим ключам (утилитную привязку снимает kgate policy set <объект> none, не удаление из ноутбука)\n",
-		r.mark(true), strings.Join(adopted, ", "))
+	// H7 (v1.19.8, п.2): ОДИН объект = ОДНА строка «объект | имя |
+	// политика | источник» вместо comma-join простыни; порядок — по ключу
+	// (детерминизм diff-гигиены).
+	sort.Slice(adopted, func(i, j int) bool { return adopted[i].obj < adopted[j].obj })
+	fmt.Printf("  %s deploy: adopted из роутерной фиксации (%d) — локальная секция побеждает по своим ключам (утилитную привязку снимает kgate policy set <объект> none, не удаление из ноутбука):\n",
+		r.mark(true), len(adopted))
+	for _, e := range adopted {
+		fmt.Println(objectRow(e.obj, e.name, e.pol, "роутерная фиксация"))
+	}
 	return true
 }
 
 func (r *Runner) NDM() {
 	serverIP := r.serverIPOrFatal()
-	fmt.Println("→ deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
+	r.phase("deploy: ndm (Proxy0, пины, DNS, политики policy-v2)")
+	// Гейт Ф0 (v1.19.8, H1 + G-ISP-A): ПОСЛЕДНЕЕ read-only чтение перед первой
+	// ndm-мутацией (ndm-commands.sh ниже — первый мутирующий шаг стадии).
+	// Инцидент 30.12: шаблонный конфиг + поднятый Proxy0 = мёртвый дефолт при
+	// живом ISP; red = ГРОМКИЙ баннер + fatal, ни одного ndmc-верба не ушло.
+	f0 := r.gateF0NeverPlaceholder()
+	// H14 (правило владельца 31.12): NDM-стадия — связь-рвущая мутация
+	// (Proxy0, пины, DNS, политики policy-v2) под страховкой на всю стадию.
+	// Откат v0 = Proxy0 up + снятие туннельного дефолта + ISP-литералы из
+	// Ф0-фактов (h14ISPLiteralsFromFacts; netlink-верб в deploy-контексте
+	// недоступен — мутации верба авторизованы purge-lease, поэтому ndm-форма).
+	// Пробы — build-набор (egress/fwd/dns; правила в 5401-5404 при создании
+	// стек легитимен — stale-проба не участвует). Ошибка арма = стадия НЕ
+	// выполняется: связь-рвущая мутация без страховки запрещена.
+	h14Via, h14Dev := h14ISPLiteralsFromFacts(f0)
+	snH14, h14Err := r.armSafetyNetH14(SafetyNetSpec{
+		Title:        "deploy: NDM-стадия (Proxy0, пины, DNS, политики)",
+		RevertScript: h14DefaultRevertScript(h14Via, h14Dev, ""),
+		ProbeSet:     h14ProbeSetBuild,
+	})
+	if h14Err != nil {
+		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, h14Err))
+	}
 	// все ndmc-шаги стадии — через ndmStep (per-call watchdog + ретрай,
 	// hotfix3 P2: два полевых клина 20.12 по 12+ мин без таймаута); любая
 	// ошибка watchdog = финальный fail-loud: продолжать деплой на
@@ -1199,6 +1736,17 @@ func (r *Runner) NDM() {
 	if proxy0Missing(probe) {
 		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.warnMark())
 		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
+	} else if n, known := r.liveVPNBindingsCount(); known && n == 0 {
+		// H13 (поле 31.12, Netcraze): при нуле живых VPN-привязок (HS-захват
+		// osc pre-HS: host+segment) таблице политики VPN дефолт не нужен —
+		// ndm его не рендерит, финальный вердикт сам классифицирует отсутствие
+		// standby как «fallback-режим легитимен». Прежний безусловный verify
+		// ронял ЗДОРОВЫЙ деплой rc=1 («deploy завершён С ОШИБКАМИ») ровно на
+		// чистой установке с дефолт-политикой И1 (никто не привязан). Счётчик
+		// неизвестен (osc не снят/деградировал) или привязки есть — verify
+		// остаётся fail-closed (класс KN-1810: привязанный ПК без standby =
+		// чёрная дыра).
+		fmt.Printf("  %s verify standby 0/0 via Proxy0 ПРОПУЩЕН честно: живых VPN-привязок 0 (HS-захват osc) — таблице политики VPN дефолт не нужен, fallback-режим легитимен (H13); после привязки устройства в VPN переприми kgate deploy\n", r.warnMark())
 	} else {
 		// standby-default verify (field 2026-12-05, инвертировано): маршрут
 		// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
@@ -1263,10 +1811,20 @@ fi
 echo up > /opt/etc/kgate/intent`, ndmSaveBudget); err != nil {
 		r.fatal(fmt.Sprintf("%s (%v)", ndmStageFailMsg, err))
 	}
+	// Гейт Ф2 (v1.19.8, H2 G-ISP-B): после ВСЕХ ndm-мутаций стадии main-default
+	// обязан ОСТАТЬСЯ на ISP (композиция, не только присутствие standby);
+	// флип → ремедиация toggle-down-прецедентом + останов + вердикт-блок.
+	r.gateISPPostSave(f0)
+	// H14: disarm страховки стадии — после успешного Ф2-гейта. Не-confirmed
+	// вердикт = деплой прерван: rolled_back вернул до-стадийное состояние,
+	// rollback_channel_dead = ручное вмешательство (fail-loud, не молча).
+	if v := snH14.Disarm(); v != VerdictConfirmed {
+		r.fatal(fmt.Sprintf("%s: страховка H14 NDM-стадии вернула %s — живость после мутаций не подтверждена, деплой прерван (И2)", ndmStageFailMsg, v))
+	}
 }
 
 func (r *Runner) Services() {
-	fmt.Println("→ deploy: services")
+	r.phase("deploy: services")
 	// stop+start, не restart: у S99, развёрнутого старыми версиями kgate,
 	// restart-кейса нет — --only services обязан работать с любой генерацией скрипта
 	// kgate-1.4.4: принудительно свежий sing-box — живой старый процесс
@@ -1748,6 +2306,30 @@ func (r *Runner) Destroy() {
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
 	}
+	// H12 (поле 31.12, CR-041 владельца «отвала НЕ ПРИ КАКОМ раскладе»):
+	// destroy сносит стек/ndm тем же классом, что purge — stale-правила в
+	// таблицы 5401-5404 обязаны уйти ДО стопа стека (busybox-safe sh-путь);
+	// не снято/не измерено — громкий отказ до первой мутации (И2).
+	if herr := r.clearStalePolicyRulesGate(nil); herr != nil {
+		r.fatal("H12 no-blackhole: " + herr.Error() + " — destroy ОТМЕНЁН до первой мутации, роутер в рабочем состоянии")
+	}
+	// H14 (правило владельца 31.12): destroy — связь-рвущая мутация
+	// (стоп стека → Proxy0 опустится, снос пинов/объектов ndm) под
+	// страховкой. Откат v0 = вернуть базу: Proxy0 up (если объект ещё
+	// существует — mid-destroy) + снятие туннельного дефолта; ISP-литералы
+	// в v0 не снимаются (routeBefore в destroy не читается — ndm-only форма,
+	// приоритетная схема ndm возвращает ISP=700 при снятии туннельного
+	// дефолта; честное ограничение зафиксировано в safetynet.go). Пробы —
+	// teardown-набор (рост правил в 5401-5404 относительно базы = регресс
+	// 31.12). Ошибка арма = destroy НЕ выполняется.
+	snH14, h14Err := r.armSafetyNetH14(SafetyNetSpec{
+		Title:        "destroy: стоп и снос стека",
+		RevertScript: h14DefaultRevertScript("", "", ""),
+		ProbeSet:     h14ProbeSetTeardown,
+	})
+	if h14Err != nil {
+		r.fatal(fmt.Sprintf("destroy прерван ДО первой мутации: %v", h14Err))
+	}
 	fmt.Println("→ destroy: остановка и пакет")
 	r.step("S99kgate stop (Proxy0 down) + opkg remove kgate", `/opt/etc/init.d/S99kgate stop 2>/dev/null
 if opkg list-installed | grep -q "^kgate "; then opkg remove kgate; fi
@@ -1914,6 +2496,14 @@ echo "pins removed"`
 		fmt.Printf("  %s cleanliness-гейт не рендерится (%v) — проверь руками: ndmc -c \"show running-config\" | grep -E '5354|Proxy0|policy VPN'\n", r.mark(false), err)
 	} else {
 		r.step("следы kgate в running-config (ожидаем 0)", gate)
+	}
+	// H14: disarm страховки destroy — в конце (после cleanliness-гейта).
+	// Не-confirmed вердикт красит failures громко: destroy при неподтверждённой
+	// живости не считается завершённым (rolled_back = снос частично откатился,
+	// rollback_channel_dead = ручное вмешательство).
+	if v := snH14.Disarm(); v != VerdictConfirmed {
+		r.failures++
+		fmt.Printf("  %s страховка H14 destroy вернула %s — живость не подтверждена/снос откачен; проверь роутер руками (правило владельца 31.12)\n", r.mark(false), v)
 	}
 	fmt.Println("готово. На ноутбуке остались клиентские файлы (~/.kgate, ~/.local/bin/kgate) — удали руками, если больше не нужен клиент.")
 }

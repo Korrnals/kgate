@@ -31,10 +31,24 @@ type fakeTransport struct {
 	mu        sync.Mutex
 	scripts   []string
 	respond   func(script string) (string, error)
-	uploadErr error         // не nil: upload-транспорт сломан (тесты провала передачи)
-	ptyCalls  int           // число ptyRun-вызовов: пин «чтение через pty»
-	uploads   [][]byte      // тела upload-ов по порядку (dns-инвариант hotfix3: пин санитизации перед пушем)
-	blockRun  chan struct{} // не nil: run() висит до закрытия (watchdog-тесты ndmStep)
+	gate      func(script string) (string, error) // v1.19.8: респондер гейт-скриптов H1/H2 (см. isDeployGateScript)
+	uploadErr error                               // не nil: upload-транспорт сломан (тесты провала передачи)
+	ptyCalls  int                                 // число ptyRun-вызовов: пин «чтение через pty»
+	uploads   [][]byte                            // тела upload-ов по порядку (dns-инвариант hotfix3: пин санитизации перед пушем)
+	blockRun  chan struct{}                       // не nil: run() висит до закрытия (watchdog-тесты ndmStep)
+}
+
+// isDeployGateScript — ключ гейт-чтений v1.19.8 (H1/H2): read-only проба
+// фактов (маркерные границы KGATE_ISPGATE_BEGIN) и валидированное ndm-чтение
+// show ip route (хвост NDMC_RC от readStateValidatedRetrying). Второе
+// отличается от verify-скрипта standby (тот же «show ip route» внутри
+// grep-конвейера, но БЕЗ маркера rc) — иначе матчеры фикстур глотали бы
+// друг друга.
+func isDeployGateScript(script string) bool {
+	if strings.Contains(script, "KGATE_ISPGATE_BEGIN") {
+		return true
+	}
+	return strings.Contains(script, "show ip route") && strings.Contains(script, ndmcRCMarker)
 }
 
 func (f *fakeTransport) run(script string) (string, error) {
@@ -44,6 +58,12 @@ func (f *fakeTransport) run(script string) (string, error) {
 	if f.blockRun != nil {
 		<-f.blockRun // зависший транспорт: per-call watchdog ndmStep (hotfix3 P2)
 		return "", nil
+	}
+	// Перехват гейт-скриптов ДО respond: базовые фикстуры матчают
+	// «show ip route» по всему журналу и иначе глотали бы гейт-чтения.
+	// blockRun — выше: hang-семантику watchdog гейт не обходит.
+	if f.gate != nil && isDeployGateScript(script) {
+		return f.gate(script)
 	}
 	if f.respond != nil {
 		if out, err := f.respond(script); err != nil || out != "" {
@@ -58,13 +78,20 @@ func (f *fakeTransport) run(script string) (string, error) {
 }
 
 // windowGateTransportDefault — дефолтные verdict'ы координационных проб на
-// fakeTransport (см. run).
+// fakeTransport (см. run). L7/H9: волновой бэкап kgate.yaml
+// (gateRouterYamlRewrite) на неконфигурированном транспорте = «бэкап
+// успешен» (симуляция зелёного шага; красные ветки — «отказ бэкапа =
+// отказа нет»/«нет маркера = отказ» — пиннятся ЯВНЫМ respond в своих
+// тестах, не молчанием дефолта).
 func windowGateTransportDefault(script string) (string, error) {
 	if strings.Contains(script, reinstallPhaseMarker+"winprobe") {
 		return "REINSTALL_WINDOW:ABSENT", nil
 	}
 	if strings.Contains(script, "REINSTALL_BLUE:") {
 		return "REINSTALL_BLUE:ABSENT", nil
+	}
+	if strings.Contains(script, "kgate.yaml.bak-wave-") {
+		return "KGATE_YAML_BAK:OK (fake)", nil
 	}
 	return "", nil
 }
@@ -91,6 +118,12 @@ func ndmTestRunner(t *testing.T, tr *fakeTransport) *Runner {
 	c.ServerIP = "192.0.2.10" // валидный IP: serverIPOrFatal не сработает
 	r := New(c, false)
 	r.ssh = tr
+	// v1.19.8 (H1/H2): гейты Ф0/Ф2 читают роутер до и после мутаций —
+	// дефолт фикстуры «гейты зелёные» (deploy_default_isp_gate_test.go);
+	// тесты красных веток ставят tr.gate сами ДО вызова конструктора.
+	if tr.gate == nil {
+		tr.gate = gateAnswerGreen
+	}
 	return r
 }
 

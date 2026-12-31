@@ -29,11 +29,16 @@ func TestOscInterStageBindings_U4PerKeyLines(t *testing.T) {
 	rt.pre = oscPreOutput(depRTCfgClear, "", true, false)
 
 	out := captureStdout(t, r.OscInterStageBindings)
+	// H7 (v1.19.8, п.4) ре-пин: длинная WARN-строка семантики перенесена
+	// (факт/действие через «\n      → »); склейка продолжений обязана
+	// побайтно воспроизводить ядро — усиление против прежней сверки одной
+	// физической строкой.
+	stitched := strings.ReplaceAll(out, "\n      → ", "")
 	for _, want := range []string{
 		"osc: U4: aa:bb:cc:dd:ee:01 → VPN — восстановлен из HS-захвата",
 		"панельный снос отличим от инцидентного не будет — реставрируем декларацию; несогласен — kgate policy set device <mac> none",
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(stitched, want) {
 			t.Fatalf("stdout обязан нести %q:\n%s", want, out)
 		}
 	}

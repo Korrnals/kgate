@@ -279,7 +279,7 @@ func (r *Runner) readPolicyState() (rc, ipPolicy, baselineRaw, resultRaw string,
 // исполняет план (декларационные дельты + revert-решения), один save, запись
 // baseline (успешный apply) и deploy.result (вердикт этого прогона).
 func (r *Runner) Policies() {
-	fmt.Println("→ deploy: hotspot policies (declarative, drift-aware)")
+	r.phase("deploy: hotspot policies (declarative, drift-aware)")
 	// v1.19.2 D1 (mergeRouterPolicies, по образцу ru_exit-merge): локальный
 	// конфиг без секции policies принимает роутерный источник истины —
 	// иначе стадия не увидела бы утилитных привязок вовсе, и их снос не
@@ -357,6 +357,10 @@ func (r *Runner) Policies() {
 			return
 		}
 		adoptUpdates = updates
+		// v1.19.8 H8 (И3): итог решений по devic-строкам с живой NO-VPN
+		// синхронизируется с ru_exit.exit_devices — deployed-расхождение
+		// класса core-51 не переживает deploy (loud, см. policies_drift.go).
+		r.syncExitDevicesAfterDrift(drift, decisions, live)
 	}
 
 	// 2. пересчёт плана в том же прогоне: ин-мемори декларация уже с

@@ -122,10 +122,14 @@ var ReinstallSwapPairs = opwindow.ReinstallSwapPairs
 
 // ---- сеамы (тесты; прод — реализации по умолчанию) ----
 
-// reinstallPayloadCheck — сеам тестов: чек заглушки payload (прод —
-// payloadIsPlaceholder; тестовый бинарь несёт заглушку — behavioral-тесты
-// reinstall переопределяют, роутер эмулируется).
-var reinstallPayloadCheck = payloadIsPlaceholder
+// reinstallPayloadCheck — сеам тестов: чек заглушки embed-payload. L6
+// (v1.19.8): отказ только когда ОБЕ ветки заглушки (payload-mipsel уехал в
+// отдельный слот payload-mipsel.tgz — build-mipsel-бинарь с одной mipsel-
+// веткой проходит reinstall; выбор ветки под arch цели и честный отказ
+// «нет live-ветки под цель» — на g3b, payload_select.go). Тестовый бинарь
+// несёт заглушку — behavioral-тесты reinstall переопределяют, роутер
+// эмулируется.
+var reinstallPayloadCheck = func() bool { return !payloadAnyBranchReal() }
 
 // reinstallPullClientKitFn — client-kit pull по :222 до закрытия окна
 // (прецедент setup.go pullClientKit: mTLS непригоден по построению — клиентский
@@ -1043,7 +1047,31 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 		return nil, errors.New("reinstall: живой стек не подтверждён (KGATE_STACK!=up) — reinstall предназначен для ЖИВОГО шлюза (blue обязан работать до подтверждённого green); на мёртвом стеке это работа kgate deploy")
 	}
 	fmt.Printf("  %s стек жив (версии: %s)\n", r.mark(true), reinstallProbeVersions(stripped))
-	if warn := reinstallDiskWarn(stripped, len(Payload)); warn != "" {
+
+	// g3b (H6, v1.19.8, KN-1810): тот же гейт «arch цели vs встроенный
+	// payload», что в deploy-preflight, — reinstall стейджит payload на g8;
+	// отказ здесь ДО бэкапа/CA/окна, зелёная фаза остаётся read-only.
+	// read-only uname-проба отдельным шагом: reinstall не проходит Preflight.
+	// Заглушка payload (обе ветки) — на прежнем гейте Reinstall
+	// (reinstallPayloadCheck). L6 (v1.19.8): перед гейтом — селектор ветки
+	// по arch цели (payload_select.go); ELF-гейт сверяет ВЫБРАННУЮ ветку —
+	// страж H6 не снят, он переезжает на те байты, что стейджатся на g8.
+	// Порядок: сначала выбор/гейт, потом disk-warn — предупреждение о месте
+	// считает размер реальной ветки, а не «главного слота».
+	if payloadAnyBranchReal() {
+		unameOut := r.step("проверка arch цели vs payload (гейт H6)", `uname -m`)
+		if msg := r.selectPayloadForTarget(unameOut); msg != "" {
+			r.failures++
+			return nil, fmt.Errorf("reinstall: %s — окно не открывается", msg)
+		}
+		if r.payloadSel != nil {
+			if err := payloadArchMismatchFor(r.payloadSel, unameOut); err != nil {
+				r.failures++
+				return nil, fmt.Errorf("reinstall: %w — окно не открывается", err)
+			}
+		}
+	}
+	if warn := reinstallDiskWarn(stripped, len(r.payload())); warn != "" {
 		fmt.Printf("  %s %s\n", r.warnMark(), warn)
 	}
 
@@ -1092,8 +1120,10 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 	plan.backupLine = bkLine
 	fmt.Printf("  %s %s\n", r.mark(true), bkLine)
 
-	// g8: staging payload нового поколения в /tmp (файлы, не исполнение)
-	if err := r.uploadErr(Payload, `cat > `+plan.stagingTgz, "staging: payload нового поколения в /tmp (файл)"); err != nil {
+	// g8: staging payload нового поколения в /tmp (файлы, не исполнение).
+	// L6 (v1.19.8): стейджится ВЫБРАННАЯ на g3b ветка (r.payload(); без
+	// селекции — основной слот Payload), та же, что прошла ELF-гейт H6.
+	if err := r.uploadErr(r.payload(), `cat > `+plan.stagingTgz, "staging: payload нового поколения в /tmp (файл)"); err != nil {
 		return nil, fmt.Errorf("reinstall: payload не застейджен — окно отменено: %w", err)
 	}
 	out = r.step("staging payload в /tmp (kgate/sing-box/ndm-commands.sh/S99kgate/rulesets)", reinstallStageScript(plan.stagingTgz, plan.stagingDir))

@@ -40,6 +40,10 @@ type policyDriftReply struct {
 	BaselineError string            `json:"baseline_error"` // причина «B неизвестен» (для WARN)
 	Rejected      bindings.Snapshot `json:"rejected"`       // K1: отказы ndm последнего деплоя (ключ → причина)
 	ResultError   string            `json:"result_error"`   // deploy.result не читается — K1 пропущен
+	// ExitDevicesDrift — v1.19.8 H8 (И3): declared VPN ∩ live NO-VPN по
+	// ru_exit.exit_devices (громкие строки демона, пустой список — поля нет).
+	ExitDevicesDrift      []string `json:"exit_devices_drift"`
+	ExitDevicesDriftError string   `json:"exit_devices_drift_error"`
 }
 
 // decodePolicyDrift — чистый разбор ответа (сеам для тестов: транспорт в
@@ -186,7 +190,16 @@ func driftReport(wOut, wErr io.Writer, rows []bindings.Row, rep policyDriftReply
 	if rep.ResultError != "" {
 		fmt.Fprintf(wErr, "[WARN] deploy.result не читается — класс K1 (отказы ndm последнего деплоя) не учитывается: %s\n", strings.TrimSpace(rep.ResultError))
 	}
+	if rep.ExitDevicesDriftError != "" {
+		fmt.Fprintf(wErr, "[WARN] ru-exit-дрейф не сверен (живая таблица не читается): %s\n", strings.TrimSpace(rep.ExitDevicesDriftError))
+	}
 	fmt.Fprintln(wOut, "=== policy drift (read-only): живые привязки vs декларация kgate.yaml + baseline ===")
+	// ru-exit дрейф — ДАННЫЕ, печатаются и при пустой таблице привязок
+	// (в списке может стоять устройство с живой NO-VPN при нулевом
+	// policy-дрейфе; И3, инцидент core-51).
+	for _, line := range rep.ExitDevicesDrift {
+		fmt.Fprintf(wOut, "  ДРЕЙФ ru-exit: %s\n", line)
+	}
 	if len(rows) == 0 {
 		fmt.Fprintln(wOut, "  привязок нет ни в декларации, ни в baseline, ни в живом running-config")
 		return
