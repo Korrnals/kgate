@@ -134,14 +134,14 @@ var changelogCitePin = map[string]map[int]string{
 	// deploy.go 611->621/859->1305/1185->1636, purge.go 537->633,
 	// 923->624 (busybox del-once снят H5-netlink-вербом — жив сайт записи
 	// гэпа), 1176->1711, 1354->1889, 2298->3174, routes.go 465->471/1069->1078,
-	// routes_exit.go 94->116, update.go 187->249/909->1110/948->1148,
+	// routes_exit.go 94->116, update.go 187->249/909->1110/948->1148; затем P3-трио (Ф2 honest-branch +11 строки выше якорей 1096+): deploy.go 1293->1304/1305->1316/1431->1442/1447->1458/1636->1647/1972->1983/2056->2067/2105->2116/2108->2119/2325->2336, purge.go ЧИСТО-строка 3174->3184 (M7 стражник +15 выше неё),
 	// policy_set 82->85, internal/daemon/routes.go 301->307,
 	// policies_drift 169->170) ----
 	"deploy.go": {
 		500:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3; wave-H +1 import]
-		1293: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283; close +10 (H5 merge) 1283->1293]
-		1431: "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; C4a 726->798; wave-H L4 985->1421; close +10 1421->1431]
-		2325: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close +10 2315->2325]
+		1304: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283; close +10 (H5 merge) ->1293, +11 (Ф2 honest-branch) ->1304]
+		1442: "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; C4a 726->798; wave-H L4 985->1421; close +10/+11 1421->1442]
+		2336: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close +10/+11 2315->2336]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -205,10 +205,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		1305: "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 1305–1308; wave-H L4 859->1295 гейтами H1/H2; close +10 (H5 merge) 1295->1305)
-		1972: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано); wave-H L4 1517->1962; close +10
-		2056: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп; wave-H L4 1601->2046; close +10
-		2105: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца; wave-H L4 1650->2095; close +10
+		1316: "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 1305–1308; wave-H L4 859->1295 гейтами H1/H2; close +10/+11 ->1316)
+		1983: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано); wave-H L4 1517->1962; close +10
+		2067: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп; wave-H L4 1601->2046; close +10
+		2116: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца; wave-H L4 1650->2095; close +10
 	},
 	"internal/daemon/routes.go": {
 		1338: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1, волна-G +5 (fdbeaec); волна-H H5 1329->1332 (+3); close +6 (нога H8 live-guard выше якоря) 1332->1338
@@ -863,10 +863,10 @@ var adrCitePin = map[string]map[int]string{
 		498:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		501:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
 		621:  "const standbyVerifyScript = `set -e", // ADR-0007: presence-only verify (И2/Ф2); волна-H L4 611->621 (усиление), close: без дальнейшего дрейфа (вставки H5 ниже якоря)
-		1305: "mv -f kgate-arm64 /opt/sbin/kgate",   // ADR-0004/0007 бинарь-своп: L4 859->1295, close +10 (H5 merge); ADR-0007 deploy.go:859 → сюда же
-		1447: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1636: "ndm-commands.sh идемпотентным прогоном", // ADR-0007: сайт переноса Ф0-гейта (И2); close: L4 гейт-секция + H5 сдвиги, факт merged-дерева
-		2108: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		1316: "mv -f kgate-arm64 /opt/sbin/kgate",   // ADR-0004/0007 бинарь-своп: L4 859->1295, close +10 (H5 merge); ADR-0007 deploy.go:859 → сюда же
+		1458: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1647: "ndm-commands.sh идемпотентным прогоном", // ADR-0007: сайт переноса Ф0-гейта (И2); close: L4 гейт-секция + H5 сдвиги, факт merged-дерева
+		2119: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 		// wave-H L4 re-pin (гейты H1/H2 в deploy.go): 318->319/324->325 (+1 import),
 		// 497->498/500->501 (+1), 859->1295/1001->1437 (+436), 1653->2098 (+445);
 		// docs-хвост (ADR-0004/0005) ре-пиннут тем же актом, координаты сверены grep.
@@ -969,7 +969,7 @@ var adrCitePin = map[string]map[int]string{
 		1607: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607)
 		1711: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта (close 1176->1711)
 		1889: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only (close 1354->1889)
-		3174: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174)
+		3184: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",

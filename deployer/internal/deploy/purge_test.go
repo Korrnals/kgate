@@ -69,6 +69,7 @@ type purgeRouter struct {
 	verbTablesUnread    bool     // ReadLive таблиц отказывает (unverified-класс)
 	verbSweepRefuses    bool     // Apply flush/refused (смешанная пара plant)
 	verbGateRefusal     bool     // нет purge-lease: глагол отказан
+	verbCheckOnlyLeft   int      // M7 plant (wave-H close): финальный --check-only self-report KGPK=left=N при зелёном POST-дампе
 	t2s0Survives        bool     // --del-link t2s0 не снимает линк (post-ndm residue, ГЭП-2 plant)
 	procRouteReadable   *bool    // nil = читается; false — /proc/net/route закрыт (fallback-класс)
 	psLines             []string // строки ps w (первый токен = pid)
@@ -732,7 +733,14 @@ func (rr *purgeRouter) kgpkVerbReport(script string) string {
 	for _, u := range post.unverified {
 		b.WriteString("KGPK-UNVERIFIED=" + u + "\n")
 	}
-	b.WriteString("KGPK=" + post.verdict(postNDM) + "\nKGPK_RC=0\n")
+	vd := post.verdict(postNDM)
+	// M7 (волна-H close): plant расхождения отчёта — self-report left=N при
+	// зелёном POST-дампе; только финальный --check-only свип (мутирующий
+	// вызов живёт по обычным правилам фикстуры).
+	if rr.verbCheckOnlyLeft > 0 && strings.Contains(script, "--check-only") {
+		vd = fmt.Sprintf("left=%d", rr.verbCheckOnlyLeft)
+	}
+	b.WriteString("KGPK=" + vd + "\nKGPK_RC=0\n")
 	return b.String()
 }
 

@@ -383,6 +383,34 @@ func TestPurge_H5_FactListGreen(t *testing.T) {
 	}
 }
 
+// M7 non-redundancy (волна-H close, оговорка подписи H5): расходится ОТЧЁТ
+// глагола — финальный --check-only свип несёт KGPK=left=2 при полностью зелёном
+// POST-дампе (rules 0, таблицы empty, линки absent, def=isp, sh-счётчик 0).
+// Единственный стражник случая — vLeft: leftovers/unverified по POST-строкам
+// пусты by construction, поэтому мутация «vLeft == 0 из clean» (прежняя M7 —
+// на живых тестах давала зелёный) красит ЭТОТ тест. vLeft как стражник —
+// оставлен; избыточность закрыта фикстурой, не удалением.
+func TestPurge_H5_VerbSelfReportDiverges(t *testing.T) {
+	defer aliveTCPStub(t)()
+	rr := newPurgeRouter(t)
+	rr.seedInstalled()
+	rr.verbCheckOnlyLeft = 2
+	r := newPurgeTestRunner(t, rr, seedClientConfig())
+	out := captureStdout(t, func() { _ = r.Purge() })
+	if r.Failures() == 0 {
+		t.Fatal("расходящийся отчёт глагола не имеет права выходить чистым (вердикт обязан быть красным)")
+	}
+	if !strings.Contains(out, "РАСХОЖДЕНИЕ ОТЧЁТА ГЛАГОЛА") || !strings.Contains(out, "left=2") {
+		t.Fatalf("вердикт не назвал расхождение отчёта глагола:\n%s", out)
+	}
+	if strings.Contains(out, "ЧИСТО: каждый элемент инвентаря отсутствует") {
+		t.Fatalf("расходящийся self-report не имеет права печатать «ЧИСТО»:\n%s", out)
+	}
+	if _, ok := rr.files["/opt/etc/kgate-backup/purge-marker"]; ok {
+		t.Error("post-purge маркер записан при красном вердикте свипа")
+	}
+}
+
 // Смешанная пара (фикс 3): рефьюз netlink-свипа при измеренных остатках —
 // kernel-фаза обязана сорваться громко, а не «проглотить» и поехать дальше.
 func TestPurge_H5_MixedPair_SweepRefused(t *testing.T) {

@@ -3151,6 +3151,16 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 			leftovers = append(leftovers, "main-default отсутствует (И1/ГЭП-1 — FAIL, не «clean»)")
 		}
 		vLeft += verbDefBad(&verb)
+		// M7 (оговорка подписи H5, волна-H close): расходится ОТЧЁТ глагола —
+		// self-report KGPK=left=N при зелёных POST-строках (усечённый/
+		// дрейфнувший дамп: правила/таблицы/линки пусты, а глагол видит
+		// остаток). Здесь vLeft — ЕДИНСТВЕННЫЙ стражник: leftovers и
+		// kernelUnver по POST-строкам не сработают (пин-тест
+		// TestPurge_H5_VerbSelfReportDiverges, мутация «vLeft из clean»
+		// красит его). Сам vLeft оставлен без изменений.
+		if c, aerr := strconv.Atoi(strings.TrimPrefix(verb.Verdict, "left=")); aerr == nil && c > 0 {
+			vLeft += c
+		}
 	}
 	if probe.rcUnslung > 0 {
 		leftovers = append(leftovers, fmt.Sprintf("rc.unslung kgate-строки (%d)", probe.rcUnslung))
@@ -3178,6 +3188,11 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	}
 	if len(unverified) > 0 {
 		verdict += fmt.Sprintf(" · НЕ ПОДТВЕРЖДЕНО (%d): %s", len(unverified), strings.Join(unverified, "; "))
+	}
+	// M7 (close): красный вердикт по одному только self-report глагола — иначе
+	// «ЧИСТО» ушло бы под красной маркой без объяснения причины.
+	if len(leftovers) == 0 && len(unverified) == 0 && vLeft > 0 {
+		verdict = fmt.Sprintf("РАСХОЖДЕНИЕ ОТЧЁТА ГЛАГОЛА: self-report left=%d при зелёных POST-строках — НЕ ЧИСТО (vLeft-стражник)", vLeft)
 	}
 	clean := len(leftovers) == 0 && len(unverified) == 0 && vLeft == 0
 	if !clean {
