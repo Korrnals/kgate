@@ -149,8 +149,11 @@ security: ## govulncheck на запиненном тулчейне: go run со
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 	cd deployer && go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
+# L6 (v1.19.8): clean убирает ОБА embed-слота — mipsel-тар (payload-mipsel.tgz)
+# переживает иначе обычную уборку и несёт тот же класс secret-состава, что
+# payload.tgz (v1.3.1 урок)
 clean:
-	rm -rf build dist deployer/internal/deploy/payload.tgz kgate
+	rm -rf build dist deployer/internal/deploy/payload.tgz deployer/internal/deploy/payload-mipsel.tgz kgate
 
 # --- mipsel legacy (KN-1810 / MT7621 / EAEU) --------------------------------
 # Жёсткие пины поля: go1.25+ рантайм замерзает в serve на ядре 4.9-ndm-5
@@ -220,36 +223,64 @@ build/sing-box-mipsle:
 payload-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@$(MAKE) --no-print-directory payload-mipsel-common ETC_DIR=$(ETC_DIR)
 
+# санитизированный mipsel-payload для релизных бинарей (L6, v1.19.8): тот же
+# состав, ТОЛЬКО examples/etc — прецедент payload-release (v1.3.1 урок).
+# Вшивка обеих веток в релизный бинарь = tags kgate_real_payload +
+# kgate_real_payload_mipsel рядом с before-hook payload-mipsel-release —
+# wiring .goreleaser.yaml остаётся за GWS (зона релиза, срез L6 его не трогает).
+payload-mipsel-release: build/kgate-mipsle build/sing-box-mipsle
+	@$(MAKE) --no-print-directory payload-mipsel-common ETC_DIR=examples/etc
+
 payload-mipsel-common:
-	@cp -f examples/S99kgate examples/ndm-commands.sh build/
+	@cp -f examples/ndm-commands.sh build/
+	# KN-1810 (полевой отчёт 31.12, волна H L6): на MT7621 softfloat стек
+	# стартует медленнее — в mipsel-ветку кладётся S99-копия с
+	# START_TIMEOUT=90 (кандидат отчёта). Правится КОПИЯ в build/: источник
+	# examples/S99kgate остаётся на 30 (aarch64-ветка; shell-тест
+	# scripts/tests/s99-restart.test.sh перепинивает ту же форму
+	# «^START_TIMEOUT=» — форма сохранена).
+	@sed 's|^START_TIMEOUT=.*|START_TIMEOUT=90  # сек: mipsel (KN-1810, MT7621 softfloat) — старт стека медленнее; кандидат отчёта 31.12|' examples/S99kgate > build/S99kgate
+	@grep -q '^START_TIMEOUT=90' build/S99kgate || { echo "FATAL: START_TIMEOUT=90 не проставлен в mipsel-копии S99 (форма «^START_TIMEOUT=» в examples/S99kgate изменилась?) — mipsel-ветка без кандидата не уходит"; exit 1; }
 	@cp -f build/kgate-mipsle build/kgate-arm64
 	@cp -f build/sing-box-mipsle build/sing-box
-	# INC-1712-гигиена: mipsle-бинарь занимает СЛОТ build/sing-box (имя члена
-	# payload-тарa) — после упаковки слот немедленно возвращается arm64, чтобы
-	# следующий `make ipk` не упаковал mipsle в aarch64-пакет (инцидент 17.12)
+	# INC-1712-гигиена: mipsle-бинарь занимает СЛОТЫ build/kgate-arm64 и
+	# build/sing-box (имена членов payload-тарa — НЕ переименовывать:
+	# Files()/staging ждут эти имена, а гейт payload_arch.go читает ELF и
+	# пинует поведение «mipsle в слоте kgate-arm64») — после упаковки слоты
+	# немедленно возвращаются arm64, чтобы следующий `make ipk` не упаковал
+	# mipsle в aarch64-пакет (инцидент 17.12)
 	@mkdir -p build/root/opt/etc/sing-box/rulesets build/root/opt/etc/ssh
 	@cp -f $(ETC_DIR)/sing-box/config.json build/root/opt/etc/sing-box/config.json
 	@cp -f $(ETC_DIR)/sing-box/rulesets/*.srs build/root/opt/etc/sing-box/rulesets/ \
 	  || { echo "FATAL: rulesets не собрались в payload (источник $(ETC_DIR)/sing-box/rulesets) — payload без .srs = молчаливая неверная маршрутизация на роутере (тикет eb5fe082)"; exit 1; }
 	@cp -f $(ETC_DIR)/ssh/authorized_keys build/root/opt/etc/ssh/authorized_keys
 	@cp -f $(ETC_DIR)/passwd build/root/opt/etc/passwd
-	@tar -czf deployer/internal/deploy/payload.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
+	# L6 (v1.19.8): mipsel-тар едет в ОТДЕЛЬНЫЙ embed-слот payload-mipsel.tgz
+	# (тег kgate_real_payload_mipsel, deploy_real_mipsel.go) — рабочий слот
+	# payload.tgz (arm64) больше НЕ перетирается: селектор ветки по arch цели
+	# — deployer/internal/deploy/payload_select.go
+	@tar -czf deployer/internal/deploy/payload-mipsel.tgz -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root
 	@if [ -f build/sing-box.local ]; then cp -f build/sing-box.local build/sing-box; echo "payload-mipsel: слот build/sing-box восстановлен в arm64 (INC-1712-гигиена)"; else rm -f build/sing-box; echo "WARN: build/sing-box.local нет — слот build/sing-box удалён; \`make ipk\` перекачает arm64 заново"; fi
 	@rm -f build/kgate-arm64 && echo "payload-mipsel: слот build/kgate-arm64 очищен (mipsle-бинарь не должен переживать до следующей arm64-сборки, P3 quality-ревью 17.12)"
-	@ls -la deployer/internal/deploy/payload.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
+	@ls -la deployer/internal/deploy/payload-mipsel.tgz | awk '{print "payload-mipsel: " $$5 " bytes (ETC_DIR=$(ETC_DIR))"}'
 
 # деплойер для ноутбука (amd64) с ВШИТЫМ mipsle-payload: пушится в ветку,
 # запускается в WSL против роутера. Хостовый бинарь — ядро 4.9-ndm-5 не
 # касается его рантайма: глобальный GOTOOLCHAIN (go1.27.5), НЕ mipsle-пин.
+# L6 (v1.19.8): тег kgate_real_payload_mipsel (mipsel-слот payload-mipsel.tgz)
+# вместо kgate_real_payload — arm64-слот здесь не нужен (на aarch64-цель
+# такой бинарь отказывает честно, payload_select.go); релизный двухветочный
+# бинарь собирается обоими тегами (акт GWS в .goreleaser.yaml).
 build-mipsel: payload-mipsel
-	cd deployer && CGO_ENABLED=0 go build -tags kgate_real_payload -ldflags "$(LDFLAGS)" -o ../kgate-deployer .
+	cd deployer && CGO_ENABLED=0 go build -tags kgate_real_payload_mipsel -ldflags "$(LDFLAGS)" -o ../kgate-deployer .
 
 ipk-mipsel: build/kgate-mipsle build/sing-box-mipsle
 	@mkdir -p $(DIST_DIR)
 	@SB_DECL_VER=$(SB_MIPSLE_VER) IPK_DIR=$(DIST_DIR) scripts/build-ipk.sh $(VERSION)-mipsel build/kgate-mipsle build/sing-box-mipsle mipsel-3.4
 
+# L6: mipsel-уборка трогает СВОЙ embed-слот (payload-mipsel.tgz), рабочий
+# arm64-слот payload.tgz остаётся нетронутым (его сносит `make clean`)
 clean-mipsel:
-	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer deployer/internal/deploy/payload.tgz
+	rm -f build/kgate-mipsle build/sing-box-mipsle build/kgate-arm64 build/sing-box build/sing-box-mipsle.local build/sb-mipsle.tgz build/sing-box-mipsle.tmp kgate-deployer deployer/internal/deploy/payload-mipsel.tgz
 
-
-.PHONY: ensure-empty build/sing-box payload payload-release payload-common build release-binaries ipk install-cli update-ca-bundle verify lint test test-scripts security clean build/kgate-mipsle build/sing-box-mipsle payload-mipsel payload-mipsel-common build-mipsel ipk-mipsel clean-mipsel
+.PHONY: ensure-empty build/sing-box payload payload-release payload-common build release-binaries ipk install-cli update-ca-bundle verify lint test test-scripts security clean build/kgate-mipsle build/sing-box-mipsle payload-mipsel payload-mipsel-release payload-mipsel-common build-mipsel ipk-mipsel clean-mipsel
