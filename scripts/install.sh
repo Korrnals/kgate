@@ -80,8 +80,12 @@ install_openwrt() {
     x86_64)          GOARCH="amd64" ;;
     mips*)
       die "архитектура $(uname -m) — legacy-класс (KN-1810 и др. MT7621): этот установщик не ставит mipsle-стек.
-kgate-install: путь для него: opkg-пакет kgate_*_mipsel-3.4.ipk (make ipk-mipsel, движок — запиненный sing-box linux-mipsle-softfloat)
-kgate-install: или деплойер scripts/deploy-keenetic.sh (go1.24.13-сборка, поле-уроки KN-1810).
+kgate-install: Штатный канал mipsel (H6, v1.19.8): opkg install kgate_<ver>-mipsel-1_mipsel-3.4.ipk — пакет лежит
+kgate-install:   в файлах релиза (github.com/${REPO}/releases) и в opkg-фиде (src/gz kgate <feed-url> && opkg update && opkg install kgate);
+kgate-install:   sha256 — строка того же ipk в checksums-sha256.txt релиза (с волны G ipk обеих арок в сводке).
+kgate-install: Дальше обновление штатным глаголом: kgate update на роутере сам выбирает mipsel-ipk (с v1.19.8).
+kgate-install: Ручная сборка пакета: make ipk-mipsel (движок — запиненный sing-box linux-mipsle-softfloat);
+kgate-install: деплой с ноутбука: make build-mipsel (деплойер с mipsle-payload embed) или scripts/deploy-keenetic.sh.
 kgate-install: Подробности: docs/admin/requirements.md (раздел mipsel) и docs/admin/alternatives-install.md" ;;
     *) die "неподдерживаемая архитектура: $(uname -m) (нужен aarch64 — см. docs/admin/requirements.md)" ;;
   esac
@@ -289,6 +293,15 @@ fi
 case "$(uname -m)" in
   x86_64)          ARCH="amd64" ;;
   aarch64 | arm64) ARCH="arm64" ;;
+  mips*)
+    # H6 (v1.19.8, KN-1810): CLI-ветка на mipsel-роутере (Keenetic без
+    # /etc/openwrt_release попадает сюда, а не в install_openwrt) — честный
+    # отказ с инструкцией легального ipk-канала; cut here beats a confusing
+    # "unsupported architecture" one-liner on the router's own box.
+    echo "kgate-install: архитектура $(uname -m) — mipsel (KN-1810-класс): CLI-ветка ставит ноутбучный бинарь amd64/arm64, для роутера она не предназначена." >&2
+    echo "kgate-install: Штатная установка/обновление mipsel: opkg install kgate_<ver>-mipsel-1_mipsel-3.4.ipk — ассет релиза github.com/${REPO}/releases и opkg-фид; sha256 — в checksums-sha256.txt того же релиза." >&2
+    echo "kgate-install: Дальнейшие обновления — сам глагол kgate update на роутере (с v1.19.8 читает mipsel-ipk); деплой с ноутбука — make build-mipsel (mipsle-payload embed). Подробности: docs/admin/alternatives-install.md (раздел mipsel)." >&2
+    exit 1 ;;
   *) echo "kgate-install: unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 

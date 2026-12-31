@@ -709,7 +709,17 @@ func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) er
 
 func (r *Runner) Preflight() {
 	fmt.Println("→ preflight")
-	r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
+	out := r.step("Entware, uptime, arch", `test -d /opt/etc/init.d || { echo "Entware NOT mounted"; exit 1; }; cat /proc/uptime | awk "{print \"uptime: \" \$1 \"s\"}"; echo "arch: $(uname -m)"; case "$(uname -m)" in mips*) echo "NOTE: legacy mipsel — сборка без QUIC (hysteria2/tuic недоступны), см. docs/admin/requirements.md";; esac`)
+	// H6 (v1.19.8, KN-1810): гейт «arch цели vs встроенный payload» по тому же
+	// выводу preflight, ДО первой передачи payload (files/reinstall несут
+	// единственный embed-слот kgate-arm64 — см. payload_arch.go). Заглушка-
+	// payload остаётся на собственном fatal стадии Files() (там адрес
+	// точнее); dry с роутером не контактирует (конвенция deploy).
+	if !r.dry && !payloadIsPlaceholder() {
+		if err := payloadArchMismatch(out); err != nil {
+			r.fatal(err.Error())
+		}
+	}
 }
 
 func (r *Runner) Files() {

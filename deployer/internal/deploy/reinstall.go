@@ -1047,6 +1047,18 @@ func (r *Runner) reinstallGreenPhase(o ReinstallOptions) (*reinstallPlan, error)
 		fmt.Printf("  %s %s\n", r.warnMark(), warn)
 	}
 
+	// g3b (H6, v1.19.8, KN-1810): тот же гейт «arch цели vs встроенный
+	// payload», что в deploy-preflight, — reinstall стейджит payload на g8;
+	// отказ здесь ДО бэкапа/CA/окна, зелёная фаза остаётся read-only.
+	// read-only uname-проба отдельным шагом: reinstall не проходит Preflight.
+	// Заглушка payload — на прежнем гейте Reinstall (reinstallPayloadCheck).
+	if !payloadIsPlaceholder() {
+		if err := payloadArchMismatch(r.step("проверка arch цели vs payload (гейт H6)", `uname -m`)); err != nil {
+			r.failures++
+			return nil, fmt.Errorf("reinstall: %w — окно не открывается", err)
+		}
+	}
+
 	// g4: MustReuse CA (ДО любых удалений/записей; вето «молчаливая генерация»;
 	// счётчик failures красится внутри preflight на месте диагностики)
 	certDir := filepath.Dir(r.c.API.CA)

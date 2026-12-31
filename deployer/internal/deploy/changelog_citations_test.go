@@ -120,9 +120,9 @@ var changelogCitePin = map[string]map[int]string{
 	// адресация прод-seam пробы detour'а — сохранён) ----
 	"deploy.go": {
 		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		985:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1870: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		857:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; волна-H 847->857 (+10, payload-arch гейт H6 в Preflight)]
+		995:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798; волна-H +10 (гейт H6)]
+		1880: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683; волна-H 1870->1880 (+10)]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -186,10 +186,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
-		1517: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
-		1601: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
-		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+		869:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 869–872; волна-H +10)
+		1527: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
+		1611: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
+		1660: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
 		1329: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря)
@@ -824,9 +824,6 @@ func atoi(s string) int {
 // (круг 13 C17 A22): гейт краснеет на дрейфе строк/переименовании; исторические
 // координаты — adrHistoricalCites (не резолвятся с диска, честная аннотация).
 var adrCitePin = map[string]map[int]string{
-	"backup.go": {
-		34: "// DIGEST-ПИН (класс OWNERKEY sha256, прецедент purge.go collectPurgeState):", // ADR-0007 H1 re-supply вето
-	},
 	"certs.go": {
 		19: "// создаётся ТОЛЬКО если его нет — существующий корень НИКОГДА не пере",
 	},
@@ -837,7 +834,6 @@ var adrCitePin = map[string]map[int]string{
 		1279: "// подсети (show interface <bridge>), MAC→IP оверрайдов по live host-т",
 	},
 	"daemon.go": {
-		577:  "func (d *Daemon) warnPlaceholders(logger func(string)) {",         // ADR-0007: прецедент громкого вердикта (H1)
 		658:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), ADR-0004
 		5129: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), ADR-0004
 	},
@@ -846,11 +842,9 @@ var adrCitePin = map[string]map[int]string{
 		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
 		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		611:  "const standbyVerifyScript = `set -e", // ADR-0007: presence-only verify (И2/Ф2)
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
-		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1185: "ndm-commands.sh идемпотентным прогоном", // ADR-0007: сайт переноса Ф0-гейта (И2)
-		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		869:  "mv -f kgate-arm64 /opt/sbin/kgate",
+		1011: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1663: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
 	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
 	// жива, цитаты сайтов запинены тем же актом, что и правка ADR (нога X2).
@@ -921,13 +915,10 @@ var adrCitePin = map[string]map[int]string{
 		1579: "if c.SSHPort == 0 {",
 	},
 	"internal/update/update.go": {
-		948: "// &&-дисциплина: прежняя",
+		1148: "// &&-дисциплина: прежняя",
 	},
 	"ndm-commands.sh": {
-		4:  "# ЧЕСТНЫЙ ДЕФОЛТ: Proxy0 в глобальной цепочке НИЖЕ провайдера (1200 > 700) →", // ADR-0007: декларация honest-default (И1)
 		26: "ndmc -c \"interface Proxy0 description \\\"HYST VPN (sing-box)\\\"\"",
-		30: "policy-v2: 1200 (было 800). Дефолт забирает интерфейс с МЕНЬШИМ приоритетом:", // ADR-0007: схема приоритетов 700<1200 (И1)
-		39: "ndmc -c \"interface Proxy0 ip global 1200\"",                                  // ADR-0007: установка Proxy0 ниже ISP (И1)
 	},
 	"osc_deploy.go": {
 		129: "type StackHealth = decl.StackHealth",
@@ -939,32 +930,17 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
-		537:  "func purgeKernelCountScript(redirectPorts []string) string {", // ADR-0007: ГЭП-2 — счётчик видит только utkg
 		624:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		923:  "ip rule del pref $pref 2>/dev/null || true",                               // ADR-0007: ГЭП-3/4 — busybox del-once + подавленная ошибка
-		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3)
-		1176: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта
-		1354: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only
-		2298: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов
+		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
 	},
 	"routes.go": {
-		87:   "prefExitLAN = 96",                                                       // ADR-0007: дизайн pref 96 v1.18.9 (отказ H8-б)
-		88:   "prefExitTun = 97",                                                       // ADR-0007: дизайн pref 97 v1.18.9 (отказ H8-б)
-		465:  "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
-		1069: "flush таблиц 5401-5404",                                                 // ADR-0007: rollbackRoutes без 96/97 — расширяется H5
-	},
-	"routes_exit.go": {
-		50: "// Приоритеты 96/97: выше ndm-марок (ADR: 100–105; живое поле 22.12 читает", // ADR-0007: замысел v1.18.9 (отказ H8-б)
-		94: "pol := exitDevicePolicy(cfg.Policies, h.MAC, h.Segment)",                    // ADR-0007: guard читает декларацию — корень дрейфа 31.12
+		465: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
 	},
 	"routes_netlink.go": {
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
-	},
-	"routes_sh.go": {
-		9: "// shTransport — легаси-транспорт route-engine: sh-вербы /opt/sbin/ip одним", // ADR-0007: sh-путь не busybox-safe (H5 netlink-only)
 	},
 	"scripts/deploy-keenetic.sh": {
 		36: "# KGATE/P9 (архком 2026-12-29; с волны F Phase 3 — ТРИПВАЙР, mipsel возвращён:",
@@ -990,9 +966,8 @@ var adrCitePin = map[string]map[int]string{
 		65: "if iptablesApplyFailed(out) {",
 	},
 	"update.go": {
-		187: "func (r *Release) pickAsset(goos, goarch string) *Asset {", // ADR-0007: role-mix — селектор по GOOS/GOARCH сборки (H6)
-		909: "for _, a := range rel.Assets {",
-		948: "// &&-дисциплина: прежняя",
+		1110: "for _, a := range rel.Assets {",
+		1148: "// &&-дисциплина: прежняя",
 	},
 }
 

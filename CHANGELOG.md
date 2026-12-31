@@ -1,5 +1,60 @@
 ## [Unreleased]
 
+### Fixed
+
+- **KGATE/H6 (волна H, нога H6; KN-1810 отчёт 30.12): штатный `kgate update`
+  на mipsel идёт ipk-каналом релиза** — goreleaser бинарит только linux
+  amd64/arm64 tar.gz, и на KN-1810 (GOARCH=mipsle) глагол умирал со
+  строкой «в релизе нет артефакта linux/mipsle»; рабочим был только ручной
+  путь opkg+ipk (sha ассета сверяли руками на двух машинах). Теперь в
+  `internal/update` arch-aware селектор: mipsel-ipk ассет
+  `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` (номенклатура scripts/build-ipk.sh;
+  с волны G он и в файлах релиза, и в checksums-sha256.txt — P32, и в
+  opkg-фиде) → sha256-сверка тем же читателем `wantedSha` (формат
+  «<hex>  <basename>», имя-в-имя) → pre-install проверка распакованного
+  бинаря (exec + version; анти-INC-1712 ДО мутаций) → `opkg install`
+  (пакетная семантика: control-зависимости, preinst/postinst engine-guard —
+  корректив архкома вместо ручной раскладки) → пост-update проверка живого
+  бинаря; рестарт — существующая S99kgate-ветка (sleep-1 дисциплина
+  comm=kgate сохранена). Путь amd64/arm64 tar.gz не тронут байт-в-байт
+  (регрессия запинена).
+- **KGATE/H6 role-mix гейт (корректив архкома 31.12, находка SysEng):
+  роутер-нога НИКОГДА не берёт ноутбуковый tar.gz** — на aarch64-роутере
+  прежний селектор выбирал linux_arm64.tar.gz, т.е. заменял роутерный бинарь
+  deployer-ом (релизный «kgate» = ноутбучный модуль, ADR-0006). Нога
+  определяется по `/opt/etc/init.d/S99kgate` ДО выбора артефакта: aarch64
+  роутер → ipk `kgate_<ver>-1_aarch64-3.10.ipk` (формы версии арок различны:
+  «-1» vs «-mipsel-1» — пин по обеим против опубликованных ассетов v1.19.7).
+  Анти-downgrade floor: в Run остаётся Compare-гейт (локальная версия новее
+  релиза = отказ), force-флагов (--force-downgrade/--force-architecture) в
+  дереве глаголов нет и не вводится.
+- **KGATE/H6: payload-гейт `kgate deploy`/`kgate reinstall`** — роутер-лег
+  нёс embed-payload независимо от архитектуры цели (класс INC-1712:
+  arm64-бинарь на mipsel-роутер снимает стек вместе с сетью). Новый
+  `deployer/internal/deploy/payload_arch.go` читает архитектуры членов
+  payload из ELF-заголовков (имя слота `kgate-arm64` — не истина:
+  payload-mipsel кладёт в него mipsle, INC-1712-гигиена Makefile) и сверяет
+  с arch цели из уже существующей preflight-пробы (`uname -m`); reinstall —
+  тот же гейт read-only шагом g3b зелёной фазы. Несовпадение, неизвестная
+  arch, нечитаемый payload = громкий отказ ДО первого upload с инструкцией
+  легального канала (opkg ipk / `make build-mipsel`). Заглушка-payload —
+  на прежнем fatal `Files()`; dry роутер не трогает.
+- **KGATE/H6: `scripts/install.sh` на mipsel** — обе ветки (openwrt-ветка и
+  CLI-ветка, в которую попадает Keenetic без `/etc/openwrt_release`) вместо
+  прежнего общего отказа несут честную fail-loud инструкцию штатного
+  канала: opkg ipk `kgate_<ver>-mipsel-1_mipsel-3.4.ipk` из ассетов релиза
+  и фида, sha по checksums-sha256.txt, дальнейшие обновления — сам
+  `kgate update` (с v1.19.8), деплойер с mipsle-payload — `make build-mipsel`.
+
+### Known gaps (открытый след ноги, не регрессия)
+
+- **KGATE/H6 follow-up (архком 31.12): mipsle-payload в релизный embed
+  перенесён в L6** (после ног H1+H2, общий файл deploy.go). До него
+  `kgate deploy` с релизного бинаря против KN-1810 отказывает громко с
+  инструкцией opkg/фида — анти-срезка arm64-на-mipsel конструктивна;
+  полная mipsel-цикл без ручной сборки требует тега сборки payload-mipsel
+  в релизном цикле (цель Makefile есть: `build-mipsel` на go1.24.13).
+
 ## [1.19.7] - 2026-12-30
 
 ### Changed
@@ -398,7 +453,7 @@
   (пин писал только ipk postinst), и чек при старте демона печатал «пин
   отсутствует — чек пропущен (легаси-инсталляция)»: защита подмены
   `/opt/sbin/sing-box` была мертва на деплой-стеке. Теперь стадия files
-  (deploy.go:847 → engine_pin.go:733) считает sha256 движка ИЗ PAYLOAD
+  (deploy.go:857 → engine_pin.go:733) считает sha256 движка ИЗ PAYLOAD
   (декларативный артефакт, не полевое измерение), снимает одной пробой живой
   пин и версию движка и пишет пин в том же формате, что ipk
   («version=<v> sha256=<hex>», общий FormatPin/ParsePin engineguard;
@@ -414,7 +469,7 @@
   destroy слажал пять доктринальных «no ip policy …» без сверки с живым
   running-config: `no ip policy <absent>` — это ndm «argument parse
   error»[7405602] при лживом rc=0 (шум в верbatim-поверхности, E2 поймала то
-  же на purge). Вербы removal-стадии (deploy.go:1870) теперь рендерит общий
+  же на purge). Вербы removal-стадии (deploy.go:1880) теперь рендерит общий
   помощник с purge (purge.go:1329) по тому же валидированному снимку конфига:
   читаемый rc → вербы только по фактическим объектам, нечитаемый → полный
   доктринальный набор (не изменён). Второй прогон: политики после save нет —
@@ -432,7 +487,7 @@
   клиентский push молча перетирал роутерный yaml:
   dns.upstreams владельца исчезал при выкате без единой строки, а демон
   честно отдрейфовывал ndm к пустой декларации (семантика заявлена —
-  наблюдаемости ноль). Перед upload (deploy.go:985) деплой печатает
+  наблюдаемости ноль). Перед upload (deploy.go:995) деплой печатает
   WARN-таблицу потерянных блоков роутерного yaml («yaml перезаписан, блок
   dns.upstreams: 3 → 0 …») — до первой записи kgate.yaml (стадия files
   мутирует раньше); перезапись не отменяется
