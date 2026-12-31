@@ -1025,7 +1025,7 @@ func TestApplyUpdateHashMismatchFails(t *testing.T) {
 		{Name: checksumAsset, URL: srv.URL + "/" + checksumAsset},
 	}}
 
-	err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), nil)
+	err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), kindTarGZ, nil)
 	if err == nil {
 		t.Fatal("ожидали ошибку sha256-мисматча, получили nil")
 	}
@@ -1088,7 +1088,7 @@ func TestApplyUpdateInstallsAfterResume(t *testing.T) {
 		{Name: checksumAsset, URL: srv.URL + "/" + checksumAsset},
 	}}
 
-	if err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), nil); err != nil {
+	if err := applyUpdate(exe, rel, rel.pickAsset("linux", "amd64"), kindTarGZ, nil); err != nil {
 		t.Fatalf("applyUpdate: %v", err)
 	}
 	got, err := os.ReadFile(exe)
