@@ -5380,7 +5380,8 @@ func (d *Daemon) toggleHandler() http.HandlerFunc {
 		// VPN-устройства переживают выключение/рестарт на direct. Ошибка окна
 		// НЕ блокирует toggle (окно — оптимизация отказоустойчивости). Если
 		// сам toggle вниз отклонит ndm (Proxy0 останется up) — открытые зря
-		// привязки вернёт rideThroughTick за один тик (Proxy0 up → close).
+		// привязки вернёт rideThroughTick за один тик (Proxy0 up +
+		// egress-green → close; H4 v1.19.8).
 		if in.State == "off" {
 			// v1.19.0 п.6: явный kgate toggle off — оператор забирает туннель:
 			// маркер autoup-failed снимается сразу (PA: маркер живёт до
