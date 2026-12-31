@@ -745,7 +745,7 @@ func (r *Runner) ndmVerifyStandby(label, script string, budget time.Duration) er
 // `show ip route` противоречат друг другу, обязан ли здоровый дом нести
 // 0/0 ISP-строку (content_guard.fieldRouteTable — в «здоровом окне» только
 // Proxy0; комментарий examples/ndm-commands.sh утверждает ISP). Строка ядра
-// Строка ядра однозначна: busybox-safe чтение /proc — без ip/чисел таблиц (урок ГЭП-3:
+// однозначна: busybox-safe чтение /proc — без ip/чисел таблиц (урок ГЭП-3:
 // busybox ip молча лжёт). Композиция 0/0-строк ndm — громкая INFO-строка
 // на Ф0 (защита от cry-wolf на двусмысленной форме) и факт вердикта на Ф2.
 
@@ -764,8 +764,8 @@ var gateTunnelDefaultDevs = map[string]bool{"t2s0": true, "utkg": true, "proxy0"
 // ndmc-верба, ни одной мутации): плейсхолдер-маркеры на обеих конфиг-
 // поверхностях туннеля, факт настроенности подписки, kernel main-default
 // строки из /proc/net/route (dev/gw hex/metric — active = минимальный
-// metric), best-effort пинг шлюза (INFO: ICMP-блокированный провайдер ≠
-// красный вердикт — cry-wolf-защита, TSPU-класс). Маркерные границы
+// metric), best-effort пинг шлюза БЕЗ -W (busybox-пинг флаг не обязан знать;
+// INFO: ICMP-блок провайдера ≠ красный вердикт — TSPU-класс). Границы
 // BEGIN/END — форма образца (вывод без границ = нечитаем, fail-closed на
 // Ф0). grep -c, а не -o: busybox-safe.
 const ispGateProbeScript = `echo KGATE_ISPGATE_BEGIN
@@ -783,7 +783,7 @@ awk 'BEGIN{insec=0;found=0} /^subscription:/{insec=1;next} insec && /^[^[:space:
 awk '$2=="00000000"{print "KGATE_ISPGATE_KDEF dev="$1" gw="$3" metric="$7}' /proc/net/route 2>/dev/null
 DEFVIA=$(ip route 2>/dev/null | awk '$1=="default" && $3=="via"{print $2; exit}')
 if [ -n "$DEFVIA" ]; then
-  if ping -c 1 -W 3 "$DEFVIA" >/dev/null 2>&1; then echo KGATE_ISPGATE_PING=ok; else echo KGATE_ISPGATE_PING=fail; fi
+  if ping -c 1 "$DEFVIA" >/dev/null 2>&1; then echo KGATE_ISPGATE_PING=ok; else echo KGATE_ISPGATE_PING=fail; fi
 else
   echo KGATE_ISPGATE_PING=skip
 fi
@@ -1090,10 +1090,21 @@ func (r *Runner) gateISPPostSave(f0 ispGateFacts) {
 		}
 		fmt.Printf("  %s MAIN-DEFAULT-FLIP (G-ISP-B): после ndm-мутаций kernel default ушёл в туннельное устройство: dev %s gw %s (на гейте Ф0 было dev %s).\n",
 			r.mark(false), onTunnel.dev, gwHexToIP(onTunnel.gwHex), prev)
-		r.step("ремедиация: снятие Proxy0 с активности (intent=down, прецедент toggle-down)", ispFlipRemediationScript)
-		fmt.Println("      Дефолт возвращается на ISP-цепочку (приоритеты 700<1200). Деплой ОСТАНОВЛЕН намеренно (И1): продолжение подняло бы мёртвый туннель обратно.")
+		// P3 честность (wave-H close): «Proxy0 снят» утверждается ТОЛЬКО при
+		// подтверждении шага (REMEDIATION-OK sentinel — set -e + || exit 1 внутри);
+		// на utkg/t2s0-флипе верб мог пасть, а флип — остаться: иначе честная
+		// форма «запрошено, не подтверждено» (оговорка подписи L4).
+		remOut := r.step("ремедиация: снятие Proxy0 с активности (intent=down, прецедент toggle-down)", ispFlipRemediationScript)
+		remDone := strings.Contains(remOut, "REMEDIATION-OK")
+		remLine := "      Снятие Proxy0 НЕ ПОДТВЕРЖДЕНО (нет REMEDIATION-OK в выводе шага) — дефолт может оставаться на туннеле. Деплой ОСТАНОВЛЕН намеренно (И1)."
+		remClaim := "снятие Proxy0 запрошено, но НЕ подтверждено rc шага (туннель может оставаться активным)"
+		if remDone {
+			remLine = "      Дефолт возвращается на ISP-цепочку (приоритеты 700<1200). Деплой ОСТАНОВЛЕН намеренно (И1): продолжение подняло бы мёртвый туннель обратно."
+			remClaim = "Proxy0 снят (intent=down)"
+		}
+		fmt.Println(remLine)
 		fmt.Println("      Разберитесь, почему main-default переключился на туннель (WAN-линк? приоритеты ndm? веб «Приоритеты доступов» вернула статику?), затем: kgate toggle on и повторный kgate deploy.")
-		r.fatal("гейт Ф2 (H2 G-ISP-B): main-default перевернулся на " + onTunnel.dev + " — Proxy0 снят (intent=down), deploy остановлен")
+		r.fatal("гейт Ф2 (H2 G-ISP-B): main-default перевернулся на " + onTunnel.dev + " — " + remClaim + ", deploy остановлен")
 	}
 	def, haveDef := f.activeDefault()
 	rows, ndmOK := r.ndmDefaultRouteRows()

@@ -381,6 +381,44 @@ func TestGateF2_FlipAfterSaveRemediatesAndStops(t *testing.T) {
 	}
 }
 
+// P3 честность (wave-H close, оговорка подписи L4): «Proxy0 снят» обязан
+// следованием за фактом шага, а не за флипом: (а) шаг с REMEDIATION-OK —
+// утверждение «Proxy0 снят (intent=down)»; (б) шаг без подтверждения
+// (пустой вывод мок-транспорта = rc не доказан) — честная форма
+// «запрошено, не подтверждено», фатал тот же, останов тот же.
+func TestGateF2_RemediationClaimTracksStepConfirmation(t *testing.T) {
+	// (а) подтверждённый шаг
+	tr := &fakeTransport{respond: func(script string) (string, error) {
+		if strings.Contains(script, `interface Proxy0 down`) {
+			return "REMEDIATION-OK: Proxy0 снят с активности, intent=down (прецедент toggle-down)\n", nil
+		}
+		return ndmHealthyRespond(script)
+	}}
+	tr.gate = gateAnswerAfterSaveFlip(tr)
+	r := ndmTestRunner(t, tr)
+	out, exited := fatalGuard(t, func() { r.NDM() })
+	if !exited {
+		t.Fatal("флип обязан стопать деплой и при подтверждённой ремедиации")
+	}
+	if !strings.Contains(out, "Proxy0 снят (intent=down)") {
+		t.Fatalf("подтверждённый шаг даёт утвердительную форму вердикта:\n%s", out)
+	}
+	// (б) неподтверждённый шаг (базовый мок пустой вывод — rc не доказан)
+	tr2 := &fakeTransport{respond: ndmHealthyRespond}
+	tr2.gate = gateAnswerAfterSaveFlip(tr2)
+	r2 := ndmTestRunner(t, tr2)
+	out2, exited2 := fatalGuard(t, func() { r2.NDM() })
+	if !exited2 {
+		t.Fatal("флип стопает деплой и при неподтверждённой ремедиации")
+	}
+	if strings.Contains(out2, " — Proxy0 снят (intent=down)") {
+		t.Fatalf("без REMEDIATION-OK утверждать снятие запрещено (ложный факт):\n%s", out2)
+	}
+	if !strings.Contains(out2, "НЕ подтверждено rc шага") || !strings.Contains(out2, "Снятие Proxy0 НЕ ПОДТВЕРЖДЕНО") {
+		t.Fatalf("вердикт/баннер не честной формы «запрошено, не подтверждено»:\n%s", out2)
+	}
+}
+
 // Гейт Ф2, зелёный: композиция цела (ISP-дефолт + standby), kernel default
 // вне туннеля → вердикт-блок фактов, failures не растут, деплой не тронут.
 func TestGateF2_GreenRendersVerdictBlockNoFailures(t *testing.T) {
@@ -535,5 +573,18 @@ func TestGatePlaceholderMarkersSyncDaemon(t *testing.T) {
 		if !strings.Contains(ispGateProbeScript, marker) {
 			t.Fatalf("проба %q не грепает маркер %s (сет разъехается с парсером)", "ispGateProbeScript", marker)
 		}
+	}
+}
+
+// P3 (wave-H close, оговорка подписи L4): egress-пробник — busybox-safe.
+// `-W` на сборках busybox ping не обязана поддерживаться: с флагом проба
+// давала бы ложный fail ровно там, где она INFO-ная (TSPU-класс). Пин формы
+// держит и обратное: без -W, ровно один пакет.
+func TestGateF0_PingBusyboxSafe(t *testing.T) {
+	if strings.Contains(ispGateProbeScript, " -W ") {
+		t.Fatalf("пинг egress-пробы не должен нести -W (busybox-несовместимость = ложный fail):\n%s", ispGateProbeScript)
+	}
+	if !strings.Contains(ispGateProbeScript, `ping -c 1 "$DEFVIA"`) {
+		t.Fatal("форма пинга разъехалась (ожидался `ping -c 1 \"$DEFVIA\"` без флага таймаута)")
 	}
 }
