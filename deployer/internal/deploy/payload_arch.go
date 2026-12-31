@@ -92,9 +92,22 @@ func payloadELFArchs(payload []byte) (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("чтение payload-тара: %w", err)
 		}
+		// H11 (поле 31.12, Netcraze): матчинг идёт по filepath.Base, а в живом
+		// payload-таре есть КАТАЛОГ root/opt/etc/sing-box/ — его base тоже
+		// «sing-box», данных нет → io.ReadFull возвращает EOF, и гейт вешался
+		// на собственном валидном payload («член sing-box: чтение ELF-заголовка:
+		// EOF»). Синтетические фикстуры тестов были плоскими — дефект жил только
+		// на реальных тарах. Страж: смотрим РЕГУЛЯРНЫЕ entry; каталоги/симлинки/
+		// прочее пропускаем.
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
 		name := filepath.Base(h.Name)
 		if name != "kgate-arm64" && name != "sing-box" {
 			continue
+		}
+		if _, seen := out[name]; seen {
+			continue // первая regular-запись выигрывает (двойников в матрице нет)
 		}
 		hdr := make([]byte, 20)
 		if _, err := io.ReadFull(tr, hdr); err != nil {
@@ -105,6 +118,9 @@ func payloadELFArchs(payload []byte) (map[string]string, error) {
 			return nil, fmt.Errorf("член %s: %w", name, err)
 		}
 		out[name] = a
+		if len(out) == len(payloadArchGateMembers) {
+			break // оба искомых члена прочитаны — за каталогами не гонимся
+		}
 	}
 	if _, ok := out["kgate-arm64"]; !ok {
 		return nil, errors.New("в payload нет члена kgate-arm64 (битый payload)")

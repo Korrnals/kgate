@@ -1757,6 +1757,16 @@ func (rr *purgeRouter) dispatch(script string) (string, error) {
 		return out.String(), nil
 
 	}
+	// H12 (поле 31.12): скан stale-правил по fib_rules. Дефолт эмулятора —
+	// чистый роутер (ссылок в 5401-5404 нет: класс не представлен, гейт
+	// проходит [OK]); del-ветка отвечает сведением счётчика к нулю (контент
+	// мусорного роутера эмулятор не моделирует — см. TestH12_* на fakeTransport).
+	if strings.Contains(script, "proc/net/fib_rules") {
+		if strings.Contains(script, "rule del pref") {
+			return "IPB=/opt/sbin/ip\nKSTALEA=0\n", nil
+		}
+		return "KSTALE=0\n", nil
+	}
 	rr.t.Fatalf("эмулятор: неизвестный скрипт (первые 120 байт): %.120q", script)
 	return "", nil
 }
@@ -4200,6 +4210,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "PURGE_LEASE:BUSY pid=4242", nil
 		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
+		}
 		return "", nil
 	})
 	if !busy.PurgeLeaseBusy() {
@@ -4209,6 +4222,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "PURGE_LEASE:FREE", nil
 		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
+		}
 		return "", nil
 	})
 	if free.PurgeLeaseBusy() {
@@ -4217,6 +4233,9 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 	errT := mk(func(s string) (string, error) {
 		if strings.Contains(s, "PURGE_LEASE") {
 			return "", fmt.Errorf("transport down")
+		}
+		if strings.Contains(s, "proc/net/fib_rules") {
+			return "KSTALE=0\n", nil // H12: чистый роутер
 		}
 		return "", nil
 	})
@@ -4235,6 +4254,8 @@ func TestPurge_LeaseBusyIntercommand(t *testing.T) {
 		switch {
 		case strings.Contains(s, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(s, "proc/net/fib_rules"):
+			return "KSTALE=0\n", nil // H12: чистый роутер
 		case strings.Contains(s, "PURGE_LEASE"):
 			return "PURGE_LEASE:FREE", nil
 		case strings.Contains(s, "show running-config"):

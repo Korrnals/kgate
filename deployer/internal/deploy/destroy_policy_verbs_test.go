@@ -31,6 +31,10 @@ func destroyFakeRouter(t *testing.T, rcSample string, routeSample string) (*Runn
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			// H12: чистый роутер без stale-правил (destroy-фейк не моделирует
+			// мусорное ядро; abort-семантика — TestH12_* на fakeTransport)
+			return "KSTALE=0\n", nil
 		case strings.Contains(script, "show running-config"):
 			return rcSample, nil
 		case strings.Contains(script, "show ip route"):

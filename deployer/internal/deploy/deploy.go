@@ -2272,6 +2272,13 @@ func (r *Runner) Destroy() {
 	if r.c.ServerIP != "" {
 		serverIP = r.serverIPOrFatal()
 	}
+	// H12 (поле 31.12, CR-041 владельца «отвала НЕ ПРИ КАКОМ раскладе»):
+	// destroy сносит стек/ndm тем же классом, что purge — stale-правила в
+	// таблицы 5401-5404 обязаны уйти ДО стопа стека (busybox-safe sh-путь);
+	// не снято/не измерено — громкий отказ до первой мутации (И2).
+	if herr := r.clearStalePolicyRulesGate(nil); herr != nil {
+		r.fatal("H12 no-blackhole: " + herr.Error() + " — destroy ОТМЕНЁН до первой мутации, роутер в рабочем состоянии")
+	}
 	fmt.Println("→ destroy: остановка и пакет")
 	r.step("S99kgate stop (Proxy0 down) + opkg remove kgate", `/opt/etc/init.d/S99kgate stop 2>/dev/null
 if opkg list-installed | grep -q "^kgate "; then opkg remove kgate; fi

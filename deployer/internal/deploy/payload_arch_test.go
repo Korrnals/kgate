@@ -401,3 +401,82 @@ func TestPayloadArchGateTrustsELFNotSlotName(t *testing.T) {
 		t.Fatalf("полностью mipsle payload обязан проходить: %v", err)
 	}
 }
+
+// buildLiveLayoutPayload — H11 (поле 31.12): живой layout payload-тара из
+// Makefile (tar -C build kgate-arm64 sing-box S99kgate ndm-commands.sh root):
+// после бинарных слотов идут КАТАЛОГИ, включая root/opt/etc/sing-box/.
+// Именно этот каталог ронял прежний Base()-матчинг гейта: base=«sing-box»,
+// данных нет → io.ReadFull=EOF → ложный «payload не читается» на валидном
+// embed (плоские фикстуры buildArchPayload дефект не накрывали).
+func buildLiveLayoutPayload(t *testing.T, kgateArch, sbArch string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	mkFile := func(name, arch string) {
+		body := append(elfHeader(arch), make([]byte, 64)...)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkDir := func(name string) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkFile("kgate-arm64", kgateArch)
+	mkFile("sing-box", sbArch)
+	mkFile("S99kgate", "aarch64")
+	mkDir("root/")
+	mkDir("root/opt/")
+	mkDir("root/opt/etc/")
+	mkDir("root/opt/etc/sing-box/") // ← base «sing-box», TypeDir — живой триггер
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// H11: валидный двухслотовый payload с каталогом root/opt/etc/sing-box/ обязан
+// резолвиться (каталоги — не члены), а не крашиться «чтение ELF-заголовка: EOF».
+func TestPayloadELFArchs_LiveLayoutDirNotMatched_H11(t *testing.T) {
+	p := buildLiveLayoutPayload(t, "aarch64", "aarch64")
+	archs, err := payloadELFArchs(p)
+	if err != nil {
+		t.Fatalf("живой layout с каталогом sing-box обязан читаться: %v", err)
+	}
+	if archs["kgate-arm64"] != "aarch64" || archs["sing-box"] != "aarch64" {
+		t.Fatalf("обе regular-записи обязаны быть прочитаны: %v", archs)
+	}
+	// mipsle-ветка (тот же layout, ELF mipsle) — селектор H6 сверяет её же
+	p2 := buildLiveLayoutPayload(t, "mipsle", "mipsle")
+	a2, e2 := payloadELFArchs(p2)
+	if e2 != nil || a2["kgate-arm64"] != "mipsle" || a2["sing-box"] != "mipsle" {
+		t.Fatalf("mipsle layout: %v %v", a2, e2)
+	}
+	// регресс негатива не ослаблен: без kgate-arm64 — прежний честный отказ
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	mkDir := func(name string) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkDir("root/opt/etc/sing-box/")
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := payloadELFArchs(buf.Bytes()); err == nil || !strings.Contains(err.Error(), "нет члена kgate-arm64") {
+		t.Fatalf("тар без kgate-arm64 обязан краснеть штатным текстом: %v", err)
+	}
+}

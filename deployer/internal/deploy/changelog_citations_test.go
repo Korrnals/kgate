@@ -141,7 +141,7 @@ var changelogCitePin = map[string]map[int]string{
 		516:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3; wave-H +1 import; L6 +7 (payloadSel/preflight-селектор выше)] H10 507->516
 		1353: "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; wave-H L4 847->1283; close +10/+11 ->1304; L6 +25 (Files() ветка выбранной payload) ->1330; H7 +2 (рамки/перенос Ф0 выше)] H10 1332->1353
 		1493: "r.gateRouterYamlRewrite(yml)",        // loud diff-at-apply + волновой бэкап перед выкатом kgate.yaml [wave-e E4-F4 726->798; wave-H L4 985->1421, close ->1442; W2-A/L7 1442->1470 + токен (warnRouterYamlLosses → gateRouterYamlRewrite, router_yaml_backup.go); H7 +2] H10 1472->1493
-		2394: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close ->2336; L6/L7 +28 ->2364; H7 +9 (adopted построчно выше)] H10 2373->2394
+		2401: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; C4a 1611->1683; wave-H L4 1870->2315; close ->2336; L6/L7 +28 ->2364; H7 +9 (adopted построчно выше)] H10 2373->2394 H12 2394->2401
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -150,8 +150,8 @@ var changelogCitePin = map[string]map[int]string{
 	},
 	"purge.go": {
 		291:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6; волна-H H5 239->291 (+52, шапка/реестр/H5-секции выше якоря)]
-		1864: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b 1387->1397; C16 +1; волна-H H5 1329->1864]
-		2022: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; C4b 1545->1555; C16 +1; волна-H H5 1487->2022]
+		1870: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b 1387->1397; C16 +1; волна-H H5 1329->1864] H12 1864->1870
+		2028: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; C4b 1545->1555; C16 +1; волна-H H5 1487->2022] H12 2022->2028
 	},
 	"daemon.go": {
 		2521: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G +23; волна-H L5 2492->2521 (+29)]
@@ -966,10 +966,10 @@ var adrCitePin = map[string]map[int]string{
 		624:  "// `ip route show table 5401 … || true` ронял ошибку в подавленный stderr и", // ADR-0007: ГЭП-3 busybox-ложный ноль — код удалён H5-netlink-вербом, жив сайт записи гэпа (close 923->624)
 		633:  "func purgeKernelCountScript(redirectPorts []string, ndmTorn bool) string {",  // ADR-0007: ГЭП-2 — счётчик видел только utkg (close 537->633; t2s0/hev добавлены H5 в этой же функции)
 		790:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1607: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607)
-		1711: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта (close 1176->1711)
-		1889: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only (close 1354->1889)
-		3188: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184; H7 +4)
+		1613: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)",               // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607) H12 1607->1613
+		1717: "b.WriteString(\"ndmc -c 'no ip route 0.0.0.0/0 Proxy0' 2>/dev/null\\n\")", // ADR-0007: снос Proxy0 без предшествующего возврата дефолта (close 1176->1711) H12 1711->1717
+		1895: "func checkPurgeCleanliness",                                               // ADR-0007: ГЭП-1/6 — вердикт ndm-only (close 1354->1889) H12 1889->1895
+		3213: "ЧИСТО: каждый элемент инвентаря отсутствует",                              // ADR-0007: ложный чистый вердикт без kernel-фактов (close 2298->3174->3184; H7 +4) H12 3188->3213
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",

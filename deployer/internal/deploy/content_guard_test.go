@@ -293,6 +293,9 @@ func TestCleanlinessGate_FullRenderShellExec(t *testing.T) {
 		switch {
 		case strings.Contains(script, "openwrt_release"):
 			return "non-openwrt\n", nil
+		case strings.Contains(script, "proc/net/fib_rules"):
+			// H12: чистый роутер — гейт проходит до destroy-фаз теста
+			return "KSTALE=0\n", nil
 		case strings.Contains(script, "show running-config"):
 			return "ip name-server 192.168.1.1:5354\nNDMC_RC=0\n", nil
 		case strings.Contains(script, "show ip route"):
