@@ -149,6 +149,29 @@ for x in /opt/etc/kgate /opt/etc/sing-box /opt/etc/ndm-commands.sh \
   for f in $x; do [ -e "$f" ] && p="$p $f"; done
 done
 ( umask 077 && mkdir -p "$dir" && chmod 700 "$dir" ) || { echo "PURGE_BACKUP=FAILED"; exit 1; }
+# v1.19.8 H5 ГЭП-5: recovery-копия subscription URL из kgate.yaml. Значение
+# несёт токен фида: в stdout/отчёты НЕ печатается (CR-035, прецедент
+# маскирования internal/cli/config.go); интерфейс ноги H1 — файл
+# $dir/subscription.recovery (0600) + строки backup.state sub=/subfile=.
+# Staged-копия в /opt/etc/kgate попадает В ТАР тем же прогоном (каталог уже
+# в составе p) и переживает rm-фазу purge как член тара.
+sub=""
+if [ -f /opt/etc/kgate/kgate.yaml ]; then
+  sub=$(awk '/^subscription:/{s=1; next} s && /^[^[:space:]#]/{s=0} s && /^[[:space:]]+url:/ {sub(/^[[:space:]]+url:[[:space:]]*/, ""); gsub(/"/, ""); print; exit}' /opt/etc/kgate/kgate.yaml 2>/dev/null)
+fi
+case "$sub" in
+  ""|*example.com|*example.com:*|*example.com/*|https://example.com*|http://example.com*|*provider.example*) sub="" ;;
+esac
+submark=absent; subfile=""
+if [ -n "$sub" ]; then
+  if ( umask 077 && printf 'url: %s\nsource: /opt/etc/kgate/kgate.yaml (purge backup)\n' "$sub" > "$dir/subscription.recovery" ) && chmod 600 "$dir/subscription.recovery" 2>/dev/null; then
+    [ -d /opt/etc/kgate ] && cp "$dir/subscription.recovery" /opt/etc/kgate/subscription.recovery 2>/dev/null
+    submark=present; subfile=$dir/subscription.recovery
+    echo "BK_SUBRECOVERY=present"
+  else
+    echo "BK_SUBRECOVERY=FAILED (файл recovery не записан — re-supply только руками)"
+  fi
+fi
 if [ -n "$p" ]; then
   ( umask 077 && tar -czf "$bk" $p ) || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=FAILED"; exit 1; }
   chmod 600 "$bk" 2>/dev/null || true
@@ -157,7 +180,7 @@ if [ -n "$p" ]; then
   [ "$sz" -gt 100 ] 2>/dev/null || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=EMPTY"; exit 1; }
   d=$(sha256sum "$bk" 2>/dev/null | cut -d' ' -f1)
   [ -n "$d" ] || { rm -f "$bk" 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest не читается)"; exit 1; }
-  ( umask 077 && { printf 'format=` + backupStateFormat + `\nfloor=` + backupFormatFloor + `\ncreator=%s\ncreated=%s\ntar=%s\ndigest=%s\n' '` + backupCreatorVersion() + `' "$(date +%s)" "$bk" "$d" > ` + backupStatePath + `.new && mv -f ` + backupStatePath + `.new ` + backupStatePath + `; } ) || { rm -f "$bk" ` + backupStatePath + `.new 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest-стейт не записан)"; exit 1; }
+  ( umask 077 && { printf 'format=` + backupStateFormat + `\nfloor=` + backupFormatFloor + `\ncreator=%s\ncreated=%s\ntar=%s\ndigest=%s\nsub=%s\nsubfile=%s\n' '` + backupCreatorVersion() + `' "$(date +%s)" "$bk" "$d" "$submark" "$subfile" > ` + backupStatePath + `.new && mv -f ` + backupStatePath + `.new ` + backupStatePath + `; } ) || { rm -f "$bk" ` + backupStatePath + `.new 2>/dev/null; echo "PURGE_BACKUP=FAILED (digest-стейт не записан)"; exit 1; }
   kept=1; removed=0; expired=0
   qp=0
   for f in $(ls -1t "$dir"/kgate-backup-*.tar.gz 2>/dev/null); do
@@ -196,6 +219,10 @@ func parseBackupRetentionLine(out string) string {
 // ---- restore: стейт / digest / whitelist / хирургия ----
 
 // backupState — разобранный root-only digest-стейт (state = данные).
+// Sub/SubFile (v1.19.8 H5 ГЭП-5) — ОПЦИОНАЛЬНЫЕ поля: тары прежних поколений
+// их не несут (пусто ≠ повреждённость); значение subfile — ПУТЬ (0600 файл с
+// токеном фида), сам URL в стейте никогда (CR-035). Потребитель — нога H1
+// (deploy-сторона re-supply); вейто-поля format/floor/tar/digest не затронуты.
 type backupState struct {
 	Format  string
 	Floor   string
@@ -203,6 +230,8 @@ type backupState struct {
 	Created string
 	Tar     string
 	Digest  string
+	Sub     string // present|absent|"" (легаси-тар)
+	SubFile string // путь subscription.recovery из стейта (данные, не доверие)
 }
 
 // BackupRestoreRefused — отказ restore (veto-класс ADR-0005 P4): digest
@@ -241,7 +270,7 @@ func parseBackupState(content string) (*backupState, error) {
 	have := map[string]bool{}
 	for _, l := range strings.Split(policyStrip(content), "\n") {
 		l = strings.TrimSpace(l)
-		for _, k := range []string{"format", "floor", "creator", "created", "tar", "digest"} {
+		for _, k := range []string{"format", "floor", "creator", "created", "tar", "digest", "sub", "subfile"} {
 			if v, ok := strings.CutPrefix(l, k+"="); ok {
 				switch k {
 				case "format":
@@ -256,10 +285,23 @@ func parseBackupState(content string) (*backupState, error) {
 					st.Tar = strings.TrimSpace(v)
 				case "digest":
 					st.Digest = strings.TrimSpace(v)
+				case "sub":
+					st.Sub = strings.TrimSpace(v)
+				case "subfile":
+					st.SubFile = strings.TrimSpace(v)
 				}
 				have[k] = true
 			}
 		}
+	}
+	// H5 ГЭП-5 (опциональные поля, вето НЕ трогаем): subfile обязан остаться
+	// путём внутри персистентного каталога с charset-литералом — иначе поле
+	// превращается в вектор интерполяции для потребителя (H1). Неликвид —
+	// Sub="invalid", путь обнулён (стейт читаем, recovery не доказан).
+	if st.SubFile != "" && (!strings.HasPrefix(st.SubFile, backupPersistentDir+"/") ||
+		strings.Contains(st.SubFile, "..") || !backupCharsetOK(st.SubFile)) {
+		st.SubFile = ""
+		st.Sub = "invalid"
 	}
 	if !have["digest"] || !have["tar"] {
 		return nil, backupRefuse("restore запрещён (вето ADR-0005 P4): digest-стейт %s отсутствует или неполон — restore без digest запрещён навсегда", backupStatePath)

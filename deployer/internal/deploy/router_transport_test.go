@@ -198,7 +198,7 @@ func TestPurgeProbe_TransportCarveoutParse(t *testing.T) {
 // TestPurgeProbeScript_CarveoutPins — прод probe-скрипт несёт оверрайды
 // транспортного материала (после generic-цикла — порядок решает в парсере).
 func TestPurgeProbeScript_CarveoutPins(t *testing.T) {
-	script := purgeProbeScript([]string{"5399"})
+	script := purgeProbeScript([]string{"5399"}, false)
 	mustHave := []string{
 		"for t in /opt/etc/kgate/purge-transport-key /opt/etc/kgate/purge-transport-key.pub /opt/etc/kgate/purge-transport-known_hosts",
 		`echo "P:0:$t"`,

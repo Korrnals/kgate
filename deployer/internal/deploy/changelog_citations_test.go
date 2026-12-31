@@ -130,9 +130,9 @@ var changelogCitePin = map[string]map[int]string{
 		826: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
-		239:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
-		1329: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397; C16 +1 (A17 свип в purge.go выше)]
-		1487: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
+		291:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6; волна-H H5 239->291 (+52, шапка/реестр/H5-секции выше якоря)]
+		1864: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b 1387->1397; C16 +1; волна-H H5 1329->1864]
+		2022: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; C4b 1545->1555; C16 +1; волна-H H5 1487->2022]
 	},
 	"daemon.go": {
 		2492: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G 2469->2492 (+23, ноги B/D выше)]
@@ -192,12 +192,12 @@ var proposalsCitePin = map[string]map[int]string{
 		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
-		1329: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря)
+		1332: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1, волна-G +5 (fdbeaec); волна-H H5 1329->1332 (+3, док rollbackRoutes про 96/97 выше якоря)
 	},
 	"backup.go": {
-		160: "backupStatePath",    // P17: digest-state .new публикация
-		511: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир)
-		530: `mv -f "$g.restore"`, // P17: .restore публикация (группы)
+		183: "backupStatePath",    // P17: digest-state .new публикация; волна-H H5 160->183 (+23, subscription.recovery-блок выше)
+		553: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир); H5 +42
+		572: `mv -f "$g.restore"`, // P17: .restore публикация (группы); H5 +42
 	},
 	// Круг 12 addendum A13: после обобщения фильтра (был коридор P15–P18)
 	// в активный скан попали строки P4 и P26 — их координаты запинены здесь.
@@ -930,8 +930,8 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
-		624:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3)
+		790:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
+		1607: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
