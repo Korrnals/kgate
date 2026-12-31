@@ -1719,6 +1719,17 @@ func (r *Runner) NDM() {
 	if proxy0Missing(probe) {
 		fmt.Printf("  %s PROXY0-MISSING: компонент ndm «Клиент прокси» не докачался — демон перейдёт в fallback (iptables :1081)\n", r.warnMark())
 		fmt.Println("      WARNING: verify standby 0/0 via Proxy0 ПРОПУЩЕН (fallback-режим легитимен); после докачки компонента переприми kgate deploy")
+	} else if n, known := r.liveVPNBindingsCount(); known && n == 0 {
+		// H13 (поле 31.12, Netcraze): при нуле живых VPN-привязок (HS-захват
+		// osc pre-HS: host+segment) таблице политики VPN дефолт не нужен —
+		// ndm его не рендерит, финальный вердикт сам классифицирует отсутствие
+		// standby как «fallback-режим легитимен». Прежний безусловный verify
+		// ронял ЗДОРОВЫЙ деплой rc=1 («deploy завершён С ОШИБКАМИ») ровно на
+		// чистой установке с дефолт-политикой И1 (никто не привязан). Счётчик
+		// неизвестен (osc не снят/деградировал) или привязки есть — verify
+		// остаётся fail-closed (класс KN-1810: привязанный ПК без standby =
+		// чёрная дыра).
+		fmt.Printf("  %s verify standby 0/0 via Proxy0 ПРОПУЩЕН честно: живых VPN-привязок 0 (HS-захват osc) — таблице политики VPN дефолт не нужен, fallback-режим легитимен (H13); после привязки устройства в VPN переприми kgate deploy\n", r.warnMark())
 	} else {
 		// standby-default verify (field 2026-12-05, инвертировано): маршрут
 		// 0/0 via Proxy0 ОБЯЗАН существовать — приоритет 1200 держит его
