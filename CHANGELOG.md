@@ -127,17 +127,63 @@
   полностью подтверждённой чистоте. Egress-проба с ноутбука не выполняется
   (клиента может не быть) — только факты роутера.
 
-### Known gaps (открытый след ноги, не регрессия)
+### Known gaps (закрытый след ноги H6 — акт L6, 31.12)
 
-- **KGATE/H6 follow-up (архком 31.12): mipsle-payload в релизный embed
-  перенесён в L6** (после ног H1+H2, общий файл deploy.go). До него
-  `kgate deploy` с релизного бинаря против KN-1810 отказывает громко с
-  инструкцией opkg/фида — анти-срезка arm64-на-mipsel конструктивна;
-  полная mipsel-цикл без ручной сборки требует тега сборки payload-mipsel
-  в релизном цикле (цель Makefile есть: `build-mipsel` на go1.24.13).
+- **KGATE/H6 follow-up (архком 31.12): mipsle-payload в релизный embed —
+  ЗАКРЫТ** (нога W2-A/L6, см. Added-секцию волны H). Вторые embed-слот
+  `payload-mipsel.tgz` под тегом `kgate_real_payload_mipsel` + селектор ветки
+  по arch цели: `kgate deploy`/`kgate reinstall` с двухветочного бинаря
+  кладут на KN-1810 mipsle-стек, ручная сборка деплойера больше не требуется
+  (`make build-mipsel` её и собирает). Релизный `kgate` (goreleaser) пока
+  несёт ОДНУ ветку — добавление тега `kgate_real_payload_mipsel` +
+  before-hook `make -s payload-mipsel-release` в `.goreleaser.yaml` есть
+  акт GWS (зона релиза, цель Makefile готова и запинена `make -n`).
+  До этого акта KN-1810 по-прежнему получает громкий отказ H6 с инструкцией
+  opkg/фида — анти-срезка arm64-на-mipsel конструктивна и не снята.
 
 ### Added
 
+- **KGATE/H6-L6 (волна H, нога W2-A; закрытие Known gaps H6): mipsel-payload
+  в релизном embed-цикле** — деплойер несёт ДВЕ embed-ветки:
+  `payload.tgz` (arm64, тег `kgate_real_payload`) и `payload-mipsel.tgz`
+  (mipsle, новый тег `kgate_real_payload_mipsel`; Makefile `payload-mipsel`
+  /`payload-mipsel-release` льют тар в СВОЙ слот и больше не перетирают
+  arm64-слот; `.gitignore` дополнен тем же v1.3.1-уроком). Селектор
+  `payload_select.go` выбирает ветку по arch цели из уже читаемой пробы
+  (preflight `arch:` / reinstall g3b `uname -m`): aarch64→arm64-тгз,
+  mipsle→mipsel-тгз; выбранная ветка уходит в Files()/staging/engine-pin
+  одними байтами (рассинхрон deploy/reinstall запинен пин-парой тестов).
+  Имена членов тара НЕ переименованы (mipsle в слоте `kgate-arm64` — пин
+  payload_arch.go: ELF-истина), ELF-гейт H6 стал сверять ВЫБРАННУЮ ветку —
+  страж не снят, пины H6 не ослаблены (cross-arch/подмена ELF краснеют без
+  мутаций). Бинарь без live-ветки под цель (build-mipsel против aarch64)
+  отказывает честно до первой мутации; без тега — прежний H6-мост
+  (opkg-инструкция) или stub-fatal `Files()`; «тег без тара» — честная
+  ошибка go:embed с указанием `make payload-mipsel`. Кандидат KN-1810 из
+  отчёта 31.12 вложен: mipsel-копия S99 несёт `START_TIMEOUT=90` (правится
+  копия в build/, источник на 30, форма «^START_TIMEOUT=» для
+  s99-restart.test.sh сохранена, подстановка верифицирована fail-loud).
+- **KGATE/H9 (волна H, нога W2-A; находка ре-деплоя 31.12): деплой не
+  затирает ручные правки владельца без точки возврата** — прежний гейт
+  E4-F4 только ГОВОРИЛ про деликты, но писал поверх (dns.upstreams 2→1,
+  dns.fallback.doh_tunnel 1→0 исчезли молча). Теперь перед выкатом
+  роутерного kgate.yaml при непустом списке деликтов
+  (`router_yaml_backup.go`): ОБЯЗАТЕЛЬНЫЙ бэкап
+  затираемого файла `/opt/etc/kgate/kgate.yaml.bak-wave-<UTCstamp>` (0600,
+  CREATE-THEN-TRIM, busybox-safe ротация последних 3, отказ/COLLIDE =
+  rc-честный abort до upload; запись без подтверждения бэкапа невозможна),
+  путь бэкапа — в каждой WARN-строке деликта («правка владельца исчезнет;
+  бэкап: …; вернуть: cp … && S99kgate restart»). tty без --yes:
+  [y] перезаписать с бэкапом / [n] прервать деплой с НУЛЁМ мутаций стадии
+  (бэкап при [n] не создаётся); закрытый stdin = [n]-ветка без зависания
+  (шов PurgeConfirm). non-tty/--yes — бэкап + loud WARN без блокировки
+  (автоматизация важнее). [m] «пропустить yaml» сознательно НЕ введён:
+  стадии после config живут из контракта «рендер лежит на роутере»
+  (routerCfg-кэш v1.19.2 D1b, Policies/Services/OSC), пропуск оставил бы
+  деплой в непроверенном полусостоянии — легальный путь: внести правку в
+  локальную декларацию или [n]. Порядок «бэкап ДО записи» и «без деликтов
+  бэкапа нет» запинены; скрипт ротации исполняется тестом реальным /bin/sh
+  (4-й выкат сносит старый, живут 3 новых).
 - **KGATE/H5: глагол роутера `kgate routes purge-kernel`** (`--check-only`
   read-only факт-дамп; `--sweep`/`--fix-default` — мутации, требующие живой
   purge-lease) поверх netlink-транспорта route-engine: main-default
