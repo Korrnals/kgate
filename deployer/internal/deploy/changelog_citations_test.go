@@ -835,7 +835,7 @@ var adrCitePin = map[string]map[int]string{
 	},
 	"daemon.go": {
 		687:  "// ветвь таймаута select'а выходит по нему, спавн-горутина после", // волна-G 635->658 (+23 ноги B), волна-H L5 +29, ADR-0004
-		5500: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), волна-H L5 +371, ADR-0004
+		5501: "ClientAuth:   tls.RequireAndVerifyClientCert,",                    // волна-G 5053->5129 (+76 ноги B/D), волна-H L5 5129->5500 (+371) ->5501 (+1 комм. хвост), ADR-0004
 	},
 	"deploy.go": {
 		318:  "// месте, без дубля 1800 в ассерте.",

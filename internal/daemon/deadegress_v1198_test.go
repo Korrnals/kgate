@@ -499,6 +499,17 @@ func TestSupervisorTick_RunsDeadEgressContour(t *testing.T) {
 	}
 	d := New(cfg)
 	d.intentPath = filepath.Join(dir, "intent")
+	// Полный тик стартует ПРОД dns-фильтр (dnsFilterTick, deny-форма) — он
+	// держит фиксированный анти-петлевой upstream 127.0.0.1:5398; без снятия
+	// последующие TestFilter*-тесты этого же бинара падают на bind
+	// (класс утечки, поймано полной суитой 31.12 — прецедент cleanup
+	// gracefulRestore в TestSupervisorTick_StopsMutatingAfterSignal).
+	t.Cleanup(func() {
+		if f := d.dnsFilterLoad(); f != nil {
+			f.stop()
+			d.dnsFilterStore(nil)
+		}
+	})
 	var mu sync.Mutex
 	var scripts []string
 	d.shRunFn = func(script string) string {
