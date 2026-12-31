@@ -59,6 +59,12 @@ type reinstallRouter struct {
 	routeRows     []string
 	psEngineAlive bool
 	stackUp       bool
+	// unameArch — ответ эмулятора на read-only пробу «uname -m» (гейт H6 в
+	// reinstallGreenPhase g3b, payload_arch_test.go). Пусто = проба ничего не
+	// вернула («не прочитано»). Гейт активен только при реальном (>1MiB)
+	// Payload, которого в остальных reinstall-тестах нет (embed-заглушка) —
+	// ветка затрагивает только H6-тесты.
+	unameArch string
 	// greenInstalled — swap состоялся, restore ещё нет (модель «green на диске»);
 	// brokenGreen — green-поколение битое: его Proxy0 читается down.
 	greenInstalled bool
@@ -636,6 +642,11 @@ func (rr *reinstallRouter) dispatch(script string) (string, error) {
 			return "  123 ? S 0:00 /opt/sbin/sing-box -c /opt/etc/sing-box/config.json", nil
 		}
 		return "  456 ? S 0:00 sshd", nil
+
+	case strings.TrimSpace(script) == "uname -m":
+		// H6 (гейт g3b): read-only проба архитектуры цели payload-гейтом.
+		rr.event("uname-probe")
+		return rr.unameArch + "\n", nil
 	}
 	rr.t.Fatalf("эмулятор reinstall: неизвестный скрипт (первые 120 байт): %.120q", script)
 	return "", nil
