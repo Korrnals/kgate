@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.19.9] - 2026-12-31
+
 ### Fixed
 
 - **KGATE/H15 (волна H, полевой инцидент 31.12): purge — выровнен контракт
@@ -5592,7 +5594,8 @@ on Netcraze / Keenetic routers — deploy, run, control.
 - Release pipeline: static Linux binaries (arm64 for the router, amd64
   for the operator's laptop), signed with SHA256SUMS + cosign + GPG.
 
-[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.8...HEAD
+[Unreleased]: https://github.com/Korrnals/kgate/compare/v1.19.9...HEAD
+[1.19.9]: https://github.com/Korrnals/kgate/compare/v1.19.8...v1.19.9
 [1.19.8]: https://github.com/Korrnals/kgate/compare/v1.19.7...v1.19.8
 [1.19.7]: https://github.com/Korrnals/kgate/compare/v1.19.6...v1.19.7
 [1.19.6]: https://github.com/Korrnals/kgate/compare/v1.19.5...v1.19.6
