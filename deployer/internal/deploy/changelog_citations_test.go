@@ -120,9 +120,9 @@ var changelogCitePin = map[string]map[int]string{
 	// адресация прод-seam пробы detour'а — сохранён) ----
 	"deploy.go": {
 		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		857:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; волна-H 847->857 (+10, payload-arch гейт H6 в Preflight)]
-		995:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798; волна-H +10 (гейт H6)]
-		1880: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683; волна-H 1870->1880 (+10)]
+		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
+		985:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
+		1870: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -130,9 +130,9 @@ var changelogCitePin = map[string]map[int]string{
 		826: "func pinVerDisplay(v string) string {", // S1-санитайзер версии пина до sh/терминала [wave-e C2, сводка; C6 дрейф 585->657]
 	},
 	"purge.go": {
-		239:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6]
-		1329: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b сдвинул 1387->1397; C16 +1 (A17 свип в purge.go выше)]
-		1487: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; сдвинуло C4b 1545->1555; C16 +1 A17]
+		291:  "ПРЕДУПРЕЖДЕНИЕ · КАНАЛ :2222",                                   // план purge: снос канала :2222 предупреждён [wave-e E4-F6; волна-H H5 239->291 (+52, шапка/реестр/H5-секции выше якоря)]
+		1864: "func kgatePolicyRevertVerbs(existing map[string]bool) string {", // общий помощник вербов purge↔destroy [wave-e E4-F2; C4b 1387->1397; C16 +1; волна-H H5 1329->1864]
+		2022: "func dnsProxyFlatUpstream(f []string) (rest string, ok bool) {", // единый flat-классификатор dns-proxy [wave-e E4-F3; C4b 1545->1555; C16 +1; волна-H H5 1487->2022]
 	},
 	"daemon.go": {
 		2492: "func (d *Daemon) quietRecheckHalt() bool {",                            // SIGTERM-остановка отложенной сверки [wave-e C8a W4q-2; волна-G 2469->2492 (+23, ноги B/D выше)]
@@ -186,18 +186,18 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		869:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 869–872; волна-H +10)
-		1527: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
-		1611: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
-		1660: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+		859:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
+		1517: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
+		1601: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
+		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
-		1335: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря), волна-H H8 +6 (seam-оверлей hosts)
+		1332: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1, волна-G +5 (fdbeaec); волна-H H5 1329->1332 (+3, док rollbackRoutes про 96/97 выше якоря)
 	},
 	"backup.go": {
-		160: "backupStatePath",    // P17: digest-state .new публикация
-		511: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир)
-		530: `mv -f "$g.restore"`, // P17: .restore публикация (группы)
+		183: "backupStatePath",    // P17: digest-state .new публикация; волна-H H5 160->183 (+23, subscription.recovery-блок выше)
+		553: `mv -f "$p.restore"`, // P17: .restore публикация (passwd-мир); H5 +42
+		572: `mv -f "$g.restore"`, // P17: .restore публикация (группы); H5 +42
 	},
 	// Круг 12 addendum A13: после обобщения фильтра (был коридор P15–P18)
 	// в активный скан попали строки P4 и P26 — их координаты запинены здесь.
@@ -842,9 +842,9 @@ var adrCitePin = map[string]map[int]string{
 		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
 		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		869:  "mv -f kgate-arm64 /opt/sbin/kgate",
-		1011: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1663: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
+		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
 	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
 	// жива, цитаты сайтов запинены тем же актом, что и правка ADR (нога X2).
@@ -871,7 +871,7 @@ var adrCitePin = map[string]map[int]string{
 		451: "if strings.HasPrefix(l, decl.KgateUserName+\":\") {", // волна-G 414->451, ADR-0006 twin
 	},
 	"internal/client/policy_set.go": {
-		85: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —", // волна-H H8 +3 (resolved.hostname + перестройка хвоста)
+		82: "fmt.Fprintf(wErr, \"[WARN] декларация ноутбука (%s) НЕ усыновлена: %v —",
 	},
 	"internal/client/stackhealth.go": {
 		27: "func StackHealth(c *model.Config) decl.StackHealth {",
@@ -884,7 +884,7 @@ var adrCitePin = map[string]map[int]string{
 		2065: "// Формулировки (windowTexts) остаются у вызывающих: pin-строки статус", // волна-G 2042->2065, ADR-0002
 	},
 	"internal/daemon/routes.go": {
-		307: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), волна-H H8 +6 (seam-оверлей hosts), ADR-0003
+		301: "segs = append(segs, routeSegment{Name: s.Name, Id: s.Id})", // волна-G 296->301 (+5 fdbeaec), ADR-0003
 	},
 	"deployer/internal/deploy/deploy.go": {
 		318: "// месте, без дубля 1800 в ассерте.",
@@ -897,7 +897,7 @@ var adrCitePin = map[string]map[int]string{
 		330: "drift := bindings.DecisionRows(rows)",
 	},
 	"deployer/internal/deploy/policies_drift.go": {
-		170: "// прежнему поведению: маркер обязан быть доказан, а не предположен).", // волна-H H8 +1 (импорт ruexit)
+		169: "// прежнему поведению: маркер обязан быть доказан, а не предположен).",
 	},
 	"deployer/internal/deploy/ssh.go": {
 		45: "if home, err := os.UserHomeDir(); err == nil {",
@@ -915,7 +915,7 @@ var adrCitePin = map[string]map[int]string{
 		1579: "if c.SSHPort == 0 {",
 	},
 	"internal/update/update.go": {
-		1148: "// &&-дисциплина: прежняя",
+		948: "// &&-дисциплина: прежняя",
 	},
 	"ndm-commands.sh": {
 		26: "ndmc -c \"interface Proxy0 description \\\"HYST VPN (sing-box)\\\"\"",
@@ -930,14 +930,14 @@ var adrCitePin = map[string]map[int]string{
 		52: "validPol := func(pol string) error {",
 	},
 	"purge.go": {
-		624:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
-		1072: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3)
+		790:  "case strings.HasPrefix(l, \"OWNERKEY:\"):",
+		1607: "pre=$(grep -v \"^kgate:\" \"$p\" | md5sum | cut -d' ' -f1)", // purgeAccountScript md5-инвариант (ре-пин F3; волна-H H5 624->790, 1072->1607)
 	},
 	"rollback.go": {
 		127: "if err := r.stepErr(\"deploy-маркер: супервизор/автообновление молчат ≤",
 	},
 	"routes.go": {
-		471: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), волна-H H8 +6 (seam-оверлей hosts), ADR-0004
+		465: "// downgradeKillChains — призраки KILLSWITCH4/6, INPUT-accept и KGEXIT", // волна-G 460->465 (+5 fdbeaec), ADR-0004
 	},
 	"routes_netlink.go": {
 		13: "// netlinkTransport — прод-транспорт route-engine (kgate-017):",
@@ -966,8 +966,8 @@ var adrCitePin = map[string]map[int]string{
 		65: "if iptablesApplyFailed(out) {",
 	},
 	"update.go": {
-		1110: "for _, a := range rel.Assets {",
-		1148: "// &&-дисциплина: прежняя",
+		909: "for _, a := range rel.Assets {",
+		948: "// &&-дисциплина: прежняя",
 	},
 }
 

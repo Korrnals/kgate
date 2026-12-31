@@ -41,6 +41,34 @@
 //
 // Идемпотентность: все rm/no-формы идемпотентны; на чистом роутере прогон
 // репортует «уже чисто» и не выполняет мутаций. fail-loud на каждом шаге.
+//
+// v1.19.8 H5 (uninstall-safety, директивы архкома; инварианты И1/И2/И3):
+// purge обязан вернуть роутер в состояние «как будто утилиты не было».
+//   - G-ISP-D preflight (фаза 1b, ДО стопа стека и ndm-ревербов): kernel
+//     main-default классифицируется по netlink-вербу роутера
+//     (`kgate routes purge-kernel --check-only`, internal/daemon/
+//     routes_purgekernel.go; fallback-чтение — /proc/net/route); флип на
+//     utkg/t2s0/kgate-next-hop или отсутствие дефолта → явный ремонт
+//     (литералы из снятого ДО ревербов routeBefore) и повторная проверка;
+//     не доказуемо — ABORT до разрушений (И2: из сломанного состояния purge
+//     усугубляет инцидент 31.12). Снятие Proxy0/standby исполняется ТОЛЬКО
+//     при доказанном main-default=ISP;
+//   - чистка/счёт routing-поверхностей (правила 96/97/7850/7900/8000,
+//     таблицы 5401-5404, main-default, линки utkg/t2s0, hev-socks5-tunnel) —
+//     NETLINK-верб роутера (фикс архкома: sh-путь busybox не имеет
+//     table-семантики и давал ложный ноль под `|| true`; del-до-пустого при
+//     нескольких правилах на pref покрывается структурой verbs-отчёта).
+//     sh остаётся зоной iptables (цепи/REDIRECT) и файловых проверок
+//     (/sys/class/net, /proc);
+//   - финальный вердикт — ФАКТ-ЛИСТ поверхностей (ГЭП-6): каждая поверхность
+//     подтверждена (чем именно) либо «НЕ ПОДТВЕРЖДЕНО» (не измерено = FAIL,
+//     не «0»/не «clean»); post-purge маркер пишется только при полном
+//     зелёном списке. Egress-проба не обязательна (клиента может не быть),
+//     интернет-база роутера с ноутбука НЕ перепроверяется — только факт-лист;
+//   - ГЭП-5: recovery-копия subscription URL из kgate.yaml уходит в
+//     бэкап-тар и персистентный $dir/subscription.recovery (backup.state
+//     sub=/subfile=); итоговый отчёт печатает re-supply инструкцию для ноги
+//     H1, сам URL не печатается (токен фида, CR-035).
 package deploy
 
 import (
@@ -147,6 +175,13 @@ func purgeRegistry() []purgeItem {
 		{ID: "persistent-backup-tar", Kind: purgeRun, Path: "/opt/etc/kgate-backup/kgate-backup-*.tar.gz", Source: "internal/deploy/backup.go:sharedBackupScript (P4)", Note: "создаётся purge/reinstall зелёной фазой, остаётся владельцу (переживает ребут); retention create-then-trim (волна-2): новый+digest-стейт сначала, снос старших только после — провал создания = abort без сноса; квота 2 + lifetime 30д"},
 		{ID: "persistent-backup-state", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state", Source: "internal/deploy/backup.go:sharedBackupScript (P4 digest-пин)", Note: "root-only стейт sha256 тара; restore без digest-чека запрещён навсегда (вето ADR-0005)"},
 		{ID: "persistent-backup-state-transit", Kind: purgeRun, Path: "/opt/etc/kgate-backup/backup.state.new", Source: "internal/deploy/backup.go:sharedBackupScript (P4 mv-транзит)", Note: "транзит mv-атомарной записи стейта; обрыв посреди записи оставляет .new (restore его не читает — стейт без .new), следующий прогон перезапишет/снесёт"},
+		// v1.19.8 H5 ГЭП-5: recovery-копия subscription URL (интерфейс ноги
+		// H1: backup.state sub=present + subfile=<путь>; staged-член тара
+		// умирает вместе с /opt/etc/kgate в rm-фазе — персистентна копия в
+		// $dir; сам URL в отчёты/стейт не печатается — токен фида, CR-035)
+		{ID: "persistent-backup-subfile", Kind: purgeRun, Path: "/opt/etc/kgate-backup/subscription.recovery", Source: "internal/deploy/backup.go:sharedBackupScript (H5 ГЭП-5)", Note: "создаётся purge (0600, рядом с таром); потребляет нога H1 (deploy-сторона re-supply); retention тара recovery-файл НЕ сносит (стейт subfile= переживает тар до следующего создания)"},
+		{ID: "kgate-yaml-file", Kind: purgeFile, Path: "/opt/etc/kgate/kgate.yaml", Source: "internal/deploy/deploy.go:507 (kgate.yaml пишется деплоем; backup.go читает subscription.url — H5 ГЭП-5)", Note: "в свип входит каталогом kgate-dir (rm -rf покрывает); в тар — член opt/etc/kgate/kgate.yaml (restore whitelist /opt/etc/kgate/)"},
+		{ID: "sub-recovery-staged", Kind: purgeRun, Path: "/opt/etc/kgate/subscription.recovery", Source: "internal/deploy/backup.go:sharedBackupScript (staged-копия для тара)", Note: "попадает в бэкап-тар (каталог в составе p) и сносится rm -rf /opt/etc/kgate вместе с ним — в свип-остатки не входит намеренно"},
 		// внутренний lock purge (один оператор на роутер); снимается release-фазой,
 		// stale-takeover при обрыве (pid мёртв) — в свип не входит намеренно
 		{ID: "run-purge-lock", Kind: purgeRun, Path: "/opt/var/run/kgate-purge.lock", Source: "internal/deploy/purge.go:purgeLeaseAcquireScript", Note: "внутренний lock purge; stale-takeover при обрыве"},
@@ -166,6 +201,11 @@ func purgeRegistry() []purgeItem {
 		{ID: "kernel-iprules", Kind: purgeKernel, Path: "ip rule del pref 96/97/7850/7900/8000", Source: "internal/daemon/routes.go:83-88"},
 		{ID: "kernel-tables", Kind: purgeKernel, Path: "ip route flush table 5401/5402/5403/5404", Source: "internal/daemon/routes.go:94-97", Note: "16387 — ndm-таблица ISP, НЕ наша"},
 		{ID: "kernel-utkg", Kind: purgeKernel, Path: "tun-интерфейс utkg", Source: "internal/daemon/routes_netlink.go:250 + daemon tun data-path"},
+		// --- v1.19.8 H5 (ГЭП-1/2): инвентарь surfaces, задокументированных
+		// живьём 31.12 (purge обязан вернуть «как будто утилиты не было») ---
+		{ID: "kernel-t2s0", Kind: purgeKernel, Path: "интерфейс t2s0 (data-path ndm Proxy0, hev-socks5-tunnel)", Source: "internal/deploy/purge.go:purgeKernelTruthPhase (пост-ndm снос) + examples/ndm-commands.sh:26-42 (Proxy0 — ndm порождает t2s0)"},
+		{ID: "proc-hev-tunnel", Kind: purgeKernel, Path: "процесс hev-socks5-tunnel (/proc/*/cmdline)", Source: "internal/daemon/routes_purgekernel.go:purgeHevKill (TERM→KILL по cmdline, только post-ndm)"},
+		{ID: "isp-main-default", Kind: purgeVerify, Path: "main-default=ISP (kernel netlink/proc, не ndm-литералы; И1)", Source: "internal/deploy/purge.go:purgeISPDefaultGate (preflight-гейт до сноса Proxy0/standby) + purgeKernelTruthPhase (вердикт после); не доказано → FAIL, не «clean»"},
 		// --- пакеты opkg ---
 		{ID: "pkg-openssh-server", Kind: purgePackage, Path: "opkg remove openssh-server (УСЛОВНО)", Source: "internal/deploy/deploy.go:448 + internal/deploy/setup_revision.go:243", Note: "критерий: чужой ssh-демон (dropbear :222 / plain sshd) → пакет ОСТАЁТСЯ"},
 		{ID: "pkg-kgate", Kind: purgePackage, Path: "opkg remove kgate (УСЛОВНО)", Source: "internal/deploy/deploy.go:1254 (паритет destroy)", Note: "стек мог ставиться ipk-пакетом; снимает и sing-box; метаданные /opt/lib/opkg/info/kgate.* видит свип"},
@@ -201,14 +241,26 @@ func PurgePlan(c *model.Config) string {
 	}
 	fmt.Fprintf(&b, `План ПОЛНОГО удаления kgate с роутера %s (destroy-класс):
 Порядок: персистентный бэкап-тар /opt/etc/kgate-backup (P4: переживает
-ребут; lifetime 30д, квота 2; снос старых таров — retention бэкап-фазы)
+ребут; lifetime 30д, квота 2; снос старых таров — retention бэкап-фазы;
+H5 ГЭП-5: recovery-копия subscription URL — в тар + subscription.recovery)
 + NVRAM-снапшот (ДО любых разрушений; провал тара = abort до стопа
-стека — ничего не снесено) → стоп стека (verified) →
-kernel-остатки (iptables/ip rules) →
+стека — ничего не снесено) →
+G-ISP-D preflight (H5 И1/И2: kernel main-default=ISP подтверждается
+netlink-вербом роутера ДО стопа стека и ndm-ревербов; флип/отсутствие —
+явный ремонт по снятому routeBefore и перечитывание; не доказано = abort
+до разрушений — из сломанного состояния purge усугубляет) →
+стоп стека (verified) →
+kernel-остатки: iptables — sh; правила ourPrefs и таблицы 5401-5404 —
+ТОЛЬКО netlink-верб kgate routes purge-kernel (busybox-safe del-до-пустого;
+H5 ГЭП-3/4) →
 ndm-ревербы (каждый с verify; маршруты/записи — ТОЛЬКО из data-driven
 множества kgate: server_ip %s + Resolved подписки + 77.88.8.8) →
+kernel-правда пост-ndm (снятие t2s0/hev-остатков Proxy0-данных,
+подтверждение main-default=ISP; H5 ГЭП-1/2) →
 стоп инстанса :2222 → критерий openssh-server → удаление учётки
-(passwd/group/home/spool) → удаление файлов → финальный свип.
+(passwd/group/home/spool) → удаление файлов → финальный свип с
+ФАКТ-ЛИСТОМ kernel-поверхностей (H5 ГЭП-6: «не измерено» = FAIL,
+post-purge маркер только при полностью подтверждённой чистоте).
 
 ИНВЕНТАРЬ (удаляется / реверсится / верифицируется):
 `, c.Host, pins)
@@ -286,7 +338,7 @@ func PurgeConfirm(stdinTTY bool, in io.Reader) (bool, error) {
 // декларированных dns-объектах), и ТЕ ЖЕ data-driven множества
 // (роутерный yaml ∪ локальный конфиг ∪ Resolved — mergePurgeDeclSources).
 func (r *Runner) PurgeProbeLive() (*purgeProbe, error) {
-	out, err := r.ssh.run(purgeProbeScript(r.purgePortSet()))
+	out, err := r.ssh.run(purgeProbeScript(r.purgePortSet(), false))
 	if err != nil {
 		return nil, err
 	}
@@ -326,6 +378,35 @@ func (r *Runner) purgePortSet() []string {
 
 // purgeDNSPin — dns-пин kgate (константа множества; прецедент collectPurgeState).
 const purgeDNSPin = "77.88.8.8"
+
+// purgeSubURLOK — хос-барьер subscription-URL для recovery (ГЭП-5): пустое и
+// шаблонно-примерные host'ы (examples/kgate.yaml.example: provider.example;
+// IANA example.com/org/net) — «реального URL нет», recovery не пишется.
+// Сравнение — по домену хоста (префикс схемы не доверен), не по подстроке
+// всего URL (легитимный путь /api/example.com не отсекается).
+func purgeSubURLOK(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return ""
+	}
+	host := u
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if j := strings.LastIndex(host, "@"); j >= 0 { // userinfo (редко, но форма URL допускает)
+		host = host[j+1:]
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, dom := range []string{"example.com", "example.org", "example.net", "provider.example"} {
+		if host == dom || strings.HasSuffix(host, "."+dom) {
+			return ""
+		}
+	}
+	return u
+}
 
 // parseListenPort — порт из адреса формы "host:port"; пустой/нечитаемый/не-число
 // = "" (portOfListen-семантика dnsfilter.go: дефолт ":5399").
@@ -473,8 +554,11 @@ func purgePaths() []string {
 // + openssh-критерий + владельческие sha256 + kgate-строки rc.unslung
 // (RCU_LEFT — каскад P1-5) + метаданные opkg-пакета kgate (волна-2 P2:
 // паритет destroy). Одна ssh-инвокация обслуживает и живой план, и
-// финальный свип.
-func purgeProbeScript(redirectPorts []string) string {
+// финальный свип. ndmTorn=true (финальный свип) включает поверхности,
+// легитимные до ndm-ревербов и остаток после них (t2s0/hev, ГЭП-2);
+// routing-поверхности (rules/tables/def) здесь — только best-effort
+// консервативный счёт (/proc), авторитет — netlink-верб (H5).
+func purgeProbeScript(redirectPorts []string, ndmTorn bool) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, `echo "phase:kgate-purge-probe"
 for p in \`)
@@ -504,7 +588,7 @@ for f in /opt/var/run/kgate.init.lock /opt/var/run/kgate.init.lock.*.broken /opt
 # пакет/метаданные в /opt/lib/opkg/info rm-фаза не видит)
 for f in /opt/lib/opkg/info/kgate.*; do [ -e "$f" ] && echo "P:1:$f"; done; true
 # kernel-остатки (единый билдер — parity со счётчиком kernel-фазы)
-`+purgeKernelCountScript(redirectPorts)+`
+`+purgeKernelCountScript(redirectPorts, ndmTorn)+`
 # kgate-строки rc.unslung (Migrate-наследие; свип обязан их видеть)
 N=$(grep -c kgate /opt/etc/init.d/rc.unslung 2>/dev/null); [ -n "$N" ] || N=0
 echo "RCU_LEFT=$N"
@@ -534,7 +618,19 @@ true`)
 // правило демона kgate: точная граница токена grep -E (волна-2 P2:
 // substring-grep матчил чужие --to-ports 53990 под наш 5399 и --dport 5300
 // под 53); порты из purgeRedirectPorts — числа (parseListenPort).
-func purgeKernelCountScript(redirectPorts []string) string {
+//
+// v1.19.8 H5 (ГЭП-2/3/6, директива архкома): ip-ВЕРБОВ для таблиц/правил
+// здесь БОЛЬШЕ НЕТ — Entware busybox не имеет table-семантики, прежний
+// `ip route show table 5401 … || true` ронял ошибку в подавленный stderr и
+// печатал ложный ноль (ГЭП-3). Авторитет чистки/счёта routing-поверхностей —
+// netlink-верб роутера (`kgate routes purge-kernel`, routes_purgekernel.go);
+// этот скрипт оставляет: iptables-цепи/REDIRECT (sh легитимен — table-дефект
+// их не касается), /sys/class/net линки utkg/t2s0 (файлы), hev-процессы
+// (/proc, при ndmTorn), best-effort счёт kgate-правил по /proc/net/fib_rules
+// (КОНСЕРВАТИВНО для HasWork-шортката: красит работу, когда верба нет —
+// никогда не оправдывает чистоту) и main-default по /proc/net/route
+// (FALLBACK-чтение классификации И1 для роутеров без верба).
+func purgeKernelCountScript(redirectPorts []string, ndmTorn bool) string {
 	var b strings.Builder
 	b.WriteString(`L=0
 if [ -x /opt/sbin/iptables ]; then
@@ -552,13 +648,43 @@ if [ -x /opt/sbin/iptables ]; then
 if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   N=$(/opt/sbin/ip6tables -t filter -S 2>/dev/null | grep -cE "KILLSWITCH|utkg"); [ -n "$N" ] || N=0; L=$((L+N))
 fi
-if [ -x /opt/sbin/ip ]; then
-  N=$(/opt/sbin/ip rule show 2>/dev/null | grep -cE "^(96|97|7850|7900|8000):"); [ -n "$N" ] || N=0; L=$((L+N))
-  for t in 5401 5402 5403 5404; do
-    R=$(/opt/sbin/ip route show table $t 2>/dev/null | wc -l); [ -n "$R" ] || R=0; L=$((L+R))
-  done
+if [ -e /sys/class/net/utkg ]; then L=$((L+1)); echo KLINK=utkg=present; else echo KLINK=utkg=absent; fi
+`)
+	if ndmTorn {
+		// H5 ГЭП-2: t2s0 (data-path Proxy0) и процесс hev-socks5-tunnel после
+		// ndm-ревербов — остатки; до ревербов — легитимный штатный путь ndm
+		// (в probe живого шортката не считаем, ndmTorn=false).
+		b.WriteString(`if [ -e /sys/class/net/t2s0 ]; then L=$((L+1)); echo KLINK=t2s0=present; else echo KLINK=t2s0=absent; fi
+HR=0
+for d in /proc/[0-9]*; do
+  if grep -q hev-socks5-tunnel "$d/cmdline" 2>/dev/null; then echo "KHEVPID=${d#/proc/}"; HR=$((HR+1)); fi
+done
+if [ "$HR" -gt 0 ]; then L=$((L+HR)); echo "KHEV=running=$HR"; else echo KHEV=absent; fi
+`)
+	} else {
+		b.WriteString("echo KLINK=t2s0=legit\n")
+	}
+	b.WriteString(`# routing-поверхности: авторитет — netlink-верб; здесь консервативный
+# best-effort по procfs (HasWork-шорткат; чистоту НИКОГДА не оправдывает)
+if [ -r /proc/net/fib_rules ]; then
+  RN=$(awk '$1 ~ /^(96|97|7850|7900|8000):/ {c++} END {print c+0}' /proc/net/fib_rules 2>/dev/null)
+  [ -n "$RN" ] || RN=unreadable
+  echo "KPROC_RULES=$RN"
+  # консервативный учёт в L: если netlink-верб недоступен, пережившие
+  # kgate-правила — реальный остаток (kernel-фаза красит abort с remedy,
+  # а не «чисто»); при живом вербе свип снимает их до re-probe
+  case "$RN" in *[!0-9]*) : ;; *) L=$((L+RN));; esac
+else
+  echo KPROC_RULES=unreadable
 fi
-[ -d /sys/class/net/utkg ] && L=$((L+1))
+# main-default fallback (классификация И1 без верба): строки "<iface> <gwhex>"
+if [ -r /proc/net/route ]; then
+  echo KROUTEPROC-BEGIN
+  awk '$2=="00000000" && $8=="00000000" {print $1" "$3}' /proc/net/route
+  echo KROUTEPROC-END
+else
+  echo KROUTEPROC=unreadable
+fi
 echo "KERNEL_LEFT=$L"`)
 	return b.String()
 }
@@ -575,6 +701,14 @@ type purgeProbe struct {
 	SshdLines   []string        // строки ssh/dropbear процессов (без PS:-префикса)
 	NdmLeft     int             // ndm-остатки (полный набор классов cleanliness) — шорткат
 	NdmUnknown  bool            // running-config не читался — чистота недоказуема
+	// v1.19.8 H5 (ГЭП-2/6): файловые (sysfs/procfs) surfaces probe-скрипта —
+	// НЕ заменять netlink-верб, а консервативный учёт для шортката/свипа
+	Links       map[string]bool // utkg/t2s0 → present (легитимный pre-ndm = нет ключа)
+	Hev         bool            // живые hev-socks5-tunnel (только при ndmTorn)
+	HevPids     []string
+	ProcRules   string   // KPROC_RULES: "N" | "unreadable" | "" (не запрошен)
+	ProcDefs    []string // KROUTEPROC-строки "<iface> <gwhex>" (main-default fallback)
+	ProcDefRead bool     // /proc/net/route прочитан (иначе классификация def невозможна)
 	ownerSha    map[string]string
 }
 
@@ -583,10 +717,42 @@ type purgeProbe struct {
 // сырой вывод сюда; каскад P2-8: двойные точки с/без StripANSI дрейфуют).
 func parsePurgeProbe(out string) *purgeProbe {
 	out = policy.StripANSI(out)
-	p := &purgeProbe{present: map[string]bool{}, ownerSha: map[string]string{}}
+	p := &purgeProbe{present: map[string]bool{}, ownerSha: map[string]string{}, Links: map[string]bool{}}
+	inRouteProc := false
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimRight(l, "\r")
+		// procfs-блок main-default (между маркерами — чистые data-строки)
+		if inRouteProc {
+			if l == "KROUTEPROC-END" {
+				inRouteProc = false
+				continue
+			}
+			if f := strings.Fields(l); len(f) >= 2 {
+				p.ProcDefs = append(p.ProcDefs, f[0]+" "+f[1])
+			}
+			continue
+		}
 		switch {
+		case l == "KROUTEPROC-BEGIN":
+			inRouteProc = true
+			p.ProcDefRead = true
+		case l == "KROUTEPROC=unreadable":
+			p.ProcDefRead = false
+		case strings.HasPrefix(l, "KLINK="):
+			// KLINK=<name>=present|absent|legit — в map только present
+			rest := strings.TrimPrefix(l, "KLINK=")
+			if name, st, ok := strings.Cut(rest, "="); ok && st == "present" {
+				p.Links[name] = true
+			}
+		case strings.HasPrefix(l, "KHEV=running"):
+			p.Hev = true
+		case strings.HasPrefix(l, "KHEVPID="):
+			if pid := strings.TrimSpace(strings.TrimPrefix(l, "KHEVPID=")); isPidTokenLocal(pid) {
+				p.HevPids = append(p.HevPids, pid)
+				p.Hev = true
+			}
+		case strings.HasPrefix(l, "KPROC_RULES="):
+			p.ProcRules = strings.TrimSpace(strings.TrimPrefix(l, "KPROC_RULES="))
 		case strings.HasPrefix(l, "P:1:"):
 			p.present[strings.TrimPrefix(l, "P:1:")] = true
 		case strings.HasPrefix(l, "P:0:"):
@@ -672,7 +838,355 @@ func (p *purgeProbe) HasWork() bool {
 		}
 	}
 	return p.Kernel > 0 || p.AcctOpt > 0 || p.AcctGroup > 0 || p.ChanList || p.ChanUnknown || p.rcUnslung > 0 ||
-		p.NdmLeft > 0 || p.NdmUnknown
+		p.NdmLeft > 0 || p.NdmUnknown || p.ProcRules == "unreadable"
+}
+
+// ---- netlink-верб роутера (H5 ГЭП-1/2/3/4/6): контракт `kgate routes
+// purge-kernel` ----
+//
+// Чистка/счёт routing-поверхностей (правила ourPrefs, таблицы 5401-5404,
+// main-default, utkg/t2s0, hev) исполняет ТОЛЬКО он (директива архкома
+// wave-H): Entware busybox ip не имеет table-семантики, sh-вербы давали
+// ложный ноль под || true (ГЭП-3). Выход глагола — КАННЫЕ строки KGPK-*
+// (писатель — internal/daemon/routes_purgekernel.go:emitFacts); парсер ниже
+// читает их КАК ДАННЫЕ: StripANSI + барьеры формы, ничего из вывода роутера
+// не интерполируется в shell без реконструкции по валидированным токенам.
+
+// kgpkReport — разобранный отчёт глагола. Missing=true — верб/бинарь
+// недоступны (старое поколение kgate на роутере): routing-поверхности
+// НЕ ИЗМЕРЕНЫ → финальный вердикт FAIL (фикс 3), remedy — upgrade/reinstall
+// kgate либо reboot (RAM-состояние) с ручным разбором.
+type kgpkReport struct {
+	Missing    bool
+	RC         string // KGPK_RC (диагностика)
+	Verdict    string // ok | left=N | unverified | ""
+	Transport  string // netlink | sh-lab
+	Def        string // POST-DEF: isp | kgate | none | unreadable
+	DefLines   []string
+	Rules      string            // POST-RULES: "0"|"N"|unreadable
+	Tables     map[string]string // id → empty | left=N | unreadable
+	Links      map[string]string // utkg/t2s0 → present | absent | unreadable
+	Hev        string            // absent | running=N | unreadable
+	Ops        []string
+	Unverified []string
+}
+
+func parseKGPKReport(out string) kgpkReport {
+	rep := kgpkReport{Tables: map[string]string{}, Links: map[string]string{}}
+	clean := policy.StripANSI(out)
+	if !strings.Contains(clean, "KGPK-REPORT") && !strings.Contains(clean, "KGPK=") {
+		rep.Missing = true
+		return rep
+	}
+	if strings.Contains(clean, "KGPK=missing") || strings.Contains(clean, "KGPK-WHY=no-kgate-binary") {
+		rep.Missing = true
+		return rep
+	}
+	if strings.Contains(clean, "unknown command") && strings.Contains(clean, "purge-kernel") {
+		rep.Missing = true // старое поколение бинаря: глагола нет
+		return rep
+	}
+	for _, l := range strings.Split(clean, "\n") {
+		l = strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(l, "KGPK_RC="):
+			rep.RC = strings.TrimPrefix(l, "KGPK_RC=")
+		case l == "KGPK=ok" || l == "KGPK=unverified" || strings.HasPrefix(l, "KGPK=left="):
+			rep.Verdict = strings.TrimPrefix(l, "KGPK=")
+		case strings.HasPrefix(l, "KGPK-TRANSPORT="):
+			rep.Transport = strings.TrimPrefix(l, "KGPK-TRANSPORT=")
+		case strings.HasPrefix(l, "KGPK-OP="):
+			rep.Ops = append(rep.Ops, stripRouterControl(strings.TrimPrefix(l, "KGPK-OP=")))
+		case strings.HasPrefix(l, "KGPK-UNVERIFIED="):
+			rep.Unverified = append(rep.Unverified, stripRouterControl(strings.TrimPrefix(l, "KGPK-UNVERIFIED=")))
+		case strings.HasPrefix(l, "KGPK-POST-DEF="):
+			rep.Def = strings.TrimPrefix(l, "KGPK-POST-DEF=")
+		case strings.HasPrefix(l, "KGPK-POST-KDEFLINE="):
+			if line := purgeCanonicalDefault(strings.TrimPrefix(l, "KGPK-POST-KDEFLINE=")); line != "" {
+				rep.DefLines = append(rep.DefLines, line)
+			}
+		case strings.HasPrefix(l, "KGPK-POST-RULES="):
+			rep.Rules = strings.TrimPrefix(l, "KGPK-POST-RULES=")
+		case strings.HasPrefix(l, "KGPK-POST-KTABT="):
+			if rest := strings.TrimPrefix(l, "KGPK-POST-KTABT="); rest != "" {
+				if id, st, ok := strings.Cut(rest, "="); ok && kgateTableID(id) {
+					rep.Tables[id] = st
+				}
+			}
+		case strings.HasPrefix(l, "KGPK-POST-KLINK="):
+			if rest := strings.TrimPrefix(l, "KGPK-POST-KLINK="); rest != "" {
+				if name, st, ok := strings.Cut(rest, "="); ok && (name == "utkg" || name == "t2s0") {
+					rep.Links[name] = st
+				}
+			}
+		case strings.HasPrefix(l, "KGPK-POST-HEV="):
+			rep.Hev = strings.TrimPrefix(l, "KGPK-POST-HEV=")
+		}
+	}
+	return rep
+}
+
+// kgateTableID — таблиц-множество kgate (инвентарь kernel-tables; 16387 —
+// ndm-таблица ISP, в верб не входит никогда).
+func kgateTableID(id string) bool {
+	switch id {
+	case "5401", "5402", "5403", "5404":
+		return true
+	}
+	return false
+}
+
+// purgeCanonicalDefault — реконструкция main-default-строки ПО ВАЛИДИРОВАННЫМ
+// токенам (никакого вербатим-проката вывода роутера в sh-аргументы): форма
+// "default [via IPv4] [dev имя]". Мусор/чужие хвосты → "" (строка не цель).
+func purgeCanonicalDefault(line string) string {
+	f := strings.Fields(strings.TrimSpace(line))
+	if len(f) == 0 || f[0] != "default" {
+		return ""
+	}
+	via, dev := "", ""
+	for i := 1; i+1 < len(f); i++ {
+		switch f[i] {
+		case "via":
+			ip := net.ParseIP(f[i+1])
+			if ip == nil || ip.To4() == nil {
+				return ""
+			}
+			via = ip.String()
+			i++
+		case "dev":
+			if !routeIfaceNameOK(f[i+1]) {
+				return ""
+			}
+			dev = f[i+1]
+			i++
+		}
+	}
+	if via == "" && dev == "" {
+		return "" // голая «default» — не идентификатор
+	}
+	out := "default"
+	if via != "" {
+		out += " via " + via
+	}
+	if dev != "" {
+		out += " dev " + dev
+	}
+	return out
+}
+
+// routeIfaceNameOK — имя интерфейса-литерала (charset + семейства роутинга;
+// барьер тот же класс, что isRouteTargetToken для ndm-токенов).
+func routeIfaceNameOK(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	for _, r := range []byte(s) {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	if s == "utkg" || s == "t2s0" || s == "lo" || s == "ISP" || s == "Proxy0" {
+		return true
+	}
+	for _, fam := range routeIfaceFamilies {
+		if rest, ok := strings.CutPrefix(s, fam); ok && onlyDigits(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// kgateDefaultDevs — dev-имена, дефолт через которые = kgate-флип (И1):
+// паритет с purgeKernelDevs роутерной стороны (пин-тест).
+func kgateDefaultDevs(dev string) bool {
+	return dev == "utkg" || dev == "t2s0"
+}
+
+// classifyProcDefaults — fallback-классификация main-default по
+// /proc/net/route (строки "<iface> <gwhex-little-endian>"): прочитан ли,
+// kgate-флип (dev ∈ kgate-класс либо via ∈ множество kgateIPs) либо ISP.
+// Возвращает тот же словарь, что верб: isp | kgate | none | unreadable.
+func classifyProcDefaults(lines []string, read bool, kgateIPs map[string]bool) string {
+	if !read {
+		return "unreadable"
+	}
+	for _, l := range lines {
+		f := strings.Fields(l)
+		if len(f) < 2 {
+			continue
+		}
+		if kgateDefaultDevs(f[0]) {
+			return "kgate"
+		}
+		if ip := parseHexLEIPv4(f[1]); ip != "" && kgateIPs[ip] {
+			return "kgate"
+		}
+	}
+	if len(lines) == 0 {
+		return "none"
+	}
+	return "isp"
+}
+
+// parseHexLEIPv4 — gateway из /proc/net/route: 8 hex-символов, little-endian
+// (0101A8C0 → 192.168.1.1). Нечитаемый hex → "".
+func parseHexLEIPv4(h string) string {
+	if len(h) != 8 {
+		return ""
+	}
+	n, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return ""
+	}
+	return net.IPv4(byte(n), byte(n>>8), byte(n>>16), byte(n>>24)).String()
+}
+
+// purgeRestoreCandidate — литерал восстановления main-default из снятого ДО
+// ревербов routeBefore (ndm `show ip route`, форма "0.0.0.0/0 <gw> <iface…"):
+// берётся ПЕРВАЯ ISP-строка (без Proxy0/t2s/utkg — туннельное семейство не
+// база, И1). via-форма приоритетна (ядро резолвит dev по connected); dev —
+// только point-to-point семейства (ppp/pppoe/wg/usb/tun? — tun исключаем:
+// utkg-класс). Нечего выводить → пустые строки (гейт красит).
+func purgeRestoreCandidate(routeBefore string) (via, dev string) {
+	for _, row := range strings.Split(routeBefore, "\n") {
+		t := strings.TrimSpace(row)
+		f := strings.Fields(t)
+		if len(f) == 0 || f[0] != "0.0.0.0/0" {
+			continue
+		}
+		if strings.Contains(t, "Proxy0") || strings.Contains(t, "utkg") || strings.Contains(t, "t2s") {
+			continue
+		}
+		rowVia, rowDev := "", ""
+		for _, tok := range f[1:] {
+			if ip := net.ParseIP(tok); ip != nil && ip.To4() != nil && tok != "0.0.0.0" {
+				if rowVia == "" {
+					rowVia = ip.String()
+				}
+				continue
+			}
+			if rowDev == "" {
+				for _, fam := range []string{"ppp", "pppoE", "PPPoE", "wg", "usb", "Usb", "wan", "Wan", "eth", "Eth"} {
+					if rest, ok := strings.CutPrefix(tok, fam); ok && onlyDigits(rest) && rest != "" {
+						rowDev = tok
+						break
+					}
+				}
+			}
+		}
+		if rowVia != "" {
+			return rowVia, ""
+		}
+		if rowDev != "" {
+			return "", rowDev
+		}
+	}
+	return "", ""
+}
+
+// purgeVerbCheckScript — read-only факт-дамп netlink-верба (одна ssh-инвокация;
+// rc и вывод печатаются маркерами, отсутствие бинаря/глагола — KGPK=missing,
+// НЕ транспортная ошибка: честная классификация старого поколения).
+func purgeVerbCheckScript(badVia []string) string {
+	return purgeRoutesVerbScript("--check-only", badVia)
+}
+
+// purgeVerbSweepScript — мутирующий вызов (после стопа стека/ndm-ревербов).
+// Все литералы — реконструированные Go-валидированные токены (purgeCanonicalDefault/
+// purgeRestoreCandidate/isPidTokenLocal-классы); вывод роутера в аргументы
+// никогда не прокидывается вербатим.
+func purgeVerbSweepScript(postNDM bool, delDefaults []string, badVia []string, via, dev string, delLinks []string, killHev bool) string {
+	args := []string{"--sweep", "--for-purge"}
+	if postNDM {
+		args = append(args, "--post-ndm")
+	}
+	if killHev {
+		args = append(args, "--kill-hev")
+	}
+	for _, ln := range delLinks {
+		if ln == "utkg" || ln == "t2s0" {
+			args = append(args, "--del-link", ln)
+		}
+	}
+	for _, d := range delDefaults {
+		if c := purgeCanonicalDefault(d); c != "" {
+			args = append(args, "--del-default", shellSingleQuote(c))
+		}
+	}
+	if via != "" || dev != "" {
+		if ip := net.ParseIP(via); via != "" && (ip == nil || ip.To4() == nil) {
+			via = ""
+		}
+		if dev != "" && !routeIfaceNameOK(dev) {
+			dev = ""
+		}
+		if via != "" {
+			args = append(args, "--default-via", via)
+		}
+		if dev != "" {
+			args = append(args, "--default-dev", dev)
+		}
+	}
+	return purgeRoutesVerbScript(strings.Join(args, " "), badVia)
+}
+
+// purgeVerbFixDefaultScript — preflight-ремонт базы (G-ISP-D, фикс 2): ONLY
+// default-мутации при живом движке (rules не трогаем — engine переставит;
+// таблицы не трогаем — routing-поверхности не тронуты).
+func purgeVerbFixDefaultScript(delDefaults []string, badVia []string, via, dev string) string {
+	args := []string{"--fix-default", "--for-purge"}
+	for _, d := range delDefaults {
+		if c := purgeCanonicalDefault(d); c != "" {
+			args = append(args, "--del-default", shellSingleQuote(c))
+		}
+	}
+	if via != "" || dev != "" {
+		if ip := net.ParseIP(via); via != "" && (ip == nil || ip.To4() == nil) {
+			via = ""
+		}
+		if dev != "" && !routeIfaceNameOK(dev) {
+			dev = ""
+		}
+		if via != "" {
+			args = append(args, "--default-via", via)
+		}
+		if dev != "" {
+			args = append(args, "--default-dev", dev)
+		}
+	}
+	return purgeRoutesVerbScript(strings.Join(args, " "), badVia)
+}
+
+func purgeRoutesVerbScript(args string, badVia []string) string {
+	if len(badVia) > 0 {
+		ok := make([]string, 0, len(badVia))
+		for _, ip := range badVia {
+			if p := net.ParseIP(ip); p != nil && p.To4() != nil {
+				ok = append(ok, p.String())
+			}
+		}
+		if len(ok) > 0 {
+			args += " --bad-via " + strings.Join(ok, ",")
+		}
+	}
+	return `echo "` + purgePhaseMarker + `routes-verb"
+if [ ! -x /opt/sbin/kgate ]; then echo "KGPK=missing"; echo "KGPK-WHY=no-kgate-binary"; exit 0; fi
+OUT=$(/opt/sbin/kgate routes purge-kernel ` + args + ` 2>&1); RC=$?
+printf '%s\n' "$OUT"
+echo "KGPK_RC=$RC"`
+}
+
+func isPidTokenLocal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range []byte(s) {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // PresentCount — сколько путей инвентаря существует (живой план).
@@ -703,6 +1217,12 @@ type purgeState struct {
 	redirectPorts []string            // порты OUTPUT REDIRECT (роутер ∪ локальный — волна-2 P2)
 	advisories    []string            // проглоченные сужения источников (P2-10 — каждый с громкой строкой)
 	snapPath      string              // /tmp-файл NVRAM-снапшота (P2-16 — recovery при обрыве)
+	// v1.19.8 H5
+	subURL        string   // subscription URL для recovery (ГЭП-5); в отчёты НЕ печатается
+	subRecovery   bool     // backup-фаза подтвердила запись recovery-файла (BK_SUBRECOVERY=present)
+	kernelUnver   []string // поверхности «не измерено» прогона (ГЭП-6 — финальный вердикт красит)
+	kernelDefFail bool     // main-default=ISP не доказан пост-ndm (ГЭП-1 — вердикт FAIL)
+	verbMissing   bool     // /opt/sbin/kgate routes purge-kernel недоступен (старое поколение)
 }
 
 // collectPurgeState — чтение ВСЕХ data-driven источников ДО удаления файлов:
@@ -726,6 +1246,17 @@ func (r *Runner) collectPurgeState() (*purgeState, error) {
 	}
 	st.redirectPorts = purgeRedirectPorts(routerCfg, r.c)
 	r.mergePurgeDeclSources(st)
+	// H5 ГЭП-5: subscription URL для recovery-копии. Роутерный kgate.yaml —
+	// источник применённого (приоритет), локальный конфиг — фолбэк оператора.
+	// Значение остаётся в памяти прогона (файл пишет backup.go); в stdout/
+	// отчёты не попадает никогда (токен фида — CR-035, прецедент маскирования
+	// internal/cli/config.go). Плейсхолдерные host'ы примеров — «нет URL».
+	if routerCfg != nil {
+		st.subURL = purgeSubURLOK(routerCfg.Subscription.URL)
+	}
+	if st.subURL == "" {
+		st.subURL = purgeSubURLOK(r.c.Subscription.URL)
+	}
 	// снапшоты для атрибуции диффа (do-not-touch NVRAM) — readStateValidated
 	if rc, ok := r.readStateValidated(`ndmc -c "show running-config"`); ok {
 		st.rcBefore = policy.StripANSI(rc)
@@ -917,13 +1448,17 @@ if command -v /opt/sbin/ip6tables >/dev/null 2>&1; then
   /opt/sbin/ip6tables -t filter -X KILLSWITCH6 2>/dev/null || true
   /opt/sbin/ip6tables -t filter -D INPUT -i utkg -j ACCEPT 2>/dev/null || true
 fi
-if [ -x /opt/sbin/ip ]; then
-  # префы 96/97/7850/7900/8000 — эксклюзивная собственность kgate
-  # (routes.go:83-88, диапазоны поверх ndm-марок и main); idempotent del по префу
-  for pref in 96 97 7850 7900 8000; do /opt/sbin/ip rule del pref $pref 2>/dev/null || true; done
-  for t in 5401 5402 5403 5404; do /opt/sbin/ip route flush table $t 2>/dev/null || true; done
-  /opt/sbin/ip link del utkg 2>/dev/null || true
-fi
+	if [ -x /opt/sbin/ip ]; then
+	  # v1.19.8 H5 (ГЭП-3/4, директива архкома): del-префов и flush-таблиц ЗДЕСЬ
+	  # БОЛЬШЕ НЕТ — Entware busybox ip не имеет table-семантики, прежние
+	  # «… 2>/dev/null || true» глушили отказ в ложный ноль, а однократный
+	  # del pref переживал множественные правила на префе. Правила
+	  # 96/97/7850/7900/8000 и таблицы 5401-5404 снимает netlink-верб роутера
+	  # (purgeVerbSweepScript → internal/daemon/routes_purgekernel.go).
+	  # Снос линка table-семантики не касается — sh остаётся idempotent-
+	  # фоллбэком (верб снимает utkg/t2s0 параллельно, по беллисту имён).
+	  /opt/sbin/ip link del utkg 2>/dev/null || true
+	fi
 echo "kernel cleanup issued"
 `)
 	return b.String()
@@ -1848,7 +2383,6 @@ func (r *Runner) Purge() error {
 		return fmt.Errorf("purge: состояние не собрано: %w", serr)
 	}
 	r.persistPurgeSnapshot(st)
-	redirectPorts := st.redirectPorts
 
 	// --- фаза 1: бэкап-тар (P1 ADR-0005: ПЕРВАЯ мутация — до стопа стека,
 	// ndm-ревербов и любых удалений; провал = честный ABORT, туннель и стек
@@ -1869,6 +2403,12 @@ func (r *Runner) Purge() error {
 		fmt.Printf("  %s бэкап не создан (%v): %s — purge ОТМЕНЕН до стопа стека и ndm-ревербов (fail-loud: без бэкапа разрушения не начинаются; P1: abort на этой позиции безопасен — ничего ещё не снесено)\n", r.mark(false), bkErr, stripRouterControl(strings.TrimSpace(bkOut)))
 		return fmt.Errorf("purge: бэкап не создан")
 	}
+	// H5 ГЭП-5: подтверждение recovery-копии subscription URL из вывода тар-фазы
+	if strings.Contains(bkOut, "BK_SUBRECOVERY=present") {
+		st.subRecovery = true
+	} else if strings.Contains(bkOut, "BK_SUBRECOVERY=FAILED") {
+		fmt.Printf("  %s subscription URL найден, но recovery-файл НЕ записан (BK_SUBRECOVERY=FAILED) — re-supply только с руки оператора\n", r.warnMark())
+	}
 	if bkLine == "PURGE_BACKUP=NONE (нечего бэкапить)" {
 		fmt.Printf("  %s бэкап: удалять нечего (роутер уже чист по файлам)\n", r.mark(true))
 	} else {
@@ -1882,6 +2422,21 @@ func (r *Runner) Purge() error {
 		}
 	}
 
+	// --- фаза 1b: G-ISP-D preflight (H5, фикс 2): main-default=ISP обязан
+	// быть доказан ДО стопа стека и ndm-ревербов. Снятие Proxy0/standby из
+	// сломанного состояния — путь инцидента 31.12 к тотальному блэкауту;
+	// не доказуемо/неремонтопригодно — ABORT (разрушений ещё нет, кроме
+	// тар-фазы: P1 ADR-0005-паттерн «провал гейта — до разрушений») ---
+	if gerr := r.purgeISPDefaultGate(st); gerr != nil {
+		r.failures++
+		fmt.Printf("  %s %v\n", r.mark(false), gerr)
+		bkNote := bkLine
+		if bkNote == "" {
+			bkNote = "(не подтверждён)"
+		}
+		return fmt.Errorf("purge: G-ISP-D не пройден: %w — роутер НЕ тронут (стек/ndm/файлы целы), бэкап %s", gerr, bkNote)
+	}
+
 	// --- фаза 2: стоп стека (verified dead) ---
 	fmt.Println("→ purge: стоп стека")
 	if out, err := r.ssh.run(purgeStopStackScript()); err != nil || !strings.Contains(out, "stack stopped (verified dead)") {
@@ -1891,9 +2446,9 @@ func (r *Runner) Purge() error {
 	}
 	fmt.Printf("  %s стек остановлен (verified dead)\n", r.mark(true))
 
-	// --- фаза 3: kernel-остатки (probe → cleanup → re-probe) ---
-	fmt.Println("→ purge: kernel-артефакты (iptables/ip rules/utkg)")
-	if err := r.purgeKernelPhase(redirectPorts); err != nil {
+	// --- фаза 3: kernel-остатки (probe → cleanup sh+netlink → re-probe) ---
+	fmt.Println("→ purge: kernel-артефакты (iptables — sh; правила/таблицы/default — netlink-верб)")
+	if err := r.purgeKernelPhase(st); err != nil {
 		r.failures++
 		fmt.Printf("  %s %v\n", r.mark(false), err)
 		return fmt.Errorf("purge: kernel-остатки не сняты: %w", err)
@@ -1920,6 +2475,10 @@ func (r *Runner) Purge() error {
 		polExisting = existingKgatePolicyNames(st.rcBefore)
 	}
 	r.step("удаление политик и интерфейса Proxy0", purgeNdmObjectsScript(polExisting, st.rcBefore != "", st.rcBefore))
+	// H5 ГЭП-1/2 (постстраница, фикс 2): ПОСЛЕ сноса Proxy0/standby —
+	// netlink-снятие остатков Proxy0-данных (t2s0/hev) и подтверждение
+	// main-default=ISP перечитыванием (не измерено = FAIL)
+	r.purgeKernelTruthPhase(st)
 	// verify: остатки считаются ТОЛЬКО по kgate-множеству
 	rcAfter, okRC := r.readStateValidated(`ndmc -c "show running-config"`)
 	rqAfter, okRQ := r.readStateValidated(`ndmc -c "show ip route"`)
@@ -2206,33 +2765,301 @@ func (st *purgeState) snapPathOr(fallback string) string {
 // purgeKernelPhase — probe → cleanup при остатках → re-probe (verify).
 // probe = ЕДИНЫЙ билдер purgeKernelCountScript (каскад волна-2 P3: вторая
 // рукописная копия счётчика дрейфовала от probe свипа).
-func (r *Runner) purgeKernelPhase(redirectPorts []string) error {
-	probe := func() (int, error) {
-		out, err := r.ssh.run(purgeKernelCountScript(redirectPorts))
+//
+// v1.19.8 H5: surface-сплит — sh-счётчик (iptables/линки/proc-fib) плюс
+// netlink-верб (rules/tables/def): чистка исполняется ОБОИМИ путями,
+// вердикт re-probe считается по ИЗМЕРЕННЫМ остаткам; нечитаемое (verb
+// missing/unreadable) — НЕ ноль: помечается в st.kernelUnver (красит
+// финальный вердикт, не абортит прогон — разрушение уже начато, ГЭП-6).
+func (r *Runner) purgeKernelPhase(st *purgeState) error {
+	probe := func() (int, *kgpkReport, error) {
+		out, err := r.ssh.run(purgeKernelCountScript(st.redirectPorts, false))
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return parsePurgeProbe(out).Kernel, nil
+		sh := parsePurgeProbe(out)
+		vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
+		if verr != nil {
+			return sh.Kernel, nil, nil // верб не читается вообще — unverified ниже
+		}
+		return sh.Kernel, kgpkPtr(parseKGPKReport(vout)), nil
 	}
-	left, err := probe()
+	left, verb, err := probe()
 	if err != nil {
 		return fmt.Errorf("kernel-probe не выполнился: %w", err)
 	}
-	if left == 0 {
-		fmt.Printf("  %s kernel чист после стопа стека (остатков нет)\n", r.mark(true))
+	if verb != nil && verb.Missing {
+		verb = nil
+	}
+	verbLeft := verbRuleTabLeft(verb)
+	if left == 0 && verbLeft == 0 {
+		fmt.Printf("  %s kernel чист после стопа стека (sh-счётчик = 0, netlink-верб: %s)\n", r.mark(true), verbVerdictWord(verb, st))
 		return nil
 	}
-	fmt.Printf("  %s kernel-остатки после стопа: %d — явная чистка (kgate stop чистит штатно; остаток = crash/kill -9 эпоха)\n", r.warnMark(), left)
-	r.step("явное снятие kernel-остатков (KILLSWITCH/KGEXITNAT/SBREDIRECT/ip rules/tables/utkg)", r.purgeKernelCleanScript(redirectPorts))
-	left, err = probe()
+	fmt.Printf("  %s kernel-остатки после стопа: sh=%d netlink=%d — явная чистка (kgate stop чистит штатно; остаток = crash/kill -9 эпоха)\n", r.warnMark(), left, verbLeft)
+	r.step("явное снятие kernel-остатков (KILLSWITCH/KGEXITNAT/SBREDIRECT/utkg — sh; правила/таблицы — netlink-верб)", r.purgeKernelCleanScript(st.redirectPorts))
+	delDefs := verbDelDefaults(verb)
+	vout := r.step("netlink-снятие правил ourPrefs и таблиц 5401-5404 (H5 ГЭП-3/4)", purgeVerbSweepScript(false, delDefs, st.verbBadVia(), "", "", []string{"utkg"}, false))
+	sweepRep := parseKGPKReport(vout)
+	if sweepRep.Missing {
+		st.verbMissing = true
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "правила/таблицы: netlink-верб недоступен (старое поколение kgate на роутере) — снятие НЕ подтверждено")
+		fmt.Printf("  %s netlink-верб недоступен — правила ourPrefs/таблицы 5401-5404 НЕ подтверждены к снятию; remedy: opkg upgrade kgate (≥ v1.19.8) и перепрогнать purge, либо ip rule del/ip reboot вручную (RAM-состояние)\n", r.warnMark())
+	} else if sweepRep.Verdict != "ok" {
+		// mixed/left/unverified — смешанная пара (фикс 3) НЕ считается чистой
+		fmt.Printf("  %s netlink-свип: вердикт %s (post-факты глагола)\n", r.warnMark(), sweepRep.Verdict)
+	}
+	left, verb, err = probe()
 	if err != nil {
 		return fmt.Errorf("kernel re-probe не выполнился: %w", err)
 	}
-	if left != 0 {
-		return fmt.Errorf("kernel-остатки остались после явной чистки (=%d) — ручной разбор: iptables -S | grep -E 'KILLSWITCH|KGEXITNAT|SBREDIRECT'; ip rule show", left)
+	verbLeft = verbRuleTabLeft(verb)
+	if verb != nil {
+		if verb.Missing {
+			verb = nil
+		}
 	}
-	fmt.Printf("  %s kernel верифицирован чистым (re-probe = 0)\n", r.mark(true))
+	if verb == nil {
+		// re-probe верба мимо — поверхности не измерены (НЕ «остатков нет»)
+		st.verbMissing = true
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности (rules/tables/def): netlink-верб не отвечает — чистота не подтверждена")
+	} else {
+		for _, u := range verb.Unverified {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "netlink-верб: "+u)
+		}
+		if verb.Verdict == "unverified" && len(verb.Unverified) == 0 {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "netlink-верб: KGPK=unverified без деталей")
+		}
+	}
+	if left+verbLeft != 0 {
+		return fmt.Errorf("kernel-остатки после явной чистки (sh=%d, netlink=%d) — ручной разбор: iptables -S | grep -E 'KILLSWITCH|KGEXITNAT|SBREDIRECT'; kgate routes purge-kernel --check-only", left, verbLeft)
+	}
+	fmt.Printf("  %s kernel верифицирован чистым (re-probe sh = 0, netlink: %s)\n", r.mark(true), verbVerdictWord(verb, st))
 	return nil
+}
+
+// verbRuleTabLeft — измеренные глаголом остатки routing-поверхностей (pre-ndm:
+// rules+tables; линк utkg — тоже наш; t2s0/hev до ревербов легитимны).
+func verbRuleTabLeft(rep *kgpkReport) int {
+	if rep == nil || rep.Missing {
+		return 0 // не измерено — НЕ остаток (не читается в красное здесь; красит kernelUnver)
+	}
+	n := 0
+	if rep.Rules != "unreadable" && rep.Rules != "" {
+		if c, err := strconv.Atoi(rep.Rules); err == nil {
+			n += c
+		}
+	}
+	for _, st := range rep.Tables {
+		if v, ok := strings.CutPrefix(st, "left="); ok {
+			if c, err := strconv.Atoi(v); err == nil {
+				n += c
+			}
+		}
+	}
+	if rep.Links["utkg"] == "present" {
+		n++
+	}
+	return n
+}
+
+func verbVerdictWord(rep *kgpkReport, st *purgeState) string {
+	if rep == nil {
+		if st != nil && st.verbMissing {
+			return "верб недоступен — НЕ ПОДТВЕРЖДЕНО"
+		}
+		return "верб не ответил — НЕ ПОДТВЕРЖДЕНО"
+	}
+	if rep.Verdict == "" {
+		return "без вердикта — НЕ ПОДТВЕРЖДЕНО"
+	}
+	return rep.Verdict
+}
+
+// verbDelDefaults — kgate-класс default-строк глагольного отчёта для явного
+// сноса (уже канонизированы парсером purgeCanonicalDefault).
+func verbDelDefaults(rep *kgpkReport) []string {
+	if rep == nil {
+		return nil
+	}
+	out := []string{}
+	for _, l := range rep.DefLines {
+		f := strings.Fields(l)
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "dev" && kgateDefaultDevs(f[i+1]) {
+				out = append(out, l)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// verbBadVia — множество kgate-IP для классификации via на роутере.
+func (st *purgeState) verbBadVia() []string {
+	out := []string{}
+	for ip := range st.kgateIPs {
+		out = append(out, ip)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func appendUniqueStr(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+// kgpkPtr — nil-safe обёртка (missing-отчёты не участвуют в left-арифметике).
+func kgpkPtr(rep kgpkReport) *kgpkReport {
+	if rep.Missing {
+		return nil
+	}
+	return &rep
+}
+
+// purgeISPDefaultGate — G-ISP-D (фикс 2): ДО стопа стека и ndm-ревербов
+// main-default обязан быть доказанно ISP (И1/И2: снятие Proxy0/standby из
+// сломанного состояния усугубляет инцидент 31.12 до тотального блэкаута).
+// Классификация: netlink-верб (--check-only), fallback — /proc/net/route.
+// Флип/отсутствие → явный ремонт (--fix-default с литералами routeBefore) →
+// перечитать; не доказано → error (purge абортит ДО разрушений, P1-паттерн).
+func (r *Runner) purgeISPDefaultGate(st *purgeState) error {
+	fmt.Println("→ purge: G-ISP-D preflight (main-default=ISP до сноса Proxy0/standby) — И1/И2")
+	vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
+	rep := parseKGPKReport(vout)
+	def, prov := "", "netlink-верб"
+	if verr == nil && !rep.Missing {
+		def = rep.Def
+		for _, u := range rep.Unverified {
+			_ = u // preflight классификацию def не ломает, если DEF измерим
+		}
+	} else {
+		st.verbMissing = true
+		prov = "procfs fallback"
+		pout, perr := r.ssh.run(purgeKernelCountScript(st.redirectPorts, true))
+		if perr != nil {
+			return fmt.Errorf("netlink-верб недоступен (%v) и fallback-чтение /proc не выполнилось (%v) — состояние main-default НЕ ИЗМЕРЕНО (G-ISP-D, не измерено = FAIL)", verr, perr)
+		}
+		pr := parsePurgeProbe(pout)
+		def = classifyProcDefaults(pr.ProcDefs, pr.ProcDefRead, st.kgateIPs)
+	}
+	switch def {
+	case "isp":
+		fmt.Printf("  %s main-default=ISP подтверждён (%s): база цела — ndm-ревербы разрешены\n", r.mark(true), prov)
+		return nil
+	case "kgate", "none":
+		// флип на туннельное семейство/kgate-next-hop либо отсутствие дефолта:
+		// ЯВНЫЙ ремонт до любых разрушений
+		via, dev := purgeRestoreCandidate(st.routeBefore)
+		if via == "" && dev == "" {
+			return fmt.Errorf("main-default=%s (не ISP), а литерал восстановления вывести нечем (routeBefore %s) — ремонт невозможен вслепую; G-ISP-D: purge ПРЕРВАН до разрушений; восстанови ISP-дефолт руками (ndmc/web «Приоритеты доступов», снапшот %s) и перепрогони", def, ternary(st.routeBefore == "", "не читался", "читан"), st.snapPathOr("нет"))
+		}
+		del := verbDelDefaults(&rep)
+		if st.verbMissing {
+			return fmt.Errorf("main-default=%s (не ISP): ремонт требует netlink-верба (directives архкома: routing-поверхности — только netlink), а он недоступен — upgrade kgate на роутере (opkg install/upgrade kgate ≥ v1.19.8) либо восстанови ISP-дефолт руками (web «Приоритеты доступов»; снапшот %s) и перепрогони purge", def, st.snapPathOr("нет"))
+		}
+		out := r.step("возврат main-default на ISP (netlink, до ndm-ревербов)", purgeVerbFixDefaultScript(del, st.verbBadVia(), via, dev))
+		_ = out
+		vout2, verr2 := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
+		rep2 := parseKGPKReport(vout2)
+		if verr2 != nil || rep2.Missing || rep2.Def != "isp" {
+			got := "нечитаемо"
+			if !rep2.Missing {
+				got = rep2.Def
+			}
+			return fmt.Errorf("main-default после ремонта = %s (ожидался ISP) — G-ISP-D: purge ПРЕРВАН до разрушений (И2); проверь «Приоритеты доступов» (Proxy0=1200 ниже ISP=700), статический 0/0 Proxy0 и состояние ISP-интерфейса; снапшот до ревербов: %s", got, st.snapPathOr("нет"))
+		}
+		fmt.Printf("  %s main-default восстановлен на ISP (%q) — ремонт подтверждён перечитыванием (G-ISP-D)\n", r.mark(true), firstOf(rep2.DefLines))
+		return nil
+	default: // unreadable/""
+		return fmt.Errorf("состояние main-default НЕ ИЗМЕРЕНО (%s: %s) — G-ISP-D: не измерено = FAIL, purge ПРЕРВАН до разрушений; проверь читаемость netlink на роутере/procfs и перепрогони", prov, def)
+	}
+}
+
+func firstOf(list []string) string {
+	if len(list) == 0 {
+		return "default (без деталей)"
+	}
+	return list[0]
+}
+
+func ternary(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// purgeKernelTruthPhase — пост-ndm kernel-правда (ГЭП-1/2/6): после сноса
+// Proxy0/standby перечитываем routing-поверхности netlink-вербом, снимаем
+// остатки Proxy0-данных (t2s0-линк, hev-процессы — штатный путь ndm уже
+// отработал ревербом; residue = crash-эра), подтверждаем main-default=ISP
+// (при флипе/отсутствии — ремонт литералами routeBefore). Не подтверждено —
+// громкие FAIL-строки (вердикт-факт-лист свипа красит, маркер не пишется).
+func (r *Runner) purgeKernelTruthPhase(st *purgeState) {
+	fmt.Println("→ purge: kernel-правда после ndm (t2s0/hev снятие, main-default=ISP verify) — H5")
+	vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
+	pre := parseKGPKReport(vout)
+	del := verbDelDefaults(&pre)
+	if pre.Def == "none" || pre.Def == "kgate" {
+		st.kernelDefFail = true // лечим ниже; не вылечим — останется FAIL
+	}
+	via, dev := "", ""
+	if pre.Def == "none" || pre.Def == "kgate" {
+		via, dev = purgeRestoreCandidate(st.routeBefore)
+	}
+	sweepOut := r.step("netlink-снятие остатков Proxy0-данных (t2s0/hev) + финальный свип правил/таблиц", purgeVerbSweepScript(true, del, st.verbBadVia(), via, dev, []string{"utkg", "t2s0"}, true))
+	rep := parseKGPKReport(sweepOut)
+	if verr != nil {
+		pre.Missing = true
+	}
+	if pre.Missing && rep.Missing {
+		st.verbMissing = true
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "kernel-правда пост-ndm: netlink-верб недоступен — t2s0/hev/rules/tables/def НЕ подтверждены")
+		fmt.Printf("  %s netlink-верб недоступен — post-ndm поверхности НЕ ПОДТВЕРЖДЕНЫ (remedy — upgrade kgate/перепрогон/reboot, см. итоговый факт-лист)\n", r.warnMark())
+		// sysfs/proc fallback — остатки всё же видно: t2s0/hev из probe-скрипта
+		pout, perr := r.ssh.run(purgeKernelCountScript(st.redirectPorts, true))
+		if perr == nil {
+			pr := parsePurgeProbe(pout)
+			if pr.Links["t2s0"] {
+				st.kernelUnver = appendUniqueStr(st.kernelUnver, "t2s0 живёт в /sys/class/net (residue ndm Proxy0) — снеси руками: ip link del t2s0")
+			}
+			if pr.Hev {
+				st.kernelUnver = appendUniqueStr(st.kernelUnver, "hev-socks5-tunnel жив по /proc (pids: "+strings.Join(pr.HevPids, ",")+") — снеси руками после удаления Proxy0")
+			}
+			if d := classifyProcDefaults(pr.ProcDefs, pr.ProcDefRead, st.kgateIPs); d != "isp" {
+				st.kernelDefFail = true
+				st.kernelUnver = appendUniqueStr(st.kernelUnver, "main-default по procfs = "+d+" (ISP не подтверждён, И1)")
+			}
+		}
+		return
+	}
+	for _, u := range rep.Unverified {
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "netlink-верб пост-ndm: "+u)
+	}
+	switch rep.Def {
+	case "isp":
+		st.kernelDefFail = false
+		fmt.Printf("  %s main-default=ISP подтверждён после ревербов: %s\n", r.mark(true), firstOf(rep.DefLines))
+	case "kgate", "none":
+		st.kernelDefFail = true
+		fmt.Printf("  %s ГРОМКИЙ FAIL (ГЭП-1/И1): main-default=%s после сноса Proxy0/standby — ремонт литералами routeBefore не подтверждён перечитыванием; роутер без ISP-дефолта НЕ «чистый purge»: проверь «Приоритеты доступов» (ISP=700 активен, Proxy0 удалён), снапшот %s\n", r.mark(false), rep.Def, st.snapPathOr("нет"))
+	default:
+		st.kernelDefFail = true
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "main-default: глагол вернул DEF="+rep.Def+" (не классифицируемо) — И1 не подтверждён")
+		fmt.Printf("  %s main-default НЕ ПОДТВЕРЖДЕНО (DEF=%s) — «не измерено» = FAIL (фикс 3), не «чисто»\n", r.warnMark(), rep.Def)
+	}
+	if rep.Links["t2s0"] == "present" {
+		fmt.Printf("  %s t2s0 жив после сноса Proxy0 (остаток ndm-владелца, ГЭП-2)\n", r.mark(false))
+	}
+	if strings.HasPrefix(rep.Hev, "running") {
+		fmt.Printf("  %s hev-socks5-tunnel жив после сноса Proxy0 (%s, ГЭП-2)\n", r.mark(false), rep.Hev)
+	}
 }
 
 // purgeBridgeSweep — структурный свип мостов :5354 (зеркало destroy,
@@ -2261,7 +3088,7 @@ func (r *Runner) purgeBridgeSweep() {
 // каждый do-not-touch = цел. Верdict печатается, failures красятся.
 func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	probe, err := func() (*purgeProbe, error) {
-		out, perr := r.ssh.run(purgeProbeScript(st.redirectPorts))
+		out, perr := r.ssh.run(purgeProbeScript(st.redirectPorts, true))
 		if perr != nil {
 			return nil, perr
 		}
@@ -2270,6 +3097,15 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	if err != nil {
 		r.failures++
 		return fmt.Errorf("purge: свип не выполнился: %w", err)
+	}
+	// H5 ГЭП-6: routing-поверхности финальным netlink-даемпом (свип-probe —
+	// только iptables/sysfs/proc; авторитет правил/таблиц/def — верб)
+	vout, verr := r.ssh.run(purgeVerbCheckScript(st.verbBadVia()))
+	verb := parseKGPKReport(vout)
+	if verr != nil || verb.Missing {
+		verb.Missing = true
+		st.verbMissing = true
+		st.kernelUnver = appendUniqueStr(st.kernelUnver, "routing-поверхности свипа: netlink-верб недоступен — правила/таблицы/main-default/t2s0/hev НЕ ИЗМЕРЕНЫ (не измерено = FAIL)")
 	}
 	leftovers := []string{}
 	// ЛЮБОЙ путь с маркером P:1 (включая лог-глоб kgate*.log и run-state
@@ -2281,7 +3117,40 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	}
 	// лог-глоб kgate*.log (probe печатает P:1 только для существующих)
 	if probe.Kernel > 0 {
-		leftovers = append(leftovers, fmt.Sprintf("kernel-остатки (%d)", probe.Kernel))
+		leftovers = append(leftovers, fmt.Sprintf("kernel-остатки sh-зоны (%d: iptables/линки/proc-rules)", probe.Kernel))
+	}
+	// H5: измеренные netlink-остатки — отдельными строками факт-листа ниже;
+	// здесь только подсчёт в вердикт
+	vLeft := 0
+	if !verb.Missing {
+		for _, u := range verb.Unverified {
+			st.kernelUnver = appendUniqueStr(st.kernelUnver, "свип netlink: "+u)
+		}
+		vLeft = verbRuleTabLeft(&verb)
+		if c, aerr := strconv.Atoi(verb.Rules); aerr == nil && c > 0 {
+			leftovers = append(leftovers, fmt.Sprintf("ip rules ourPrefs живы (%d, netlink)", c))
+		}
+		for _, id := range []string{"5401", "5402", "5403", "5404"} {
+			if v, ok := strings.CutPrefix(verb.Tables[id], "left="); ok {
+				leftovers = append(leftovers, fmt.Sprintf("таблица %s не пуста (%s, netlink)", id, v))
+			}
+		}
+		if verb.Links["utkg"] == "present" {
+			leftovers = append(leftovers, "utkg жив (netlink)")
+		}
+		if verb.Links["t2s0"] == "present" {
+			leftovers = append(leftovers, "t2s0 жив после сноса Proxy0 (netlink, ГЭП-2)")
+		}
+		if strings.HasPrefix(verb.Hev, "running") {
+			leftovers = append(leftovers, "hev-socks5-tunnel жив ("+verb.Hev+", ГЭП-2)")
+		}
+		switch verb.Def {
+		case "kgate":
+			leftovers = append(leftovers, "main-default вне ISP: "+firstOf(verb.DefLines)+" (И1)")
+		case "none":
+			leftovers = append(leftovers, "main-default отсутствует (И1/ГЭП-1 — FAIL, не «clean»)")
+		}
+		vLeft += verbDefBad(&verb)
 	}
 	if probe.rcUnslung > 0 {
 		leftovers = append(leftovers, fmt.Sprintf("rc.unslung kgate-строки (%d)", probe.rcUnslung))
@@ -2295,13 +3164,55 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	if probe.AcctOpt > 0 || probe.AcctGroup > 0 {
 		leftovers = append(leftovers, fmt.Sprintf("учётка в passwd/group (opt=%d group=%d)", probe.AcctOpt, probe.AcctGroup))
 	}
+	// H5 ГЭП-1: main-default=ISP не доказан пост-ndm — вердикт красится
+	// независимо от прочих остатков (И1/И2, «громкий FAIL, не clean»)
+	if st.kernelDefFail && !containsFold(leftovers, "main-default") {
+		leftovers = append(leftovers, "main-default=ISP НЕ подтверждён (ГЭП-1)")
+	}
+	// H5 ГЭП-6: НЕ ПОДТВЕРЖДЕНО = FAIL вердикта (фикс 3 «не измерено = FAIL»)
+	unverified := dedupStrs(st.kernelUnver)
 	verdict := "ЧИСТО: каждый элемент инвентаря отсутствует"
 	if len(leftovers) > 0 {
 		sort.Strings(leftovers)
-		r.failures++
 		verdict = fmt.Sprintf("ОСТАТКИ (%d): %s", len(leftovers), strings.Join(leftovers, ", "))
 	}
-	fmt.Printf("  %s свип инвентаря: %s\n", r.mark(len(leftovers) == 0), verdict)
+	if len(unverified) > 0 {
+		verdict += fmt.Sprintf(" · НЕ ПОДТВЕРЖДЕНО (%d): %s", len(unverified), strings.Join(unverified, "; "))
+	}
+	clean := len(leftovers) == 0 && len(unverified) == 0 && vLeft == 0
+	if !clean {
+		r.failures++
+	}
+	fmt.Printf("  %s свип инвентаря: %s\n", r.mark(clean), verdict)
+
+	// H5 ГЭП-6: факт-лист kernel-поверхностей (каждая строка — чем
+	// подтверждена; egress-проба не обязательна, интернет-база роутера
+	// с ноутбука НЕ перепроверяется — только факты здесь).
+	fmt.Println("→ purge: факт-лист kernel-поверхностей (И1/И2/И3, H5)")
+	pf := func(ok bool, s string) { fmt.Printf("  %s %s\n", r.mark(ok), s) }
+	if verb.Missing {
+		pf(false, "main-default/rules/tables/t2s0/hev: НЕ ПОДТВЕРЖДЕНО — netlink-верб недоступен (старое поколение kgate); remedy: opkg upgrade kgate → перепрогнать purge, либо reboot (RAM-состояние) + ручной разбор ip rule show")
+	} else {
+		defOK := verb.Def == "isp"
+		pf(defOK, fmt.Sprintf("main-default: %s (%s) — %q", verb.Def, provenanceWord(verb.Transport), firstOf(verb.DefLines)))
+		pf(verb.Rules == "0", "ip rules 96/97/7850/7900/8000: "+verb.Rules)
+		tabsOK := true
+		parts := []string{}
+		for _, id := range []string{"5401", "5402", "5403", "5404"} {
+			ts := verb.Tables[id]
+			if ts != "empty" && ts != "" {
+				tabsOK = false
+			}
+			parts = append(parts, id+"="+ts)
+		}
+		pf(tabsOK, "таблицы 5401-5404: "+strings.Join(parts, " "))
+		pf(verb.Links["t2s0"] == "absent", "t2s0: "+verb.Links["t2s0"])
+		pf(verb.Hev == "absent", "hev-socks5-tunnel: "+verb.Hev)
+	}
+	pf(probe.Kernel == 0 && !probe.Links["utkg"], fmt.Sprintf("iptables-цепи KILLSWITCH/KGEXITNAT/SBREDIRECT + utkg (/sys): sh-счётчик = %d", probe.Kernel))
+	for _, u := range unverified {
+		fmt.Printf("  %s НЕ ПОДТВЕРЖДЕНО: %s\n", r.warnMark(), u)
+	}
 
 	// do-not-touch верификация
 	fmt.Println("→ purge: do-not-touch верификация")
@@ -2351,11 +3262,14 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	// чистом свипе. С остатками свип уже покрасил прогон, а «пустое живое =
 	// разрушенное» там не доказано (что-то kgate-совместимое выжило) —
 	// enforce-дефолт следующего deploy был бы ложью; маркер не пишется,
-	// дефолт остаётся прежним (keep).
-	if len(leftovers) == 0 {
+	// дефолт остаётся прежним (keep). H5 ГЭП-6: «НЕ ПОДТВЕРЖДЕНО» — тот же
+	// класс недоказанности (не измерено ≠ чисто), маркер не пишется и при
+	// непроверенных поверхностях/недоказанном main-default.
+	if clean {
 		r.writePurgeMarker()
 	} else {
-		fmt.Printf("  %s post-purge маркер НЕ записан (свип с остатками) — первый deploy после такого purge сохранит keep-дефолт\n", r.warnMark())
+		fmt.Printf("  %s post-purge маркер НЕ записан (остатки%s) — первый deploy после такого purge сохранит keep-дефолт\n", r.warnMark(),
+			ternary(len(unverified) > 0 || st.kernelDefFail || vLeft > 0, " и/или НЕ ПОДТВЕРЖДЕНО", ""))
 	}
 	// итоговый отчёт
 	fmt.Println("\n=== ОТЧЁТ PURGE ===")
@@ -2368,7 +3282,64 @@ func (r *Runner) purgeSweep(st *purgeState, backupLine string) error {
 	if st.snapPath != "" {
 		fmt.Println("NVRAM-СНАПШОТ (recovery): " + st.snapPath + " — состояние running-config/route ДО ревербов (tmpfs — исчезнет при ребуте; восстановление руками, если save был пропущен)")
 	}
+	// H5 ГЭП-5: re-supply subscription URL ПЕРЕД первым deploy (инцидент
+	// 30.12: purge снёс kgate.yaml → шаблон=плейсхолдер → мёртвый туннель).
+	// Сам URL не печатается (токен фида, CR-035) — только путь и форма
+	// команды. Интерфейс для ноги H1 (deploy-сторона, НЕ переделана здесь):
+	// backup.state sub=present + subfile=<путь>; файл 0600 `url: <URL>`;
+	// staged-член opt/etc/kgate/subscription.recovery — внутри бэкап-тара.
+	switch {
+	case st.subRecovery:
+		fmt.Println("RE-SUPPLY (ГЭП-5): subscription URL сохранён: " + backupPersistentDir + "/subscription.recovery (0600; backup.state: sub=present, subfile=…; копия и в бэкап-таре)")
+		fmt.Println("  → перед первым deploy: kgate subscribe set-url \"$(sed -n 's/^url: //p' " + backupPersistentDir + "/subscription.recovery)\" (URL не выводится на экран команды — подстановка из файла; H1 обязана уметь авто-подхват из subfile= — задел для ноги H1)")
+	case st.subURL != "":
+		fmt.Println("RE-SUPPLY (ГЭП-5): subscription URL был в kgate.yaml, но recovery-файл не подтверждён — берите из бэкап-тара (opt/etc/kgate/kgate.yaml) либо у оператора; deploy на плейсхолдере блокируется (нога H1)")
+	default:
+		fmt.Println("RE-SUPPLY (ГЭП-5): subscription URL в kgate.yaml не найден/плейсхолдер — после reinstalла подписку даст оператор (kgate subscribe set-url <URL>), deploy обязан громко блокироваться на шаблоне (нога H1)")
+	}
 	return nil
+}
+
+// verbDefBad — измеренный глаголом main-default как остаток (kgate-флип;
+// «none» красится отдельной вердикт-строкой и флагом kernelDefFail).
+func verbDefBad(rep *kgpkReport) int {
+	if rep.Def == "kgate" {
+		return 1
+	}
+	return 0
+}
+
+func containsFold(list []string, sub string) bool {
+	sub = strings.ToLower(sub)
+	for _, l := range list {
+		if strings.Contains(strings.ToLower(l), sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupStrs(list []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range list {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func provenanceWord(t string) string {
+	if t == "" {
+		return "неизвестный транспорт"
+	}
+	if t == "sh-lab" {
+		return t + " — ЛАБА mock-ip (прод обязан netlink)"
+	}
+	return t
 }
 
 func shortSha(s string) string {
