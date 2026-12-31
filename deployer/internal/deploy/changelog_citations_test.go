@@ -120,9 +120,9 @@ var changelogCitePin = map[string]map[int]string{
 	// адресация прод-seam пробы detour'а — сохранён) ----
 	"deploy.go": {
 		499:  "func printStepEcho(out string) {",    // N3: эх шага через stripRouterControl [wave-e C4b N3]
-		847:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b сдвинули 588->660]
-		985:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798]
-		1870: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683]
+		857:  "r.enginePinStep()",                   // engine.pin на deploy-пути — hook в Files() [wave-e E4-F1; C4a/C4b 588->660; волна-H 847->857 (+10, payload-arch гейт H6 в Preflight)]
+		995:  "r.warnRouterYamlLosses(yml)",         // loud diff-at-apply перед выкатом kgate.yaml [wave-e E4-F4; сдвинуло C4a 726->798; волна-H +10 (гейт H6)]
+		1880: "kgatePolicyRevertVerbs(polExisting)", // destroy-близнец: data-driven policy-вербы [wave-e E4-F2; сдвинуло C4a 1611->1683; волна-H 1870->1880 (+10)]
 	},
 	"engine_pin.go": {
 		192: "func enginePinProbeScript() string {",  // sha256+nonce одной пробы пина [wave-e C4b F-3; C5b const→func 96->147; C6 F-3 сентинелы 147->160]
@@ -186,10 +186,10 @@ var changelogCitePin = map[string]map[int]string{
 // где ре-пин сделался до кода и снова устарел).
 var proposalsCitePin = map[string]map[int]string{
 	"deploy.go": {
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 858–861)
-		1517: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
-		1601: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
-		1650: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
+		869:  "mv -f kgate-arm64 /opt/sbin/kgate",       // P17: бинарь-своп Files() (якорь ranged 869–872; волна-H +10)
+		1527: "mv -f /opt/etc/sing-box/config.json.new", // P17: конфиг-своп (mv rc=0 ≠ опубликовано)
+		1611: "swap состояния: 0600 до mv",              // P17: subscribe-state-своп
+		1660: "swapped`); err != nil {",                 // P17: конфиг-своп rollback-близнеца
 	},
 	"internal/daemon/routes.go": {
 		1329: "if mv %s %s; then", // P17: mv-эмиссия route-скрипта (демон); C16 +1 (A17 свип routes.go выше), волна-G +5 (fdbeaec выше якоря)
@@ -842,9 +842,9 @@ var adrCitePin = map[string]map[int]string{
 		324:  "const opkgDepsScript = `opkg update >/dev/null 2>&1; for p in iptables",
 		497:  "// роутера в терминал не едут) была закрыта только для yaml-notice",
 		500:  "for _, line := range strings.Split(strings.TrimRight(out, \"\\n\"), \"\\n\")",
-		859:  "mv -f kgate-arm64 /opt/sbin/kgate",
-		1001: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
-		1653: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
+		869:  "mv -f kgate-arm64 /opt/sbin/kgate",
+		1011: "if err := r.OscCAPreflight(certDir + \"/ca.crt\"); err != nil {",
+		1663: "// 4. restart — &&-цепочка с проверкой rc (cascade wave-2 QA): прежняя",
 	},
 	// R16 (D4-арбитраж TL; ADR-0006 Phase 3 + KGATE/P31): ребро deployer→cli
 	// жива, цитаты сайтов запинены тем же актом, что и правка ADR (нога X2).
@@ -915,7 +915,7 @@ var adrCitePin = map[string]map[int]string{
 		1579: "if c.SSHPort == 0 {",
 	},
 	"internal/update/update.go": {
-		948: "// &&-дисциплина: прежняя",
+		1148: "// &&-дисциплина: прежняя",
 	},
 	"ndm-commands.sh": {
 		26: "ndmc -c \"interface Proxy0 description \\\"HYST VPN (sing-box)\\\"\"",
@@ -966,8 +966,8 @@ var adrCitePin = map[string]map[int]string{
 		65: "if iptablesApplyFailed(out) {",
 	},
 	"update.go": {
-		909: "for _, a := range rel.Assets {",
-		948: "// &&-дисциплина: прежняя",
+		1110: "for _, a := range rel.Assets {",
+		1148: "// &&-дисциплина: прежняя",
 	},
 }
 
